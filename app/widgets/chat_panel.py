@@ -1,0 +1,115 @@
+"""Chat history and message input panel for the desktop UI."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLineEdit,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class ChatPanel(QWidget):
+    """A reusable chat panel that emits submitted user messages."""
+
+    message_submitted = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+        self.history_edit = QTextEdit()
+        self.message_input = QLineEdit()
+        self.send_button = QPushButton("送信")
+
+        self._build_ui()
+        self._connect_signals()
+
+    def add_message(self, speaker: str, text: str) -> None:
+        self.history_edit.append(f"{speaker}: {text}")
+
+    def submit_current_message(self) -> None:
+        message = self.message_input.text().strip()
+        if not message:
+            return
+
+        self.add_message("あなた", message)
+        self.message_submitted.emit(message)
+        self.message_input.clear()
+
+    def _build_ui(self) -> None:
+        chat_layout = QVBoxLayout(self)
+        chat_layout.setContentsMargins(24, 24, 24, 24)
+        chat_layout.setSpacing(16)
+
+        self.history_edit.setReadOnly(True)
+        self.history_edit.setPlaceholderText("会話履歴")
+        self.history_edit.setStyleSheet(
+            """
+            QTextEdit {
+                background: #ffffff;
+                border: 1px solid #ddd7cf;
+                border-radius: 6px;
+                color: #2f2d2a;
+                font-size: 15px;
+                padding: 12px;
+            }
+            """
+        )
+
+        input_row = QWidget()
+        input_layout = QHBoxLayout(input_row)
+        input_layout.setContentsMargins(0, 0, 0, 0)
+        input_layout.setSpacing(12)
+
+        self.message_input.setPlaceholderText("メッセージを入力")
+        self.message_input.setMinimumHeight(40)
+        self.message_input.setStyleSheet(
+            """
+            QLineEdit {
+                background: #ffffff;
+                border: 1px solid #cfc8bf;
+                border-radius: 6px;
+                color: #2f2d2a;
+                font-size: 15px;
+                padding: 8px 10px;
+            }
+            QLineEdit:focus {
+                border-color: #8a7562;
+            }
+            """
+        )
+
+        self.send_button.setMinimumHeight(40)
+        self.send_button.setMinimumWidth(88)
+        self.send_button.setStyleSheet(
+            """
+            QPushButton {
+                background: #5f6f52;
+                border: none;
+                border-radius: 6px;
+                color: #ffffff;
+                font-size: 15px;
+                padding: 8px 16px;
+            }
+            QPushButton:hover {
+                background: #526247;
+            }
+            QPushButton:pressed {
+                background: #46533d;
+            }
+            """
+        )
+
+        input_layout.addWidget(self.message_input)
+        input_layout.addWidget(self.send_button)
+
+        chat_layout.addWidget(self.history_edit)
+        chat_layout.addWidget(input_row)
+
+    def _connect_signals(self) -> None:
+        self.send_button.clicked.connect(self.submit_current_message)
+        self.message_input.returnPressed.connect(self.submit_current_message)

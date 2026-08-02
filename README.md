@@ -18,6 +18,11 @@ uv sync
 uv run python -m app.main
 ```
 
+## 構成
+
+デスクトップUIは `app/main_window.py` が全体の左右レイアウトとWidget間の最小限の連携を担当します。
+再利用しやすい画面部品は `app/widgets/` に分け、`CharacterPanel` が立ち絵表示、`ChatPanel` が会話履歴・入力・送信操作を担当します。
+
 ## テスト
 
 ```powershell
