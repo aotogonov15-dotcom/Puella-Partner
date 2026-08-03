@@ -24,6 +24,7 @@ class ChatPanel(QWidget):
         self.history_edit = QTextEdit()
         self.message_input = QLineEdit()
         self.send_button = QPushButton("送信")
+        self._is_submitting = False
 
         self._build_ui()
         self._connect_signals()
@@ -32,6 +33,9 @@ class ChatPanel(QWidget):
         self.history_edit.append(f"{speaker}: {text}")
 
     def submit_current_message(self) -> None:
+        if self._is_submitting:
+            return
+
         message = self.message_input.text().strip()
         if not message:
             return
@@ -39,6 +43,12 @@ class ChatPanel(QWidget):
         self.add_message("あなた", message)
         self.message_submitted.emit(message)
         self.message_input.clear()
+
+    def set_submitting(self, is_submitting: bool) -> None:
+        self._is_submitting = is_submitting
+        self.message_input.setEnabled(not is_submitting)
+        self.send_button.setEnabled(not is_submitting)
+        self.send_button.setText("送信中..." if is_submitting else "送信")
 
     def _build_ui(self) -> None:
         chat_layout = QVBoxLayout(self)

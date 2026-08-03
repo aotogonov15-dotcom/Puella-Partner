@@ -5,6 +5,38 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.services.openai_chat_service import OpenAIChatServiceError
+from app.workers.chat_worker import ChatWorker
+
+
+class SyncThreadPool:
+    def start(self, worker: ChatWorker) -> None:
+        worker.run()
+
+
+class HoldingThreadPool:
+    def __init__(self) -> None:
+        self.workers: list[ChatWorker] = []
+
+    def start(self, worker: ChatWorker) -> None:
+        self.workers.append(worker)
+
+
+class FakeChatService:
+    def __init__(
+        self,
+        replies: list[str] | None = None,
+        errors: list[OpenAIChatServiceError] | None = None,
+    ) -> None:
+        self.replies = replies or ["了解しました"]
+        self.errors = errors or []
+        self.requests: list[str] = []
+
+    def generate_reply(self, user_text: str) -> str:
+        self.requests.append(user_text)
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.replies.pop(0)
 
 
 def test_main_window_can_be_created(qapp: QApplication) -> None:
@@ -16,7 +48,7 @@ def test_main_window_can_be_created(qapp: QApplication) -> None:
 
 
 def test_submit_message_appends_history(qapp: QApplication) -> None:
-    window = MainWindow()
+    window = MainWindow(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
     window.message_input.setText("こんにちは")
 
     window.send_button.click()
@@ -26,13 +58,62 @@ def test_submit_message_appends_history(qapp: QApplication) -> None:
 
 
 def test_return_key_submits_message(qapp: QApplication) -> None:
-    window = MainWindow()
+    window = MainWindow(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
     window.message_input.setText("Enterから送信")
 
     window.message_input.returnPressed.emit()
 
     assert "あなた: Enterから送信" in window.history_edit.toPlainText()
     assert window.message_input.text() == ""
+
+
+def test_reply_is_added_to_history(qapp: QApplication) -> None:
+    window = MainWindow(
+        chat_service=FakeChatService(replies=["こんにちは、まどかです"]),
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("こんにちは")
+
+    window.send_button.click()
+
+    history = window.history_edit.toPlainText()
+    assert "あなた: こんにちは" in history
+    assert "まどか: こんにちは、まどかです" in history
+
+
+def test_submitting_prevents_duplicate_send(qapp: QApplication) -> None:
+    service = FakeChatService()
+    thread_pool = HoldingThreadPool()
+    window = MainWindow(chat_service=service, thread_pool=thread_pool)
+    window.message_input.setText("最初の送信")
+
+    window.send_button.click()
+    window.message_input.setText("二重送信")
+    window.send_current_message()
+
+    assert service.requests == []
+    assert len(thread_pool.workers) == 1
+    assert window.history_edit.toPlainText().count("あなた:") == 1
+    assert not window.send_button.isEnabled()
+
+
+def test_error_allows_resubmission(qapp: QApplication) -> None:
+    service = FakeChatService(
+        replies=["次は成功です"],
+        errors=[OpenAIChatServiceError("APIキーが設定されていません")],
+    )
+    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+
+    window.message_input.setText("失敗する送信")
+    window.send_button.click()
+    window.message_input.setText("再送信")
+    window.send_button.click()
+
+    history = window.history_edit.toPlainText()
+    assert "まどか: APIキーが設定されていません" in history
+    assert "まどか: 次は成功です" in history
+    assert service.requests == ["失敗する送信", "再送信"]
+    assert window.send_button.isEnabled()
 
 
 def test_blank_message_is_not_appended(qapp: QApplication) -> None:
