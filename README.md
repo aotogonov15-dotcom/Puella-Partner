@@ -30,6 +30,22 @@ $env:OPENAI_MODEL="gpt-5-mini"
 
 `.env`はGit管理対象外です。APIキーや秘密情報をGitへコミットしないでください。
 
+## キャラクター設定
+
+AIの表示名や返答の性格づけは`config/characters/madoka.json`で設定します。
+
+主な項目は以下です。
+
+- `character_id`: キャラクターを識別するID
+- `display_name`: 会話履歴に表示する名前
+- `first_person`: AIが使う一人称
+- `personality`: 性格の特徴
+- `speaking_style`: 話し方の特徴
+- `relationship`: ユーザーとの関係
+- `response_rules`: 返答時に守るルール
+
+JSONを編集すると、表示名、性格、話し方、返答ルールを変更できます。APIキーなどの機密情報はキャラクターJSONには書かず、`OPENAI_API_KEY`などの環境変数で管理してください。
+
 ## 起動
 
 ```powershell
