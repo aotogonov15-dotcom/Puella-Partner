@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.models.character_profile import CharacterProfile
 from app.services.openai_chat_service import OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
 
@@ -31,12 +32,26 @@ class FakeChatService:
         self.replies = replies or ["了解しました"]
         self.errors = errors or []
         self.requests: list[str] = []
+        self.instructions: list[str | None] = []
 
-    def generate_reply(self, user_text: str) -> str:
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         self.requests.append(user_text)
+        self.instructions.append(instructions)
         if self.errors:
             raise self.errors.pop(0)
         return self.replies.pop(0)
+
+
+def make_profile(display_name: str = "彩音") -> CharacterProfile:
+    return CharacterProfile(
+        character_id="test",
+        display_name=display_name,
+        first_person="わたし",
+        personality=["優しい"],
+        speaking_style=["短く自然に話す"],
+        relationship="ユーザーのパートナー",
+        response_rules=["必要以上に長くしない"],
+    )
 
 
 def test_main_window_can_be_created(qapp: QApplication) -> None:
@@ -79,6 +94,55 @@ def test_reply_is_added_to_history(qapp: QApplication) -> None:
     history = window.history_edit.toPlainText()
     assert "あなた: こんにちは" in history
     assert "まどか: こんにちは、まどかです" in history
+
+
+def test_character_profile_instructions_are_passed_to_worker(
+    qapp: QApplication,
+) -> None:
+    profile = make_profile()
+    service = FakeChatService(replies=["任せてください"])
+    window = MainWindow(
+        character_profile=profile,
+        chat_service=service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("お願い")
+
+    window.send_button.click()
+
+    assert service.instructions == [profile.build_instructions()]
+
+
+def test_character_profile_display_name_is_used_for_reply(
+    qapp: QApplication,
+) -> None:
+    service = FakeChatService(replies=["こんにちは"])
+    window = MainWindow(
+        character_profile=make_profile(display_name="彩音"),
+        chat_service=service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("こんにちは")
+
+    window.send_button.click()
+
+    assert "彩音: こんにちは" in window.history_edit.toPlainText()
+
+
+def test_character_profile_display_name_is_used_for_api_error(
+    qapp: QApplication,
+) -> None:
+    service = FakeChatService(errors=[OpenAIChatServiceError("APIエラーです")])
+    window = MainWindow(
+        character_profile=make_profile(display_name="彩音"),
+        chat_service=service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("失敗する送信")
+
+    window.send_button.click()
+
+    assert "彩音: APIエラーです" in window.history_edit.toPlainText()
 
 
 def test_submitting_prevents_duplicate_send(qapp: QApplication) -> None:

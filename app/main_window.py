@@ -8,6 +8,7 @@ from typing import Protocol
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
+from app.models.character_profile import CharacterProfile
 from app.services.openai_chat_service import OpenAIChatService
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
 from app.widgets.chat_panel import ChatPanel
@@ -22,6 +23,7 @@ class MainWindow(QMainWindow):
     def __init__(
         self,
         portrait_path: Path = DEFAULT_PORTRAIT_PATH,
+        character_profile: CharacterProfile | None = None,
         chat_service: OpenAIChatService | None = None,
         thread_pool: ChatWorkerRunner | None = None,
         parent: QWidget | None = None,
@@ -33,6 +35,15 @@ class MainWindow(QMainWindow):
 
         self.character_panel = CharacterPanel(portrait_path)
         self.chat_panel = ChatPanel()
+        self._character_profile = character_profile
+        self._character_display_name = (
+            character_profile.display_name if character_profile is not None else "まどか"
+        )
+        self._character_instructions = (
+            character_profile.build_instructions()
+            if character_profile is not None
+            else None
+        )
         self._chat_service = chat_service or OpenAIChatService()
         self._thread_pool = thread_pool or QThreadPool.globalInstance()
         self._chat_worker: ChatWorker | None = None
@@ -67,7 +78,11 @@ class MainWindow(QMainWindow):
             return
 
         self.chat_panel.set_submitting(True)
-        worker = ChatWorker(self._chat_service, message)
+        worker = ChatWorker(
+            self._chat_service,
+            message,
+            instructions=self._character_instructions,
+        )
         self._chat_worker = worker
         worker.signals.reply_ready.connect(self._on_reply_ready)
         worker.signals.error_occurred.connect(self._on_reply_error)
@@ -75,10 +90,10 @@ class MainWindow(QMainWindow):
         self._thread_pool.start(worker)
 
     def _on_reply_ready(self, reply: str) -> None:
-        self.chat_panel.add_message("まどか", reply)
+        self.chat_panel.add_message(self._character_display_name, reply)
 
     def _on_reply_error(self, message: str) -> None:
-        self.chat_panel.add_message("まどか", message)
+        self.chat_panel.add_message(self._character_display_name, message)
 
     def _on_worker_finished(self) -> None:
         self._chat_worker = None

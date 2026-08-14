@@ -18,16 +18,28 @@ class ChatWorkerSignals(QObject):
 class ChatWorker(QRunnable):
     """Run chat reply generation outside the UI thread."""
 
-    def __init__(self, service: OpenAIChatService, user_text: str) -> None:
+    def __init__(
+        self,
+        service: OpenAIChatService,
+        user_text: str,
+        instructions: str | None = None,
+    ) -> None:
         super().__init__()
         self.service = service
         self.user_text = user_text
+        self.instructions = instructions
         self.signals = ChatWorkerSignals()
 
     @Slot()
     def run(self) -> None:
         try:
-            reply = self.service.generate_reply(self.user_text)
+            if self.instructions is None:
+                reply = self.service.generate_reply(self.user_text)
+            else:
+                reply = self.service.generate_reply(
+                    self.user_text,
+                    instructions=self.instructions,
+                )
         except OpenAIChatServiceError as exc:
             self.signals.error_occurred.emit(str(exc))
         except Exception:

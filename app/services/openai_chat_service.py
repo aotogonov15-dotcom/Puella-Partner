@@ -35,17 +35,18 @@ class OpenAIChatService:
         self.model_name = model_name or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
         self.instructions = instructions
 
-    def generate_reply(self, user_text: str) -> str:
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         """Send user text to OpenAI and return the generated reply."""
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
 
         client = self._client or self._create_client()
+        selected_instructions = instructions if instructions is not None else self.instructions
 
         try:
             response = client.responses.create(
                 model=self.model_name,
-                instructions=self.instructions,
+                instructions=selected_instructions,
                 input=self._build_text_input(user_text),
             )
         except OpenAIChatServiceError:

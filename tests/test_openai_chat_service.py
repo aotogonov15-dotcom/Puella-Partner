@@ -38,6 +38,27 @@ def test_openai_chat_service_passes_input_to_client() -> None:
     assert responses.calls[0]["input"] == "今日の調子は？"
 
 
+def test_openai_chat_service_passes_instructions_to_client() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは", instructions="キャラクターとして返答する")
+
+    assert responses.calls[0]["instructions"] == "キャラクターとして返答する"
+
+
+def test_openai_chat_service_uses_default_instructions() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(
+        client=FakeClient(responses),
+        instructions="既定の指示",
+    )
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["instructions"] == "既定の指示"
+
+
 def test_openai_chat_service_returns_output_text() -> None:
     service = OpenAIChatService(
         client=FakeClient(FakeResponses(output_text="いい感じです"))
