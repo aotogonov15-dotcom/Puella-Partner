@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
-from typing import Any
+from time import perf_counter
+from typing import Any, Callable
+
+from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 
 
 DEFAULT_MODEL = "gpt-5-mini"
@@ -11,10 +15,29 @@ DEFAULT_INSTRUCTIONS = (
     "あなたはIrodori Partnerのキャラクター「まどか」です。"
     "利用者に寄り添い、自然で簡潔な日本語で返答してください。"
 )
+OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"
+SUPPORTED_REASONING_EFFORTS = {"minimal"}
 
 
 class OpenAIChatServiceError(Exception):
     """A user-facing error raised when a reply cannot be generated."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        timing: ChatTimingMetrics | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.timing = timing
+
+
+@dataclass(frozen=True)
+class OpenAIChatResult:
+    """Generated reply and related timing metrics."""
+
+    reply: str
+    timing: ChatTimingMetrics
 
 
 class OpenAIChatService:
@@ -28,41 +51,68 @@ class OpenAIChatService:
         instructions: str = DEFAULT_INSTRUCTIONS,
         api_key: str | None = None,
         timeout: float = 30.0,
+        timer: Callable[[], float] = perf_counter,
+        reasoning_effort: str | None = None,
     ) -> None:
         self._client = client
         self._api_key = api_key
         self._timeout = timeout
+        self._timer = timer
         self.model_name = model_name or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
         self.instructions = instructions
+        self.reasoning_effort = self._resolve_reasoning_effort(reasoning_effort)
 
     def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         """Send user text to OpenAI and return the generated reply."""
+        return self.generate_reply_with_metrics(user_text, instructions=instructions).reply
+
+    def generate_reply_with_metrics(
+        self,
+        user_text: str,
+        instructions: str | None = None,
+    ) -> OpenAIChatResult:
+        """Send user text to OpenAI and return the generated reply with metrics."""
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
 
         client = self._client or self._create_client()
         selected_instructions = instructions if instructions is not None else self.instructions
 
+        log_chat_timing("reasoning_effort", value=self.reasoning_effort or "default")
+        log_chat_timing("api_start")
+        api_started_at = self._timer()
         try:
             response = client.responses.create(
-                model=self.model_name,
-                instructions=selected_instructions,
-                input=self._build_text_input(user_text),
+                **self._build_response_create_kwargs(user_text, selected_instructions)
             )
         except OpenAIChatServiceError:
             raise
         except Exception as exc:
+            timing = ChatTimingMetrics(
+                api_elapsed_seconds=self._timer() - api_started_at,
+                model=self.model_name,
+            )
+            log_chat_timing("api_error", elapsed=timing.api_elapsed_seconds)
             raise OpenAIChatServiceError(
-                "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。"
+                "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
+                timing=timing,
             ) from exc
+
+        timing = self._build_timing_metrics(
+            response,
+            api_elapsed_seconds=self._timer() - api_started_at,
+        )
+        log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
+        self._log_response_metrics(timing)
 
         reply = getattr(response, "output_text", None)
         if not isinstance(reply, str) or not reply.strip():
             raise OpenAIChatServiceError(
-                "OpenAIから応答本文を取得できませんでした。時間をおいてもう一度お試しください。"
+                "OpenAIから応答本文を取得できませんでした。時間をおいてもう一度お試しください。",
+                timing=timing,
             )
 
-        return reply.strip()
+        return OpenAIChatResult(reply=reply.strip(), timing=timing)
 
     def _create_client(self) -> Any:
         api_key = self._api_key or os.getenv("OPENAI_API_KEY")
@@ -77,4 +127,90 @@ class OpenAIChatService:
 
     def _build_text_input(self, user_text: str) -> str:
         return user_text
+
+    def _build_response_create_kwargs(
+        self,
+        user_text: str,
+        instructions: str,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "instructions": instructions,
+            "input": self._build_text_input(user_text),
+        }
+        if self.reasoning_effort == "minimal":
+            kwargs["reasoning"] = {"effort": "minimal"}
+        return kwargs
+
+    def _resolve_reasoning_effort(
+        self,
+        reasoning_effort: str | None,
+    ) -> str | None:
+        raw_effort = reasoning_effort
+        if raw_effort is None:
+            raw_effort = os.getenv(OPENAI_REASONING_EFFORT_ENV)
+        if raw_effort is None:
+            return "minimal"
+
+        normalized_effort = raw_effort.strip().lower()
+        if normalized_effort in {"", "default"}:
+            return None
+        if normalized_effort in SUPPORTED_REASONING_EFFORTS:
+            return normalized_effort
+        raise OpenAIChatServiceError(
+            f"{OPENAI_REASONING_EFFORT_ENV}は minimal または default を指定してください。"
+        )
+
+    def _build_timing_metrics(
+        self,
+        response: Any,
+        *,
+        api_elapsed_seconds: float,
+    ) -> ChatTimingMetrics:
+        usage = self._read_value(response, "usage")
+        output_details = self._read_value(usage, "output_tokens_details")
+        completion_details = self._read_value(usage, "completion_tokens_details")
+
+        return ChatTimingMetrics(
+            api_elapsed_seconds=api_elapsed_seconds,
+            model=self._read_string(response, "model") or self.model_name,
+            input_tokens=self._read_int(usage, "input_tokens"),
+            output_tokens=self._read_int(usage, "output_tokens"),
+            reasoning_tokens=self._first_present_int(
+                self._read_int(output_details, "reasoning_tokens"),
+                self._read_int(completion_details, "reasoning_tokens"),
+                self._read_int(usage, "reasoning_tokens"),
+            ),
+            total_tokens=self._read_int(usage, "total_tokens"),
+            request_id=(
+                self._read_string(response, "_request_id")
+                or self._read_string(response, "request_id")
+            ),
+        )
+
+    def _log_response_metrics(self, timing: ChatTimingMetrics) -> None:
+        log_chat_timing("model", value=timing.model)
+        log_chat_timing("input_tokens", value=timing.input_tokens)
+        log_chat_timing("output_tokens", value=timing.output_tokens)
+        log_chat_timing("reasoning_tokens", value=timing.reasoning_tokens)
+        log_chat_timing("total_tokens", value=timing.total_tokens)
+        log_chat_timing("request_id", value=timing.request_id)
+
+    def _read_int(self, source: Any, name: str) -> int | None:
+        value = self._read_value(source, name)
+        return value if isinstance(value, int) else None
+
+    def _first_present_int(self, *values: int | None) -> int | None:
+        return next((value for value in values if value is not None), None)
+
+    def _read_string(self, source: Any, name: str) -> str | None:
+        value = self._read_value(source, name)
+        return value if isinstance(value, str) else None
+
+    def _read_value(self, source: Any, name: str) -> Any:
+        if source is None:
+            return None
+        if isinstance(source, dict):
+            return source.get(name)
+        return getattr(source, name, None)
 

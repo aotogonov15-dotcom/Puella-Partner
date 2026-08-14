@@ -1,32 +1,63 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from app.services.openai_chat_service import (
     DEFAULT_MODEL,
+    OPENAI_REASONING_EFFORT_ENV,
     OpenAIChatService,
     OpenAIChatServiceError,
 )
 
 
 class FakeResponses:
-    def __init__(self, output_text: str = "こんにちは", error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        output_text: str = "こんにちは",
+        error: Exception | None = None,
+        usage: object | None = None,
+        model: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
         self.output_text = output_text
         self.error = error
-        self.calls: list[dict[str, str]] = []
+        self.usage = usage
+        self.model = model
+        self.request_id = request_id
+        self.calls: list[dict[str, Any]] = []
 
-    def create(self, **kwargs: str) -> SimpleNamespace:
+    def create(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(output_text=self.output_text)
+        return SimpleNamespace(
+            output_text=self.output_text,
+            usage=self.usage,
+            model=self.model,
+            _request_id=self.request_id,
+        )
 
 
 class FakeClient:
     def __init__(self, responses: FakeResponses) -> None:
         self.responses = responses
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values: Iterator[float] = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
+
+
+@pytest.fixture(autouse=True)
+def clear_experiment_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(OPENAI_REASONING_EFFORT_ENV, raising=False)
 
 
 def test_openai_chat_service_passes_input_to_client() -> None:
@@ -36,6 +67,99 @@ def test_openai_chat_service_passes_input_to_client() -> None:
     service.generate_reply("今日の調子は？")
 
     assert responses.calls[0]["input"] == "今日の調子は？"
+
+
+def test_openai_chat_service_adds_minimal_reasoning_by_default() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_adds_minimal_reasoning_when_requested() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(
+        client=FakeClient(responses),
+        model_name="test-model",
+        reasoning_effort="minimal",
+    )
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_uses_minimal_reasoning_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "minimal")
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+
+
+def test_openai_chat_service_allows_default_reasoning_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "default")
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert "reasoning" not in responses.calls[0]
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_rejects_invalid_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "high")
+
+    with pytest.raises(OpenAIChatServiceError) as exc_info:
+        OpenAIChatService(client=FakeClient(FakeResponses()))
+
+    assert OPENAI_REASONING_EFFORT_ENV in str(exc_info.value)
+    assert "minimal または default" in str(exc_info.value)
+
+
+def test_openai_chat_service_logs_reasoning_effort_without_user_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses()),
+        reasoning_effort="minimal",
+        timer=SequenceTimer([1.0, 2.0]),
+    )
+
+    service.generate_reply("SECRET_USER_MESSAGE")
+
+    output = capsys.readouterr().out
+    assert "[ChatTiming] reasoning_effort=minimal" in output
+    assert "SECRET_USER_MESSAGE" not in output
+
+
+def test_openai_chat_service_logs_default_reasoning_without_user_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses()),
+        reasoning_effort="default",
+        timer=SequenceTimer([1.0, 2.0]),
+    )
+
+    service.generate_reply("SECRET_USER_MESSAGE")
+
+    output = capsys.readouterr().out
+    assert "[ChatTiming] reasoning_effort=default" in output
+    assert "SECRET_USER_MESSAGE" not in output
 
 
 def test_openai_chat_service_passes_instructions_to_client() -> None:
@@ -65,6 +189,74 @@ def test_openai_chat_service_returns_output_text() -> None:
     )
 
     assert service.generate_reply("こんにちは") == "いい感じです"
+
+
+def test_openai_chat_service_returns_api_timing_and_usage() -> None:
+    usage = SimpleNamespace(
+        input_tokens=12,
+        output_tokens=8,
+        total_tokens=20,
+        output_tokens_details=SimpleNamespace(reasoning_tokens=3),
+    )
+    service = OpenAIChatService(
+        client=FakeClient(
+            FakeResponses(
+                output_text="いい感じです",
+                usage=usage,
+                model="gpt-5-mini-2026-08-01",
+                request_id="req_123",
+            )
+        ),
+        model_name="gpt-5-mini",
+        timer=SequenceTimer([10.0, 14.25]),
+    )
+
+    result = service.generate_reply_with_metrics("こんにちは")
+
+    assert result.reply == "いい感じです"
+    assert result.timing.api_elapsed_seconds == pytest.approx(4.25)
+    assert result.timing.model == "gpt-5-mini-2026-08-01"
+    assert result.timing.input_tokens == 12
+    assert result.timing.output_tokens == 8
+    assert result.timing.reasoning_tokens == 3
+    assert result.timing.total_tokens == 20
+    assert result.timing.request_id == "req_123"
+
+
+def test_openai_chat_service_allows_missing_reasoning_tokens() -> None:
+    usage = SimpleNamespace(input_tokens=2, output_tokens=4, total_tokens=6)
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses(usage=usage)),
+        timer=SequenceTimer([1.0, 1.5]),
+    )
+
+    result = service.generate_reply_with_metrics("こんにちは")
+
+    assert result.timing.reasoning_tokens is None
+    assert result.timing.api_elapsed_seconds == pytest.approx(0.5)
+
+
+def test_openai_chat_service_timing_logs_do_not_include_sensitive_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses(request_id="req_safe")),
+        instructions="SECRET_INSTRUCTIONS",
+        api_key="sk-secret-key",
+        timer=SequenceTimer([2.0, 3.0]),
+    )
+
+    service.generate_reply_with_metrics(
+        "SECRET_USER_MESSAGE",
+        instructions="SECRET_OVERRIDE_INSTRUCTIONS",
+    )
+
+    output = capsys.readouterr().out
+    assert "SECRET_USER_MESSAGE" not in output
+    assert "SECRET_INSTRUCTIONS" not in output
+    assert "SECRET_OVERRIDE_INSTRUCTIONS" not in output
+    assert "sk-secret-key" not in output
+    assert "req_safe" in output
 
 
 def test_openai_chat_service_uses_configured_model() -> None:
