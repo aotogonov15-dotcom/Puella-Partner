@@ -114,6 +114,80 @@ class OpenAIChatService:
 
         return OpenAIChatResult(reply=reply.strip(), timing=timing)
 
+    def stream_reply_with_metrics(
+        self,
+        user_text: str,
+        instructions: str | None = None,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> OpenAIChatResult:
+        """Stream a reply through the Responses API and report text deltas."""
+        if not user_text.strip():
+            raise OpenAIChatServiceError("メッセージを入力してください。")
+
+        client = self._client or self._create_client()
+        selected_instructions = instructions if instructions is not None else self.instructions
+
+        log_chat_timing("reasoning_effort", value=self.reasoning_effort or "default")
+        log_chat_timing("api_start")
+        api_started_at = self._timer()
+        first_delta_elapsed: float | None = None
+        request_id: str | None = None
+        reply_parts: list[str] = []
+
+        try:
+            with client.responses.stream(
+                **self._build_response_create_kwargs(user_text, selected_instructions)
+            ) as stream:
+                request_id = self._read_stream_request_id(stream)
+                for event in stream:
+                    if self._read_string(event, "type") != "response.output_text.delta":
+                        continue
+
+                    delta = self._read_string(event, "delta")
+                    if not delta:
+                        continue
+
+                    if first_delta_elapsed is None:
+                        first_delta_elapsed = self._timer() - api_started_at
+                        log_chat_timing("first_delta", elapsed=first_delta_elapsed)
+
+                    reply_parts.append(delta)
+                    if on_delta is not None:
+                        on_delta(delta)
+
+                response = stream.get_final_response()
+        except OpenAIChatServiceError:
+            raise
+        except Exception as exc:
+            timing = ChatTimingMetrics(
+                api_elapsed_seconds=self._timer() - api_started_at,
+                api_first_delta_elapsed_seconds=first_delta_elapsed,
+                model=self.model_name,
+            )
+            log_chat_timing("api_error", elapsed=timing.api_elapsed_seconds)
+            raise OpenAIChatServiceError(
+                "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
+                timing=timing,
+            ) from exc
+
+        timing = self._build_timing_metrics(
+            response,
+            api_elapsed_seconds=self._timer() - api_started_at,
+            api_first_delta_elapsed_seconds=first_delta_elapsed,
+            request_id=request_id,
+        )
+        log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
+        self._log_response_metrics(timing)
+
+        reply = self._read_string(response, "output_text") or "".join(reply_parts)
+        if not reply.strip():
+            raise OpenAIChatServiceError(
+                "OpenAIから応答本文を取得できませんでした。時間をおいてもう一度お試しください。",
+                timing=timing,
+            )
+
+        return OpenAIChatResult(reply=reply.strip(), timing=timing)
+
     def _create_client(self) -> Any:
         api_key = self._api_key or os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -166,6 +240,8 @@ class OpenAIChatService:
         response: Any,
         *,
         api_elapsed_seconds: float,
+        api_first_delta_elapsed_seconds: float | None = None,
+        request_id: str | None = None,
     ) -> ChatTimingMetrics:
         usage = self._read_value(response, "usage")
         output_details = self._read_value(usage, "output_tokens_details")
@@ -173,6 +249,7 @@ class OpenAIChatService:
 
         return ChatTimingMetrics(
             api_elapsed_seconds=api_elapsed_seconds,
+            api_first_delta_elapsed_seconds=api_first_delta_elapsed_seconds,
             model=self._read_string(response, "model") or self.model_name,
             input_tokens=self._read_int(usage, "input_tokens"),
             output_tokens=self._read_int(usage, "output_tokens"),
@@ -183,7 +260,8 @@ class OpenAIChatService:
             ),
             total_tokens=self._read_int(usage, "total_tokens"),
             request_id=(
-                self._read_string(response, "_request_id")
+                request_id
+                or self._read_string(response, "_request_id")
                 or self._read_string(response, "request_id")
             ),
         )
@@ -205,6 +283,19 @@ class OpenAIChatService:
 
     def _read_string(self, source: Any, name: str) -> str | None:
         value = self._read_value(source, name)
+        return value if isinstance(value, str) else None
+
+    def _read_stream_request_id(self, stream: Any) -> str | None:
+        response = self._read_value(stream, "_response")
+        headers = self._read_value(response, "headers")
+        if headers is None:
+            return None
+
+        get_header = getattr(headers, "get", None)
+        if not callable(get_header):
+            return None
+
+        value = get_header("x-request-id")
         return value if isinstance(value, str) else None
 
     def _read_value(self, source: Any, name: str) -> Any:

@@ -10,7 +10,9 @@ class ChatTimingMetrics:
     """Timing and OpenAI response metadata for one chat request."""
 
     api_elapsed_seconds: float | None = None
+    api_first_delta_elapsed_seconds: float | None = None
     worker_elapsed_seconds: float | None = None
+    ui_first_display_elapsed_seconds: float | None = None
     ui_total_elapsed_seconds: float | None = None
     model: str | None = None
     input_tokens: int | None = None
@@ -21,6 +23,12 @@ class ChatTimingMetrics:
 
     def with_worker_elapsed_seconds(self, elapsed_seconds: float) -> ChatTimingMetrics:
         return replace(self, worker_elapsed_seconds=elapsed_seconds)
+
+    def with_first_ui_display_elapsed_seconds(
+        self,
+        elapsed_seconds: float,
+    ) -> ChatTimingMetrics:
+        return replace(self, ui_first_display_elapsed_seconds=elapsed_seconds)
 
     def with_ui_total_elapsed_seconds(self, elapsed_seconds: float) -> ChatTimingMetrics:
         return replace(self, ui_total_elapsed_seconds=elapsed_seconds)

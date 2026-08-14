@@ -53,6 +53,8 @@ class MainWindow(QMainWindow):
         self._chat_worker: ChatWorker | None = None
         self._timer = timer
         self._chat_request_started_at: float | None = None
+        self._assistant_message_id: int | None = None
+        self._first_ui_display_recorded = False
         self._last_chat_timing: ChatTimingMetrics | None = None
 
         self.portrait_label = self.character_panel
@@ -85,48 +87,93 @@ class MainWindow(QMainWindow):
             return
 
         self._chat_request_started_at = self._timer()
+        self._first_ui_display_recorded = False
+        self._last_chat_timing = None
         self.chat_panel.set_submitting(True)
+        self._assistant_message_id = self.chat_panel.begin_assistant_message(
+            self._character_display_name
+        )
         worker = ChatWorker(
             self._chat_service,
             message,
             instructions=self._character_instructions,
         )
         self._chat_worker = worker
+        worker.signals.partial_reply_ready.connect(self._on_partial_reply_ready)
         worker.signals.reply_ready.connect(self._on_reply_ready)
         worker.signals.error_occurred.connect(self._on_reply_error)
         worker.signals.finished.connect(self._on_worker_finished)
         self._thread_pool.start(worker)
+
+    def _on_partial_reply_ready(self, partial_reply: str) -> None:
+        if self._assistant_message_id is None:
+            return
+
+        self.chat_panel.update_assistant_message(
+            self._assistant_message_id,
+            partial_reply,
+        )
+        self._record_first_ui_display_timing(partial_reply)
 
     def _on_reply_ready(
         self,
         reply: str,
         timing: ChatTimingMetrics | None = None,
     ) -> None:
-        self._record_ui_display_timing(timing)
-        self.chat_panel.add_message(self._character_display_name, reply)
+        if self._assistant_message_id is None:
+            self.chat_panel.add_message(self._character_display_name, reply)
+        else:
+            self.chat_panel.finish_assistant_message(self._assistant_message_id, reply)
+            self._record_first_ui_display_timing(reply)
+        self._record_ui_complete_timing(timing)
 
     def _on_reply_error(
         self,
         message: str,
         timing: ChatTimingMetrics | None = None,
     ) -> None:
-        self._record_ui_display_timing(timing)
-        self.chat_panel.add_message(self._character_display_name, message)
+        if self._assistant_message_id is None:
+            self.chat_panel.add_message(self._character_display_name, message)
+        else:
+            self.chat_panel.fail_assistant_message(self._assistant_message_id, message)
+            self._record_first_ui_display_timing(message)
+        self._record_ui_complete_timing(timing)
 
     def _on_worker_finished(self) -> None:
         self._chat_worker = None
+        self._assistant_message_id = None
         self.chat_panel.set_submitting(False)
 
-    def _record_ui_display_timing(
+    def _record_first_ui_display_timing(self, text: str) -> None:
+        if self._first_ui_display_recorded or not text.strip():
+            return
+
+        if self._chat_request_started_at is None:
+            self._first_ui_display_recorded = True
+            log_chat_timing("first_ui_display", elapsed=None)
+            return
+
+        elapsed = self._timer() - self._chat_request_started_at
+        timing = self._last_chat_timing or ChatTimingMetrics()
+        self._last_chat_timing = timing.with_first_ui_display_elapsed_seconds(elapsed)
+        self._first_ui_display_recorded = True
+        log_chat_timing("first_ui_display", elapsed=elapsed)
+
+    def _record_ui_complete_timing(
         self,
         timing: ChatTimingMetrics | None,
     ) -> None:
         if self._chat_request_started_at is None:
             self._last_chat_timing = timing
-            log_chat_timing("ui_display", total_elapsed=None)
+            log_chat_timing("ui_complete", total_elapsed=None)
             return
 
         total_elapsed = self._timer() - self._chat_request_started_at
         timing = timing or ChatTimingMetrics()
+        if self._last_chat_timing is not None:
+            timing = timing.with_first_ui_display_elapsed_seconds(
+                self._last_chat_timing.ui_first_display_elapsed_seconds
+                or total_elapsed
+            )
         self._last_chat_timing = timing.with_ui_total_elapsed_seconds(total_elapsed)
-        log_chat_timing("ui_display", total_elapsed=total_elapsed)
+        log_chat_timing("ui_complete", total_elapsed=total_elapsed)

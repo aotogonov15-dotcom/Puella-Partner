@@ -8,7 +8,8 @@ from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile
-from app.services.openai_chat_service import OpenAIChatServiceError
+from app.models.chat_timing import ChatTimingMetrics
+from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
 
 
@@ -50,6 +51,44 @@ class FakeChatService:
         if self.errors:
             raise self.errors.pop(0)
         return self.replies.pop(0)
+
+
+class FakeStreamingChatService:
+    def __init__(
+        self,
+        deltas: list[str] | None = None,
+        reply: str = "こんにちは。",
+        error: OpenAIChatServiceError | None = None,
+    ) -> None:
+        self.deltas = ["こん", "にちは", "。"] if deltas is None else deltas
+        self.reply = reply
+        self.error = error
+        self.requests: list[str] = []
+        self.instructions: list[str | None] = []
+
+    def stream_reply_with_metrics(
+        self,
+        user_text: str,
+        instructions: str | None = None,
+        on_delta: object | None = None,
+    ) -> OpenAIChatResult:
+        self.requests.append(user_text)
+        self.instructions.append(instructions)
+        for delta in self.deltas:
+            if callable(on_delta):
+                on_delta(delta)
+        if self.error is not None:
+            raise self.error
+        return OpenAIChatResult(
+            reply=self.reply,
+            timing=ChatTimingMetrics(
+                api_elapsed_seconds=1.2,
+                api_first_delta_elapsed_seconds=0.2,
+                input_tokens=3,
+                output_tokens=4,
+                request_id="req_main_stream",
+            ),
+        )
 
 
 def make_profile(display_name: str = "彩音") -> CharacterProfile:
@@ -113,16 +152,18 @@ def test_ui_display_timing_is_recorded_without_logging_user_text(
     window = MainWindow(
         chat_service=FakeChatService(replies=["返答です"]),
         thread_pool=SyncThreadPool(),
-        timer=SequenceTimer([100.0, 104.5]),
+        timer=SequenceTimer([100.0, 104.5, 105.0]),
     )
     window.message_input.setText("SECRET_USER_MESSAGE")
 
     window.send_button.click()
 
     assert window._last_chat_timing is not None
-    assert window._last_chat_timing.ui_total_elapsed_seconds == pytest.approx(4.5)
+    assert window._last_chat_timing.ui_first_display_elapsed_seconds == pytest.approx(4.5)
+    assert window._last_chat_timing.ui_total_elapsed_seconds == pytest.approx(5.0)
     output = capsys.readouterr().out
-    assert "[ChatTiming] ui_display total_elapsed=4.500s" in output
+    assert "[ChatTiming] first_ui_display elapsed=4.500s" in output
+    assert "[ChatTiming] ui_complete total_elapsed=5.000s" in output
     assert "SECRET_USER_MESSAGE" not in output
 
 
@@ -189,6 +230,77 @@ def test_submitting_prevents_duplicate_send(qapp: QApplication) -> None:
     assert len(thread_pool.workers) == 1
     assert window.history_edit.toPlainText().count("あなた:") == 1
     assert not window.send_button.isEnabled()
+
+
+def test_streaming_reply_updates_one_assistant_message(qapp: QApplication) -> None:
+    service = FakeStreamingChatService()
+    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window.message_input.setText("こんにちは")
+
+    window.send_button.click()
+
+    history = window.history_edit.toPlainText()
+    assert history.count("あなた:") == 1
+    assert history.count("まどか:") == 1
+    assert "まどか: こんにちは。" in history
+    assert service.requests == ["こんにちは"]
+    assert window.send_button.isEnabled()
+
+
+def test_streaming_character_profile_instructions_are_preserved(
+    qapp: QApplication,
+) -> None:
+    profile = make_profile()
+    service = FakeStreamingChatService()
+    window = MainWindow(
+        character_profile=profile,
+        chat_service=service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("お願い")
+
+    window.send_button.click()
+
+    assert service.instructions == [profile.build_instructions()]
+    assert "彩音: こんにちは。" in window.history_edit.toPlainText()
+
+
+def test_streaming_error_before_first_delta_replaces_assistant_message(
+    qapp: QApplication,
+) -> None:
+    service = FakeStreamingChatService(
+        deltas=[],
+        error=OpenAIChatServiceError("APIエラーです"),
+    )
+    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window.message_input.setText("失敗する送信")
+
+    window.send_button.click()
+
+    history = window.history_edit.toPlainText()
+    assert "まどか: APIエラーです" in history
+    assert history.count("まどか:") == 1
+    assert window.send_button.isEnabled()
+
+
+def test_streaming_midstream_error_keeps_partial_text_and_restores_busy(
+    qapp: QApplication,
+) -> None:
+    service = FakeStreamingChatService(
+        deltas=["今日は", "大変だったんだ"],
+        error=OpenAIChatServiceError("APIエラーです"),
+    )
+    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window.message_input.setText("途中で失敗")
+
+    window.send_button.click()
+
+    history = window.history_edit.toPlainText()
+    assert "まどか: 今日は大変だったんだ" in history
+    assert "（通信エラーにより返信が途中で終了しました）" in history
+    assert "APIエラーです" not in history
+    assert history.count("まどか:") == 1
+    assert window.send_button.isEnabled()
 
 
 def test_error_allows_resubmission(qapp: QApplication) -> None:
