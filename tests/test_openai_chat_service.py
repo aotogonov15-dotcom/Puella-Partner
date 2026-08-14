@@ -54,11 +54,11 @@ class FakeResponses:
             output_text=self.output_text,
             usage=self.usage,
             model=self.model,
-            _request_id=self.request_id,
         )
         return FakeStreamManager(
             events=self.stream_events,
             final_response=final_response,
+            request_id=self.request_id,
             stream_error=self.stream_error,
             enter_error=self.stream_enter_error,
         )
@@ -70,11 +70,13 @@ class FakeStreamManager:
         *,
         events: list[object],
         final_response: object,
+        request_id: str | None = None,
         stream_error: Exception | None = None,
         enter_error: Exception | None = None,
     ) -> None:
         self.events = events
         self.final_response = final_response
+        self.request_id = request_id
         self.stream_error = stream_error
         self.enter_error = enter_error
 
@@ -84,6 +86,7 @@ class FakeStreamManager:
         return FakeStream(
             events=self.events,
             final_response=self.final_response,
+            request_id=self.request_id,
             stream_error=self.stream_error,
         )
 
@@ -97,10 +100,12 @@ class FakeStream:
         *,
         events: list[object],
         final_response: object,
+        request_id: str | None = None,
         stream_error: Exception | None = None,
     ) -> None:
         self.events = events
         self.final_response = final_response
+        self._response = SimpleNamespace(headers={"x-request-id": request_id})
         self.stream_error = stream_error
 
     def __iter__(self) -> Iterator[object]:

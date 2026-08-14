@@ -131,12 +131,14 @@ class OpenAIChatService:
         log_chat_timing("api_start")
         api_started_at = self._timer()
         first_delta_elapsed: float | None = None
+        request_id: str | None = None
         reply_parts: list[str] = []
 
         try:
             with client.responses.stream(
                 **self._build_response_create_kwargs(user_text, selected_instructions)
             ) as stream:
+                request_id = self._read_stream_request_id(stream)
                 for event in stream:
                     if self._read_string(event, "type") != "response.output_text.delta":
                         continue
@@ -172,6 +174,7 @@ class OpenAIChatService:
             response,
             api_elapsed_seconds=self._timer() - api_started_at,
             api_first_delta_elapsed_seconds=first_delta_elapsed,
+            request_id=request_id,
         )
         log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
         self._log_response_metrics(timing)
@@ -238,6 +241,7 @@ class OpenAIChatService:
         *,
         api_elapsed_seconds: float,
         api_first_delta_elapsed_seconds: float | None = None,
+        request_id: str | None = None,
     ) -> ChatTimingMetrics:
         usage = self._read_value(response, "usage")
         output_details = self._read_value(usage, "output_tokens_details")
@@ -256,7 +260,8 @@ class OpenAIChatService:
             ),
             total_tokens=self._read_int(usage, "total_tokens"),
             request_id=(
-                self._read_string(response, "_request_id")
+                request_id
+                or self._read_string(response, "_request_id")
                 or self._read_string(response, "request_id")
             ),
         )
@@ -278,6 +283,19 @@ class OpenAIChatService:
 
     def _read_string(self, source: Any, name: str) -> str | None:
         value = self._read_value(source, name)
+        return value if isinstance(value, str) else None
+
+    def _read_stream_request_id(self, stream: Any) -> str | None:
+        response = self._read_value(stream, "_response")
+        headers = self._read_value(response, "headers")
+        if headers is None:
+            return None
+
+        get_header = getattr(headers, "get", None)
+        if not callable(get_header):
+            return None
+
+        value = get_header("x-request-id")
         return value if isinstance(value, str) else None
 
     def _read_value(self, source: Any, name: str) -> Any:
