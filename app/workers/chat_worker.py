@@ -14,6 +14,7 @@ from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServic
 class ChatWorkerSignals(QObject):
     """Signals emitted by ChatWorker."""
 
+    partial_reply_ready = Signal(str)
     reply_ready = Signal(str, object)
     error_occurred = Signal(str, object)
     finished = Signal()
@@ -62,6 +63,28 @@ class ChatWorker(QRunnable):
         self.signals.finished.emit()
 
     def _generate_reply(self) -> tuple[str, ChatTimingMetrics]:
+        if hasattr(self.service, "stream_reply_with_metrics"):
+            accumulated_reply = ""
+
+            def handle_delta(delta: str) -> None:
+                nonlocal accumulated_reply
+                accumulated_reply += delta
+                if accumulated_reply:
+                    self.signals.partial_reply_ready.emit(accumulated_reply)
+
+            if self.instructions is None:
+                result = self.service.stream_reply_with_metrics(  # type: ignore[attr-defined]
+                    self.user_text,
+                    on_delta=handle_delta,
+                )
+            else:
+                result = self.service.stream_reply_with_metrics(  # type: ignore[attr-defined]
+                    self.user_text,
+                    instructions=self.instructions,
+                    on_delta=handle_delta,
+                )
+            return result.reply, result.timing
+
         if hasattr(self.service, "generate_reply_with_metrics"):
             if self.instructions is None:
                 result = self.service.generate_reply_with_metrics(self.user_text)

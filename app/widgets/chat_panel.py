@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
@@ -11,6 +14,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+@dataclass
+class _ChatMessage:
+    message_id: int
+    speaker: str
+    text: str
 
 
 class ChatPanel(QWidget):
@@ -25,12 +35,52 @@ class ChatPanel(QWidget):
         self.message_input = QLineEdit()
         self.send_button = QPushButton("送信")
         self._is_submitting = False
+        self._messages: list[_ChatMessage] = []
+        self._next_message_id = 1
 
         self._build_ui()
         self._connect_signals()
 
     def add_message(self, speaker: str, text: str) -> None:
-        self.history_edit.append(f"{speaker}: {text}")
+        self._messages.append(
+            _ChatMessage(
+                message_id=self._allocate_message_id(),
+                speaker=speaker,
+                text=text,
+            )
+        )
+        self._render_history()
+
+    def begin_assistant_message(self, speaker: str) -> int:
+        message_id = self._allocate_message_id()
+        self._messages.append(_ChatMessage(message_id=message_id, speaker=speaker, text=""))
+        self._render_history()
+        return message_id
+
+    def update_assistant_message(self, message_id: int, text: str) -> None:
+        message = self._find_message(message_id)
+        if message is None:
+            return
+
+        message.text = text
+        self._render_history()
+
+    def finish_assistant_message(self, message_id: int, text: str) -> None:
+        self.update_assistant_message(message_id, text)
+
+    def fail_assistant_message(self, message_id: int, error_text: str) -> None:
+        message = self._find_message(message_id)
+        if message is None:
+            return
+
+        if message.text.strip():
+            message.text = (
+                f"{message.text.rstrip()}\n"
+                "（通信エラーにより返信が途中で終了しました）"
+            )
+        else:
+            message.text = error_text
+        self._render_history()
 
     def submit_current_message(self) -> None:
         if self._is_submitting:
@@ -123,3 +173,22 @@ class ChatPanel(QWidget):
     def _connect_signals(self) -> None:
         self.send_button.clicked.connect(self.submit_current_message)
         self.message_input.returnPressed.connect(self.submit_current_message)
+
+    def _allocate_message_id(self) -> int:
+        message_id = self._next_message_id
+        self._next_message_id += 1
+        return message_id
+
+    def _find_message(self, message_id: int) -> _ChatMessage | None:
+        return next(
+            (message for message in self._messages if message.message_id == message_id),
+            None,
+        )
+
+    def _render_history(self) -> None:
+        self.history_edit.setPlainText(
+            "\n".join(
+                f"{message.speaker}: {message.text}" for message in self._messages
+            )
+        )
+        self.history_edit.moveCursor(QTextCursor.MoveOperation.End)

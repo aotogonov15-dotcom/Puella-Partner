@@ -43,6 +43,33 @@ class MetricsChatService:
         )
 
 
+class StreamingChatService:
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        self.instructions: list[str | None] = []
+
+    def stream_reply_with_metrics(
+        self,
+        user_text: str,
+        instructions: str | None = None,
+        on_delta: object | None = None,
+    ) -> OpenAIChatResult:
+        self.requests.append(user_text)
+        self.instructions.append(instructions)
+        if callable(on_delta):
+            on_delta("こん")
+            on_delta("にちは")
+            on_delta("。")
+        return OpenAIChatResult(
+            reply="こんにちは。",
+            timing=ChatTimingMetrics(
+                api_elapsed_seconds=1.5,
+                api_first_delta_elapsed_seconds=0.25,
+                request_id="req_stream_worker",
+            ),
+        )
+
+
 def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:
     service = MetricsChatService()
     worker = ChatWorker(
@@ -66,4 +93,33 @@ def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:
     assert replies[0][1].worker_elapsed_seconds == pytest.approx(2.5)
     assert replies[0][1].reasoning_tokens == 2
     assert replies[0][1].request_id == "req_worker"
+    assert finished == [True]
+
+
+def test_chat_worker_accumulates_stream_deltas_for_partial_signal(
+    qapp: QApplication,
+) -> None:
+    service = StreamingChatService()
+    worker = ChatWorker(
+        service,  # type: ignore[arg-type]
+        "こんにちは",
+        instructions="キャラクターとして返答する",
+        timer=SequenceTimer([20.0, 23.0]),
+    )
+    partials: list[str] = []
+    replies: list[tuple[str, ChatTimingMetrics]] = []
+    finished: list[bool] = []
+
+    worker.signals.partial_reply_ready.connect(partials.append)
+    worker.signals.reply_ready.connect(lambda reply, timing: replies.append((reply, timing)))
+    worker.signals.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+
+    assert service.requests == ["こんにちは"]
+    assert service.instructions == ["キャラクターとして返答する"]
+    assert partials == ["こん", "こんにちは", "こんにちは。"]
+    assert replies[0][0] == "こんにちは。"
+    assert replies[0][1].api_first_delta_elapsed_seconds == pytest.approx(0.25)
+    assert replies[0][1].worker_elapsed_seconds == pytest.approx(3.0)
     assert finished == [True]
