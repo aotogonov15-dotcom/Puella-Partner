@@ -15,6 +15,8 @@ DEFAULT_INSTRUCTIONS = (
     "あなたはIrodori Partnerのキャラクター「まどか」です。"
     "利用者に寄り添い、自然で簡潔な日本語で返答してください。"
 )
+OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"
+SUPPORTED_REASONING_EFFORTS = {"minimal"}
 
 
 class OpenAIChatServiceError(Exception):
@@ -50,6 +52,7 @@ class OpenAIChatService:
         api_key: str | None = None,
         timeout: float = 30.0,
         timer: Callable[[], float] = perf_counter,
+        reasoning_effort: str | None = None,
     ) -> None:
         self._client = client
         self._api_key = api_key
@@ -57,6 +60,7 @@ class OpenAIChatService:
         self._timer = timer
         self.model_name = model_name or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
         self.instructions = instructions
+        self.reasoning_effort = self._resolve_reasoning_effort(reasoning_effort)
 
     def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         """Send user text to OpenAI and return the generated reply."""
@@ -74,13 +78,12 @@ class OpenAIChatService:
         client = self._client or self._create_client()
         selected_instructions = instructions if instructions is not None else self.instructions
 
+        log_chat_timing("reasoning_effort", value=self.reasoning_effort or "default")
         log_chat_timing("api_start")
         api_started_at = self._timer()
         try:
             response = client.responses.create(
-                model=self.model_name,
-                instructions=selected_instructions,
-                input=self._build_text_input(user_text),
+                **self._build_response_create_kwargs(user_text, selected_instructions)
             )
         except OpenAIChatServiceError:
             raise
@@ -124,6 +127,39 @@ class OpenAIChatService:
 
     def _build_text_input(self, user_text: str) -> str:
         return user_text
+
+    def _build_response_create_kwargs(
+        self,
+        user_text: str,
+        instructions: str,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "instructions": instructions,
+            "input": self._build_text_input(user_text),
+        }
+        if self.reasoning_effort == "minimal":
+            kwargs["reasoning"] = {"effort": "minimal"}
+        return kwargs
+
+    def _resolve_reasoning_effort(
+        self,
+        reasoning_effort: str | None,
+    ) -> str | None:
+        raw_effort = reasoning_effort
+        if raw_effort is None:
+            raw_effort = os.getenv(OPENAI_REASONING_EFFORT_ENV)
+        if raw_effort is None:
+            return "minimal"
+
+        normalized_effort = raw_effort.strip().lower()
+        if normalized_effort in {"", "default"}:
+            return None
+        if normalized_effort in SUPPORTED_REASONING_EFFORTS:
+            return normalized_effort
+        raise OpenAIChatServiceError(
+            f"{OPENAI_REASONING_EFFORT_ENV}は minimal または default を指定してください。"
+        )
 
     def _build_timing_metrics(
         self,

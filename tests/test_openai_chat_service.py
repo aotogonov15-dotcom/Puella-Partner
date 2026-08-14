@@ -8,6 +8,7 @@ import pytest
 
 from app.services.openai_chat_service import (
     DEFAULT_MODEL,
+    OPENAI_REASONING_EFFORT_ENV,
     OpenAIChatService,
     OpenAIChatServiceError,
 )
@@ -54,6 +55,11 @@ class SequenceTimer:
         return next(self._values)
 
 
+@pytest.fixture(autouse=True)
+def clear_experiment_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(OPENAI_REASONING_EFFORT_ENV, raising=False)
+
+
 def test_openai_chat_service_passes_input_to_client() -> None:
     responses = FakeResponses()
     service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
@@ -61,6 +67,99 @@ def test_openai_chat_service_passes_input_to_client() -> None:
     service.generate_reply("今日の調子は？")
 
     assert responses.calls[0]["input"] == "今日の調子は？"
+
+
+def test_openai_chat_service_adds_minimal_reasoning_by_default() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_adds_minimal_reasoning_when_requested() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(
+        client=FakeClient(responses),
+        model_name="test-model",
+        reasoning_effort="minimal",
+    )
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_uses_minimal_reasoning_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "minimal")
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
+
+
+def test_openai_chat_service_allows_default_reasoning_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "default")
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+
+    service.generate_reply("こんにちは")
+
+    assert "reasoning" not in responses.calls[0]
+    assert "max_output_tokens" not in responses.calls[0]
+
+
+def test_openai_chat_service_rejects_invalid_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "high")
+
+    with pytest.raises(OpenAIChatServiceError) as exc_info:
+        OpenAIChatService(client=FakeClient(FakeResponses()))
+
+    assert OPENAI_REASONING_EFFORT_ENV in str(exc_info.value)
+    assert "minimal または default" in str(exc_info.value)
+
+
+def test_openai_chat_service_logs_reasoning_effort_without_user_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses()),
+        reasoning_effort="minimal",
+        timer=SequenceTimer([1.0, 2.0]),
+    )
+
+    service.generate_reply("SECRET_USER_MESSAGE")
+
+    output = capsys.readouterr().out
+    assert "[ChatTiming] reasoning_effort=minimal" in output
+    assert "SECRET_USER_MESSAGE" not in output
+
+
+def test_openai_chat_service_logs_default_reasoning_without_user_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses()),
+        reasoning_effort="default",
+        timer=SequenceTimer([1.0, 2.0]),
+    )
+
+    service.generate_reply("SECRET_USER_MESSAGE")
+
+    output = capsys.readouterr().out
+    assert "[ChatTiming] reasoning_effort=default" in output
+    assert "SECRET_USER_MESSAGE" not in output
 
 
 def test_openai_chat_service_passes_instructions_to_client() -> None:
