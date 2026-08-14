@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from app.models.chat_timing import ChatTimingMetrics
+from app.services.openai_chat_service import OpenAIChatResult
+from app.workers.chat_worker import ChatWorker
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values: Iterator[float] = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
+
+
+class MetricsChatService:
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        self.instructions: list[str | None] = []
+
+    def generate_reply_with_metrics(
+        self,
+        user_text: str,
+        instructions: str | None = None,
+    ) -> OpenAIChatResult:
+        self.requests.append(user_text)
+        self.instructions.append(instructions)
+        return OpenAIChatResult(
+            reply="計測できました",
+            timing=ChatTimingMetrics(
+                api_elapsed_seconds=1.25,
+                input_tokens=5,
+                output_tokens=7,
+                reasoning_tokens=2,
+                total_tokens=14,
+                request_id="req_worker",
+            ),
+        )
+
+
+def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:
+    service = MetricsChatService()
+    worker = ChatWorker(
+        service,  # type: ignore[arg-type]
+        "こんにちは",
+        instructions="短く返答する",
+        timer=SequenceTimer([10.0, 12.5]),
+    )
+    replies: list[tuple[str, ChatTimingMetrics]] = []
+    finished: list[bool] = []
+
+    worker.signals.reply_ready.connect(lambda reply, timing: replies.append((reply, timing)))
+    worker.signals.finished.connect(lambda: finished.append(True))
+
+    worker.run()
+
+    assert service.requests == ["こんにちは"]
+    assert service.instructions == ["短く返答する"]
+    assert replies[0][0] == "計測できました"
+    assert replies[0][1].api_elapsed_seconds == pytest.approx(1.25)
+    assert replies[0][1].worker_elapsed_seconds == pytest.approx(2.5)
+    assert replies[0][1].reasoning_tokens == 2
+    assert replies[0][1].request_id == "req_worker"
+    assert finished == [True]

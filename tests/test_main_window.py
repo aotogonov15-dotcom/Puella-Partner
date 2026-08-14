@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
@@ -21,6 +23,14 @@ class HoldingThreadPool:
 
     def start(self, worker: ChatWorker) -> None:
         self.workers.append(worker)
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values: Iterator[float] = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
 
 
 class FakeChatService:
@@ -94,6 +104,26 @@ def test_reply_is_added_to_history(qapp: QApplication) -> None:
     history = window.history_edit.toPlainText()
     assert "あなた: こんにちは" in history
     assert "まどか: こんにちは、まどかです" in history
+
+
+def test_ui_display_timing_is_recorded_without_logging_user_text(
+    qapp: QApplication,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    window = MainWindow(
+        chat_service=FakeChatService(replies=["返答です"]),
+        thread_pool=SyncThreadPool(),
+        timer=SequenceTimer([100.0, 104.5]),
+    )
+    window.message_input.setText("SECRET_USER_MESSAGE")
+
+    window.send_button.click()
+
+    assert window._last_chat_timing is not None
+    assert window._last_chat_timing.ui_total_elapsed_seconds == pytest.approx(4.5)
+    output = capsys.readouterr().out
+    assert "[ChatTiming] ui_display total_elapsed=4.500s" in output
+    assert "SECRET_USER_MESSAGE" not in output
 
 
 def test_character_profile_instructions_are_passed_to_worker(

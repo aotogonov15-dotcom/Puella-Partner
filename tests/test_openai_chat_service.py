@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -12,21 +14,44 @@ from app.services.openai_chat_service import (
 
 
 class FakeResponses:
-    def __init__(self, output_text: str = "こんにちは", error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        output_text: str = "こんにちは",
+        error: Exception | None = None,
+        usage: object | None = None,
+        model: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
         self.output_text = output_text
         self.error = error
-        self.calls: list[dict[str, str]] = []
+        self.usage = usage
+        self.model = model
+        self.request_id = request_id
+        self.calls: list[dict[str, Any]] = []
 
-    def create(self, **kwargs: str) -> SimpleNamespace:
+    def create(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(output_text=self.output_text)
+        return SimpleNamespace(
+            output_text=self.output_text,
+            usage=self.usage,
+            model=self.model,
+            _request_id=self.request_id,
+        )
 
 
 class FakeClient:
     def __init__(self, responses: FakeResponses) -> None:
         self.responses = responses
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values: Iterator[float] = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
 
 
 def test_openai_chat_service_passes_input_to_client() -> None:
@@ -65,6 +90,74 @@ def test_openai_chat_service_returns_output_text() -> None:
     )
 
     assert service.generate_reply("こんにちは") == "いい感じです"
+
+
+def test_openai_chat_service_returns_api_timing_and_usage() -> None:
+    usage = SimpleNamespace(
+        input_tokens=12,
+        output_tokens=8,
+        total_tokens=20,
+        output_tokens_details=SimpleNamespace(reasoning_tokens=3),
+    )
+    service = OpenAIChatService(
+        client=FakeClient(
+            FakeResponses(
+                output_text="いい感じです",
+                usage=usage,
+                model="gpt-5-mini-2026-08-01",
+                request_id="req_123",
+            )
+        ),
+        model_name="gpt-5-mini",
+        timer=SequenceTimer([10.0, 14.25]),
+    )
+
+    result = service.generate_reply_with_metrics("こんにちは")
+
+    assert result.reply == "いい感じです"
+    assert result.timing.api_elapsed_seconds == pytest.approx(4.25)
+    assert result.timing.model == "gpt-5-mini-2026-08-01"
+    assert result.timing.input_tokens == 12
+    assert result.timing.output_tokens == 8
+    assert result.timing.reasoning_tokens == 3
+    assert result.timing.total_tokens == 20
+    assert result.timing.request_id == "req_123"
+
+
+def test_openai_chat_service_allows_missing_reasoning_tokens() -> None:
+    usage = SimpleNamespace(input_tokens=2, output_tokens=4, total_tokens=6)
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses(usage=usage)),
+        timer=SequenceTimer([1.0, 1.5]),
+    )
+
+    result = service.generate_reply_with_metrics("こんにちは")
+
+    assert result.timing.reasoning_tokens is None
+    assert result.timing.api_elapsed_seconds == pytest.approx(0.5)
+
+
+def test_openai_chat_service_timing_logs_do_not_include_sensitive_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = OpenAIChatService(
+        client=FakeClient(FakeResponses(request_id="req_safe")),
+        instructions="SECRET_INSTRUCTIONS",
+        api_key="sk-secret-key",
+        timer=SequenceTimer([2.0, 3.0]),
+    )
+
+    service.generate_reply_with_metrics(
+        "SECRET_USER_MESSAGE",
+        instructions="SECRET_OVERRIDE_INSTRUCTIONS",
+    )
+
+    output = capsys.readouterr().out
+    assert "SECRET_USER_MESSAGE" not in output
+    assert "SECRET_INSTRUCTIONS" not in output
+    assert "SECRET_OVERRIDE_INSTRUCTIONS" not in output
+    assert "sk-secret-key" not in output
+    assert "req_safe" in output
 
 
 def test_openai_chat_service_uses_configured_model() -> None:
