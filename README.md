@@ -46,6 +46,12 @@ AIの表示名や返答の性格づけは`config/characters/madoka.json`で設�
 
 JSONを編集すると、表示名、性格、話し方、返答ルールを変更できます。APIキーなどの機密情報はキャラクターJSONには書かず、`OPENAI_API_KEY`などの環境変数で管理してください。
 
+音声設定の`voice.enabled`が`true`の場合、OpenAIの返答完成後にIrodori-TTSで音声を生成します。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
+
+既定では、隣接する`../Irodori-TTS` repositoryと、その`.venv/Scripts/python.exe`を使用します。別の場所を使う場合は`IRODORI_TTS_ROOT`と`IRODORI_TTS_PYTHON`で上書きできます。生成timeoutは`IRODORI_TTS_TIMEOUT_SECONDS`で変更できます。
+
+実modelを使った手動確認は、private参照音声を配置したうえで`uv run python -m scripts.manual_tts_smoke`を実行します。
+
 ## 起動
 
 ```powershell

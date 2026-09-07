@@ -3,6 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class VoiceConfig:
+    """Optional text-to-speech settings for a character."""
+
+    enabled: bool
+    reference_audio: str
+    settings: dict[str, Any]
+
+    def resolve_reference_audio(self, project_root: Path) -> Path:
+        """Resolve the configured private audio path from the project root."""
+
+        resolved_root = project_root.resolve(strict=False)
+        resolved_reference = (resolved_root / self.reference_audio).resolve(strict=False)
+        if not resolved_reference.is_relative_to(resolved_root):
+            raise ValueError("参照音声はproject root配下に配置してください。")
+        return resolved_reference
 
 
 @dataclass(frozen=True)
@@ -16,6 +36,7 @@ class CharacterProfile:
     speaking_style: list[str]
     relationship: str
     response_rules: list[str]
+    voice: VoiceConfig | None = None
 
     def build_instructions(self) -> str:
         """Build OpenAI instructions from this character profile."""
