@@ -12,7 +12,9 @@ from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
 from app.models.character_profile import CharacterProfile
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
+from app.services.audio_player import AudioPlayer
 from app.services.openai_chat_service import OpenAIChatService
+from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsService
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
 from app.widgets.chat_panel import ChatPanel
 from app.workers.chat_worker import ChatWorker
@@ -28,6 +30,8 @@ class MainWindow(QMainWindow):
         portrait_path: Path = DEFAULT_PORTRAIT_PATH,
         character_profile: CharacterProfile | None = None,
         chat_service: OpenAIChatService | None = None,
+        tts_service: TtsService | None = None,
+        audio_player: AudioPlayer | None = None,
         thread_pool: ChatWorkerRunner | None = None,
         timer: Callable[[], float] = perf_counter,
         parent: QWidget | None = None,
@@ -49,6 +53,8 @@ class MainWindow(QMainWindow):
             else None
         )
         self._chat_service = chat_service or OpenAIChatService()
+        self._tts_service = tts_service
+        self._audio_player = audio_player
         self._thread_pool = thread_pool or QThreadPool.globalInstance()
         self._chat_worker: ChatWorker | None = None
         self._timer = timer
@@ -81,6 +87,11 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.chat_panel.message_submitted.connect(self._on_message_submitted)
+        if self._tts_service is not None:
+            self._tts_service.generation_succeeded.connect(self._on_tts_succeeded)
+            self._tts_service.generation_failed.connect(self._on_tts_failed)
+        if self._audio_player is not None:
+            self._audio_player.playback_failed.connect(self._on_audio_playback_failed)
 
     def _on_message_submitted(self, message: str) -> None:
         if self._chat_worker is not None:
@@ -126,6 +137,7 @@ class MainWindow(QMainWindow):
             self.chat_panel.finish_assistant_message(self._assistant_message_id, reply)
             self._record_first_ui_display_timing(reply)
         self._record_ui_complete_timing(timing)
+        self._start_tts(reply)
 
     def _on_reply_error(
         self,
@@ -143,6 +155,29 @@ class MainWindow(QMainWindow):
         self._chat_worker = None
         self._assistant_message_id = None
         self.chat_panel.set_submitting(False)
+
+    def _start_tts(self, reply: str) -> None:
+        voice = self._character_profile.voice if self._character_profile is not None else None
+        if self._tts_service is None or voice is None or not voice.enabled:
+            return
+
+        reference_audio = voice.resolve_reference_audio(Path(__file__).resolve().parents[1])
+        self._tts_service.generate(
+            reply,
+            reference_audio=reference_audio,
+            settings=voice.settings,
+        )
+
+    def _on_tts_succeeded(self, result: TtsGenerationResult) -> None:
+        if self._audio_player is None:
+            return
+        self._audio_player.play(result.output_path)
+
+    def _on_tts_failed(self, failure: TtsFailure) -> None:
+        self.statusBar().showMessage(f"音声生成に失敗しました: {failure.message}", 5_000)
+
+    def _on_audio_playback_failed(self, message: str) -> None:
+        self.statusBar().showMessage(f"音声再生に失敗しました: {message}", 5_000)
 
     def _record_first_ui_display_timing(self, text: str) -> None:
         if self._first_ui_display_recorded or not text.strip():

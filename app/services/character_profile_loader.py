@@ -7,7 +7,7 @@ from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
 
-from app.models.character_profile import CharacterProfile
+from app.models.character_profile import CharacterProfile, VoiceConfig
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +46,7 @@ class CharacterProfileLoader:
             speaking_style=list(data["speaking_style"]),
             relationship=data["relationship"],
             response_rules=list(data["response_rules"]),
+            voice=cls._build_voice_config(data.get("voice"), profile_path),
         )
 
     @staticmethod
@@ -102,6 +103,65 @@ class CharacterProfileLoader:
                 raise CharacterProfileError(
                     f"キャラクター設定項目は文字列の配列にしてください: {key} ({path})"
                 )
+
+        cls._validate_voice(data.get("voice"), path)
+
+    @staticmethod
+    def _validate_voice(value: Any, path: Path) -> None:
+        if value is None:
+            return
+        if not isinstance(value, dict):
+            raise CharacterProfileError(
+                f"キャラクター音声設定はオブジェクトにしてください: voice ({path})"
+            )
+
+        enabled = value.get("enabled")
+        if not isinstance(enabled, bool):
+            raise CharacterProfileError(
+                f"キャラクター音声設定はbooleanにしてください: voice.enabled ({path})"
+            )
+
+        reference_audio = value.get("reference_audio", "")
+        if not isinstance(reference_audio, str):
+            raise CharacterProfileError(
+                "キャラクター音声設定は文字列にしてください: "
+                f"voice.reference_audio ({path})"
+            )
+        if enabled and not reference_audio.strip():
+            raise CharacterProfileError(
+                "有効なキャラクター音声には参照音声を指定してください: "
+                f"voice.reference_audio ({path})"
+            )
+        if reference_audio and Path(reference_audio).is_absolute():
+            raise CharacterProfileError(
+                "参照音声はproject root基準の相対pathにしてください: "
+                f"voice.reference_audio ({path})"
+            )
+        if ".." in Path(reference_audio).parts:
+            raise CharacterProfileError(
+                "参照音声はproject root外を参照できません: "
+                f"voice.reference_audio ({path})"
+            )
+
+        settings = value.get("settings", {})
+        if not isinstance(settings, dict):
+            raise CharacterProfileError(
+                f"キャラクター音声設定はオブジェクトにしてください: voice.settings ({path})"
+            )
+
+    @staticmethod
+    def _build_voice_config(value: Any, path: Path) -> VoiceConfig | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):  # validated above; keeps type narrowing explicit
+            raise CharacterProfileError(
+                f"キャラクター音声設定はオブジェクトにしてください: voice ({path})"
+            )
+        return VoiceConfig(
+            enabled=value["enabled"],
+            reference_audio=value.get("reference_audio", "").strip(),
+            settings=dict(value.get("settings", {})),
+        )
 
 
 def load_character_profile(path: Path | str = DEFAULT_CHARACTER_PROFILE_PATH) -> CharacterProfile:

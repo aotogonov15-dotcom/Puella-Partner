@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.models.character_profile import CharacterProfile
+from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.services.character_profile_loader import (
     CharacterProfileError,
     CharacterProfileLoader,
@@ -138,3 +138,101 @@ def test_character_profile_build_instructions_includes_profile_content() -> None
     assert "短く自然に話す" in instructions
     assert "ユーザーに寄り添うパートナー" in instructions
     assert "長文にしすぎない" in instructions
+
+
+def test_character_profile_loader_loads_optional_voice_config(tmp_path: Path) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = {
+        "enabled": True,
+        "reference_audio": "assets/private/madoka/reference.wav",
+        "settings": {"seed": 4321},
+    }
+    write_profile(path, data)
+
+    profile = CharacterProfileLoader.load(path)
+
+    assert profile.voice == VoiceConfig(
+        enabled=True,
+        reference_audio="assets/private/madoka/reference.wav",
+        settings={"seed": 4321},
+    )
+    assert profile.voice.resolve_reference_audio(tmp_path) == (
+        tmp_path / "assets" / "private" / "madoka" / "reference.wav"
+    ).resolve()
+
+
+def test_character_profile_without_voice_uses_text_only(tmp_path: Path) -> None:
+    path = tmp_path / "madoka.json"
+    write_profile(path, valid_profile_data())
+
+    profile = CharacterProfileLoader.load(path)
+
+    assert profile.voice is None
+
+
+def test_disabled_voice_may_omit_reference_audio(tmp_path: Path) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = {"enabled": False}
+    write_profile(path, data)
+
+    profile = CharacterProfileLoader.load(path)
+
+    assert profile.voice == VoiceConfig(enabled=False, reference_audio="", settings={})
+
+
+def test_voice_reference_audio_must_be_relative(tmp_path: Path) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = {
+        "enabled": True,
+        "reference_audio": str((tmp_path / "private.wav").resolve()),
+    }
+    write_profile(path, data)
+
+    with pytest.raises(CharacterProfileError, match="相対path"):
+        CharacterProfileLoader.load(path)
+
+
+def test_voice_reference_audio_cannot_escape_project_root(tmp_path: Path) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = {
+        "enabled": True,
+        "reference_audio": "../private.wav",
+    }
+    write_profile(path, data)
+
+    with pytest.raises(CharacterProfileError, match="project root外"):
+        CharacterProfileLoader.load(path)
+
+
+@pytest.mark.parametrize(
+    ("voice", "message"),
+    [
+        ([], "オブジェクト"),
+        ({"enabled": "yes"}, "boolean"),
+        ({"enabled": True, "reference_audio": ""}, "参照音声"),
+        (
+            {
+                "enabled": True,
+                "reference_audio": "assets/private/reference.wav",
+                "settings": [],
+            },
+            "voice.settings",
+        ),
+    ],
+)
+def test_invalid_voice_config_is_rejected(
+    tmp_path: Path,
+    voice: object,
+    message: str,
+) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = voice
+    write_profile(path, data)
+
+    with pytest.raises(CharacterProfileError, match=message):
+        CharacterProfileLoader.load(path)

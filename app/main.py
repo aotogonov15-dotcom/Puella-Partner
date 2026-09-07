@@ -7,10 +7,12 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.main_window import MainWindow
+from app.services.audio_player import AudioPlayer
 from app.services.character_profile_loader import (
     CharacterProfileError,
     load_character_profile,
 )
+from app.services.tts_service import TtsService
 
 
 def main() -> int:
@@ -25,7 +27,15 @@ def main() -> int:
         )
         return 1
 
-    window = MainWindow(character_profile=character_profile)
+    tts_service = TtsService(parent=app)
+    audio_player = AudioPlayer(parent=app)
+    app.aboutToQuit.connect(tts_service.shutdown_and_wait)
+
+    window = MainWindow(
+        character_profile=character_profile,
+        tts_service=tts_service,
+        audio_player=audio_player,
+    )
     window.show()
     return app.exec()
 

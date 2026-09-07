@@ -5,12 +5,14 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QObject, Signal
 
 from app.main_window import MainWindow
-from app.models.character_profile import CharacterProfile
+from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
+from app.services.tts_service import TtsFailure, TtsGenerationResult
 
 
 class SyncThreadPool:
@@ -91,7 +93,46 @@ class FakeStreamingChatService:
         )
 
 
-def make_profile(display_name: str = "彩音") -> CharacterProfile:
+class FakeTtsService(QObject):
+    generation_succeeded = Signal(object)
+    generation_failed = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[dict[str, object]] = []
+
+    def generate(
+        self,
+        text: str,
+        reference_audio: Path,
+        settings: dict[str, object],
+    ) -> str:
+        self.requests.append(
+            {
+                "text": text,
+                "reference_audio": reference_audio,
+                "settings": settings,
+            }
+        )
+        return "tts-request"
+
+
+class FakeAudioPlayer(QObject):
+    playback_failed = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.paths: list[Path] = []
+
+    def play(self, path: Path) -> bool:
+        self.paths.append(path)
+        return True
+
+
+def make_profile(
+    display_name: str = "彩音",
+    voice: VoiceConfig | None = None,
+) -> CharacterProfile:
     return CharacterProfile(
         character_id="test",
         display_name=display_name,
@@ -100,6 +141,15 @@ def make_profile(display_name: str = "彩音") -> CharacterProfile:
         speaking_style=["短く自然に話す"],
         relationship="ユーザーのパートナー",
         response_rules=["必要以上に長くしない"],
+        voice=voice,
+    )
+
+
+def make_voice_config(enabled: bool = True) -> VoiceConfig:
+    return VoiceConfig(
+        enabled=enabled,
+        reference_audio="assets/private/test/reference.wav",
+        settings={"seed": 4321},
     )
 
 
@@ -342,3 +392,118 @@ def test_missing_portrait_does_not_prevent_startup(
 
     assert window.portrait_label.text() == "立ち絵が見つかりません"
     assert window.windowTitle() == "Irodori Partner"
+
+
+def test_partial_reply_does_not_start_tts_but_final_reply_does(
+    qapp: QApplication,
+) -> None:
+    thread_pool = HoldingThreadPool()
+    tts_service = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeStreamingChatService(),
+        tts_service=tts_service,
+        thread_pool=thread_pool,
+    )
+    window.message_input.setText("こんにちは")
+    window.send_button.click()
+    worker = thread_pool.workers[0]
+
+    worker.signals.partial_reply_ready.emit("途中の返答")
+    assert tts_service.requests == []
+
+    worker.signals.reply_ready.emit("完成した返答", ChatTimingMetrics())
+    assert len(tts_service.requests) == 1
+    assert tts_service.requests[0]["text"] == "完成した返答"
+    assert tts_service.requests[0]["settings"] == {"seed": 4321}
+
+
+def test_tts_generation_does_not_delay_chat_ui_recovery(qapp: QApplication) -> None:
+    tts_service = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["音声生成待ちです"]),
+        tts_service=tts_service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("話して")
+
+    window.send_button.click()
+
+    assert len(tts_service.requests) == 1
+    assert window.send_button.isEnabled()
+    assert "彩音: 音声生成待ちです" in window.history_edit.toPlainText()
+
+
+def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
+    tts_service = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config(enabled=False)),
+        chat_service=FakeChatService(replies=["テキストだけです"]),
+        tts_service=tts_service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("話して")
+
+    window.send_button.click()
+
+    assert tts_service.requests == []
+    assert "彩音: テキストだけです" in window.history_edit.toPlainText()
+
+
+def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
+    tts_service = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["返答は残ります"]),
+        tts_service=tts_service,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("失敗して")
+    window.send_button.click()
+    history_before = window.history_edit.toPlainText()
+
+    tts_service.generation_failed.emit(
+        TtsFailure("tts-request", "generation_failed", "fake failure")
+    )
+
+    assert window.history_edit.toPlainText() == history_before
+    assert "返答は残ります" in history_before
+    assert "fake failure" in window.statusBar().currentMessage()
+
+
+def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -> None:
+    tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        tts_service=tts_service,
+        audio_player=audio_player,
+    )
+    output_path = tmp_path / "reply.wav"
+
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult("tts-request", output_path, 1234, 0.5)
+    )
+
+    assert audio_player.paths == [output_path]
+
+
+def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
+    tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["再生できなくても残ります"]),
+        tts_service=tts_service,
+        audio_player=audio_player,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("再生して")
+    window.send_button.click()
+    history_before = window.history_edit.toPlainText()
+
+    audio_player.playback_failed.emit("fake playback failure")
+
+    assert window.history_edit.toPlainText() == history_before
+    assert "fake playback failure" in window.statusBar().currentMessage()
