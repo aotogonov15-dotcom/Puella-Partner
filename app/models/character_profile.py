@@ -18,7 +18,11 @@ class VoiceConfig:
     def resolve_reference_audio(self, project_root: Path) -> Path:
         """Resolve the configured private audio path from the project root."""
 
-        return (project_root / self.reference_audio).resolve(strict=False)
+        resolved_root = project_root.resolve(strict=False)
+        resolved_reference = (resolved_root / self.reference_audio).resolve(strict=False)
+        if not resolved_reference.is_relative_to(resolved_root):
+            raise ValueError("参照音声はproject root配下に配置してください。")
+        return resolved_reference
 
 
 @dataclass(frozen=True)

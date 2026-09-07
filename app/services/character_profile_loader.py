@@ -132,12 +132,18 @@ class CharacterProfileLoader:
                 "有効なキャラクター音声には参照音声を指定してください: "
                 f"voice.reference_audio ({path})"
             )
-        if reference_audio and Path(reference_audio).is_absolute():
+        reference_path = Path(reference_audio)
+        if reference_audio and (
+            reference_path.is_absolute()
+            or bool(reference_path.anchor)
+            or bool(reference_path.drive)
+            or bool(reference_path.root)
+        ):
             raise CharacterProfileError(
                 "参照音声はproject root基準の相対pathにしてください: "
                 f"voice.reference_audio ({path})"
             )
-        if ".." in Path(reference_audio).parts:
+        if ".." in reference_path.parts:
             raise CharacterProfileError(
                 "参照音声はproject root外を参照できません: "
                 f"voice.reference_audio ({path})"

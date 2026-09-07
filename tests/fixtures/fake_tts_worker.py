@@ -24,6 +24,9 @@ def write_response(response: object) -> None:
     sys.stdout.flush()
 
 
+hang_after_shutdown_ack = False
+
+
 for raw_line in sys.stdin:
     if not raw_line.strip():
         continue
@@ -33,6 +36,8 @@ for raw_line in sys.stdin:
 
     if request.get("type") == "shutdown":
         write_response({"id": request_id, "ok": True})
+        if hang_after_shutdown_ack:
+            time.sleep(5)
         break
 
     text = request.get("text")
@@ -67,6 +72,8 @@ for raw_line in sys.stdin:
     if text == "__stderr__":
         sys.stderr.write("x" * 262_144 + "\n")
         sys.stderr.flush()
+    if text == "__hang_after_shutdown_ack__":
+        hang_after_shutdown_ack = True
 
     output_path = Path(request["output_path"])
     output_path.parent.mkdir(parents=True, exist_ok=True)

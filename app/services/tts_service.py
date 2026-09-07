@@ -114,6 +114,7 @@ class TtsService(QObject):
         self._closing = False
         self._shutdown_request_id: str | None = None
         self._shutdown_acknowledged = False
+        self._shutdown_finished_emitted = False
         self._forced_stopping = False
         self._handling_process_finished = False
 
@@ -194,7 +195,7 @@ class TtsService(QObject):
             )
 
         if self._process.state() == QProcess.ProcessState.NotRunning:
-            self.shutdown_finished.emit()
+            self._emit_shutdown_finished_once()
             return
 
         self._shutdown_timer.start(self._shutdown_timeout_ms)
@@ -348,7 +349,7 @@ class TtsService(QObject):
                 self._protocol_failure("TTS workerのshutdown responseが正しくありません。")
                 return False
             self._shutdown_acknowledged = True
-            self._shutdown_timer.stop()
+            self._shutdown_timer.start(self._shutdown_timeout_ms)
             return True
 
         request = self._active
@@ -438,12 +439,16 @@ class TtsService(QObject):
         self.stderr_received.emit(text)
 
     def _on_start_timeout(self) -> None:
-        self._fail_all("process_start_timeout", "TTS workerの起動がtimeoutしました。")
-        self._begin_forced_stop()
+        self._fail_and_force_stop(
+            "process_start_timeout",
+            "TTS workerの起動がtimeoutしました。",
+        )
 
     def _on_generation_timeout(self) -> None:
-        self._fail_all("generation_timeout", "音声生成がtimeoutしました。")
-        self._begin_forced_stop()
+        self._fail_and_force_stop(
+            "generation_timeout",
+            "音声生成がtimeoutしました。",
+        )
 
     def _on_shutdown_timeout(self) -> None:
         self._begin_forced_stop()
@@ -486,12 +491,16 @@ class TtsService(QObject):
         self._stdout_buffer = b""
         self._shutdown_request_id = None
         if self._closing:
-            self.shutdown_finished.emit()
+            self._emit_shutdown_finished_once()
         elif self._queue:
-            self._dispatch_next()
+            QTimer.singleShot(0, self._dispatch_next)
 
     def _protocol_failure(self, message: str) -> None:
-        self._fail_all("protocol_error", message)
+        self._fail_and_force_stop("protocol_error", message)
+
+    def _fail_and_force_stop(self, code: str, message: str) -> None:
+        self._forced_stopping = True
+        self._fail_all(code, message)
         self._begin_forced_stop()
 
     def _fail_all(self, code: str, message: str) -> None:
@@ -511,14 +520,20 @@ class TtsService(QObject):
         )
 
     def _begin_forced_stop(self) -> None:
+        self._forced_stopping = True
         if self._process.state() == QProcess.ProcessState.NotRunning:
             if self._closing:
-                self.shutdown_finished.emit()
+                self._emit_shutdown_finished_once()
             return
-        self._forced_stopping = True
         self._process.terminate()
         self._kill_timer.start(1_000)
 
     def _kill_process(self) -> None:
         if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
+
+    def _emit_shutdown_finished_once(self) -> None:
+        if self._shutdown_finished_emitted:
+            return
+        self._shutdown_finished_emitted = True
+        self.shutdown_finished.emit()

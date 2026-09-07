@@ -249,6 +249,61 @@ def test_generation_timeout_stops_process_and_next_request_restarts(
     assert len(starts) == 2
 
 
+def test_timeout_failure_slot_can_retry_on_a_new_process(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=250)
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    retry_ids: list[str] = []
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    def retry_from_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        retry_ids.append(service.generate("retry after timeout", reference_audio))
+
+    service.generation_failed.connect(retry_from_failure)
+    original_id = service.generate("__timeout__", reference_audio)
+
+    wait_until(qapp, lambda: len(results) == 1)
+    assert [failure.request_id for failure in failures] == [original_id]
+    assert results[0].request_id == retry_ids[0]
+    assert len(starts) == 2
+
+
+def test_protocol_failure_fails_existing_queue_and_reentrant_retry_succeeds(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    retry_ids: list[str] = []
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    def retry_first_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if not retry_ids:
+            retry_ids.append(service.generate("retry after protocol error", reference_audio))
+
+    service.generation_failed.connect(retry_first_failure)
+    active_id = service.generate("__malformed__", reference_audio)
+    queued_id = service.generate("must fail with old process", reference_audio)
+
+    wait_until(qapp, lambda: len(failures) == 2 and len(results) == 1)
+    assert [failure.request_id for failure in failures] == [active_id, queued_id]
+    assert all(failure.code == "protocol_error" for failure in failures)
+    assert results[0].request_id == retry_ids[0]
+    assert len(starts) == 2
+
+
 def test_missing_paths_fail_without_starting_process(
     qapp: QApplication,
     service_factory,
@@ -302,3 +357,22 @@ def test_shutdown_sends_request_and_process_exits(
     service.shutdown()
 
     wait_until(qapp, lambda: shutdowns and not service.is_running)
+
+
+def test_shutdown_ack_still_has_a_process_exit_deadline(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=150)
+    results: list[TtsGenerationResult] = []
+    shutdowns: list[bool] = []
+    service.generation_succeeded.connect(results.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    service.generate("__hang_after_shutdown_ack__", reference_audio)
+    wait_until(qapp, lambda: len(results) == 1)
+
+    service.shutdown()
+
+    wait_until(qapp, lambda: shutdowns and not service.is_running)
+    assert shutdowns == [True]

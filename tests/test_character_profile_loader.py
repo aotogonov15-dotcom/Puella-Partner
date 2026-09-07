@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -206,6 +207,51 @@ def test_voice_reference_audio_cannot_escape_project_root(tmp_path: Path) -> Non
 
     with pytest.raises(CharacterProfileError, match="project root外"):
         CharacterProfileLoader.load(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path semantics")
+@pytest.mark.parametrize(
+    "reference_audio",
+    [r"\Windows\voice.wav", r"D:voice.wav"],
+)
+def test_voice_reference_rejects_windows_rooted_and_drive_relative_paths(
+    tmp_path: Path,
+    reference_audio: str,
+) -> None:
+    path = tmp_path / "madoka.json"
+    data = valid_profile_data()
+    data["voice"] = {
+        "enabled": True,
+        "reference_audio": reference_audio,
+    }
+    write_profile(path, data)
+
+    with pytest.raises(CharacterProfileError, match="相対path"):
+        CharacterProfileLoader.load(path)
+
+
+def test_voice_reference_rejects_symlink_that_resolves_outside_root(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "project"
+    outside_root = tmp_path / "outside"
+    project_root.mkdir()
+    outside_root.mkdir()
+    (outside_root / "reference.wav").write_bytes(b"fake")
+    link = project_root / "private-link"
+    try:
+        link.symlink_to(outside_root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    voice = VoiceConfig(
+        enabled=True,
+        reference_audio="private-link/reference.wav",
+        settings={},
+    )
+
+    with pytest.raises(ValueError, match="project root配下"):
+        voice.resolve_reference_audio(project_root)
 
 
 @pytest.mark.parametrize(

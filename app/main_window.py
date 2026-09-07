@@ -161,7 +161,13 @@ class MainWindow(QMainWindow):
         if self._tts_service is None or voice is None or not voice.enabled:
             return
 
-        reference_audio = voice.resolve_reference_audio(Path(__file__).resolve().parents[1])
+        try:
+            reference_audio = voice.resolve_reference_audio(
+                Path(__file__).resolve().parents[1]
+            )
+        except ValueError as exc:
+            self.statusBar().showMessage(f"音声生成に失敗しました: {exc}", 5_000)
+            return
         self._tts_service.generate(
             reply,
             reference_audio=reference_audio,
