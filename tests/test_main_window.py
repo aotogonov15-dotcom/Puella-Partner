@@ -12,7 +12,7 @@ from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
-from app.services.tts_service import TtsFailure, TtsGenerationResult
+from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsTimingMetrics
 
 
 class SyncThreadPool:
@@ -100,32 +100,42 @@ class FakeTtsService(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.requests: list[dict[str, object]] = []
+        self.is_running = False
 
     def generate(
         self,
         text: str,
         reference_audio: Path,
         settings: dict[str, object],
+        *,
+        request_id: str | None = None,
     ) -> str:
+        request_id = request_id or "tts-request"
         self.requests.append(
             {
                 "text": text,
                 "reference_audio": reference_audio,
                 "settings": settings,
+                "request_id": request_id,
             }
         )
-        return "tts-request"
+        self.is_running = True
+        return request_id
 
 
 class FakeAudioPlayer(QObject):
     playback_failed = Signal(str)
+    playback_started = Signal(object)
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_start: bool = True) -> None:
         super().__init__()
         self.paths: list[Path] = []
+        self.auto_start = auto_start
 
     def play(self, path: Path) -> bool:
         self.paths.append(path)
+        if self.auto_start:
+            self.playback_started.emit(path)
         return True
 
 
@@ -463,8 +473,9 @@ def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None
     window.send_button.click()
     history_before = window.history_edit.toPlainText()
 
+    request_id = str(tts_service.requests[0]["request_id"])
     tts_service.generation_failed.emit(
-        TtsFailure("tts-request", "generation_failed", "fake failure")
+        TtsFailure(request_id, "generation_failed", "fake failure")
     )
 
     assert window.history_edit.toPlainText() == history_before
@@ -487,6 +498,83 @@ def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -
     )
 
     assert audio_player.paths == [output_path]
+
+
+def test_tts_timeline_logs_deterministic_correlated_metrics(
+    qapp: QApplication,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    thread_pool = HoldingThreadPool()
+    tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer(auto_start=False)
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeStreamingChatService(),
+        tts_service=tts_service,
+        audio_player=audio_player,
+        thread_pool=thread_pool,
+        timer=SequenceTimer([100.0, 104.0, 105.0, 105.1, 110.0]),
+    )
+    window.message_input.setText("SECRET_USER_MESSAGE")
+    window.send_button.click()
+    worker = thread_pool.workers[0]
+
+    worker.signals.reply_ready.emit("最終assistant text", ChatTimingMetrics(request_id="chat-1"))
+    tts_request_id = str(tts_service.requests[0]["request_id"])
+    output_path = tmp_path / "reply.wav"
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(
+            tts_request_id,
+            output_path,
+            1234,
+            0.5,
+            timing=TtsTimingMetrics(
+                request_started_at=105.2,
+                generation_completed_at=109.5,
+                app_tts_elapsed_seconds=4.3,
+                request_sequence=1,
+                is_first_request=True,
+                worker_startup_required=True,
+            ),
+        )
+    )
+    audio_player.playback_started.emit(tmp_path / "different.wav")
+    audio_player.playback_started.emit(output_path)
+
+    output = capsys.readouterr().out
+    lines = output.splitlines()
+    user_submit_line = next(line for line in lines if "[ChatTiming] user_submit" in line)
+    interaction_field = next(
+        field for field in user_submit_line.split() if field.startswith("interaction_id=")
+    )
+    correlated_events = (
+        "assistant_reply_complete",
+        "tts_request_start",
+        "tts_generation_complete",
+        "playback_start",
+    )
+    for event in correlated_events:
+        event_line = next(line for line in lines if f"[ChatTiming] {event}" in line)
+        assert interaction_field in event_line
+        if event.startswith("tts_") or event == "playback_start":
+            assert f"tts_request_id={tts_request_id}" in event_line
+
+    assert "最終assistant text" in window.history_edit.toPlainText()
+    assert "user_submit_elapsed=5.000s" in output
+    assert "[ChatTiming] tts_request_start" in output
+    assert "[ChatTiming] tts_generation_complete" in output
+    assert "app_tts_elapsed=4.300s" in output
+    assert "worker_generation_seconds=0.500s" in output
+    assert "request_sequence=1" in output
+    assert "request_kind=first" in output
+    assert "worker_startup_required=True" in output
+    assert "[ChatTiming] playback_start" in output
+    assert output.count("[ChatTiming] playback_start") == 1
+    assert "user_submit_elapsed=10.000s" in output
+    assert "assistant_reply_complete_elapsed=5.000s" in output
+    assert "SECRET_USER_MESSAGE" not in output
+    assert "最終assistant text" not in output
 
 
 def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:

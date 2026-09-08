@@ -11,6 +11,7 @@ from app.services.audio_player import AudioPlayer
 
 class FakeMediaPlayer(QObject):
     errorOccurred = Signal(object, str)
+    playbackStateChanged = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -34,6 +35,7 @@ class FakeMediaPlayer(QObject):
     def play(self) -> None:
         self.calls.append("play")
         self.state = QMediaPlayer.PlaybackState.PlayingState
+        self.playbackStateChanged.emit(self.state)
 
 
 def make_player() -> tuple[AudioPlayer, FakeMediaPlayer]:
@@ -68,6 +70,22 @@ def test_play_sets_local_source_and_starts_playback(
     assert media_player.calls[0][0] == "source"
     assert Path(media_player.calls[0][1].toLocalFile()) == path.resolve()
     assert media_player.calls[1] == "play"
+
+
+def test_playback_started_emits_resolved_path_once_when_playing(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "voice.wav"
+    path.write_bytes(b"fake")
+    player, media_player = make_player()
+    started_paths: list[Path] = []
+    player.playback_started.connect(started_paths.append)
+
+    assert player.play(path)
+    media_player.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    assert started_paths == [path.resolve()]
 
 
 def test_new_audio_stops_current_playback_before_replacing_source(

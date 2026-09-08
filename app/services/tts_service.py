@@ -8,7 +8,8 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from time import perf_counter
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
@@ -27,6 +28,18 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class TtsTimingMetrics:
+    """Application-side timing metadata for one TTS request."""
+
+    request_started_at: float
+    generation_completed_at: float
+    app_tts_elapsed_seconds: float
+    request_sequence: int
+    is_first_request: bool
+    worker_startup_required: bool
+
+
+@dataclass(frozen=True)
 class TtsGenerationResult:
     """Successful result returned by the local TTS worker."""
 
@@ -34,6 +47,7 @@ class TtsGenerationResult:
     output_path: Path
     used_seed: int
     generation_seconds: float
+    timing: TtsTimingMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +57,7 @@ class TtsFailure:
     request_id: str
     code: str
     message: str
+    timing: TtsTimingMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +67,10 @@ class _QueuedRequest:
     reference_audio: Path
     output_path: Path
     settings: dict[str, Any]
+    request_started_at: float
+    request_sequence: int
+    is_first_request: bool
+    worker_startup_required: bool
 
 
 class TtsService(QObject):
@@ -74,6 +93,7 @@ class TtsService(QObject):
         start_timeout_ms: int = DEFAULT_START_TIMEOUT_MS,
         shutdown_timeout_ms: int = DEFAULT_SHUTDOWN_TIMEOUT_MS,
         process: QProcess | None = None,
+        timer: Callable[[], float] = perf_counter,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -93,6 +113,7 @@ class TtsService(QObject):
         )
         self._start_timeout_ms = max(1, start_timeout_ms)
         self._shutdown_timeout_ms = max(1, shutdown_timeout_ms)
+        self._timer = timer
 
         self._process = process or QProcess(self)
         self._process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
@@ -117,6 +138,7 @@ class TtsService(QObject):
         self._shutdown_finished_emitted = False
         self._forced_stopping = False
         self._handling_process_finished = False
+        self._request_sequence = 0
 
     @property
     def is_running(self) -> bool:
@@ -135,10 +157,15 @@ class TtsService(QObject):
         text: str,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
     ) -> str:
         """Queue one generation request and return its unique request ID."""
 
-        request_id = uuid4().hex
+        request_started_at = self._timer()
+        self._request_sequence += 1
+        request_sequence = self._request_sequence
+        request_id = request_id or uuid4().hex
         output_path = self._output_dir / f"{request_id}.wav"
         request = _QueuedRequest(
             request_id=request_id,
@@ -146,6 +173,12 @@ class TtsService(QObject):
             reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
             output_path=output_path,
             settings=dict(settings or {}),
+            request_started_at=request_started_at,
+            request_sequence=request_sequence,
+            is_first_request=request_sequence == 1,
+            worker_startup_required=(
+                self._process.state() != QProcess.ProcessState.Running
+            ),
         )
 
         if self._closing:
@@ -396,6 +429,7 @@ class TtsService(QObject):
             return False
 
         self._request_timer.stop()
+        timing = self._complete_timing(request)
         self._active = None
         self.generation_succeeded.emit(
             TtsGenerationResult(
@@ -403,6 +437,7 @@ class TtsService(QObject):
                 output_path=output_path,
                 used_seed=used_seed,
                 generation_seconds=float(generation_seconds),
+                timing=timing,
             )
         )
         self._dispatch_next()
@@ -516,7 +551,25 @@ class TtsService(QObject):
 
     def _emit_failure(self, request: _QueuedRequest, code: str, message: str) -> None:
         self.generation_failed.emit(
-            TtsFailure(request_id=request.request_id, code=code, message=message)
+            TtsFailure(
+                request_id=request.request_id,
+                code=code,
+                message=message,
+                timing=self._complete_timing(request),
+            )
+        )
+
+    def _complete_timing(self, request: _QueuedRequest) -> TtsTimingMetrics:
+        generation_completed_at = self._timer()
+        return TtsTimingMetrics(
+            request_started_at=request.request_started_at,
+            generation_completed_at=generation_completed_at,
+            app_tts_elapsed_seconds=(
+                generation_completed_at - request.request_started_at
+            ),
+            request_sequence=request.request_sequence,
+            is_first_request=request.is_first_request,
+            worker_startup_required=request.worker_startup_required,
         )
 
     def _begin_forced_stop(self) -> None:
