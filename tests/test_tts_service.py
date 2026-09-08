@@ -326,6 +326,40 @@ def test_timeout_failure_slot_can_retry_on_a_new_process(
     assert len(starts) == 2
 
 
+def test_forced_restart_marks_subsequent_request_as_startup_required(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=250)
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    retry_ids: list[str] = []
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    service.generate("first succeeds", reference_audio)
+    wait_until(qapp, lambda: len(results) == 1)
+
+    def retry_from_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        retry_ids.append(service.generate("after forced restart", reference_audio))
+
+    service.generation_failed.connect(retry_from_failure)
+    service.generate("__timeout__", reference_audio)
+
+    wait_until(qapp, lambda: len(results) == 2)
+    retry_result = results[1]
+    assert retry_result.request_id == retry_ids[0]
+    assert len(starts) == 2
+    assert failures[0].code == "generation_timeout"
+    assert retry_result.timing is not None
+    assert retry_result.timing.request_sequence == 3
+    assert not retry_result.timing.is_first_request
+    assert retry_result.timing.worker_startup_required
+
+
 def test_protocol_failure_fails_existing_queue_and_reentrant_retry_succeeds(
     qapp: QApplication,
     service_factory,

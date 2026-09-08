@@ -102,6 +102,10 @@ class FakeTtsService(QObject):
         self.requests: list[dict[str, object]] = []
         self.is_running = False
 
+    @property
+    def worker_startup_required(self) -> bool:
+        return not self.is_running
+
     def generate(
         self,
         text: str,
@@ -124,7 +128,7 @@ class FakeTtsService(QObject):
 
 
 class FakeAudioPlayer(QObject):
-    playback_failed = Signal(str)
+    playback_failed = Signal(object, str)
     playback_started = Signal(object)
 
     def __init__(self, *, auto_start: bool = True) -> None:
@@ -577,6 +581,65 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
     assert "最終assistant text" not in output
 
 
+def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
+    qapp: QApplication,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    thread_pool = HoldingThreadPool()
+    tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer(auto_start=False)
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeStreamingChatService(),
+        tts_service=tts_service,
+        audio_player=audio_player,
+        thread_pool=thread_pool,
+    )
+
+    window.message_input.setText("一件目")
+    window.send_button.click()
+    first_worker = thread_pool.workers[0]
+    first_worker.signals.reply_ready.emit(
+        "一件目の返答",
+        ChatTimingMetrics(request_id="chat-1"),
+    )
+    first_worker.signals.finished.emit()
+
+    window.message_input.setText("二件目")
+    window.send_button.click()
+    second_worker = thread_pool.workers[1]
+    second_worker.signals.reply_ready.emit(
+        "二件目の返答",
+        ChatTimingMetrics(request_id="chat-2"),
+    )
+    second_worker.signals.finished.emit()
+
+    first_request_id = str(tts_service.requests[0]["request_id"])
+    second_request_id = str(tts_service.requests[1]["request_id"])
+    first_path = (tmp_path / "first.wav").resolve()
+    second_path = (tmp_path / "second.wav").resolve()
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(first_request_id, first_path, 1, 0.1)
+    )
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(second_request_id, second_path, 2, 0.1)
+    )
+    assert set(window._playback_timing_by_path) == {first_path, second_path}
+
+    history_before = window.history_edit.toPlainText()
+    audio_player.playback_failed.emit(first_path, "first playback failed")
+
+    assert set(window._playback_timing_by_path) == {second_path}
+    assert window.history_edit.toPlainText() == history_before
+    audio_player.playback_started.emit(second_path)
+
+    output = capsys.readouterr().out
+    assert window._playback_timing_by_path == {}
+    assert output.count("[ChatTiming] playback_start") == 1
+    assert f"tts_request_id={second_request_id}" in output
+
+
 def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
@@ -591,7 +654,7 @@ def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) ->
     window.send_button.click()
     history_before = window.history_edit.toPlainText()
 
-    audio_player.playback_failed.emit("fake playback failure")
+    audio_player.playback_failed.emit(None, "fake playback failure")
 
     assert window.history_edit.toPlainText() == history_before
     assert "fake playback failure" in window.statusBar().currentMessage()

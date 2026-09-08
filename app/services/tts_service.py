@@ -149,6 +149,15 @@ class TtsService(QObject):
         return int(self._process.processId())
 
     @property
+    def worker_startup_required(self) -> bool:
+        """Whether the next request must wait for a worker process startup."""
+
+        return (
+            self._forced_stopping
+            or self._process.state() != QProcess.ProcessState.Running
+        )
+
+    @property
     def stderr_tail(self) -> str:
         return self._stderr_tail
 
@@ -176,9 +185,7 @@ class TtsService(QObject):
             request_started_at=request_started_at,
             request_sequence=request_sequence,
             is_first_request=request_sequence == 1,
-            worker_startup_required=(
-                self._process.state() != QProcess.ProcessState.Running
-            ),
+            worker_startup_required=self.worker_startup_required,
         )
 
         if self._closing:

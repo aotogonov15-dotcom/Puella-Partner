@@ -207,7 +207,7 @@ class MainWindow(QMainWindow):
         self._tts_request_sequence += 1
         request_sequence = self._tts_request_sequence
         is_first_request = request_sequence == 1
-        worker_startup_required = not self._tts_service.is_running
+        worker_startup_required = self._tts_service.worker_startup_required
         context = _TtsPlaybackTimingContext(
             interaction_id=self._chat_interaction_id or uuid4().hex,
             chat_request_id=(
@@ -294,7 +294,14 @@ class MainWindow(QMainWindow):
             )
         self.statusBar().showMessage(f"音声生成に失敗しました: {failure.message}", 5_000)
 
-    def _on_audio_playback_failed(self, message: str) -> None:
+    def _on_audio_playback_failed(
+        self,
+        output_path: Path | str | None,
+        message: str,
+    ) -> None:
+        if output_path is not None:
+            resolved_path = Path(output_path).expanduser().resolve(strict=False)
+            self._playback_timing_by_path.pop(resolved_path, None)
         self.statusBar().showMessage(f"音声再生に失敗しました: {message}", 5_000)
 
     def _on_audio_playback_started(self, output_path: Path | str) -> None:

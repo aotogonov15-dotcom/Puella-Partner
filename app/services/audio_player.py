@@ -11,7 +11,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 class AudioPlayer(QObject):
     """Play generated WAV files, replacing any current playback."""
 
-    playback_failed = Signal(str)
+    playback_failed = Signal(object, str)
     playback_started = Signal(object)
 
     def __init__(
@@ -33,7 +33,10 @@ class AudioPlayer(QObject):
     def play(self, path: Path | str) -> bool:
         audio_path = Path(path).expanduser().resolve(strict=False)
         if not audio_path.is_file():
-            self.playback_failed.emit("再生する音声ファイルが見つかりません。")
+            self.playback_failed.emit(
+                audio_path,
+                "再生する音声ファイルが見つかりません。",
+            )
             return False
 
         if self._media_player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
@@ -49,7 +52,7 @@ class AudioPlayer(QObject):
 
     def _on_error(self, _error: QMediaPlayer.Error, error_string: str) -> None:
         message = error_string.strip() or "音声の再生に失敗しました。"
-        self.playback_failed.emit(message)
+        self.playback_failed.emit(self._current_path, message)
 
     def _on_playback_state_changed(
         self,

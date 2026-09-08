@@ -49,11 +49,16 @@ def test_missing_file_emits_playback_failure(
     tmp_path: Path,
 ) -> None:
     player, media_player = make_player()
-    failures: list[str] = []
-    player.playback_failed.connect(failures.append)
+    failures: list[tuple[Path | None, str]] = []
+    player.playback_failed.connect(lambda path, message: failures.append((path, message)))
 
     assert not player.play(tmp_path / "missing.wav")
-    assert failures == ["再生する音声ファイルが見つかりません。"]
+    assert failures == [
+        (
+            (tmp_path / "missing.wav").resolve(),
+            "再生する音声ファイルが見つかりません。",
+        )
+    ]
     assert media_player.calls == []
 
 
@@ -104,11 +109,18 @@ def test_new_audio_stops_current_playback_before_replacing_source(
     assert media_player.calls[2] == "play"
 
 
-def test_media_error_is_converted_to_playback_failure(qapp: QApplication) -> None:
+def test_media_error_includes_current_output_path(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "broken.wav"
+    path.write_bytes(b"fake")
     player, media_player = make_player()
-    failures: list[str] = []
-    player.playback_failed.connect(failures.append)
+    failures: list[tuple[Path | None, str]] = []
+    player.playback_failed.connect(lambda path, message: failures.append((path, message)))
+
+    assert player.play(path)
 
     media_player.errorOccurred.emit(QMediaPlayer.Error.ResourceError, "broken WAV")
 
-    assert failures == ["broken WAV"]
+    assert failures == [(path.resolve(), "broken WAV")]
