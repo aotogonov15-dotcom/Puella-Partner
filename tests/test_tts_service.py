@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 import sys
 import time
@@ -14,6 +14,14 @@ from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsService
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values: Iterator[float] = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
 
 
 def wait_until(
@@ -104,6 +112,49 @@ def test_process_is_reused_for_multiple_requests(
 
     assert starts == [True]
     assert results[1].used_seed == first_pid
+
+
+def test_timing_distinguishes_app_elapsed_worker_elapsed_and_request_sequence(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(timer=SequenceTimer([100.0, 106.0, 200.0, 202.0]))
+    results: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(results.append)
+
+    first_id = service.generate(
+        "一回目",
+        reference_audio,
+        request_id="stable-first-request",
+    )
+    wait_until(qapp, lambda: len(results) == 1)
+    second_id = service.generate("二回目", reference_audio)
+    wait_until(qapp, lambda: len(results) == 2)
+
+    assert first_id == "stable-first-request"
+    assert results[0].request_id == first_id
+    assert results[1].request_id == second_id
+    assert results[0].generation_seconds == pytest.approx(0.01)
+    assert results[1].generation_seconds == pytest.approx(0.01)
+
+    first_timing = results[0].timing
+    second_timing = results[1].timing
+    assert first_timing is not None
+    assert first_timing.request_started_at == pytest.approx(100.0)
+    assert first_timing.generation_completed_at == pytest.approx(106.0)
+    assert first_timing.app_tts_elapsed_seconds == pytest.approx(6.0)
+    assert first_timing.request_sequence == 1
+    assert first_timing.is_first_request
+    assert first_timing.worker_startup_required
+
+    assert second_timing is not None
+    assert second_timing.request_started_at == pytest.approx(200.0)
+    assert second_timing.generation_completed_at == pytest.approx(202.0)
+    assert second_timing.app_tts_elapsed_seconds == pytest.approx(2.0)
+    assert second_timing.request_sequence == 2
+    assert not second_timing.is_first_request
+    assert not second_timing.worker_startup_required
 
 
 def test_requests_are_sequential_and_output_paths_are_unique(
@@ -273,6 +324,40 @@ def test_timeout_failure_slot_can_retry_on_a_new_process(
     assert [failure.request_id for failure in failures] == [original_id]
     assert results[0].request_id == retry_ids[0]
     assert len(starts) == 2
+
+
+def test_forced_restart_marks_subsequent_request_as_startup_required(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=250)
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    retry_ids: list[str] = []
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    service.generate("first succeeds", reference_audio)
+    wait_until(qapp, lambda: len(results) == 1)
+
+    def retry_from_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        retry_ids.append(service.generate("after forced restart", reference_audio))
+
+    service.generation_failed.connect(retry_from_failure)
+    service.generate("__timeout__", reference_audio)
+
+    wait_until(qapp, lambda: len(results) == 2)
+    retry_result = results[1]
+    assert retry_result.request_id == retry_ids[0]
+    assert len(starts) == 2
+    assert failures[0].code == "generation_timeout"
+    assert retry_result.timing is not None
+    assert retry_result.timing.request_sequence == 3
+    assert not retry_result.timing.is_first_request
+    assert retry_result.timing.worker_startup_required
 
 
 def test_protocol_failure_fails_existing_queue_and_reentrant_retry_succeeds(

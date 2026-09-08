@@ -52,6 +52,8 @@ JSONを編集すると、表示名、性格、話し方、返答ルールを変�
 
 実modelを使った手動確認は、private参照音声を配置したうえで`uv run python -m scripts.manual_tts_smoke`を実行します。
 
+TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_complete`、`tts_request_start`、`tts_generation_complete`、`playback_start`で、入力から実再生開始までを追跡できます。`app_tts_elapsed`はPartnerがTTS requestを受け付けてから成功responseを確定するまでのwall time、`worker_generation_seconds`はIrodori-TTS workerが報告する生成処理時間です。
+
 ## 起動
 
 ```powershell
