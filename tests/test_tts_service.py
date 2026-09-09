@@ -9,7 +9,14 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWidgets import QApplication
 
-from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsService
+from app.services.tts_service import (
+    TtsFailure,
+    TtsGenerationResult,
+    TtsPreloadFailure,
+    TtsPreloadResult,
+    TtsPreloadState,
+    TtsService,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +76,210 @@ def service_factory(qapp: QApplication, tmp_path: Path):
     for service in services:
         service.shutdown_and_wait()
         QCoreApplication.processEvents()
+
+
+def test_initial_preload_state_is_not_started(service_factory) -> None:
+    service = service_factory()
+
+    assert service.preload_state == TtsPreloadState.NOT_STARTED
+    assert service.last_preload_failure is None
+
+
+def test_preload_transitions_to_ready_and_coalesces_duplicates(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    states: list[TtsPreloadState] = []
+    results: list[TtsPreloadResult] = []
+    stderr: list[str] = []
+    service.preload_state_changed.connect(states.append)
+    service.preload_succeeded.connect(results.append)
+    service.stderr_received.connect(stderr.append)
+
+    first_id = service.preload(reference_audio, request_id="preload-1")
+    duplicate_loading_id = service.preload(reference_audio, request_id="preload-2")
+
+    assert first_id == "preload-1"
+    assert duplicate_loading_id == first_id
+    assert service.preload_state == TtsPreloadState.LOADING
+
+    wait_until(qapp, lambda: service.preload_state == TtsPreloadState.READY)
+    duplicate_ready_id = service.preload(reference_audio, request_id="preload-3")
+    qapp.processEvents()
+
+    assert duplicate_ready_id == first_id
+    assert states == [TtsPreloadState.LOADING, TtsPreloadState.READY]
+    assert results == [TtsPreloadResult(request_id=first_id, already_loaded=False)]
+    assert "".join(stderr).count('"type": "preload"') == 1
+
+
+def test_generate_after_preload_reuses_process_and_marks_first_request_warm(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    preload_results: list[TtsPreloadResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    service.preload_succeeded.connect(preload_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    service.preload(reference_audio)
+    wait_until(qapp, lambda: len(preload_results) == 1)
+    assert service.is_running
+    service.generate("preload後の一回目", reference_audio)
+    wait_until(qapp, lambda: len(generation_results) == 1)
+
+    result = generation_results[0]
+    assert starts == [True]
+    assert service.is_running
+    assert result.timing is not None
+    assert result.timing.request_sequence == 1
+    assert result.timing.is_first_request
+    assert not result.timing.worker_startup_required
+    assert service.preload_state == TtsPreloadState.READY
+
+
+@pytest.mark.parametrize(
+    ("reference_name", "expected_code"),
+    [
+        ("__preload_error__.wav", "model_load_failed"),
+        ("__preload_unknown__.wav", "unknown_request"),
+    ],
+)
+def test_preload_application_failure_keeps_worker_for_lazy_generate(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    reference_name: str,
+    expected_code: str,
+) -> None:
+    reference = tmp_path / reference_name
+    reference.write_bytes(b"fake reference")
+    service = service_factory()
+    failures: list[TtsPreloadFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    service.preload_failed.connect(failures.append)
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    service.preload(reference)
+    wait_until(qapp, lambda: len(failures) == 1)
+
+    assert service.preload_state == TtsPreloadState.FAILED
+    assert service.last_preload_failure == failures[0]
+    assert failures[0].code == expected_code
+    assert service.is_running
+
+    service.generate("従来のlazy generate", reference)
+    wait_until(qapp, lambda: len(results) == 1)
+
+    assert starts == [True]
+    assert service.preload_state == TtsPreloadState.READY
+    assert service.last_preload_failure is None
+
+
+@pytest.mark.parametrize(
+    ("reference_name", "expected_code"),
+    [
+        ("__preload_timeout__.wav", "preload_timeout"),
+        ("__preload_crash__.wav", "worker_crashed"),
+    ],
+)
+def test_preload_transport_failure_restarts_for_next_generate(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    reference_name: str,
+    expected_code: str,
+) -> None:
+    reference = tmp_path / reference_name
+    reference.write_bytes(b"fake reference")
+    service = service_factory(preload_timeout_ms=200)
+    failures: list[TtsPreloadFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    service.preload_failed.connect(failures.append)
+    service.generation_succeeded.connect(results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    service.preload(reference)
+    wait_until(qapp, lambda: len(failures) == 1 and not service.is_running)
+
+    assert failures[0].code == expected_code
+    assert service.preload_state == TtsPreloadState.FAILED
+
+    service.generate("新しいworkerでretry", reference)
+    wait_until(qapp, lambda: len(results) == 1)
+
+    assert starts == [True, True]
+    assert service.preload_state == TtsPreloadState.READY
+
+
+def test_ready_state_becomes_failed_when_idle_worker_exits(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "__exit_after_preload__.wav"
+    reference.write_bytes(b"fake reference")
+    service = service_factory()
+    states: list[TtsPreloadState] = []
+    failures: list[TtsPreloadFailure] = []
+    service.preload_state_changed.connect(states.append)
+    service.preload_failed.connect(failures.append)
+
+    service.preload(reference)
+    wait_until(
+        qapp,
+        lambda: service.preload_state == TtsPreloadState.FAILED
+        and not service.is_running,
+    )
+
+    assert states == [
+        TtsPreloadState.LOADING,
+        TtsPreloadState.READY,
+        TtsPreloadState.FAILED,
+    ]
+    assert failures[-1].code == "worker_crashed"
+
+
+def test_shutdown_during_preload_cancels_queue_and_rejects_new_requests(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "__preload_timeout__.wav"
+    reference.write_bytes(b"fake reference")
+    service = service_factory(preload_timeout_ms=5_000, shutdown_timeout_ms=150)
+    generation_failures: list[TtsFailure] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    shutdowns: list[bool] = []
+    service.generation_failed.connect(generation_failures.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+
+    service.preload(reference)
+    service.generate("queued before shutdown", reference)
+    wait_until(qapp, lambda: service.is_running)
+    service.shutdown()
+    service.preload(reference, request_id="after-shutdown-preload")
+    service.generate("after shutdown", reference, request_id="after-shutdown-generate")
+
+    wait_until(qapp, lambda: bool(shutdowns) and not service.is_running)
+
+    assert service.preload_state == TtsPreloadState.NOT_STARTED
+    assert [failure.code for failure in generation_failures] == [
+        "service_shutting_down",
+        "service_shutting_down",
+    ]
+    assert preload_failures[-1].request_id == "after-shutdown-preload"
+    assert preload_failures[-1].code == "service_shutting_down"
 
 
 def test_process_starts_and_utf8_request_succeeds(

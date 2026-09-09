@@ -6,10 +6,17 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from time import perf_counter
 
 from PySide6.QtCore import QCoreApplication, QTimer
 
-from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsService
+from app.services.tts_service import (
+    TtsFailure,
+    TtsGenerationResult,
+    TtsPreloadFailure,
+    TtsPreloadResult,
+    TtsService,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +32,12 @@ def main() -> int:
     parser.add_argument("--text", default="こんにちは。音声生成の確認です。")
     parser.add_argument("--timeout-seconds", type=float, default=600.0)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--preload",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Preload the TTS runtime before the first generate (default: enabled).",
+    )
     args = parser.parse_args()
 
     app = QCoreApplication(sys.argv)
@@ -32,6 +45,7 @@ def main() -> int:
     exit_code = 2
     completed = 0
     process_starts = 0
+    preload_started_at: float | None = None
 
     def generate_next() -> None:
         service.generate(
@@ -71,6 +85,11 @@ def main() -> int:
                         timing.worker_startup_required if timing is not None else None
                     ),
                     "process_starts": process_starts,
+                    "app_overhead_seconds": (
+                        None
+                        if timing is None
+                        else timing.app_tts_elapsed_seconds - result.generation_seconds
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -93,11 +112,52 @@ def main() -> int:
         exit_code = 1
         service.shutdown()
 
+    def finish_preload_success(result: TtsPreloadResult) -> None:
+        print(
+            json.dumps(
+                {
+                    "preload_request_id": result.request_id,
+                    "preload_ready": True,
+                    "already_loaded": result.already_loaded,
+                    "preload_elapsed": (
+                        None
+                        if preload_started_at is None
+                        else perf_counter() - preload_started_at
+                    ),
+                    "process_starts": process_starts,
+                },
+                ensure_ascii=False,
+            )
+        )
+        QTimer.singleShot(0, generate_next)
+
+    def finish_preload_failure(failure: TtsPreloadFailure) -> None:
+        nonlocal exit_code
+        print(
+            json.dumps(
+                {
+                    "id": failure.request_id,
+                    "code": failure.code,
+                    "message": failure.message,
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        exit_code = 1
+        service.shutdown()
+
     service.generation_succeeded.connect(finish_success)
     service.generation_failed.connect(finish_failure)
+    service.preload_succeeded.connect(finish_preload_success)
+    service.preload_failed.connect(finish_preload_failure)
     service.process_started.connect(record_process_start)
     service.shutdown_finished.connect(app.quit)
-    QTimer.singleShot(0, generate_next)
+    if args.preload:
+        preload_started_at = perf_counter()
+        QTimer.singleShot(0, lambda: service.preload(args.reference))
+    else:
+        QTimer.singleShot(0, generate_next)
     app.exec()
     return exit_code
 

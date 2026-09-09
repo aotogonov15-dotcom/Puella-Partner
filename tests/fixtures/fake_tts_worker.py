@@ -25,6 +25,7 @@ def write_response(response: object) -> None:
 
 
 hang_after_shutdown_ack = False
+runtime_loaded = False
 
 
 for raw_line in sys.stdin:
@@ -39,6 +40,46 @@ for raw_line in sys.stdin:
         if hang_after_shutdown_ack:
             time.sleep(5)
         break
+
+    if request.get("type") == "preload":
+        reference_name = Path(request["reference_audio"]).name
+        if reference_name == "__preload_error__.wav":
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {"code": "model_load_failed", "message": "fake preload failure"},
+                }
+            )
+            continue
+        if reference_name == "__preload_unknown__.wav":
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {"code": "unknown_request", "message": "fake old worker"},
+                }
+            )
+            continue
+        if reference_name == "__preload_timeout__.wav":
+            time.sleep(5)
+        if reference_name == "__preload_crash__.wav":
+            raise SystemExit(7)
+
+        already_loaded = runtime_loaded
+        runtime_loaded = True
+        write_response(
+            {
+                "id": request_id,
+                "ok": True,
+                "ready": True,
+                "already_loaded": already_loaded,
+            }
+        )
+        if reference_name == "__exit_after_preload__.wav":
+            time.sleep(0.05)
+            raise SystemExit(7)
+        continue
 
     text = request.get("text")
     if text == "__error__":

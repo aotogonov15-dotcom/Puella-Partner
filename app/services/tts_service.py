@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 import json
 import logging
 import os
@@ -60,8 +61,34 @@ class TtsFailure:
     timing: TtsTimingMetrics | None = None
 
 
+class TtsPreloadState(Enum):
+    """Model readiness for the persistent TTS worker."""
+
+    NOT_STARTED = "not_started"
+    LOADING = "loading"
+    READY = "ready"
+    FAILED = "failed"
+
+
 @dataclass(frozen=True)
-class _QueuedRequest:
+class TtsPreloadResult:
+    """Successful preload acknowledgement returned by the local worker."""
+
+    request_id: str
+    already_loaded: bool
+
+
+@dataclass(frozen=True)
+class TtsPreloadFailure:
+    """Failure to prepare the TTS runtime without affecting text chat."""
+
+    request_id: str | None
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class _QueuedGenerationRequest:
     request_id: str
     text: str
     reference_audio: Path
@@ -73,11 +100,23 @@ class _QueuedRequest:
     worker_startup_required: bool
 
 
+@dataclass(frozen=True)
+class _QueuedPreloadRequest:
+    request_id: str
+    reference_audio: Path
+
+
+_QueuedRequest = _QueuedGenerationRequest | _QueuedPreloadRequest
+
+
 class TtsService(QObject):
     """Own a persistent QProcess and exchange UTF-8 JSON Lines with it."""
 
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
+    preload_state_changed = Signal(object)
+    preload_succeeded = Signal(object)
+    preload_failed = Signal(object)
     process_started = Signal()
     stderr_received = Signal(str)
     shutdown_finished = Signal()
@@ -90,6 +129,7 @@ class TtsService(QObject):
         output_dir: Path | str = DEFAULT_OUTPUT_DIR,
         worker_arguments: list[str] | None = None,
         generation_timeout_ms: int | None = None,
+        preload_timeout_ms: int | None = None,
         start_timeout_ms: int = DEFAULT_START_TIMEOUT_MS,
         shutdown_timeout_ms: int = DEFAULT_SHUTDOWN_TIMEOUT_MS,
         process: QProcess | None = None,
@@ -110,6 +150,11 @@ class TtsService(QObject):
         self._worker_arguments = worker_arguments or ["-m", "irodori_tts.local_worker"]
         self._generation_timeout_ms = self._resolve_generation_timeout(
             generation_timeout_ms
+        )
+        self._preload_timeout_ms = (
+            self._generation_timeout_ms
+            if preload_timeout_ms is None
+            else max(1, preload_timeout_ms)
         )
         self._start_timeout_ms = max(1, start_timeout_ms)
         self._shutdown_timeout_ms = max(1, shutdown_timeout_ms)
@@ -139,6 +184,9 @@ class TtsService(QObject):
         self._forced_stopping = False
         self._handling_process_finished = False
         self._request_sequence = 0
+        self._preload_state = TtsPreloadState.NOT_STARTED
+        self._preload_request_id: str | None = None
+        self._last_preload_failure: TtsPreloadFailure | None = None
 
     @property
     def is_running(self) -> bool:
@@ -158,8 +206,70 @@ class TtsService(QObject):
         )
 
     @property
+    def preload_state(self) -> TtsPreloadState:
+        return self._preload_state
+
+    @property
+    def last_preload_failure(self) -> TtsPreloadFailure | None:
+        return self._last_preload_failure
+
+    @property
     def stderr_tail(self) -> str:
         return self._stderr_tail
+
+    def preload(
+        self,
+        reference_audio: Path | str,
+        *,
+        request_id: str | None = None,
+    ) -> str:
+        """Queue model/runtime initialization without generating audio."""
+
+        request_id = request_id or uuid4().hex
+        if self._closing:
+            request = _QueuedPreloadRequest(
+                request_id=request_id,
+                reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+            )
+            self._emit_failure(
+                request,
+                "service_shutting_down",
+                "音声生成serviceは終了処理中です。",
+            )
+            return request_id
+        if (
+            self._preload_state == TtsPreloadState.LOADING
+            and self._preload_request_id is not None
+        ):
+            return self._preload_request_id
+        if (
+            self._preload_state == TtsPreloadState.READY
+            and self.is_running
+            and not self._forced_stopping
+        ):
+            return self._preload_request_id or request_id
+
+        request = _QueuedPreloadRequest(
+            request_id=request_id,
+            reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+        )
+        self._preload_request_id = request_id
+
+        if not request.reference_audio.is_file():
+            self._emit_failure(
+                request,
+                "missing_reference",
+                "参照音声ファイルが見つかりません。",
+            )
+            return request_id
+        if not self._ensure_output_directory(request):
+            return request_id
+
+        self._last_preload_failure = None
+        self._set_preload_state(TtsPreloadState.LOADING)
+        self._queue.append(request)
+        self._dispatch_next()
+        return request_id
 
     def generate(
         self,
@@ -176,7 +286,7 @@ class TtsService(QObject):
         request_sequence = self._request_sequence
         request_id = request_id or uuid4().hex
         output_path = self._output_dir / f"{request_id}.wav"
-        request = _QueuedRequest(
+        request = _QueuedGenerationRequest(
             request_id=request_id,
             text=text.strip(),
             reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
@@ -205,15 +315,7 @@ class TtsService(QObject):
                 "参照音声ファイルが見つかりません。",
             )
             return request_id
-        try:
-            self._output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            logger.exception("Failed to create the TTS output directory")
-            self._emit_failure(
-                request,
-                "output_directory_failed",
-                "音声出力directoryを作成できませんでした。",
-            )
+        if not self._ensure_output_directory(request):
             return request_id
 
         self._queue.append(request)
@@ -235,6 +337,7 @@ class TtsService(QObject):
             )
 
         if self._process.state() == QProcess.ProcessState.NotRunning:
+            self._set_preload_state(TtsPreloadState.NOT_STARTED)
             self._emit_shutdown_finished_once()
             return
 
@@ -276,6 +379,19 @@ class TtsService(QObject):
                 "Ignoring invalid IRODORI_TTS_TIMEOUT_SECONDS=%r", raw_seconds
             )
             return DEFAULT_GENERATION_TIMEOUT_MS
+
+    def _ensure_output_directory(self, request: _QueuedRequest) -> bool:
+        try:
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.exception("Failed to create the TTS output directory")
+            self._emit_failure(
+                request,
+                "output_directory_failed",
+                "音声出力directoryを作成できませんでした。",
+            )
+            return False
+        return True
 
     def _dispatch_next(self) -> None:
         if self._handling_process_finished:
@@ -336,14 +452,24 @@ class TtsService(QObject):
         if request is None:
             return
 
-        payload = {
-            "id": request.request_id,
-            "type": "generate",
-            "text": request.text,
-            "reference_audio": str(request.reference_audio),
-            "output_path": str(request.output_path),
-            "settings": request.settings,
-        }
+        if isinstance(request, _QueuedPreloadRequest):
+            payload = {
+                "id": request.request_id,
+                "type": "preload",
+                "reference_audio": str(request.reference_audio),
+                "output_dir": str(self._output_dir),
+            }
+            timeout_ms = self._preload_timeout_ms
+        else:
+            payload = {
+                "id": request.request_id,
+                "type": "generate",
+                "text": request.text,
+                "reference_audio": str(request.reference_audio),
+                "output_path": str(request.output_path),
+                "settings": request.settings,
+            }
+            timeout_ms = self._generation_timeout_ms
         try:
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         except (TypeError, ValueError):
@@ -357,7 +483,7 @@ class TtsService(QObject):
         if self._process.write(encoded) < 0:
             self._protocol_failure("TTS workerへrequestを書き込めませんでした。")
             return
-        self._request_timer.start(self._generation_timeout_ms)
+        self._request_timer.start(timeout_ms)
 
     def _read_stdout(self) -> None:
         self._stdout_buffer += bytes(self._process.readAllStandardOutput())
@@ -417,6 +543,26 @@ class TtsService(QObject):
             self._complete_active_failure(code, message)
             return True
 
+        if isinstance(request, _QueuedPreloadRequest):
+            ready = response.get("ready")
+            already_loaded = response.get("already_loaded")
+            if ready is not True or not isinstance(already_loaded, bool):
+                self._protocol_failure("TTS workerのpreload responseが正しくありません。")
+                return False
+
+            self._request_timer.stop()
+            self._active = None
+            self._last_preload_failure = None
+            self._set_preload_state(TtsPreloadState.READY)
+            self.preload_succeeded.emit(
+                TtsPreloadResult(
+                    request_id=request.request_id,
+                    already_loaded=already_loaded,
+                )
+            )
+            self._dispatch_next()
+            return True
+
         output_path_value = response.get("output_path")
         used_seed = response.get("used_seed")
         generation_seconds = response.get("generation_seconds")
@@ -438,6 +584,8 @@ class TtsService(QObject):
         self._request_timer.stop()
         timing = self._complete_timing(request)
         self._active = None
+        self._last_preload_failure = None
+        self._set_preload_state(TtsPreloadState.READY)
         self.generation_succeeded.emit(
             TtsGenerationResult(
                 request_id=request.request_id,
@@ -487,6 +635,12 @@ class TtsService(QObject):
         )
 
     def _on_generation_timeout(self) -> None:
+        if isinstance(self._active, _QueuedPreloadRequest):
+            self._fail_and_force_stop(
+                "preload_timeout",
+                "TTS runtimeの事前読み込みがtimeoutしました。",
+            )
+            return
         self._fail_and_force_stop(
             "generation_timeout",
             "音声生成がtimeoutしました。",
@@ -529,10 +683,30 @@ class TtsService(QObject):
             )
             self._fail_all(code, message)
 
+        if (
+            not self._closing
+            and not was_forced
+            and self._preload_state == TtsPreloadState.READY
+        ):
+            code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
+            message = (
+                "TTS workerが終了したため、事前読み込み状態が失われました。"
+                if exit_code == 0
+                else "TTS workerが異常終了したため、事前読み込み状態が失われました。"
+            )
+            failure = TtsPreloadFailure(
+                request_id=self._preload_request_id,
+                code=code,
+                message=message,
+            )
+            self._record_preload_failure(failure)
+            self.preload_failed.emit(failure)
+
         self._active = None
         self._stdout_buffer = b""
         self._shutdown_request_id = None
         if self._closing:
+            self._set_preload_state(TtsPreloadState.NOT_STARTED)
             self._emit_shutdown_finished_once()
         elif self._queue:
             QTimer.singleShot(0, self._dispatch_next)
@@ -543,6 +717,14 @@ class TtsService(QObject):
     def _fail_and_force_stop(self, code: str, message: str) -> None:
         self._forced_stopping = True
         self._fail_all(code, message)
+        if self._preload_state == TtsPreloadState.READY:
+            failure = TtsPreloadFailure(
+                request_id=self._preload_request_id,
+                code=code,
+                message=message,
+            )
+            self._record_preload_failure(failure)
+            self.preload_failed.emit(failure)
         self._begin_forced_stop()
 
     def _fail_all(self, code: str, message: str) -> None:
@@ -557,6 +739,16 @@ class TtsService(QObject):
             self._emit_failure(request, code, message)
 
     def _emit_failure(self, request: _QueuedRequest, code: str, message: str) -> None:
+        if isinstance(request, _QueuedPreloadRequest):
+            failure = TtsPreloadFailure(
+                request_id=request.request_id,
+                code=code,
+                message=message,
+            )
+            self._record_preload_failure(failure)
+            self.preload_failed.emit(failure)
+            return
+
         self.generation_failed.emit(
             TtsFailure(
                 request_id=request.request_id,
@@ -567,6 +759,8 @@ class TtsService(QObject):
         )
 
     def _complete_timing(self, request: _QueuedRequest) -> TtsTimingMetrics:
+        if not isinstance(request, _QueuedGenerationRequest):
+            raise TypeError("Timing metrics are only available for generation requests")
         generation_completed_at = self._timer()
         return TtsTimingMetrics(
             request_started_at=request.request_started_at,
@@ -597,3 +791,13 @@ class TtsService(QObject):
             return
         self._shutdown_finished_emitted = True
         self.shutdown_finished.emit()
+
+    def _record_preload_failure(self, failure: TtsPreloadFailure) -> None:
+        self._last_preload_failure = failure
+        self._set_preload_state(TtsPreloadState.FAILED)
+
+    def _set_preload_state(self, state: TtsPreloadState) -> None:
+        if self._preload_state == state:
+            return
+        self._preload_state = state
+        self.preload_state_changed.emit(state)

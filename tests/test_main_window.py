@@ -12,7 +12,12 @@ from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
-from app.services.tts_service import TtsFailure, TtsGenerationResult, TtsTimingMetrics
+from app.services.tts_service import (
+    TtsFailure,
+    TtsGenerationResult,
+    TtsPreloadFailure,
+    TtsTimingMetrics,
+)
 
 
 class SyncThreadPool:
@@ -96,6 +101,7 @@ class FakeStreamingChatService:
 class FakeTtsService(QObject):
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
+    preload_failed = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -485,6 +491,25 @@ def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None
     assert window.history_edit.toPlainText() == history_before
     assert "返答は残ります" in history_before
     assert "fake failure" in window.statusBar().currentMessage()
+
+
+def test_preload_failure_does_not_block_text_reply(qapp: QApplication) -> None:
+    tts_service = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["テキスト応答は利用できます"]),
+        tts_service=tts_service,
+        thread_pool=SyncThreadPool(),
+    )
+    tts_service.preload_failed.emit(
+        TtsPreloadFailure("preload-1", "model_load_failed", "fake preload failure")
+    )
+
+    window.message_input.setText("話して")
+    window.send_button.click()
+
+    assert "彩音: テキスト応答は利用できます" in window.history_edit.toPlainText()
+    assert len(tts_service.requests) == 1
 
 
 def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -> None:
