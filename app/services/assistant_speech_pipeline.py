@@ -1,0 +1,721 @@
+"""Correlated sentence-level speech for streamed assistant replies."""
+
+from __future__ import annotations
+
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, field
+from enum import Enum
+import logging
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Mapping
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, Signal
+
+from app.models.chat_timing import log_chat_timing
+from app.services.audio_playback_queue import (
+    AudioPlaybackQueue,
+    PlaybackQueueReleased,
+    PlaybackQueueStarted,
+    PlaybackQueueTerminal,
+)
+from app.services.streaming_text_chunker import StreamingTextChunker, TextChunk
+from app.services.tts_service import (
+    TtsCancellation,
+    TtsFailure,
+    TtsGenerationResult,
+    TtsService,
+)
+
+
+DEFAULT_AHEAD_CHUNKS = 2
+DEFAULT_BACKLOG_CHUNKS = 64
+DEFAULT_BACKLOG_CHARS = 4_096
+DEFAULT_INTERACTION_CHARS = 16_384
+DEFAULT_INTERACTION_CHUNKS = 256
+
+logger = logging.getLogger(__name__)
+
+
+class SpeechInteractionStatus(Enum):
+    ACTIVE = "active"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    COMPLETED = "completed"
+
+
+class SpeechChunkStatus(Enum):
+    BACKLOG = "backlog"
+    GENERATING = "generating"
+    READY = "ready"
+    QUEUED = "queued"
+    PLAYING = "playing"
+    CONSUMED = "consumed"
+    SILENT = "silent"
+    CANCELLED = "cancelled"
+    DISCARDED = "discarded"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class VoiceSnapshot:
+    """The voice configuration fixed at interaction start."""
+
+    reference_audio: Path
+    settings: Mapping[str, Any]
+
+    @classmethod
+    def create(
+        cls,
+        reference_audio: Path | str,
+        settings: Mapping[str, Any] | None = None,
+    ) -> VoiceSnapshot:
+        copied_settings = deepcopy(dict(settings or {}))
+        return cls(
+            Path(reference_audio).expanduser().resolve(strict=False),
+            MappingProxyType(copied_settings),
+        )
+
+
+@dataclass(frozen=True)
+class SpeechFailure:
+    interaction_id: str
+    code: str
+    message: str
+    chunk_index: int | None = None
+
+
+@dataclass(frozen=True)
+class SpeechPlaybackStarted:
+    interaction_id: str
+    chunk_index: int
+    request_id: str
+    output_path: Path
+
+
+@dataclass(frozen=True)
+class SpeechChunkSnapshot:
+    """Stable correlation data suitable for a future history/retention layer."""
+
+    interaction_id: str
+    chunk_index: int
+    raw_text: str
+    speech_text: str | None
+    status: SpeechChunkStatus
+    request_id: str | None
+    output_path: Path | None
+    reservation_key: str | None
+    playback_item_id: str | None
+
+
+@dataclass
+class _SpeechChunkRecord:
+    interaction_id: str
+    chunk_index: int
+    raw_text: str
+    speech_text: str | None
+    status: SpeechChunkStatus
+    request_id: str | None = None
+    output_path: Path | None = None
+    reservation_key: str | None = None
+    playback_item_id: str | None = None
+    output_released: bool = False
+
+    def snapshot(self) -> SpeechChunkSnapshot:
+        return SpeechChunkSnapshot(
+            interaction_id=self.interaction_id,
+            chunk_index=self.chunk_index,
+            raw_text=self.raw_text,
+            speech_text=self.speech_text,
+            status=self.status,
+            request_id=self.request_id,
+            output_path=self.output_path,
+            reservation_key=self.reservation_key,
+            playback_item_id=self.playback_item_id,
+        )
+
+
+@dataclass
+class _Interaction:
+    interaction_id: str
+    voice: VoiceSnapshot
+    chunker: StreamingTextChunker
+    status: SpeechInteractionStatus = SpeechInteractionStatus.ACTIVE
+    chunks: list[_SpeechChunkRecord] = field(default_factory=list)
+    backlog: deque[_SpeechChunkRecord] = field(default_factory=deque)
+    backlog_chars: int = 0
+    raw_parts: list[str] = field(default_factory=list)
+    raw_chars: int = 0
+    stream_finished: bool = False
+    next_playback_index: int = 0
+
+
+class AssistantSpeechPipeline(QObject):
+    """Bridge raw text deltas to bounded, ordered TTS playback."""
+
+    speech_failed = Signal(object)
+    chunk_playback_started = Signal(object)
+    interaction_completed = Signal(str)
+
+    def __init__(
+        self,
+        tts_service: TtsService,
+        playback_queue: AudioPlaybackQueue,
+        *,
+        ahead_chunks: int = DEFAULT_AHEAD_CHUNKS,
+        backlog_chunks: int = DEFAULT_BACKLOG_CHUNKS,
+        backlog_chars: int = DEFAULT_BACKLOG_CHARS,
+        interaction_chars: int = DEFAULT_INTERACTION_CHARS,
+        interaction_chunks: int = DEFAULT_INTERACTION_CHUNKS,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        for name, value in (
+            ("ahead_chunks", ahead_chunks),
+            ("backlog_chunks", backlog_chunks),
+            ("backlog_chars", backlog_chars),
+            ("interaction_chars", interaction_chars),
+            ("interaction_chunks", interaction_chunks),
+        ):
+            if value < 1:
+                raise ValueError(f"{name} must be positive")
+
+        self._tts_service = tts_service
+        self._playback_queue = playback_queue
+        self._ahead_chunks = ahead_chunks
+        self._backlog_chunks = backlog_chunks
+        self._backlog_chars = backlog_chars
+        self._interaction_chars = interaction_chars
+        self._interaction_chunks = interaction_chunks
+        self._current_interaction_id: str | None = None
+        self._interactions: dict[str, _Interaction] = {}
+        self._requests: dict[str, _SpeechChunkRecord] = {}
+        self._playback_items: dict[str, _SpeechChunkRecord] = {}
+
+        tts_service.generation_succeeded.connect(self._on_generation_succeeded)
+        tts_service.generation_failed.connect(self._on_generation_failed)
+        tts_service.generation_cancelled.connect(self._on_generation_cancelled)
+        playback_queue.item_started.connect(self._on_playback_started)
+        playback_queue.item_released.connect(self._on_playback_released)
+        playback_queue.item_terminal.connect(self._on_playback_terminal)
+
+    @property
+    def current_interaction_id(self) -> str | None:
+        return self._current_interaction_id
+
+    def interaction_status(
+        self, interaction_id: str
+    ) -> SpeechInteractionStatus | None:
+        interaction = self._interactions.get(interaction_id)
+        return interaction.status if interaction is not None else None
+
+    def chunks_for_interaction(
+        self, interaction_id: str
+    ) -> tuple[SpeechChunkSnapshot, ...]:
+        interaction = self._interactions.get(interaction_id)
+        if interaction is None:
+            return ()
+        return tuple(chunk.snapshot() for chunk in interaction.chunks)
+
+    def begin_interaction(
+        self,
+        interaction_id: str,
+        *,
+        reference_audio: Path | str,
+        settings: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not interaction_id:
+            raise ValueError("interaction_id must not be empty")
+        previous_id = self._current_interaction_id
+        if previous_id is not None and previous_id != interaction_id:
+            previous = self._interactions.get(previous_id)
+            if previous is not None and previous.status is SpeechInteractionStatus.ACTIVE:
+                self._stop_interaction(
+                    previous,
+                    SpeechInteractionStatus.CANCELLED,
+                    "superseded",
+                    "新しいinteractionが開始されました。",
+                    notify=False,
+                )
+        if interaction_id in self._interactions:
+            raise ValueError("interaction_id is already registered")
+
+        self._current_interaction_id = interaction_id
+        self._interactions[interaction_id] = _Interaction(
+            interaction_id=interaction_id,
+            voice=VoiceSnapshot.create(reference_audio, settings),
+            chunker=StreamingTextChunker(),
+        )
+        log_chat_timing("speech_interaction_start", interaction_id=interaction_id)
+
+    def feed_delta(self, interaction_id: str, raw_delta: str) -> None:
+        interaction = self._active_current(interaction_id)
+        if interaction is None or not raw_delta:
+            return
+        if interaction.raw_chars + len(raw_delta) > self._interaction_chars:
+            self._fail_limit(
+                interaction,
+                "interaction_char_limit",
+                "音声化する返答がinteraction文字数上限を超えました。",
+            )
+            return
+
+        interaction.raw_parts.append(raw_delta)
+        interaction.raw_chars += len(raw_delta)
+        try:
+            chunks = interaction.chunker.feed(raw_delta)
+        except Exception as exc:
+            logger.exception("Streaming text chunking failed")
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.FAILED,
+                "chunking_failed",
+                str(exc) or "音声用の文章分割に失敗しました。",
+            )
+            return
+        self._accept_chunks(interaction, chunks)
+
+    def finish_interaction(self, interaction_id: str, final_reply: str) -> None:
+        interaction = self._active_current(interaction_id)
+        if interaction is None or interaction.stream_finished:
+            return
+        interaction.stream_finished = True
+        raw_reply = "".join(interaction.raw_parts)
+        if raw_reply != final_reply:
+            logger.warning(
+                "Assistant stream/final mismatch for interaction %s: raw=%d final=%d",
+                interaction_id,
+                len(raw_reply),
+                len(final_reply),
+            )
+            log_chat_timing(
+                "speech_stream_mismatch",
+                interaction_id=interaction_id,
+                raw_chars=len(raw_reply),
+                final_chars=len(final_reply),
+            )
+        try:
+            chunks = interaction.chunker.finish()
+        except Exception as exc:
+            logger.exception("Final speech chunk flush failed")
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.FAILED,
+                "chunking_failed",
+                str(exc) or "音声用の文章分割に失敗しました。",
+            )
+            return
+        self._accept_chunks(interaction, chunks)
+        self._maybe_complete(interaction)
+
+    def abort_interaction(self, interaction_id: str, reason: str = "stream_error") -> None:
+        interaction = self._interactions.get(interaction_id)
+        if interaction is None or interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
+        self._stop_interaction(
+            interaction,
+            SpeechInteractionStatus.FAILED,
+            reason,
+            "streamが完了しなかったため音声を中断しました。",
+            notify=False,
+        )
+
+    def cancel_interaction(self, interaction_id: str) -> None:
+        interaction = self._interactions.get(interaction_id)
+        if interaction is None or interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
+        self._stop_interaction(
+            interaction,
+            SpeechInteractionStatus.CANCELLED,
+            "cancelled",
+            "音声interactionを取り消しました。",
+            notify=False,
+        )
+
+    def _active_current(self, interaction_id: str) -> _Interaction | None:
+        interaction = self._interactions.get(interaction_id)
+        if (
+            interaction is None
+            or interaction_id != self._current_interaction_id
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+        ):
+            return None
+        return interaction
+
+    def _accept_chunks(
+        self, interaction: _Interaction, chunks: list[TextChunk]
+    ) -> None:
+        for chunk in chunks:
+            if interaction.status is not SpeechInteractionStatus.ACTIVE:
+                return
+            if len(interaction.chunks) >= self._interaction_chunks:
+                self._fail_limit(
+                    interaction,
+                    "interaction_chunk_limit",
+                    "音声化する返答がinteraction chunk上限を超えました。",
+                )
+                return
+            record = _SpeechChunkRecord(
+                interaction_id=interaction.interaction_id,
+                chunk_index=len(interaction.chunks),
+                raw_text=chunk.raw_text,
+                speech_text=chunk.speech_text,
+                status=(
+                    SpeechChunkStatus.BACKLOG
+                    if chunk.is_speakable
+                    else SpeechChunkStatus.SILENT
+                ),
+            )
+            interaction.chunks.append(record)
+            if chunk.is_speakable:
+                interaction.backlog.append(record)
+                interaction.backlog_chars += len(chunk.raw_text)
+                self._refill(interaction)
+                if (
+                    len(interaction.backlog) > self._backlog_chunks
+                    or interaction.backlog_chars > self._backlog_chars
+                ):
+                    self._fail_limit(
+                        interaction,
+                        "speech_backlog_limit",
+                        "音声生成backlogの上限を超えました。",
+                    )
+                    return
+            self._enqueue_ready_in_order(interaction)
+
+    def _ahead_count(self, interaction: _Interaction) -> int:
+        return sum(
+            chunk.status
+            in {
+                SpeechChunkStatus.GENERATING,
+                SpeechChunkStatus.READY,
+                SpeechChunkStatus.QUEUED,
+                SpeechChunkStatus.PLAYING,
+            }
+            for chunk in interaction.chunks
+        )
+
+    def _refill(self, interaction: _Interaction) -> None:
+        while (
+            interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.backlog
+            and self._ahead_count(interaction) < self._ahead_chunks
+        ):
+            record = interaction.backlog.popleft()
+            interaction.backlog_chars -= len(record.raw_text)
+            request_id = uuid4().hex
+            record.request_id = request_id
+            record.status = SpeechChunkStatus.GENERATING
+            # Establish correlation before generate(), which may synchronously emit.
+            self._requests[request_id] = record
+            log_chat_timing(
+                "speech_chunk_request",
+                interaction_id=record.interaction_id,
+                chunk_index=record.chunk_index,
+                tts_request_id=request_id,
+            )
+            self._tts_service.generate(
+                record.speech_text or "",
+                reference_audio=interaction.voice.reference_audio,
+                settings=interaction.voice.settings,
+                request_id=request_id,
+            )
+
+    def _on_generation_succeeded(self, result: TtsGenerationResult) -> None:
+        record = self._requests.get(result.request_id)
+        if record is None:
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+        interaction = self._interactions.get(record.interaction_id)
+        if self._tts_service.is_closing:
+            closing_interaction = (
+                interaction
+                if interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+                and interaction.interaction_id == self._current_interaction_id
+                else None
+            )
+            # Preserve the registered request and immutable reservation
+            # correlation before crossing either shutdown boundary below.
+            record.output_path = result.output_path.expanduser().resolve(strict=False)
+            record.reservation_key = result.reservation_key
+            record.status = SpeechChunkStatus.DISCARDED
+            if closing_interaction is not None:
+                self._stop_interaction(
+                    closing_interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "tts_service_closing",
+                    "音声serviceの終了中に生成が完了したため再生を取り消しました。",
+                    notify=False,
+                )
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+        if (
+            interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+            or interaction.interaction_id != self._current_interaction_id
+            or record.status is not SpeechChunkStatus.GENERATING
+        ):
+            record.output_path = result.output_path.resolve(strict=False)
+            record.reservation_key = result.reservation_key
+            record.status = SpeechChunkStatus.DISCARDED
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+
+        record.output_path = result.output_path.expanduser().resolve(strict=False)
+        record.reservation_key = result.reservation_key
+        record.status = SpeechChunkStatus.READY
+        log_chat_timing(
+            "speech_chunk_ready",
+            interaction_id=record.interaction_id,
+            chunk_index=record.chunk_index,
+            tts_request_id=result.request_id,
+            app_tts_elapsed=(
+                result.timing.app_tts_elapsed_seconds
+                if result.timing is not None
+                else None
+            ),
+            worker_generation_seconds=result.generation_seconds,
+        )
+        self._enqueue_ready_in_order(interaction)
+
+    def _enqueue_ready_in_order(self, interaction: _Interaction) -> None:
+        while interaction.next_playback_index < len(interaction.chunks):
+            record = interaction.chunks[interaction.next_playback_index]
+            if record.status is SpeechChunkStatus.SILENT:
+                interaction.next_playback_index += 1
+                continue
+            if record.status is not SpeechChunkStatus.READY:
+                break
+            if record.request_id is None or record.output_path is None:
+                raise RuntimeError("ready speech chunk has incomplete correlation")
+            if not self._tts_service.reference_generated_output(
+                record.request_id, record.output_path
+            ):
+                if record.reservation_key is not None:
+                    self._tts_service.discard_generated_output(
+                        record.request_id,
+                        reservation_key=record.reservation_key,
+                    )
+                record.status = SpeechChunkStatus.FAILED
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.FAILED,
+                    "output_reference_failed",
+                    "音声出力の所有権を確認できませんでした。",
+                    chunk_index=record.chunk_index,
+                )
+                return
+
+            item_id = uuid4().hex
+            record.playback_item_id = item_id
+            record.status = SpeechChunkStatus.QUEUED
+            self._playback_items[item_id] = record
+            interaction.next_playback_index += 1
+            self._playback_queue.enqueue(record.output_path, item_id=item_id)
+
+    def _on_generation_failed(self, failure: TtsFailure) -> None:
+        record = self._requests.get(failure.request_id)
+        if record is None:
+            return
+        record.status = SpeechChunkStatus.FAILED
+        interaction = self._interactions.get(record.interaction_id)
+        if (
+            interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+            or interaction.interaction_id != self._current_interaction_id
+        ):
+            return
+        self._stop_interaction(
+            interaction,
+            SpeechInteractionStatus.FAILED,
+            failure.code,
+            failure.message,
+            chunk_index=record.chunk_index,
+        )
+
+    def _on_generation_cancelled(self, cancellation: TtsCancellation) -> None:
+        record = self._requests.get(cancellation.request_id)
+        if record is None:
+            return
+        record.status = SpeechChunkStatus.CANCELLED
+        interaction = self._interactions.get(record.interaction_id)
+        if (
+            interaction is not None
+            and interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.interaction_id == self._current_interaction_id
+        ):
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.FAILED,
+                "tts_cancelled",
+                "音声生成requestが取り消されました。",
+                chunk_index=record.chunk_index,
+            )
+
+    def _on_playback_started(self, event: PlaybackQueueStarted) -> None:
+        record = self._playback_items.get(event.item.item_id)
+        if record is None or record.output_path != event.item.path:
+            return
+        interaction = self._interactions.get(record.interaction_id)
+        if (
+            interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+            or interaction.interaction_id != self._current_interaction_id
+        ):
+            return
+        record.status = SpeechChunkStatus.PLAYING
+        if record.request_id is not None:
+            log_chat_timing(
+                "speech_playback_start",
+                interaction_id=record.interaction_id,
+                chunk_index=record.chunk_index,
+                tts_request_id=record.request_id,
+            )
+            self.chunk_playback_started.emit(
+                SpeechPlaybackStarted(
+                    record.interaction_id,
+                    record.chunk_index,
+                    record.request_id,
+                    event.item.path,
+                )
+            )
+
+    def _on_playback_terminal(self, event: PlaybackQueueTerminal) -> None:
+        record = self._playback_items.get(event.item.item_id)
+        if record is None or record.output_path != event.item.path:
+            return
+        if event.playback_id is None and not record.output_released:
+            record.output_released = True
+            self._tts_service.release_generated_output(event.item.path)
+        interaction = self._interactions.get(record.interaction_id)
+        if interaction is None:
+            return
+        if event.outcome == "completed":
+            record.status = SpeechChunkStatus.CONSUMED
+            if interaction.status is SpeechInteractionStatus.ACTIVE:
+                self._refill(interaction)
+                self._enqueue_ready_in_order(interaction)
+                self._maybe_complete(interaction)
+            return
+
+        record.status = (
+            SpeechChunkStatus.FAILED
+            if event.outcome == "failed"
+            else SpeechChunkStatus.CANCELLED
+        )
+        if (
+            interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.interaction_id == self._current_interaction_id
+        ):
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.FAILED,
+                "playback_failed",
+                event.message or "音声の再生に失敗しました。",
+                chunk_index=record.chunk_index,
+            )
+
+    def _on_playback_released(self, event: PlaybackQueueReleased) -> None:
+        record = self._playback_items.get(event.item.item_id)
+        if (
+            record is None
+            or record.output_path != event.item.path
+            or record.output_released
+        ):
+            return
+        record.output_released = True
+        self._tts_service.release_generated_output(event.item.path)
+
+    def _fail_limit(self, interaction: _Interaction, code: str, message: str) -> None:
+        self._stop_interaction(
+            interaction,
+            SpeechInteractionStatus.FAILED,
+            code,
+            message,
+        )
+
+    def _stop_interaction(
+        self,
+        interaction: _Interaction,
+        status: SpeechInteractionStatus,
+        code: str,
+        message: str,
+        *,
+        chunk_index: int | None = None,
+        notify: bool = True,
+    ) -> None:
+        if interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
+        interaction.status = status
+        interaction.chunker.abort()
+        interaction.backlog.clear()
+        interaction.backlog_chars = 0
+
+        request_ids = tuple(
+            chunk.request_id
+            for chunk in interaction.chunks
+            if chunk.request_id is not None
+            and chunk.status is SpeechChunkStatus.GENERATING
+        )
+        if request_ids:
+            self._tts_service.cancel_pending(request_ids)
+
+        for chunk in interaction.chunks:
+            if chunk.status is SpeechChunkStatus.READY:
+                chunk.status = SpeechChunkStatus.DISCARDED
+                if chunk.request_id is not None and chunk.reservation_key is not None:
+                    self._tts_service.discard_generated_output(
+                        chunk.request_id,
+                        reservation_key=chunk.reservation_key,
+                    )
+            elif chunk.status is SpeechChunkStatus.BACKLOG:
+                chunk.status = SpeechChunkStatus.CANCELLED
+
+        self._playback_queue.clear_and_stop()
+        log_chat_timing(
+            "speech_interaction_terminal",
+            interaction_id=interaction.interaction_id,
+            outcome=status.value,
+            code=code,
+            chunk_index=chunk_index,
+        )
+        if notify and status is SpeechInteractionStatus.FAILED:
+            self.speech_failed.emit(
+                SpeechFailure(
+                    interaction.interaction_id,
+                    code,
+                    message,
+                    chunk_index,
+                )
+            )
+
+    def _maybe_complete(self, interaction: _Interaction) -> None:
+        if (
+            interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.stream_finished
+            and not interaction.backlog
+            and all(
+                chunk.status
+                in {SpeechChunkStatus.CONSUMED, SpeechChunkStatus.SILENT}
+                for chunk in interaction.chunks
+            )
+        ):
+            interaction.status = SpeechInteractionStatus.COMPLETED
+            log_chat_timing(
+                "speech_interaction_terminal",
+                interaction_id=interaction.interaction_id,
+                outcome=SpeechInteractionStatus.COMPLETED.value,
+            )
+            self.interaction_completed.emit(interaction.interaction_id)

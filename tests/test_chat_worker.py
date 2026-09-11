@@ -79,10 +79,16 @@ def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:
         timer=SequenceTimer([10.0, 12.5]),
     )
     replies: list[tuple[str, ChatTimingMetrics]] = []
+    raw_deltas: list[tuple[str, str]] = []
     finished: list[bool] = []
 
-    worker.signals.reply_ready.connect(lambda reply, timing: replies.append((reply, timing)))
-    worker.signals.finished.connect(lambda: finished.append(True))
+    worker.signals.raw_delta_ready.connect(
+        lambda interaction_id, delta: raw_deltas.append((interaction_id, delta))
+    )
+    worker.signals.reply_ready.connect(
+        lambda _interaction_id, reply, timing: replies.append((reply, timing))
+    )
+    worker.signals.finished.connect(lambda _interaction_id: finished.append(True))
 
     worker.run()
 
@@ -93,6 +99,7 @@ def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:
     assert replies[0][1].worker_elapsed_seconds == pytest.approx(2.5)
     assert replies[0][1].reasoning_tokens == 2
     assert replies[0][1].request_id == "req_worker"
+    assert raw_deltas == [(worker.interaction_id, "計測できました")]
     assert finished == [True]
 
 
@@ -106,19 +113,36 @@ def test_chat_worker_accumulates_stream_deltas_for_partial_signal(
         instructions="キャラクターとして返答する",
         timer=SequenceTimer([20.0, 23.0]),
     )
-    partials: list[str] = []
+    raw_deltas: list[tuple[str, str]] = []
+    partials: list[tuple[str, str]] = []
     replies: list[tuple[str, ChatTimingMetrics]] = []
     finished: list[bool] = []
 
-    worker.signals.partial_reply_ready.connect(partials.append)
-    worker.signals.reply_ready.connect(lambda reply, timing: replies.append((reply, timing)))
-    worker.signals.finished.connect(lambda: finished.append(True))
+    worker.signals.raw_delta_ready.connect(
+        lambda interaction_id, delta: raw_deltas.append((interaction_id, delta))
+    )
+    worker.signals.partial_reply_ready.connect(
+        lambda interaction_id, partial: partials.append((interaction_id, partial))
+    )
+    worker.signals.reply_ready.connect(
+        lambda _interaction_id, reply, timing: replies.append((reply, timing))
+    )
+    worker.signals.finished.connect(lambda _interaction_id: finished.append(True))
 
     worker.run()
 
     assert service.requests == ["こんにちは"]
     assert service.instructions == ["キャラクターとして返答する"]
-    assert partials == ["こん", "こんにちは", "こんにちは。"]
+    assert raw_deltas == [
+        (worker.interaction_id, "こん"),
+        (worker.interaction_id, "にちは"),
+        (worker.interaction_id, "。"),
+    ]
+    assert partials == [
+        (worker.interaction_id, "こん"),
+        (worker.interaction_id, "こんにちは"),
+        (worker.interaction_id, "こんにちは。"),
+    ]
     assert replies[0][0] == "こんにちは。"
     assert replies[0][1].api_first_delta_elapsed_seconds == pytest.approx(0.25)
     assert replies[0][1].worker_elapsed_seconds == pytest.approx(3.0)

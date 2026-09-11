@@ -9,9 +9,23 @@ import sys
 import time
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QProcess, QTimer
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QEventLoop,
+    QObject,
+    QProcess,
+    QTimer,
+    Signal,
+)
 from PySide6.QtWidgets import QApplication
 
+from app.services.assistant_speech_pipeline import (
+    AssistantSpeechPipeline,
+    SpeechChunkStatus,
+    SpeechInteractionStatus,
+)
+from app.services.audio_playback_queue import PlaybackQueueItem
 from app.services.owned_wav_registry import (
     OwnedWavLimitExceeded,
     OwnedWavFact,
@@ -37,6 +51,26 @@ FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
 TEST_OPERATION_TIMEOUT_MS = 10_000
 TEST_WAIT_TIMEOUT_SECONDS = 15.0
 TEST_STRESS_WAIT_TIMEOUT_SECONDS = 30.0
+
+
+class RecordingPlaybackQueue(QObject):
+    item_started = Signal(object)
+    item_released = Signal(object)
+    item_terminal = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enqueued: list[PlaybackQueueItem] = []
+        self.clear_calls = 0
+
+    def enqueue(self, path: Path, *, item_id: str) -> str:
+        self.enqueued.append(
+            PlaybackQueueItem(item_id, path.expanduser().resolve(strict=False))
+        )
+        return item_id
+
+    def clear_and_stop(self) -> None:
+        self.clear_calls += 1
 
 
 class SequenceTimer:
@@ -945,6 +979,52 @@ def test_validated_generation_during_shutdown_remains_success_and_is_discarded(
     assert failures == []
     assert cancellations == []
     assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
+
+
+def test_pipeline_discards_registered_active_success_during_shutdown(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=500)
+    queue = RecordingPlaybackQueue()
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    stderr: list[str] = []
+    shutdowns: list[bool] = []
+    service.stderr_received.connect(stderr.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    pipeline.begin_interaction("closing", reference_audio=reference_audio)
+    pipeline.feed_delta("closing", "__slow__")
+    pipeline.finish_interaction("closing", "__slow__")
+    initial = pipeline.chunks_for_interaction("closing")
+    assert len(initial) == 1
+    request_id = initial[0].request_id
+    assert request_id is not None
+    assert initial[0].status is SpeechChunkStatus.GENERATING
+    wait_until(qapp, lambda: f'"id": "{request_id}"' in "".join(stderr))
+
+    service.shutdown()
+    wait_until(qapp, lambda: bool(shutdowns) and not service.is_running)
+
+    chunk = pipeline.chunks_for_interaction("closing")[0]
+    record = service.owned_wavs.get(request_id)
+    assert record is not None
+    assert service.is_closing
+    assert pipeline.interaction_status("closing") is SpeechInteractionStatus.CANCELLED
+    assert chunk.request_id == request_id
+    assert chunk.reservation_key == record.reservation_key
+    assert chunk.status is SpeechChunkStatus.DISCARDED
+    assert queue.enqueued == []
+    assert queue.clear_calls == 1
+    assert not record.referenced
+    assert record.cleanup_requested
+    assert record.delete_confirmed
+    assert record.state is OwnedWavState.DELETED
+    assert service._output_obligations == {}
 
 
 def test_success_callback_shutdown_waits_for_post_notification_cleanup(
