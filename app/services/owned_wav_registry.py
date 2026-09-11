@@ -480,16 +480,32 @@ class OwnedWavRegistry:
         self._ensure_open()
         self._validate_session_identity()
         completed: list[str] = []
-        for record in tuple(self._records.values()):
+        retry_targets = tuple(
+            (record.reservation_key, record.delete_confirmed)
+            for record in self._records.values()
+            if self._maintenance_retry_pending(record)
+        )
+        for reservation_key, initially_delete_confirmed in retry_targets:
+            # A prior retry can persist several dirty records and then compact
+            # their clean DELETED history. Re-read the live record rather than
+            # treating the initial record snapshot as valid for the whole loop.
+            record = self.get_by_reservation_key(reservation_key)
+            if record is None:
+                if initially_delete_confirmed:
+                    continue
+                raise RuntimeError(
+                    "live WAV reservation disappeared outside history compaction"
+                )
             if not self._maintenance_retry_pending(record):
                 continue
+            request_id = record.request_id
             try:
-                ack = self._retry_reservation(record.reservation_key)
+                ack = self._retry_reservation(reservation_key)
             except (OSError, OwnershipBoundaryError):
-                self._schedule_cleanup_retry(record.reservation_key)
+                self._schedule_cleanup_retry(reservation_key)
                 continue
             if ack.delete_confirmed:
-                completed.append(record.request_id)
+                completed.append(request_id)
         self._compact_deleted_records()
         return tuple(completed)
 

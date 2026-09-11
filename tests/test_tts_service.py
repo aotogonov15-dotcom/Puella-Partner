@@ -1890,6 +1890,87 @@ def test_cleanup_ack_survives_history_compaction_and_shutdown_settles(
     registry.reserve("replacement")
 
 
+def test_generate_survives_cleanup_retry_compaction_mutating_record_set(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.max_files = 300
+    b_path = registry.reserve("B")
+    original_unlink = Path.unlink
+    block_b_unlink = True
+
+    def temporarily_block_b(
+        candidate: Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        if candidate == b_path and block_b_unlink:
+            raise PermissionError("B is temporarily busy")
+        original_unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", temporarily_block_b)
+    assert not registry.request_cleanup("B")
+    block_b_unlink = False
+
+    a_path = registry.reserve("A")
+    registry.mark_writing("A")
+    a_path.write_bytes(b"wav")
+    registry.mark_ready("A", a_path)
+    a_key = registry.get("A").reservation_key
+    for index in range(256):
+        request_id = f"history-{index}"
+        registry.reserve(request_id)
+        assert registry.request_cleanup(request_id)
+
+    original_persist = registry._persist
+    fail_a_deleted_persist = True
+
+    def fail_a_manifest_after_unlink() -> None:
+        record = registry.get_by_reservation_key(a_key)
+        if (
+            record is not None
+            and record.delete_confirmed
+            and record.manifest_dirty
+            and fail_a_deleted_persist
+        ):
+            raise OSError("A manifest update temporarily failed")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_a_manifest_after_unlink)
+    assert not registry.request_cleanup("A")
+    fail_a_deleted_persist = False
+    successes: list[TtsGenerationResult] = []
+    failures: list[TtsFailure] = []
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        successes.append(result)
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(failures.append)
+    service.generate("new request", reference_audio, request_id="new")
+
+    new_record = registry.get("new")
+    assert new_record is not None
+    assert any(
+        request.request_id == "new"
+        for request in service._accepted_requests.values()
+    )
+    wait_until(qapp, lambda: len(successes) == 1)
+
+    assert failures == []
+    assert successes[0].request_id == "new"
+    assert registry.get("new").delete_confirmed
+    assert service._accepted_requests == {}
+
+
 def test_old_output_retry_cannot_touch_reused_request_id_reservation(
     qapp: QApplication,
     service_factory,

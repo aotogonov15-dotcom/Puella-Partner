@@ -438,6 +438,72 @@ def test_deleted_history_and_manifest_are_bounded(tmp_path: Path) -> None:
         registry.close()
 
 
+def test_retry_cleanup_is_safe_when_compaction_removes_later_snapshot_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = OwnedWavRegistry(tmp_path, max_files=300)
+    b_path = registry.reserve("B")
+    b_key = registry.get("B").reservation_key
+    original_unlink = Path.unlink
+    block_b_unlink = True
+
+    def temporarily_block_b(
+        candidate: Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        if candidate == b_path and block_b_unlink:
+            raise PermissionError("B is temporarily busy")
+        original_unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", temporarily_block_b)
+    assert not registry.request_cleanup("B")
+    block_b_unlink = False
+
+    a_path = registry.reserve("A")
+    registry.mark_writing("A")
+    a_path.write_bytes(b"wav")
+    registry.mark_ready("A", a_path)
+    a_key = registry.get("A").reservation_key
+    for index in range(256):
+        request_id = f"history-{index}"
+        registry.reserve(request_id)
+        assert registry.request_cleanup(request_id)
+
+    original_persist = registry._persist
+    fail_a_deleted_persist = True
+
+    def fail_a_manifest_after_unlink() -> None:
+        record = registry.get_by_reservation_key(a_key)
+        if (
+            record is not None
+            and record.delete_confirmed
+            and record.manifest_dirty
+            and fail_a_deleted_persist
+        ):
+            raise OSError("A manifest update temporarily failed")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_a_manifest_after_unlink)
+    assert not registry.request_cleanup("A")
+    assert registry.get_by_reservation_key(a_key).manifest_dirty
+    fail_a_deleted_persist = False
+
+    completed = registry.retry_cleanup()
+
+    assert completed == ("B",)
+    assert registry.get_by_reservation_key(b_key) is None
+    assert registry.get_by_reservation_key(a_key) is None
+    assert len(registry._records) == 256
+    assert all(
+        record.delete_confirmed and not record.manifest_dirty
+        for record in registry._records.values()
+    )
+    manifest = json.loads(registry._manifest_path.read_text(encoding="utf-8"))
+    assert manifest["files"] == []
+
+
 def test_ready_physical_fact_survives_persist_failure_and_recovers_capacity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
