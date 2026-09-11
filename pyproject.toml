@@ -5,6 +5,7 @@ requires-python = ">=3.10"
 dependencies = [
     "openai>=2.52.0",
     "pyside6>=6.11.1",
+    "regex>=2025.9.1",
 ]
 
 [dependency-groups]

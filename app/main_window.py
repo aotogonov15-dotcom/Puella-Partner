@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
 from app.models.character_profile import CharacterProfile
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
-from app.services.audio_player import AudioPlayer
+from app.services.audio_player import AudioPlayer, PlaybackReleased
 from app.services.openai_chat_service import OpenAIChatService
 from app.services.tts_service import (
     TtsFailure,
@@ -87,6 +87,7 @@ class MainWindow(QMainWindow):
         self._tts_request_sequence = 0
         self._tts_timing_by_request_id: dict[str, _TtsPlaybackTimingContext] = {}
         self._playback_timing_by_path: dict[Path, _TtsPlaybackTimingContext] = {}
+        self._owned_playback_paths: dict[str, Path] = {}
 
         self.portrait_label = self.character_panel
         self.history_edit = self.chat_panel.history_edit
@@ -118,6 +119,7 @@ class MainWindow(QMainWindow):
         if self._audio_player is not None:
             self._audio_player.playback_failed.connect(self._on_audio_playback_failed)
             self._audio_player.playback_started.connect(self._on_audio_playback_started)
+            self._audio_player.source_released.connect(self._on_audio_source_released)
 
     def _on_message_submitted(self, message: str) -> None:
         if self._chat_worker is not None:
@@ -266,12 +268,33 @@ class MainWindow(QMainWindow):
                 **self._tts_request_classification_fields(context, timing),
             )
 
-        if self._audio_player is None:
-            return
         output_path = result.output_path.expanduser().resolve(strict=False)
+        if self._tts_service is None:
+            return
+        if self._tts_service.is_closing or self._audio_player is None:
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+        if not self._tts_service.reference_generated_output(
+            result.request_id,
+            output_path,
+        ):
+            self.statusBar().showMessage(
+                "音声再生に失敗しました: 音声出力の所有権を確認できませんでした。",
+                5_000,
+            )
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
         if context is not None:
             self._playback_timing_by_path[output_path] = context
-        if not self._audio_player.play(output_path):
+        playback_id = uuid4().hex
+        self._owned_playback_paths[playback_id] = output_path
+        if not self._audio_player.play(output_path, playback_id=playback_id):
             self._playback_timing_by_path.pop(output_path, None)
 
     def _on_tts_failed(self, failure: TtsFailure) -> None:
@@ -334,6 +357,15 @@ class MainWindow(QMainWindow):
             ),
             **self._tts_request_classification_fields(context, timing),
         )
+
+    def _on_audio_source_released(self, event: PlaybackReleased) -> None:
+        expected_path = self._owned_playback_paths.get(event.playback_id)
+        released_path = event.path.expanduser().resolve(strict=False)
+        if expected_path != released_path:
+            return
+        self._owned_playback_paths.pop(event.playback_id, None)
+        if self._tts_service is not None:
+            self._tts_service.release_generated_output(released_path)
 
     @staticmethod
     def _tts_request_classification_fields(

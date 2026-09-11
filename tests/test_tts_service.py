@@ -1,18 +1,31 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterator
+import json
 from pathlib import Path
+import random
 import sys
 import time
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
 
+from app.services.owned_wav_registry import (
+    OwnedWavLimitExceeded,
+    OwnedWavFact,
+    OwnedWavRegistry,
+    OwnedWavState,
+    OwnershipBoundaryError,
+)
 from app.services.tts_service import (
+    CancelPendingResult,
+    TtsCancellation,
     TtsFailure,
     TtsGenerationResult,
     TtsPreloadFailure,
+    TtsPreloadCancellation,
     TtsPreloadResult,
     TtsPreloadState,
     TtsService,
@@ -43,6 +56,45 @@ def wait_until(
         time.sleep(0.005)
     qapp.processEvents()
     assert predicate(), "condition was not reached before timeout"
+
+
+def dispatched_request_counts(stderr_chunks: list[str]) -> Counter[str]:
+    request_ids: list[str] = []
+    for line in "".join(stderr_chunks).splitlines():
+        if not line.startswith("REQUEST:"):
+            continue
+        request = json.loads(line.removeprefix("REQUEST:"))
+        request_id = request.get("id")
+        if isinstance(request_id, str):
+            request_ids.append(request_id)
+    return Counter(request_ids)
+
+
+def tracked_request(service: TtsService, request_id: str):
+    records = [
+        request
+        for request in service._accepted_requests.values()
+        if request.request_id == request_id
+    ]
+    assert len(records) == 1
+    return records[0]
+
+
+def block_cleanup_boundaries(
+    registry: OwnedWavRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_ids: set[str],
+) -> None:
+    original_assert_owned_path = registry._assert_owned_path
+
+    def fail_selected_owned_paths(path: Path) -> None:
+        for request_id in blocked_ids:
+            record = registry.get(request_id)
+            if record is not None and path == record.path:
+                raise OwnershipBoundaryError("temporary cleanup boundary failure")
+        original_assert_owned_path(path)
+
+    monkeypatch.setattr(registry, "_assert_owned_path", fail_selected_owned_paths)
 
 
 @pytest.fixture
@@ -258,14 +310,18 @@ def test_shutdown_during_preload_cancels_queue_and_rejects_new_requests(
     reference.write_bytes(b"fake reference")
     service = service_factory(preload_timeout_ms=5_000, shutdown_timeout_ms=150)
     generation_failures: list[TtsFailure] = []
+    generation_cancellations: list[TtsCancellation] = []
     preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
     shutdowns: list[bool] = []
     service.generation_failed.connect(generation_failures.append)
+    service.generation_cancelled.connect(generation_cancellations.append)
     service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
     service.shutdown_finished.connect(lambda: shutdowns.append(True))
 
-    service.preload(reference)
-    service.generate("queued before shutdown", reference)
+    preload_id = service.preload(reference)
+    queued_id = service.generate("queued before shutdown", reference)
     wait_until(qapp, lambda: service.is_running)
     service.shutdown()
     service.preload(reference, request_id="after-shutdown-preload")
@@ -274,9 +330,10 @@ def test_shutdown_during_preload_cancels_queue_and_rejects_new_requests(
     wait_until(qapp, lambda: bool(shutdowns) and not service.is_running)
 
     assert service.preload_state == TtsPreloadState.NOT_STARTED
-    assert [failure.code for failure in generation_failures] == [
-        "service_shutting_down",
-        "service_shutting_down",
+    assert [failure.code for failure in generation_failures] == ["service_shutting_down"]
+    assert [event.request_id for event in generation_cancellations] == [queued_id]
+    assert [(event.request_id, event.reason) for event in preload_cancellations] == [
+        (preload_id, "service_shutting_down")
     ]
     assert preload_failures[-1].request_id == "after-shutdown-preload"
     assert preload_failures[-1].code == "service_shutting_down"
@@ -323,6 +380,52 @@ def test_process_is_reused_for_multiple_requests(
 
     assert starts == [True]
     assert results[1].used_seed == first_pid
+
+
+def test_single_process_handles_seventy_reentrant_full_responses(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    starts: list[int] = []
+    stderr: list[str] = []
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.stderr_received.connect(stderr.append)
+
+    def accept_and_enqueue_next(result: TtsGenerationResult) -> None:
+        results.append(result)
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+        next_index = len(results)
+        if next_index < 70:
+            service.generate(
+                f"full response {next_index}",
+                reference_audio,
+                request_id=f"stress-{next_index}",
+            )
+
+    service.generation_succeeded.connect(accept_and_enqueue_next)
+    service.generate("full response 0", reference_audio, request_id="stress-0")
+
+    wait_until(qapp, lambda: len(results) == 70, timeout=8.0)
+
+    assert starts == [1]
+    assert service.worker_generation == 1
+    assert [result.request_id for result in results] == [
+        f"stress-{index}" for index in range(70)
+    ]
+    assert dispatched_request_counts(stderr) == Counter(
+        {f"stress-{index}": 1 for index in range(70)}
+    )
+    assert service._accepted_requests == {}
+    assert all(
+        service.owned_wavs.get(f"stress-{index}").delete_confirmed
+        for index in range(70)
+    )
 
 
 def test_timing_distinguishes_app_elapsed_worker_elapsed_and_request_sequence(
@@ -414,11 +517,12 @@ def test_worker_error_does_not_stop_following_request(
     service.generation_failed.connect(failures.append)
     service.generation_succeeded.connect(results.append)
 
-    service.generate("__error__", reference_audio)
+    failed_id = service.generate("__error__", reference_audio)
     service.generate("recover", reference_audio)
 
     wait_until(qapp, lambda: len(failures) == 1 and len(results) == 1)
     assert failures[0].code == "generation_failed"
+    assert service.owned_wavs.get(failed_id).state is OwnedWavState.DELETED
     assert results[0].output_path.is_file()
 
 
@@ -436,11 +540,12 @@ def test_protocol_failure_fails_active_request(
     failures: list[TtsFailure] = []
     service.generation_failed.connect(failures.append)
 
-    service.generate(text, reference_audio)
+    request_id = service.generate(text, reference_audio)
 
     wait_until(qapp, lambda: len(failures) == 1)
     assert failures[0].code == "protocol_error"
     wait_until(qapp, lambda: not service.is_running)
+    assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
 
 
 def test_unexpected_clean_eof_fails_active_request(
@@ -637,6 +742,37 @@ def test_missing_reference_fails_without_starting_process(
     assert not service.is_running
 
 
+def test_output_directory_failure_is_reported_at_generate_not_construction(
+    service_factory,
+    reference_audio: Path,
+    tmp_path: Path,
+) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_bytes(b"file")
+    service = service_factory(output_dir=blocker / "outputs")
+    failures: list[TtsFailure] = []
+    service.generation_failed.connect(failures.append)
+
+    service.generate("text remains usable", reference_audio)
+
+    assert [failure.code for failure in failures] == ["output_directory_failed"]
+    assert not service.is_running
+
+
+def test_unsafe_request_id_is_rejected_without_worker_start(
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    failures: list[TtsFailure] = []
+    service.generation_failed.connect(failures.append)
+
+    service.generate("text remains usable", reference_audio, request_id="../outside")
+
+    assert [failure.code for failure in failures] == ["invalid_request_id"]
+    assert not service.is_running
+
+
 def test_shutdown_sends_request_and_process_exits(
     qapp: QApplication,
     service_factory,
@@ -672,3 +808,1533 @@ def test_shutdown_ack_still_has_a_process_exit_deadline(
 
     wait_until(qapp, lambda: shutdowns and not service.is_running)
     assert shutdowns == [True]
+
+
+def test_cancel_pending_classifies_active_pending_unknown_and_preserves_fifo(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    results: list[TtsGenerationResult] = []
+    cancellations: list[TtsCancellation] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(results.append)
+    service.generation_cancelled.connect(cancellations.append)
+    active_id = service.generate("__slow__", reference_audio, request_id="active")
+    removed_id = service.generate("removed", reference_audio, request_id="removed")
+    remaining_id = service.generate("remaining", reference_audio, request_id="remaining")
+    wait_until(qapp, lambda: '"id": "active"' in "".join(stderr))
+
+    outcome = service.cancel_pending(
+        [removed_id, active_id, "unknown", removed_id]
+    )
+    duplicate = service.cancel_pending([removed_id])
+
+    assert outcome == CancelPendingResult(
+        removed_pending_ids=(removed_id,),
+        active_ids=(active_id,),
+        not_pending_ids=("unknown",),
+    )
+    assert duplicate.not_pending_ids == (removed_id,)
+    assert [event.request_id for event in cancellations] == [removed_id]
+    assert service.owned_wavs.get(removed_id).state is OwnedWavState.DELETED
+    wait_until(qapp, lambda: len(results) == 2)
+    assert [result.request_id for result in results] == [active_id, remaining_id]
+
+
+def test_cancel_pending_does_not_remove_preload_and_is_reentrancy_safe(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "__preload_timeout__.wav"
+    reference.write_bytes(b"reference")
+    service = service_factory(preload_timeout_ms=5_000, shutdown_timeout_ms=100)
+    cancellations: list[TtsCancellation] = []
+    preload_id = service.preload(reference, request_id="preload")
+    pending_id = service.generate("pending", reference, request_id="pending")
+
+    def reenter(event: TtsCancellation) -> None:
+        cancellations.append(event)
+        service.generate("added after cancellation", reference, request_id="reentrant")
+
+    service.generation_cancelled.connect(reenter)
+    outcome = service.cancel_pending([preload_id, pending_id])
+
+    assert outcome.removed_pending_ids == (pending_id,)
+    assert outcome.not_pending_ids == (preload_id,)
+    assert [event.request_id for event in cancellations] == [pending_id]
+
+
+def test_validated_generation_during_shutdown_remains_success_and_is_discarded(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=500)
+    stderr: list[str] = []
+    results: list[TtsGenerationResult] = []
+    failures: list[TtsFailure] = []
+    cancellations: list[TtsCancellation] = []
+    shutdowns: list[bool] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(results.append)
+    service.generation_failed.connect(failures.append)
+    service.generation_cancelled.connect(cancellations.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    request_id = service.generate("__slow__", reference_audio, request_id="active-shutdown")
+    wait_until(qapp, lambda: '"id": "active-shutdown"' in "".join(stderr))
+
+    service.shutdown()
+    wait_until(qapp, lambda: shutdowns and not service.is_running)
+
+    assert service.is_closing
+    assert [result.request_id for result in results] == [request_id]
+    assert failures == []
+    assert cancellations == []
+    assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
+
+
+def test_success_callback_shutdown_waits_for_post_notification_cleanup(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=500)
+    registry = service.owned_wavs
+    results: list[TtsGenerationResult] = []
+    shutdown_observations: list[tuple[bool, bool]] = []
+    nested_shutdown_counts: list[int] = []
+
+    def shutdown_from_success(result: TtsGenerationResult) -> None:
+        results.append(result)
+        service.shutdown()
+        nested = QEventLoop()
+        QTimer.singleShot(150, nested.quit)
+        nested.exec()
+        nested_shutdown_counts.append(len(shutdown_observations))
+
+    def close_registry_after_quiescence() -> None:
+        record = registry.get("success-shutdown")
+        shutdown_observations.append(
+            (bool(record.cleanup_requested), bool(record.delete_confirmed))
+        )
+        assert service._accepted_requests == {}
+        registry.close()
+
+    service.generation_succeeded.connect(shutdown_from_success)
+    service.shutdown_finished.connect(close_registry_after_quiescence)
+    service.generate(
+        "success callback shutdown",
+        reference_audio,
+        request_id="success-shutdown",
+    )
+
+    wait_until(qapp, lambda: len(shutdown_observations) == 1)
+
+    assert [result.request_id for result in results] == ["success-shutdown"]
+    assert nested_shutdown_counts == [0]
+    assert shutdown_observations == [(True, True)]
+
+
+def test_validated_preload_during_shutdown_remains_success(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "__preload_slow__.wav"
+    reference.write_bytes(b"reference")
+    service = service_factory(shutdown_timeout_ms=500)
+    stderr: list[str] = []
+    results: list[TtsPreloadResult] = []
+    failures: list[TtsPreloadFailure] = []
+    cancellations: list[TtsPreloadCancellation] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(results.append)
+    service.preload_failed.connect(failures.append)
+    service.preload_cancelled.connect(cancellations.append)
+    request_id = service.preload(reference, request_id="active-preload-success")
+    wait_until(qapp, lambda: '"id": "active-preload-success"' in "".join(stderr))
+
+    service.shutdown()
+    wait_until(qapp, lambda: not service.is_running)
+
+    assert [result.request_id for result in results] == [request_id]
+    assert failures == []
+    assert cancellations == []
+
+
+def test_shutdown_reentered_from_loading_signal_cancels_registered_preload_once(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    cancellations: list[TtsPreloadCancellation] = []
+    failures: list[TtsPreloadFailure] = []
+    shutdowns: list[bool] = []
+    service.preload_cancelled.connect(cancellations.append)
+    service.preload_failed.connect(failures.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+
+    def shutdown_while_loading(state: TtsPreloadState) -> None:
+        if state is TtsPreloadState.LOADING:
+            service.shutdown()
+
+    service.preload_state_changed.connect(shutdown_while_loading)
+    request_id = service.preload(reference_audio, request_id="loading-reentry")
+    qapp.processEvents()
+
+    assert [(event.request_id, event.reason) for event in cancellations] == [
+        (request_id, "service_shutting_down")
+    ]
+    assert failures == []
+    assert shutdowns == [True]
+    assert service._active is None
+    assert not service._queue
+
+
+def test_active_generation_forced_shutdown_still_has_one_terminal(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=100, generation_timeout_ms=5_000)
+    stderr: list[str] = []
+    cancellations: list[TtsCancellation] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_cancelled.connect(cancellations.append)
+    request_id = service.generate("__timeout__", reference_audio, request_id="forced")
+    wait_until(qapp, lambda: '"id": "forced"' in "".join(stderr))
+
+    service.shutdown()
+    wait_until(qapp, lambda: not service.is_running)
+
+    assert [(event.request_id, event.reason) for event in cancellations] == [
+        (request_id, "service_shutting_down")
+    ]
+
+
+def test_cancel_signal_reentrancy_appends_after_preserved_queue(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    results: list[TtsGenerationResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(results.append)
+    service.generate("__slow__", reference_audio, request_id="active")
+    service.generate("remove", reference_audio, request_id="remove")
+    service.generate("preserved", reference_audio, request_id="preserved")
+    wait_until(qapp, lambda: '"id": "active"' in "".join(stderr))
+
+    service.generation_cancelled.connect(
+        lambda _event: service.generate("reentrant", reference_audio, request_id="reentrant")
+    )
+    service.cancel_pending(["remove"])
+    wait_until(qapp, lambda: len(results) == 3)
+
+    assert [result.request_id for result in results] == [
+        "active",
+        "preserved",
+        "reentrant",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "text", "expected_kind", "expected_detail"),
+    [
+        ("normal", "__slow__", "failed", "storage_failure"),
+        ("application_error", "__slow_error__", "failed", "generation_failed"),
+        ("crash", "__slow_crash__", "failed", "worker_crashed"),
+        ("timeout", "__timeout__", "failed", "generation_timeout"),
+        ("shutdown", "__timeout__", "cancelled", "service_shutting_down"),
+        ("late_success", "__slow__", "failed", "storage_failure"),
+    ],
+)
+def test_all_generation_endings_recover_cleanup_after_manifest_failures(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    scenario: str,
+    text: str,
+    expected_kind: str,
+    expected_detail: str,
+) -> None:
+    service = service_factory(
+        generation_timeout_ms=200 if scenario == "timeout" else 2_000,
+        shutdown_timeout_ms=100 if scenario == "shutdown" else 500,
+    )
+    registry = service.owned_wavs
+    registry.max_files = 1
+    storage_available = True
+    original_persist = registry._persist
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str, str]] = []
+    results: list[TtsGenerationResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(
+        lambda event: (
+            results.append(event),
+            terminal_events.append(("succeeded", event.request_id, "")),
+        )
+    )
+    service.generation_failed.connect(
+        lambda event: terminal_events.append(("failed", event.request_id, event.code))
+    )
+    service.generation_cancelled.connect(
+        lambda event: terminal_events.append(
+            ("cancelled", event.request_id, event.reason)
+        )
+    )
+
+    def fail_terminal_manifest_updates() -> None:
+        record = registry.get("A")
+        if (
+            record is not None
+            and not storage_available
+            and (
+                record.writer_finished
+                or record.cleanup_requested
+                or record.delete_confirmed
+            )
+        ):
+            raise OSError("manifest unavailable")
+        original_persist()
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(registry, "_persist", fail_terminal_manifest_updates)
+        service.generate(text, reference_audio, request_id="A")
+        wait_until(qapp, lambda: '"id": "A"' in "".join(stderr))
+        storage_available = False
+        if scenario in {"shutdown", "late_success"}:
+            service.shutdown()
+
+        requires_exit = scenario in {"crash", "timeout", "shutdown", "late_success"}
+        wait_until(
+            qapp,
+            lambda: (
+                any(event[1] == "A" for event in terminal_events)
+                and (not requires_exit or not service.is_running)
+            ),
+            timeout=5.0,
+        )
+
+        a_events = [event for event in terminal_events if event[1] == "A"]
+        assert a_events == [(expected_kind, "A", expected_detail)]
+        record = registry.get("A")
+        assert record is not None
+        assert record.writer_finished
+        assert record.cleanup_requested
+        assert not record.delete_confirmed
+
+        storage_available = True
+        assert registry.retry_cleanup() == ("A",)
+        assert registry.get("A").delete_confirmed
+        assert not record.path.exists()
+
+        if service.is_closing:
+            registry.reserve("B")
+        else:
+            service.generate("storage recovered", reference_audio, request_id="B")
+            wait_until(qapp, lambda: any(result.request_id == "B" for result in results))
+    finally:
+        monkeypatch.undo()
+
+
+def test_owned_wav_cleanup_uses_qt_scheduled_retry(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    original_unlink = Path.unlink
+    wav_failures_remaining = 1
+
+    def fail_first_wav_unlink(
+        candidate: Path,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        nonlocal wav_failures_remaining
+        if candidate.suffix == ".wav" and wav_failures_remaining:
+            wav_failures_remaining -= 1
+            raise PermissionError("media file is temporarily busy")
+        original_unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_first_wav_unlink)
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        results.append(result)
+        assert not service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    service.generation_succeeded.connect(accept_success)
+    service.generate("automatic cleanup retry", reference_audio, request_id="retry-A")
+
+    wait_until(qapp, lambda: len(results) == 1)
+    wait_until(
+        qapp,
+        lambda: service.owned_wavs.get("retry-A").delete_confirmed,
+    )
+
+    assert wav_failures_remaining == 0
+    assert not results[0].output_path.exists()
+
+
+def test_process_finished_boundary_blocks_nested_dispatch_from_failure_callback(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    nested_boundary_states: list[tuple[int | None, str | None]] = []
+    service.generation_succeeded.connect(results.append)
+
+    def generate_inside_old_generation_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if failure.request_id != "A":
+            return
+        service.generate("new generation", reference_audio, request_id="B")
+        nested = QEventLoop()
+        QTimer.singleShot(75, nested.quit)
+        nested.exec()
+        nested_boundary_states.append(
+            (
+                (
+                    service._generation_transition.generation
+                    if service._generation_transition is not None
+                    else None
+                ),
+                service._active.request_id if service._active is not None else None,
+            )
+        )
+
+    service.generation_failed.connect(generate_inside_old_generation_failure)
+    service.generate("__crash__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: any(result.request_id == "B" for result in results))
+
+    assert [(failure.request_id, failure.code) for failure in failures] == [
+        ("A", "worker_crashed")
+    ]
+    assert nested_boundary_states == [(1, None)]
+    assert [result.request_id for result in results] == ["B"]
+    assert service.worker_generation == 2
+
+
+def test_protocol_failure_transition_keeps_reentrant_requests_off_old_process(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    starts: list[bool] = []
+    nested_states: list[tuple[bool, int, str | None, bool]] = []
+    service.process_started.connect(lambda: starts.append(True))
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        results.append(result)
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def enqueue_inside_protocol_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if failure.request_id != "A":
+            return
+        failed_process = service._process
+        service.generate("second generation", reference_audio, request_id="B")
+        service.generate("third generation", reference_audio, request_id="C")
+        nested = QEventLoop()
+        QTimer.singleShot(175, nested.quit)
+        nested.exec()
+        transition = service._generation_transition
+        nested_states.append(
+            (
+                service._process is failed_process,
+                service.worker_generation,
+                service._active.request_id if service._active is not None else None,
+                transition is not None and transition.process_finalized,
+            )
+        )
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(enqueue_inside_protocol_failure)
+    service.generate("__malformed_then_exit__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(results) == 2)
+
+    assert [(failure.request_id, failure.code) for failure in failures] == [
+        ("A", "protocol_error")
+    ]
+    assert nested_states == [(True, 1, None, True)]
+    assert [result.request_id for result in results] == ["B", "C"]
+    assert starts == [True, True]
+    assert service.worker_generation == 2
+    assert all(
+        service.owned_wavs.get(request_id).delete_confirmed
+        for request_id in ("A", "B", "C")
+    )
+
+
+def test_timeout_transition_defers_reentrant_preload_until_old_process_exit(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=50, preload_timeout_ms=1_000)
+    failures: list[TtsFailure] = []
+    preload_results: list[TtsPreloadResult] = []
+    starts: list[bool] = []
+    nested_states: list[tuple[bool, int, str | None, bool]] = []
+    service.preload_succeeded.connect(preload_results.append)
+    service.process_started.connect(lambda: starts.append(True))
+
+    def preload_inside_timeout_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if failure.request_id != "A":
+            return
+        failed_process = service._process
+        service.preload(reference_audio, request_id="B")
+        nested = QEventLoop()
+        QTimer.singleShot(250, nested.quit)
+        nested.exec()
+        transition = service._generation_transition
+        nested_states.append(
+            (
+                service._process is failed_process,
+                service.worker_generation,
+                service._active.request_id if service._active is not None else None,
+                transition is not None and transition.process_finalized,
+            )
+        )
+
+    service.generation_failed.connect(preload_inside_timeout_failure)
+    service.generate("__timeout_then_exit__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(preload_results) == 1)
+
+    assert [(failure.request_id, failure.code) for failure in failures] == [
+        ("A", "generation_timeout")
+    ]
+    assert nested_states == [(True, 1, None, True)]
+    assert preload_results == [TtsPreloadResult(request_id="B", already_loaded=False)]
+    assert starts == [True, True]
+    assert service.worker_generation == 2
+    assert service.owned_wavs.get("A").delete_confirmed
+
+
+def test_timeout_late_success_does_not_expand_failure_cohort(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=40)
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str, str]] = []
+    nested_queues: list[tuple[str, ...]] = []
+    service.stderr_received.connect(stderr.append)
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        terminal_events.append((result.request_id, "succeeded", ""))
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def enqueue_after_timeout(failure: TtsFailure) -> None:
+        terminal_events.append((failure.request_id, "failed", failure.code))
+        if failure.request_id != "A":
+            return
+        service._generation_timeout_ms = 2_000
+        service.generate("next B", reference_audio, request_id="B")
+        service.generate("next C", reference_audio, request_id="C")
+        nested = QEventLoop()
+        QTimer.singleShot(250, nested.quit)
+        nested.exec()
+        nested_queues.append(tuple(request.request_id for request in service._queue))
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(enqueue_after_timeout)
+    service.generate("__slow__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(terminal_events) == 3)
+
+    assert terminal_events == [
+        ("A", "failed", "generation_timeout"),
+        ("B", "succeeded", ""),
+        ("C", "succeeded", ""),
+    ]
+    assert nested_queues == [("B", "C")]
+    assert dispatched_request_counts(stderr) == Counter({"A": 1, "B": 1, "C": 1})
+    assert service.worker_generation == 2
+    assert all(
+        service.owned_wavs.get(request_id).delete_confirmed
+        for request_id in ("A", "B", "C")
+    )
+
+
+def test_timeout_late_success_does_not_fail_reentrant_preload(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(
+        generation_timeout_ms=40,
+        preload_timeout_ms=1_000,
+    )
+    stderr: list[str] = []
+    failures: list[TtsFailure] = []
+    preload_results: list[TtsPreloadResult] = []
+    nested_queues: list[tuple[str, ...]] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preload_results.append)
+
+    def preload_after_timeout(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if failure.request_id != "A":
+            return
+        service.preload(reference_audio, request_id="B")
+        nested = QEventLoop()
+        QTimer.singleShot(250, nested.quit)
+        nested.exec()
+        nested_queues.append(tuple(request.request_id for request in service._queue))
+
+    service.generation_failed.connect(preload_after_timeout)
+    service.generate("__slow__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(preload_results) == 1)
+
+    assert [(event.request_id, event.code) for event in failures] == [
+        ("A", "generation_timeout")
+    ]
+    assert preload_results == [TtsPreloadResult(request_id="B", already_loaded=False)]
+    assert nested_queues == [("B",)]
+    assert dispatched_request_counts(stderr) == Counter({"A": 1, "B": 1})
+    assert service.worker_generation == 2
+    assert service.owned_wavs.get("A").delete_confirmed
+
+
+@pytest.mark.parametrize(
+    "late_text",
+    ["__slow_error__", "__slow_malformed__", "__slow_id_mismatch__"],
+)
+def test_late_old_generation_protocol_data_does_not_fail_new_queue(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    late_text: str,
+) -> None:
+    service = service_factory(generation_timeout_ms=40)
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str, str]] = []
+    service.stderr_received.connect(stderr.append)
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        terminal_events.append((result.request_id, "succeeded", ""))
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def enqueue_after_timeout(failure: TtsFailure) -> None:
+        terminal_events.append((failure.request_id, "failed", failure.code))
+        if failure.request_id != "A":
+            return
+        service._generation_timeout_ms = 2_000
+        service.generate("new generation", reference_audio, request_id="B")
+        nested = QEventLoop()
+        QTimer.singleShot(250, nested.quit)
+        nested.exec()
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(enqueue_after_timeout)
+    service.generate(late_text, reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(terminal_events) == 2)
+
+    assert terminal_events == [
+        ("A", "failed", "generation_timeout"),
+        ("B", "succeeded", ""),
+    ]
+    assert dispatched_request_counts(stderr) == Counter({"A": 1, "B": 1})
+    assert service.worker_generation == 2
+    assert all(
+        service.owned_wavs.get(request_id).delete_confirmed
+        for request_id in ("A", "B")
+    )
+
+
+def test_repeated_failure_reentry_cannot_expand_transition_cohort(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=40)
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str, str]] = []
+    cohort_ids: list[tuple[str, ...]] = []
+    service.stderr_received.connect(stderr.append)
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        terminal_events.append((result.request_id, "succeeded", ""))
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def reenter_failure_handler(failure: TtsFailure) -> None:
+        terminal_events.append((failure.request_id, "failed", failure.code))
+        if failure.request_id != "A":
+            return
+        service._generation_timeout_ms = 2_000
+        service.generate("next B", reference_audio, request_id="B")
+        service.generate("next C", reference_audio, request_id="C")
+        transition = service._generation_transition
+        assert transition is not None
+        cohort_ids.append(tuple(request.request_id for request in transition.failure_cohort))
+        service._protocol_failure("late protocol event one")
+        service._protocol_failure("late protocol event two")
+        cohort_ids.append(tuple(request.request_id for request in transition.failure_cohort))
+        nested = QEventLoop()
+        QTimer.singleShot(175, nested.quit)
+        nested.exec()
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(reenter_failure_handler)
+    service.generate("__timeout__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(terminal_events) == 3)
+
+    assert terminal_events == [
+        ("A", "failed", "generation_timeout"),
+        ("B", "succeeded", ""),
+        ("C", "succeeded", ""),
+    ]
+    assert cohort_ids == [("A",), ("A",)]
+    assert dispatched_request_counts(stderr) == Counter({"A": 1, "B": 1, "C": 1})
+    assert service.worker_generation == 2
+    assert all(
+        service.owned_wavs.get(request_id).delete_confirmed
+        for request_id in ("A", "B", "C")
+    )
+
+
+def test_buffered_success_callback_request_survives_old_worker_retirement(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str]] = []
+    terminal_generations: dict[str, int] = {}
+    starts: list[int] = []
+    service.stderr_received.connect(stderr.append)
+
+    def disconnect_first_stdout_reader() -> None:
+        starts.append(service.worker_generation)
+        if len(starts) == 1:
+            service._process.readyReadStandardOutput.disconnect()
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        terminal_events.append((result.request_id, "succeeded"))
+        request = tracked_request(service, result.request_id)
+        assert request.terminal_kind == "succeeded"
+        assert request.notification_state.value == "emitting"
+        assert request.cleanup_handed_off
+        assert request.dispatched_generation is not None
+        terminal_generations[result.request_id] = request.dispatched_generation
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+        if result.request_id == "A":
+            service.generate("new generation", reference_audio, request_id="B")
+            nested = QEventLoop()
+            QTimer.singleShot(75, nested.quit)
+            nested.exec()
+
+    service.process_started.connect(disconnect_first_stdout_reader)
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(
+        lambda event: terminal_events.append(
+            (event.request_id, f"failed:{event.code}")
+        )
+    )
+    service.generate("__success_then_exit__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(terminal_events) == 2)
+
+    assert terminal_events == [("A", "succeeded"), ("B", "succeeded")]
+    assert terminal_generations == {"A": 1, "B": 2}
+    assert dispatched_request_counts(stderr) == Counter({"A": 1, "B": 1})
+    assert starts == [1, 2]
+    assert service._accepted_requests == {}
+    assert service._terminal_batches == []
+    assert all(
+        service.owned_wavs.get(request_id).delete_confirmed
+        for request_id in ("A", "B")
+    )
+
+
+def test_shutdown_waits_for_crashed_worker_failure_batch_and_cleanup_handoff(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    terminal_ids: list[str] = []
+    shutdown_observations: list[tuple[tuple[str, ...], tuple[bool, ...]]] = []
+
+    def shutdown_from_first_failure(event: TtsFailure) -> None:
+        terminal_ids.append(event.request_id)
+        if event.request_id == "A":
+            service.shutdown()
+            nested = QEventLoop()
+            QTimer.singleShot(75, nested.quit)
+            nested.exec()
+
+    def close_registry_after_quiescence() -> None:
+        assert service._accepted_requests == {}
+        assert service._terminal_batches == []
+        assert service._generation_transition is None
+        shutdown_observations.append(
+            (
+                tuple(terminal_ids),
+                tuple(
+                    bool(registry.get(request_id).cleanup_requested)
+                    for request_id in ("A", "B", "C")
+                ),
+            )
+        )
+        registry.close()
+
+    service.generation_failed.connect(shutdown_from_first_failure)
+    service.shutdown_finished.connect(close_registry_after_quiescence)
+    service.generate("__crash__", reference_audio, request_id="A")
+    service.generate("queued B", reference_audio, request_id="B")
+    service.generate("queued C", reference_audio, request_id="C")
+
+    wait_until(qapp, lambda: len(shutdown_observations) == 1)
+
+    assert terminal_ids == ["A", "B", "C"]
+    assert shutdown_observations == [
+        (("A", "B", "C"), (True, True, True))
+    ]
+
+
+def test_cancel_batch_finishes_before_not_running_shutdown_signal(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    cancelled_ids: list[str] = []
+    shutdown_observations: list[tuple[tuple[str, ...], tuple[bool, ...]]] = []
+
+    def shutdown_from_first_cancellation(event: TtsCancellation) -> None:
+        cancelled_ids.append(event.request_id)
+        if event.request_id == "A":
+            assert not service.is_running
+            service.shutdown()
+            nested = QEventLoop()
+            QTimer.singleShot(50, nested.quit)
+            nested.exec()
+
+    def close_registry_after_quiescence() -> None:
+        assert service._accepted_requests == {}
+        assert service._terminal_batches == []
+        assert service._generation_transition is None
+        shutdown_observations.append(
+            (
+                tuple(cancelled_ids),
+                tuple(
+                    bool(registry.get(request_id).cleanup_requested)
+                    for request_id in ("A", "B")
+                ),
+            )
+        )
+        registry.close()
+
+    service.generation_cancelled.connect(shutdown_from_first_cancellation)
+    service.shutdown_finished.connect(close_registry_after_quiescence)
+    service.generate("pending A", reference_audio, request_id="A")
+    service.generate("pending B", reference_audio, request_id="B")
+
+    outcome = service.cancel_pending(["A", "B"])
+    wait_until(qapp, lambda: len(shutdown_observations) == 1)
+
+    assert outcome.removed_pending_ids == ("A", "B")
+    assert cancelled_ids == ["A", "B"]
+    assert shutdown_observations == [(("A", "B"), (True, True))]
+
+
+def test_cancel_cleanup_boundary_failure_blocks_reentrant_shutdown_until_retry(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.max_files = 1
+    cancelled_ids: list[str] = []
+    shutdown_count = 0
+
+    service.generate("pending A", reference_audio, request_id="A")
+    blocked_ids = {"A"}
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+
+    def shutdown_reentrantly(event: TtsCancellation) -> None:
+        cancelled_ids.append(event.request_id)
+        service.shutdown()
+        nested = QEventLoop()
+        QTimer.singleShot(50, nested.quit)
+        nested.exec()
+
+    def record_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    service.generation_cancelled.connect(shutdown_reentrantly)
+    service.shutdown_finished.connect(record_shutdown)
+
+    outcome = service.cancel_pending(["A"])
+
+    request = tracked_request(service, "A")
+    record = registry.get("A")
+    assert outcome.removed_pending_ids == ("A",)
+    assert cancelled_ids == ["A"]
+    assert request.terminal_kind == "cancelled"
+    assert request.notification_state.value == "emitted"
+    assert not request.cleanup_handed_off
+    assert record is not None and not record.cleanup_requested
+    assert shutdown_count == 0
+    assert service._terminal_batches
+    with pytest.raises(OwnedWavLimitExceeded):
+        registry.reserve("blocked-by-A")
+
+    blocked_ids.clear()
+    wait_until(qapp, lambda: shutdown_count == 1)
+
+    record = registry.get("A")
+    assert record is not None and record.cleanup_requested
+    assert record.delete_confirmed
+    assert service._accepted_requests == {}
+    assert service._terminal_batches == []
+    registry.reserve("replacement")
+
+
+def test_crash_cleanup_boundary_failure_retains_owner_until_shutdown_retry(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    terminal_ids: list[str] = []
+    shutdown_count = 0
+
+    service.generate("__slow_crash__", reference_audio, request_id="A")
+    service.generate("queued B", reference_audio, request_id="B")
+    wait_until(qapp, lambda: bool(registry.get("A").writer_started))
+    blocked_ids = {"A", "B"}
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+
+    def shutdown_from_first_failure(event: TtsFailure) -> None:
+        terminal_ids.append(event.request_id)
+        if event.request_id == "A":
+            service.shutdown()
+
+    def record_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    service.generation_failed.connect(shutdown_from_first_failure)
+    service.shutdown_finished.connect(record_shutdown)
+
+    wait_until(qapp, lambda: len(terminal_ids) == 2)
+
+    assert terminal_ids == ["A", "B"]
+    assert shutdown_count == 0
+    assert {
+        request.request_id
+        for request in service._accepted_requests.values()
+    } == {"A", "B"}
+    assert all(
+        not tracked_request(service, request_id).cleanup_handed_off
+        for request_id in ("A", "B")
+    )
+    assert all(
+        not registry.get(request_id).cleanup_requested
+        for request_id in ("A", "B")
+    )
+    assert service._terminal_batches
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+    wait_until(qapp, lambda: shutdown_count == 1)
+
+    assert service._accepted_requests == {}
+    assert service._terminal_batches == []
+    assert all(
+        registry.get(request_id).cleanup_requested
+        and registry.get(request_id).delete_confirmed
+        for request_id in ("A", "B")
+    )
+
+
+def test_partial_crash_cleanup_handoff_keeps_entire_batch_open(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    terminal_ids: list[str] = []
+    shutdown_count = 0
+
+    service.generate("__crash__", reference_audio, request_id="A")
+    service.generate("queued B", reference_audio, request_id="B")
+    blocked_ids = {"B"}
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+
+    def shutdown_from_first_failure(event: TtsFailure) -> None:
+        terminal_ids.append(event.request_id)
+        if event.request_id == "A":
+            service.shutdown()
+
+    def record_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    service.generation_failed.connect(shutdown_from_first_failure)
+    service.shutdown_finished.connect(record_shutdown)
+
+    wait_until(qapp, lambda: len(terminal_ids) == 2)
+
+    assert terminal_ids == ["A", "B"]
+    assert shutdown_count == 0
+    assert registry.get("A").cleanup_requested
+    assert registry.get("A").delete_confirmed
+    assert not registry.get("B").cleanup_requested
+    assert {
+        request.request_id
+        for request in service._accepted_requests.values()
+    } == {"B"}
+    assert service._terminal_batches
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+    wait_until(qapp, lambda: shutdown_count == 1)
+
+    assert registry.get("B").cleanup_requested
+    assert registry.get("B").delete_confirmed
+    assert service._accepted_requests == {}
+    assert service._terminal_batches == []
+
+
+def test_cleanup_ack_survives_history_compaction_and_shutdown_settles(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.max_files = 300
+    cancelled: list[str] = []
+    shutdowns: list[bool] = []
+    service.generation_cancelled.connect(lambda event: cancelled.append(event.request_id))
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+
+    service.generate("old pending request", reference_audio, request_id="A")
+    old_record = registry.get("A")
+    assert old_record is not None
+    old_key = old_record.reservation_key
+    for index in range(256):
+        request_id = f"history-{index}"
+        registry.reserve(request_id)
+        assert registry.request_cleanup(request_id)
+
+    outcome = service.cancel_pending(["A"])
+    service.shutdown()
+    wait_until(qapp, lambda: shutdowns == [True])
+
+    assert outcome.removed_pending_ids == ("A",)
+    assert cancelled == ["A"]
+    assert registry.get_by_reservation_key(old_key) is None
+    assert service._accepted_requests == {}
+    assert service._terminal_batches == []
+    assert old_key not in service._output_obligations
+    registry.max_files = 1
+    registry.reserve("replacement")
+
+
+def test_old_output_retry_cannot_touch_reused_request_id_reservation(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.max_files = 1
+    blocked_ids = {"reused"}
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+
+    service.generate("old pending", reference_audio, request_id="reused")
+    old_record = registry.get("reused")
+    assert old_record is not None
+    old_key = old_record.reservation_key
+    service.cancel_pending(["reused"])
+    old_obligation = service._output_obligations[old_key]
+    assert old_obligation.retry_token is not None
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+    assert old_key not in service._output_obligations
+    service.generate("new reservation", reference_audio, request_id="reused")
+    new_record = registry.get("reused")
+    assert new_record is not None
+    new_key = new_record.reservation_key
+    assert new_key != old_key
+
+    nested = QEventLoop()
+    QTimer.singleShot(175, nested.quit)
+    nested.exec()
+
+    current = registry.get("reused")
+    assert current is not None and current.reservation_key == new_key
+    assert not current.cleanup_requested
+    assert not current.delete_confirmed
+
+
+def test_writer_finish_obligation_outlives_request_and_blocks_shutdown(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory(generation_timeout_ms=50)
+    registry = service.owned_wavs
+    registry.max_files = 1
+    blocked_ids: set[str] = set()
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+    failures: list[TtsFailure] = []
+    shutdowns: list[bool] = []
+
+    def block_writer_ack_and_shutdown(event: TtsFailure) -> None:
+        failures.append(event)
+        blocked_ids.add("A")
+        service.shutdown()
+
+    service.generation_failed.connect(block_writer_ack_and_shutdown)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    service.generate("__timeout__", reference_audio, request_id="A")
+
+    wait_until(
+        qapp,
+        lambda: len(failures) == 1 and not service.is_running,
+    )
+
+    record = registry.get("A")
+    assert record is not None
+    assert record.cleanup_requested
+    assert not record.writer_finished
+    assert service._accepted_requests == {}
+    obligation = next(iter(service._output_obligations.values()))
+    assert obligation.request_id == "A"
+    assert obligation.pending_facts == frozenset({OwnedWavFact.WRITER_FINISHED})
+    assert shutdowns == []
+    with pytest.raises(OwnedWavLimitExceeded):
+        registry.reserve("blocked")
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+    wait_until(qapp, lambda: shutdowns == [True])
+
+    assert registry.get("A").writer_finished
+    assert registry.get("A").delete_confirmed
+    assert service._output_obligations == {}
+    registry.reserve("replacement")
+
+
+def test_old_generation_writer_retry_does_not_finish_new_generation(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory(generation_timeout_ms=50)
+    registry = service.owned_wavs
+    blocked_ids: set[str] = set()
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+    failures: list[TtsFailure] = []
+    successes: list[TtsGenerationResult] = []
+
+    def queue_new_generation(event: TtsFailure) -> None:
+        failures.append(event)
+        blocked_ids.add("A")
+        service._generation_timeout_ms = 2_000
+        service.generate("__slow__", reference_audio, request_id="B")
+
+    def discard_success(result: TtsGenerationResult) -> None:
+        successes.append(result)
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    service.generation_failed.connect(queue_new_generation)
+    service.generation_succeeded.connect(discard_success)
+    service.generate("__timeout__", reference_audio, request_id="A")
+
+    wait_until(
+        qapp,
+        lambda: (
+            registry.get("B") is not None
+            and registry.get("B").writer_started
+        ),
+    )
+    old_obligation = next(
+        obligation
+        for obligation in service._output_obligations.values()
+        if obligation.request_id == "A"
+    )
+    assert old_obligation.pending_facts == frozenset(
+        {OwnedWavFact.WRITER_FINISHED}
+    )
+    assert not registry.get("B").writer_finished
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+
+    assert registry.get("A").delete_confirmed
+    assert not registry.get("B").writer_finished
+    wait_until(qapp, lambda: [result.request_id for result in successes] == ["B"])
+    assert service.worker_generation == 2
+
+
+def test_stale_discard_cannot_touch_reused_request_id_reservation(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(results.append)
+
+    service.generate("old output", reference_audio, request_id="reused")
+    wait_until(qapp, lambda: len(results) == 1)
+    old_result = results[0]
+    assert service.discard_generated_output(
+        old_result.request_id,
+        reservation_key=old_result.reservation_key,
+    )
+    assert not old_result.output_path.exists()
+    assert service.owned_wavs.get("reused").delete_confirmed
+
+    service.generate("new output", reference_audio, request_id="reused")
+    wait_until(qapp, lambda: len(results) == 2)
+    new_result = results[1]
+    assert new_result.reservation_key != old_result.reservation_key
+    new_obligation = service._output_obligations[new_result.reservation_key]
+    observed_before = set(new_obligation.observed_facts)
+    accepted_before = set(new_obligation.accepted_facts)
+
+    assert not service.discard_generated_output(
+        old_result.request_id,
+        reservation_key=old_result.reservation_key,
+    )
+
+    current = service.owned_wavs.get("reused")
+    assert current is not None
+    assert current.reservation_key == new_result.reservation_key
+    assert not current.cleanup_requested
+    assert not current.delete_confirmed
+    assert new_result.output_path.exists()
+    assert service._output_obligations[new_result.reservation_key] is new_obligation
+    assert new_obligation.observed_facts == observed_before
+    assert new_obligation.accepted_facts == accepted_before
+    assert service.discard_generated_output(
+        new_result.request_id,
+        reservation_key=new_result.reservation_key,
+    )
+
+
+def test_discard_requires_matching_request_and_reservation_identity(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(results.append)
+    service.generate("exact output", reference_audio, request_id="exact")
+    wait_until(qapp, lambda: len(results) == 1)
+    result = results[0]
+    obligation = service._output_obligations[result.reservation_key]
+
+    assert not service.discard_generated_output(
+        result.request_id,
+        reservation_key="wrong-reservation-key",
+    )
+    assert not service.discard_generated_output(
+        "wrong-request-id",
+        reservation_key=result.reservation_key,
+    )
+    assert service._output_obligations[result.reservation_key] is obligation
+    assert result.output_path.exists()
+    assert service.discard_generated_output(
+        result.request_id,
+        reservation_key=result.reservation_key,
+    )
+    assert not result.output_path.exists()
+
+
+def test_discard_obligation_outlives_success_request_until_boundary_recovers(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.max_files = 1
+    blocked_ids: set[str] = set()
+    block_cleanup_boundaries(registry, monkeypatch, blocked_ids)
+    results: list[TtsGenerationResult] = []
+    discard_results: list[bool] = []
+    shutdowns: list[bool] = []
+
+    def discard_across_boundary_failure(result: TtsGenerationResult) -> None:
+        results.append(result)
+        blocked_ids.add(result.request_id)
+        discard_results.append(
+            service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+        )
+
+    service.generation_succeeded.connect(discard_across_boundary_failure)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    service.generate("discard after success", reference_audio, request_id="A")
+    wait_until(qapp, lambda: len(results) == 1)
+
+    assert discard_results == [False]
+    assert service._accepted_requests == {}
+    obligation = next(iter(service._output_obligations.values()))
+    assert obligation.pending_facts == frozenset(
+        {OwnedWavFact.CLEANUP_REQUESTED}
+    )
+    assert not registry.get("A").cleanup_requested
+
+    service.shutdown()
+    wait_until(qapp, lambda: not service.is_running)
+    assert shutdowns == []
+
+    blocked_ids.clear()
+    service.retry_cleanup_handoffs()
+    wait_until(qapp, lambda: shutdowns == [True])
+
+    assert registry.get("A").delete_confirmed
+    assert service._output_obligations == {}
+    registry.reserve("replacement")
+
+
+def test_shutdown_close_refuses_registry_owned_pending_persistence(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    original_persist = registry._persist
+    storage_available = False
+    close_results: list[bool] = []
+
+    def fail_cleanup_persist() -> None:
+        record = registry.get("A")
+        if (
+            record is not None
+            and record.cleanup_requested
+            and not storage_available
+        ):
+            raise OSError("manifest unavailable")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_cleanup_persist)
+    service.shutdown_finished.connect(lambda: close_results.append(registry.close()))
+    service.generate("pending A", reference_audio, request_id="A")
+    service.cancel_pending(["A"])
+    service.shutdown()
+    wait_until(qapp, lambda: close_results == [False])
+
+    record = registry.get("A")
+    assert record is not None
+    assert record.cleanup_requested
+    assert record.manifest_dirty
+    assert not registry.is_closed
+    assert service._output_obligations == {}
+
+    storage_available = True
+    assert registry.retry_cleanup() == ("A",)
+    assert registry.close()
+    assert registry.is_closed
+
+
+def test_fixed_seed_tts_sequences_emit_one_terminal_per_request(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    rng = random.Random(20_260_910)
+    service = service_factory()
+    stderr: list[str] = []
+    terminal_events: list[tuple[str, str]] = []
+    terminal_records: dict[str, tuple[int | None, str, str, str, bool]] = {}
+    nested_states: list[tuple[int, str | None, bool]] = []
+    request_ids = [f"sequence-{index}" for index in range(24)]
+    generated_text = {
+        request_id: (
+            "__error__" if rng.randrange(4) == 0 else f"text {request_id}"
+        )
+        for request_id in request_ids[1:]
+    }
+    cancelled_ids = rng.sample(request_ids[1:], 8)
+    cancelled_set = set(cancelled_ids)
+    expected_outcomes = {request_ids[0]: "failed:protocol_error"}
+    expected_dispatches = {request_ids[0]: 1}
+    for request_id, text in generated_text.items():
+        if request_id in cancelled_set:
+            expected_outcomes[request_id] = "cancelled:pending_cancelled"
+            expected_dispatches[request_id] = 0
+        elif text == "__error__":
+            expected_outcomes[request_id] = "failed:generation_failed"
+            expected_dispatches[request_id] = 1
+        else:
+            expected_outcomes[request_id] = "succeeded"
+            expected_dispatches[request_id] = 1
+    service.stderr_received.connect(stderr.append)
+
+    def record_terminal(request_id: str, outcome: str) -> None:
+        request = tracked_request(service, request_id)
+        terminal_events.append((request_id, outcome))
+        terminal_records[request_id] = (
+            request.dispatched_generation,
+            request.lifecycle.value,
+            request.terminal_kind or "",
+            request.notification_state.value,
+            request.cleanup_handed_off,
+        )
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        record_terminal(result.request_id, "succeeded")
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def accept_failure(event: TtsFailure) -> None:
+        record_terminal(event.request_id, f"failed:{event.code}")
+        if event.request_id != request_ids[0]:
+            return
+        for request_id, text in generated_text.items():
+            service.generate(text, reference_audio, request_id=request_id)
+        outcome = service.cancel_pending(cancelled_ids)
+        assert set(outcome.removed_pending_ids) == set(cancelled_ids)
+        nested = QEventLoop()
+        QTimer.singleShot(175, nested.quit)
+        nested.exec()
+        transition = service._generation_transition
+        nested_states.append(
+            (
+                service.worker_generation,
+                service._active.request_id if service._active is not None else None,
+                transition is not None and transition.process_finalized,
+            )
+        )
+
+    service.generation_succeeded.connect(accept_success)
+    service.generation_failed.connect(accept_failure)
+    service.generation_cancelled.connect(
+        lambda event: record_terminal(
+            event.request_id,
+            f"cancelled:{event.reason}",
+        )
+    )
+
+    service.generate(
+        "__malformed_then_exit__",
+        reference_audio,
+        request_id=request_ids[0],
+    )
+
+    wait_until(qapp, lambda: len(terminal_events) == len(request_ids), timeout=8.0)
+    counts = Counter(request_id for request_id, _outcome in terminal_events)
+    assert set(counts) == set(request_ids)
+    assert all(count == 1 for count in counts.values())
+    assert dict(terminal_events) == expected_outcomes
+    dispatch_counts = dispatched_request_counts(stderr)
+    assert {
+        request_id: dispatch_counts[request_id] for request_id in request_ids
+    } == expected_dispatches
+    expected_generations = {
+        request_id: (
+            None
+            if expected_dispatches[request_id] == 0
+            else 1 if request_id == request_ids[0] else 2
+        )
+        for request_id in request_ids
+    }
+    assert {
+        request_id: record[0]
+        for request_id, record in terminal_records.items()
+    } == expected_generations
+    assert all(
+        lifecycle == "terminal"
+        and notification == "emitting"
+        and cleanup_handed_off
+        for _generation, lifecycle, _terminal, notification, cleanup_handed_off
+        in terminal_records.values()
+    )
+    assert {
+        request_id: terminal
+        for request_id, (_generation, _lifecycle, terminal, _notification, _cleanup)
+        in terminal_records.items()
+    } == {
+        request_id: outcome.split(":", 1)[0]
+        for request_id, outcome in expected_outcomes.items()
+    }
+    assert service._accepted_requests == {}
+    assert nested_states == [(1, None, True)]
+    assert service.worker_generation == 2
+    wait_until(
+        qapp,
+        lambda: all(
+            service.owned_wavs.get(request_id).delete_confirmed
+            for request_id in request_ids
+        ),
+    )

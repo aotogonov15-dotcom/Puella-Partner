@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import json
 import logging
 import os
 from pathlib import Path
+import re
 from time import perf_counter
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+
+from app.services.owned_wav_registry import (
+    DEFAULT_CLEANUP_RETRY_DELAYS_MS,
+    OwnedWavLimitExceeded,
+    OwnedWavFact,
+    OwnedWavHandoffAck,
+    OwnedWavRecord,
+    OwnedWavRegistry,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +36,7 @@ MAX_STDOUT_BUFFER_BYTES = 1_048_576
 MAX_STDERR_TAIL_CHARS = 16_384
 
 logger = logging.getLogger(__name__)
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 
 @dataclass(frozen=True)
@@ -48,6 +59,7 @@ class TtsGenerationResult:
     output_path: Path
     used_seed: int
     generation_seconds: float
+    reservation_key: str
     timing: TtsTimingMetrics | None = None
 
 
@@ -59,6 +71,24 @@ class TtsFailure:
     code: str
     message: str
     timing: TtsTimingMetrics | None = None
+
+
+@dataclass(frozen=True)
+class TtsCancellation:
+    """A generation request that ended by explicit cancellation, not failure."""
+
+    request_id: str
+    reason: str
+    timing: TtsTimingMetrics | None = None
+
+
+@dataclass(frozen=True)
+class CancelPendingResult:
+    """Classification of one idempotent pending-cancellation operation."""
+
+    removed_pending_ids: tuple[str, ...]
+    active_ids: tuple[str, ...]
+    not_pending_ids: tuple[str, ...]
 
 
 class TtsPreloadState(Enum):
@@ -88,25 +118,153 @@ class TtsPreloadFailure:
 
 
 @dataclass(frozen=True)
+class TtsPreloadCancellation:
+    """A preload request cancelled by shutdown before a worker response."""
+
+    request_id: str
+    reason: str
+
+
+class _RequestLifecycle(Enum):
+    PENDING = "pending"
+    DISPATCHED = "dispatched"
+    TERMINAL = "terminal"
+
+
+class _NotificationState(Enum):
+    PENDING = "pending"
+    EMITTING = "emitting"
+    EMITTED = "emitted"
+
+
+class _WorkerLifecycle(Enum):
+    STARTING = "starting"
+    RUNNING = "running"
+    RETIRING = "retiring"
+    RETIRED = "retired"
+
+
+@dataclass
 class _QueuedGenerationRequest:
     request_id: str
     text: str
     reference_audio: Path
     output_path: Path
+    reservation_key: str | None
     settings: dict[str, Any]
     request_started_at: float
     request_sequence: int
     is_first_request: bool
     worker_startup_required: bool
+    acceptance_order: int = 0
+    lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
+    dispatched_generation: int | None = None
+    terminal_kind: str | None = None
+    notification_state: _NotificationState = _NotificationState.PENDING
+    cleanup_handed_off: bool = False
+    generation_terminal_observed: bool = False
+
+    @property
+    def kind(self) -> str:
+        return "generate"
 
 
-@dataclass(frozen=True)
+@dataclass
 class _QueuedPreloadRequest:
     request_id: str
     reference_audio: Path
+    acceptance_order: int = 0
+    lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
+    dispatched_generation: int | None = None
+    terminal_kind: str | None = None
+    notification_state: _NotificationState = _NotificationState.PENDING
+    cleanup_handed_off: bool = True
+
+    @property
+    def kind(self) -> str:
+        return "preload"
 
 
 _QueuedRequest = _QueuedGenerationRequest | _QueuedPreloadRequest
+
+
+@dataclass
+class _OutputObligation:
+    reservation_key: str
+    request_id: str
+    output_path: Path
+    worker_generation: int | None = None
+    observed_facts: set[OwnedWavFact] = field(default_factory=set)
+    accepted_facts: set[OwnedWavFact] = field(default_factory=set)
+    persisted_facts: set[OwnedWavFact] = field(default_factory=set)
+    writer_active: bool = False
+    media_active: bool = False
+    awaiting_output_decision: bool = False
+    retry_attempt: int = 0
+    retry_token: object | None = None
+
+    @property
+    def pending_facts(self) -> frozenset[OwnedWavFact]:
+        return frozenset(self.observed_facts - self.accepted_facts)
+
+
+@dataclass
+class _WorkerGenerationRecord:
+    generation: int
+    process: QProcess
+    lifecycle: _WorkerLifecycle = _WorkerLifecycle.STARTING
+    stdout_buffer: bytes = b""
+    stderr_tail: str = ""
+    active_request: _QueuedRequest | None = None
+    readiness_state: TtsPreloadState = TtsPreloadState.NOT_STARTED
+    readiness_request_id: str | None = None
+    start_timer: QTimer | None = None
+    request_timer: QTimer | None = None
+    shutdown_timer: QTimer | None = None
+    forced_stop_timer: QTimer | None = None
+
+
+@dataclass(eq=False)
+class _TerminalizationBatch:
+    batch_id: int
+    kind: str
+    requests: tuple[_QueuedRequest, ...]
+    generation: int | None
+    process: QProcess | None
+    in_progress: bool = True
+
+
+@dataclass
+class _WorkerGenerationTransition:
+    worker: _WorkerGenerationRecord
+    reason: str | None = None
+    initiator_depth: int = 0
+    finalizer_active: bool = False
+    process_finalized: bool = False
+    residual_processing_complete: bool = False
+    forced_stop_requested: bool = False
+    failure_code: str | None = None
+    failure_message: str | None = None
+    failure_cohort: tuple[_QueuedRequest, ...] = ()
+    retirement_frozen: bool = False
+    retirement_cohort: tuple[_QueuedRequest, ...] = ()
+    retirement_batch: _TerminalizationBatch | None = None
+
+    @property
+    def process(self) -> QProcess:
+        return self.worker.process
+
+    @property
+    def generation(self) -> int:
+        return self.worker.generation
+
+    @property
+    def kill_timer(self) -> QTimer | None:
+        return self.worker.forced_stop_timer
+
+    @kill_timer.setter
+    def kill_timer(self, timer: QTimer | None) -> None:
+        self.worker.forced_stop_timer = timer
 
 
 class TtsService(QObject):
@@ -114,9 +272,11 @@ class TtsService(QObject):
 
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
+    generation_cancelled = Signal(object)
     preload_state_changed = Signal(object)
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
+    preload_cancelled = Signal(object)
     process_started = Signal()
     stderr_received = Signal(str)
     shutdown_finished = Signal()
@@ -147,6 +307,7 @@ class TtsService(QObject):
             else self._tts_root / ".venv" / "Scripts" / "python.exe"
         )
         self._output_dir = Path(output_dir).expanduser().resolve(strict=False)
+        self._owned_wavs: OwnedWavRegistry | None = None
         self._worker_arguments = worker_arguments or ["-m", "irodori_tts.local_worker"]
         self._generation_timeout_ms = self._resolve_generation_timeout(
             generation_timeout_ms
@@ -161,28 +322,27 @@ class TtsService(QObject):
         self._timer = timer
 
         self._process = process or QProcess(self)
-        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        self._process.started.connect(self._on_process_started)
-        self._process.readyReadStandardOutput.connect(self._read_stdout)
-        self._process.readyReadStandardError.connect(self._drain_stderr)
-        self._process.finished.connect(self._on_process_finished)
-        self._process.errorOccurred.connect(self._on_process_error)
-
-        self._start_timer = self._make_timer(self._on_start_timeout)
-        self._request_timer = self._make_timer(self._on_generation_timeout)
-        self._shutdown_timer = self._make_timer(self._on_shutdown_timeout)
-        self._kill_timer = self._make_timer(self._kill_process)
+        self._external_process = process is not None
+        self._worker_generation = 0
+        self._current_worker: _WorkerGenerationRecord | None = None
 
         self._queue: deque[_QueuedRequest] = deque()
-        self._active: _QueuedRequest | None = None
-        self._stdout_buffer = b""
         self._stderr_tail = ""
         self._closing = False
         self._shutdown_request_id: str | None = None
         self._shutdown_acknowledged = False
         self._shutdown_finished_emitted = False
         self._forced_stopping = False
-        self._handling_process_finished = False
+        self._generation_transition: _WorkerGenerationTransition | None = None
+        self._terminal_batches: list[_TerminalizationBatch] = []
+        self._batch_sequence = 0
+        self._accepted_requests: dict[int, _QueuedRequest] = {}
+        self._acceptance_sequence = 0
+        self._output_obligations: dict[str, _OutputObligation] = {}
+        self._protocol_processing_depth = 0
+        self._shutdown_completion_active = False
+        self._dispatch_scheduled = False
+        self._dispatching = False
         self._request_sequence = 0
         self._preload_state = TtsPreloadState.NOT_STARTED
         self._preload_request_id: str | None = None
@@ -193,8 +353,26 @@ class TtsService(QObject):
         return self._process.state() == QProcess.ProcessState.Running
 
     @property
+    def _active(self) -> _QueuedRequest | None:
+        worker = self._current_worker
+        return worker.active_request if worker is not None else None
+
+    @_active.setter
+    def _active(self, request: _QueuedRequest | None) -> None:
+        worker = self._current_worker
+        if worker is None:
+            if request is not None:
+                raise RuntimeError("an active request requires a worker generation")
+            return
+        worker.active_request = request
+
+    @property
     def process_id(self) -> int:
         return int(self._process.processId())
+
+    @property
+    def worker_generation(self) -> int:
+        return self._worker_generation
 
     @property
     def worker_startup_required(self) -> bool:
@@ -216,6 +394,26 @@ class TtsService(QObject):
     @property
     def stderr_tail(self) -> str:
         return self._stderr_tail
+
+    @property
+    def is_closing(self) -> bool:
+        return self._closing
+
+    @property
+    def owned_wavs(self) -> OwnedWavRegistry:
+        if self._owned_wavs is None:
+            self._owned_wavs = OwnedWavRegistry(
+                self._output_dir,
+                cleanup_retry_scheduler=self._schedule_cleanup_retry,
+            )
+        return self._owned_wavs
+
+    @staticmethod
+    def _schedule_cleanup_retry(
+        delay_ms: int,
+        callback: Callable[[], None],
+    ) -> None:
+        QTimer.singleShot(delay_ms, callback)
 
     def preload(
         self,
@@ -262,12 +460,42 @@ class TtsService(QObject):
                 "参照音声ファイルが見つかりません。",
             )
             return request_id
+        if _REQUEST_ID_RE.fullmatch(request_id) is None:
+            request = _QueuedPreloadRequest(
+                request_id=request_id,
+                reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+            )
+            self._emit_failure(
+                request,
+                "invalid_request_id",
+                "TTS preload request IDの形式が正しくありません。",
+            )
+            return request_id
+        if not self._tts_root.is_dir():
+            self._emit_failure(
+                request,
+                "tts_root_not_found",
+                "Irodori-TTS repositoryが見つかりません。",
+            )
+            return request_id
+        if not self._python_executable.is_file():
+            self._emit_failure(
+                request,
+                "executable_not_found",
+                "Irodori-TTS用Python executableが見つかりません。",
+            )
+            return request_id
         if not self._ensure_output_directory(request):
             return request_id
 
         self._last_preload_failure = None
-        self._set_preload_state(TtsPreloadState.LOADING)
+        # Queue ownership must be established before the synchronous state
+        # notification can reenter shutdown().
+        self._register_request(request)
         self._queue.append(request)
+        self._set_preload_state(TtsPreloadState.LOADING)
+        if self._closing:
+            return request_id
         self._dispatch_next()
         return request_id
 
@@ -285,12 +513,13 @@ class TtsService(QObject):
         self._request_sequence += 1
         request_sequence = self._request_sequence
         request_id = request_id or uuid4().hex
-        output_path = self._output_dir / f"{request_id}.wav"
+        output_path = self._output_dir / f"unreserved-{uuid4().hex}.wav"
         request = _QueuedGenerationRequest(
             request_id=request_id,
             text=text.strip(),
             reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
             output_path=output_path,
+            reservation_key=None,
             settings=dict(settings or {}),
             request_started_at=request_started_at,
             request_sequence=request_sequence,
@@ -305,6 +534,13 @@ class TtsService(QObject):
                 "音声生成serviceは終了処理中です。",
             )
             return request_id
+        if _REQUEST_ID_RE.fullmatch(request_id) is None:
+            self._emit_failure(
+                request,
+                "invalid_request_id",
+                "TTS request IDの形式が正しくありません。",
+            )
+            return request_id
         if not request.text:
             self._emit_failure(request, "empty_text", "音声化する文章がありません。")
             return request_id
@@ -315,35 +551,309 @@ class TtsService(QObject):
                 "参照音声ファイルが見つかりません。",
             )
             return request_id
+        if not self._tts_root.is_dir():
+            self._emit_failure(
+                request,
+                "tts_root_not_found",
+                "Irodori-TTS repositoryが見つかりません。",
+            )
+            return request_id
+        if not self._python_executable.is_file():
+            self._emit_failure(
+                request,
+                "executable_not_found",
+                "Irodori-TTS用Python executableが見つかりません。",
+            )
+            return request_id
         if not self._ensure_output_directory(request):
             return request_id
 
+        try:
+            # Registry-owned retry state is the only cleanup backlog source.
+            # A recovered store can free capacity before this reservation.
+            self.owned_wavs.retry_cleanup()
+            output_path = self.owned_wavs.reserve(request_id)
+        except OwnedWavLimitExceeded:
+            self._emit_failure(
+                request,
+                "cleanup_backlog_exceeded",
+                "音声出力fileの所有上限に達しました。",
+            )
+            return request_id
+        except ValueError:
+            self._emit_failure(
+                request,
+                "duplicate_request_id",
+                "TTS request IDが重複しています。",
+            )
+            return request_id
+        except OSError:
+            logger.exception("Failed to persist the owned WAV reservation")
+            self._emit_failure(
+                request,
+                "storage_failure",
+                "音声出力の所有情報を保存できませんでした。",
+            )
+            return request_id
+        except RuntimeError:
+            logger.exception("Owned WAV boundary validation failed")
+            self._emit_failure(
+                request,
+                "storage_failure",
+                "音声出力の所有領域を安全に確認できませんでした。",
+            )
+            return request_id
+        record = self.owned_wavs.get(request_id)
+        if record is None:
+            raise RuntimeError("owned WAV reservation disappeared after reserve")
+        request = _QueuedGenerationRequest(
+            request_id=request.request_id,
+            text=request.text,
+            reference_audio=request.reference_audio,
+            output_path=output_path,
+            reservation_key=record.reservation_key,
+            settings=request.settings,
+            request_started_at=request.request_started_at,
+            request_sequence=request.request_sequence,
+            is_first_request=request.is_first_request,
+            worker_startup_required=request.worker_startup_required,
+        )
+        self._output_obligations[record.reservation_key] = _OutputObligation(
+            reservation_key=record.reservation_key,
+            request_id=request.request_id,
+            output_path=output_path,
+        )
+
+        self._register_request(request)
         self._queue.append(request)
         self._dispatch_next()
         return request_id
+
+    def cancel_pending(self, request_ids: list[str] | tuple[str, ...]) -> CancelPendingResult:
+        """Remove only queued generation requests, preserving all remaining order."""
+
+        unique_ids = tuple(dict.fromkeys(request_ids))
+        requested = set(unique_ids)
+        active_id = (
+            self._active.request_id
+            if isinstance(self._active, _QueuedGenerationRequest)
+            else None
+        )
+        removable = {
+            request.request_id
+            for request in self._queue
+            if isinstance(request, _QueuedGenerationRequest)
+            and request.request_id in requested
+        }
+        removed_requests = [
+            request
+            for request in self._queue
+            if isinstance(request, _QueuedGenerationRequest)
+            and request.request_id in removable
+        ]
+        self._queue = deque(
+            request
+            for request in self._queue
+            if not (
+                isinstance(request, _QueuedGenerationRequest)
+                and request.request_id in removable
+            )
+        )
+
+        result = CancelPendingResult(
+            removed_pending_ids=tuple(
+                identity for identity in unique_ids if identity in removable
+            ),
+            active_ids=tuple(identity for identity in unique_ids if identity == active_id),
+            not_pending_ids=tuple(
+                identity
+                for identity in unique_ids
+                if identity not in removable and identity != active_id
+            ),
+        )
+        batch = self._begin_terminal_batch(
+            "pending_cancel",
+            tuple(removed_requests),
+        )
+        cancellations: list[tuple[_QueuedGenerationRequest, TtsCancellation]] = []
+        try:
+            for request in removed_requests:
+                request.cleanup_handed_off = self._request_generation_cleanup(request)
+                if self._claim_terminal(request, "cancelled"):
+                    cancellations.append(
+                        (
+                            request,
+                            TtsCancellation(
+                                request_id=request.request_id,
+                                reason="pending_cancelled",
+                                timing=self._complete_timing(request),
+                            ),
+                        )
+                    )
+            for request, cancellation in cancellations:
+                self._emit_claimed_generation_cancelled(request, cancellation)
+        finally:
+            self._finish_terminal_batch(batch)
+        return result
+
+    def reference_generated_output(
+        self,
+        request_id: str,
+        output_path: Path | str,
+    ) -> bool:
+        """Transfer a ready owned WAV to a playback reference."""
+
+        candidate = Path(output_path).expanduser().resolve(strict=False)
+        obligation = self._find_output_obligation(
+            request_id=request_id,
+            output_path=candidate,
+        )
+        try:
+            if obligation is None:
+                record = self.owned_wavs.get(request_id)
+                if (
+                    record is None
+                    or not self.owned_wavs.owns(candidate)
+                    or record.path.resolve(strict=False) != candidate
+                ):
+                    return False
+                obligation = self._compatibility_output_obligation(record)
+            ack = self.owned_wavs.mark_referenced_reservation(
+                obligation.reservation_key
+            )
+        except (KeyError, OSError, RuntimeError, ValueError):
+            logger.exception("Failed to reference generated WAV")
+            return False
+        self._apply_output_ack(obligation, ack)
+        obligation.awaiting_output_decision = False
+        obligation.media_active = True
+        return True
+
+    def release_generated_output(self, output_path: Path | str) -> bool:
+        """Release and clean an owned WAV after AudioPlayer detached its source."""
+
+        candidate = Path(output_path).expanduser().resolve(strict=False)
+        obligation = self._find_output_obligation(output_path=candidate)
+        if obligation is None:
+            try:
+                request_id = self.owned_wavs.request_id_for_path(candidate)
+                record = (
+                    self.owned_wavs.get(request_id)
+                    if request_id is not None
+                    else None
+                )
+            except (OSError, RuntimeError):
+                record = None
+            if record is None:
+                return False
+            obligation = self._compatibility_output_obligation(record)
+        # AudioPlayer emits source_released only after physical backend
+        # destruction. Preserve that irreversible fact before Registry I/O.
+        obligation.media_active = False
+        obligation.awaiting_output_decision = False
+        obligation.observed_facts.update(
+            {
+                OwnedWavFact.MEDIA_RELEASED,
+                OwnedWavFact.CLEANUP_REQUESTED,
+            }
+        )
+        self._retry_output_obligation(obligation)
+        return {
+            OwnedWavFact.MEDIA_RELEASED,
+            OwnedWavFact.CLEANUP_REQUESTED,
+        }.issubset(obligation.accepted_facts)
+
+    def discard_generated_output(
+        self,
+        request_id: str,
+        *,
+        reservation_key: str,
+    ) -> bool:
+        """Discard only the exact immutable output named by the caller."""
+
+        obligation = self._output_obligations.get(reservation_key)
+        if obligation is None or obligation.request_id != request_id:
+            return False
+        if obligation.media_active:
+            return False
+        # Record discard responsibility before a boundary/persistence call.
+        obligation.awaiting_output_decision = False
+        obligation.observed_facts.add(OwnedWavFact.CLEANUP_REQUESTED)
+        self._retry_output_obligation(obligation)
+        return OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts
+
+    def retry_cleanup_handoffs(self) -> None:
+        """Retry terminal requests whose cleanup owner was not established."""
+
+        for obligation in tuple(self._output_obligations.values()):
+            if obligation.pending_facts:
+                obligation.retry_attempt = 0
+                self._retry_output_obligation(obligation)
 
     def shutdown(self) -> None:
         """Request graceful asynchronous worker shutdown."""
 
         if self._closing:
+            self.retry_cleanup_handoffs()
+            self._maybe_finish_shutdown()
             return
         self._closing = True
+        self._claim_unowned_outputs_for_shutdown()
 
-        while self._queue:
-            self._emit_failure(
-                self._queue.popleft(),
-                "service_shutting_down",
-                "アプリ終了のため音声生成を中止しました。",
-            )
+        requests = tuple(self._queue)
+        self._queue.clear()
+        batch = self._begin_terminal_batch("shutdown_cancel", requests)
+        notifications: list[tuple[_QueuedRequest, object]] = []
+        try:
+            for request in requests:
+                if isinstance(request, _QueuedGenerationRequest):
+                    request.cleanup_handed_off = (
+                        self._cleanup_generation_after_terminal(request)
+                    )
+                    if self._claim_terminal(request, "cancelled"):
+                        notifications.append(
+                            (
+                                request,
+                                TtsCancellation(
+                                    request_id=request.request_id,
+                                    reason="service_shutting_down",
+                                    timing=self._complete_timing(request),
+                                ),
+                            )
+                        )
+                elif self._claim_terminal(request, "cancelled"):
+                    notifications.append(
+                        (
+                            request,
+                            TtsPreloadCancellation(
+                                request_id=request.request_id,
+                                reason="service_shutting_down",
+                            ),
+                        )
+                    )
+            for request, notification in notifications:
+                if isinstance(request, _QueuedGenerationRequest):
+                    if not isinstance(notification, TtsCancellation):
+                        raise TypeError("generation cancellation type mismatch")
+                    self._emit_claimed_generation_cancelled(request, notification)
+                else:
+                    if not isinstance(notification, TtsPreloadCancellation):
+                        raise TypeError("preload cancellation type mismatch")
+                    self._emit_claimed_preload_cancelled(request, notification)
+        finally:
+            self._finish_terminal_batch(batch)
 
+        worker = self._current_worker
         if self._process.state() == QProcess.ProcessState.NotRunning:
             self._set_preload_state(TtsPreloadState.NOT_STARTED)
-            self._emit_shutdown_finished_once()
+            self._maybe_finish_shutdown()
             return
 
-        self._shutdown_timer.start(self._shutdown_timeout_ms)
+        if worker is not None and worker.shutdown_timer is not None:
+            worker.shutdown_timer.start(self._shutdown_timeout_ms)
         if self._process.state() == QProcess.ProcessState.Running and self._active is None:
             self._send_shutdown_request()
+        self._maybe_finish_shutdown()
 
     def shutdown_and_wait(self) -> None:
         """Perform a short bounded cleanup during application teardown only."""
@@ -394,11 +904,34 @@ class TtsService(QObject):
         return True
 
     def _dispatch_next(self) -> None:
-        if self._handling_process_finished:
+        if self._dispatch_scheduled:
             return
+        self._dispatch_scheduled = True
+        QTimer.singleShot(0, self._run_dispatch)
+
+    def _run_dispatch(self) -> None:
+        self._dispatch_scheduled = False
+        if self._dispatching:
+            self._dispatch_next()
+            return
+        self._dispatching = True
+        try:
+            self._pump_queue()
+        finally:
+            self._dispatching = False
+            self._maybe_finish_shutdown()
+
+    def _pump_queue(self) -> None:
         if self._closing:
-            if self._active is None and self.is_running:
+            if (
+                self._active is None
+                and self.is_running
+                and not self._terminal_batches
+                and self._generation_transition is None
+            ):
                 self._send_shutdown_request()
+            return
+        if not self._can_dispatch():
             return
         if self._active is not None or not self._queue:
             return
@@ -414,8 +947,38 @@ class TtsService(QObject):
         if state == QProcess.ProcessState.Starting:
             return
 
-        self._active = self._queue.popleft()
+        request = self._queue.popleft()
+        worker = self._current_worker
+        if worker is None:
+            raise RuntimeError("running process has no worker generation record")
+        request.lifecycle = _RequestLifecycle.DISPATCHED
+        request.dispatched_generation = worker.generation
+        self._active = request
         self._send_active_request()
+
+    def _can_dispatch(self) -> bool:
+        if (
+            self._closing
+            or self._forced_stopping
+            or self._protocol_processing_depth != 0
+            or self._generation_transition is not None
+            or self._terminal_batches
+        ):
+            return False
+        worker = self._current_worker
+        state = self._process.state()
+        if worker is None:
+            return state == QProcess.ProcessState.NotRunning
+        return (
+            worker.lifecycle == _WorkerLifecycle.STARTING
+            and state == QProcess.ProcessState.Starting
+        ) or (
+            worker.lifecycle == _WorkerLifecycle.RUNNING
+            and state == QProcess.ProcessState.Running
+        ) or (
+            worker.lifecycle == _WorkerLifecycle.RETIRED
+            and state == QProcess.ProcessState.NotRunning
+        )
 
     def _start_process(self) -> None:
         if not self._tts_root.is_dir():
@@ -431,15 +994,73 @@ class TtsService(QObject):
             )
             return
 
-        self._stdout_buffer = b""
-        self._process.setProgram(str(self._python_executable))
-        self._process.setArguments(self._worker_arguments)
-        self._process.setWorkingDirectory(str(self._tts_root))
-        self._start_timer.start(self._start_timeout_ms)
-        self._process.start()
+        if self._current_worker is not None and not self._external_process:
+            retired_process = self._process
+            self._process = QProcess(self)
+            retired_process.deleteLater()
+        self._worker_generation += 1
+        worker = _WorkerGenerationRecord(
+            generation=self._worker_generation,
+            process=self._process,
+        )
+        worker.start_timer = self._make_timer(
+            lambda owned_worker=worker: self._on_start_timeout(owned_worker)
+        )
+        worker.request_timer = self._make_timer(
+            lambda owned_worker=worker: self._on_generation_timeout(owned_worker)
+        )
+        worker.shutdown_timer = self._make_timer(
+            lambda owned_worker=worker: self._on_shutdown_timeout(owned_worker)
+        )
+        self._current_worker = worker
+        self._connect_process(worker)
 
-    def _on_process_started(self) -> None:
-        self._start_timer.stop()
+        process = worker.process
+        process.setProgram(str(self._python_executable))
+        process.setArguments(self._worker_arguments)
+        process.setWorkingDirectory(str(self._tts_root))
+        worker.start_timer.start(self._start_timeout_ms)
+        process.start()
+
+    def _connect_process(self, worker: _WorkerGenerationRecord) -> None:
+        process = worker.process
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        process.started.connect(
+            lambda owned_worker=worker: self._on_process_started(owned_worker)
+        )
+        process.readyReadStandardOutput.connect(
+            lambda owned_worker=worker: self._read_stdout(owned_worker)
+        )
+        process.readyReadStandardError.connect(
+            lambda owned_worker=worker: self._drain_stderr(owned_worker)
+        )
+        process.finished.connect(
+            lambda exit_code, exit_status, owned_worker=worker: self._on_process_finished(
+                owned_worker,
+                exit_code,
+                exit_status,
+            )
+        )
+        process.errorOccurred.connect(
+            lambda error, owned_worker=worker: self._on_process_error(
+                owned_worker,
+                error,
+            )
+        )
+
+    def _owns_worker(self, worker: _WorkerGenerationRecord) -> bool:
+        return (
+            worker is self._current_worker
+            and worker.process is self._process
+            and worker.generation == self._worker_generation
+        )
+
+    def _on_process_started(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
+            return
+        if worker.start_timer is not None:
+            worker.start_timer.stop()
+        worker.lifecycle = _WorkerLifecycle.RUNNING
         self.process_started.emit()
         if self._closing:
             if self._active is None:
@@ -449,10 +1070,13 @@ class TtsService(QObject):
 
     def _send_active_request(self) -> None:
         request = self._active
-        if request is None:
+        worker = self._current_worker
+        if request is None or worker is None:
             return
 
         if isinstance(request, _QueuedPreloadRequest):
+            worker.readiness_state = TtsPreloadState.LOADING
+            worker.readiness_request_id = request.request_id
             payload = {
                 "id": request.request_id,
                 "type": "preload",
@@ -480,42 +1104,93 @@ class TtsService(QObject):
             )
             return
 
-        if self._process.write(encoded) < 0:
+        if isinstance(request, _QueuedGenerationRequest):
+            obligation = self._required_output_obligation(request)
+            try:
+                self.owned_wavs.mark_writing_reservation(
+                    obligation.reservation_key
+                )
+            except (OSError, RuntimeError):
+                logger.exception("Failed to persist WAV writing state")
+                self._complete_active_failure(
+                    "storage_failure",
+                    "音声出力の所有情報を保存できませんでした。",
+                )
+                return
+            obligation.worker_generation = worker.generation
+            obligation.writer_active = True
+
+        if worker.process.write(encoded) < 0:
             self._protocol_failure("TTS workerへrequestを書き込めませんでした。")
             return
-        self._request_timer.start(timeout_ms)
+        if worker.request_timer is not None:
+            worker.request_timer.start(timeout_ms)
 
-    def _read_stdout(self) -> None:
-        self._stdout_buffer += bytes(self._process.readAllStandardOutput())
-        if len(self._stdout_buffer) > MAX_STDOUT_BUFFER_BYTES:
-            self._protocol_failure("TTS workerのresponseが大きすぎます。")
+    def _read_stdout(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
             return
+        process = worker.process
+        generation = worker.generation
+        raw = bytes(process.readAllStandardOutput())
+        transition = self._generation_transition
+        if (
+            transition is not None
+            and transition.process is process
+            and transition.generation == generation
+            and transition.failure_code is not None
+        ):
+            # Once this generation owns a failure cohort, all further stdout
+            # belongs to its draining process. It must not be reclassified as
+            # healthy protocol corruption or affect callback-queued requests.
+            return
+        worker.stdout_buffer += raw
+        self._protocol_processing_depth += 1
+        try:
+            if len(worker.stdout_buffer) > MAX_STDOUT_BUFFER_BYTES:
+                self._protocol_failure("TTS workerのresponseが大きすぎます。")
+                return
 
-        while b"\n" in self._stdout_buffer:
-            raw_line, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
-            if not raw_line:
-                self._protocol_failure("TTS workerが空のresponseを返しました。")
-                return
-            try:
-                line = raw_line.decode("utf-8", errors="strict")
-                response = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._protocol_failure("TTS workerのresponse形式が正しくありません。")
-                return
-            if not isinstance(response, dict):
-                self._protocol_failure("TTS workerのresponseはJSON objectではありません。")
-                return
-            if not self._handle_response(response):
-                return
+            while b"\n" in worker.stdout_buffer:
+                raw_line, worker.stdout_buffer = worker.stdout_buffer.split(b"\n", 1)
+                if not raw_line:
+                    self._protocol_failure("TTS workerが空のresponseを返しました。")
+                    return
+                try:
+                    line = raw_line.decode("utf-8", errors="strict")
+                    response = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._protocol_failure("TTS workerのresponse形式が正しくありません。")
+                    return
+                if not isinstance(response, dict):
+                    self._protocol_failure("TTS workerのresponseはJSON objectではありません。")
+                    return
+                if not self._handle_response(response, worker):
+                    return
+        finally:
+            self._protocol_processing_depth -= 1
+            self._maybe_finish_shutdown()
+            if (
+                self._protocol_processing_depth == 0
+                and self._queue
+                and self._can_dispatch()
+            ):
+                self._dispatch_next()
 
-    def _handle_response(self, response: dict[str, Any]) -> bool:
+    def _handle_response(
+        self,
+        response: dict[str, Any],
+        worker: _WorkerGenerationRecord,
+    ) -> bool:
+        if not self._owns_worker(worker):
+            return False
         response_id = response.get("id")
         if self._shutdown_request_id is not None and self._active is None:
             if response_id != self._shutdown_request_id or response.get("ok") is not True:
                 self._protocol_failure("TTS workerのshutdown responseが正しくありません。")
                 return False
             self._shutdown_acknowledged = True
-            self._shutdown_timer.start(self._shutdown_timeout_ms)
+            if worker.shutdown_timer is not None:
+                worker.shutdown_timer.start(self._shutdown_timeout_ms)
             return True
 
         request = self._active
@@ -550,16 +1225,26 @@ class TtsService(QObject):
                 self._protocol_failure("TTS workerのpreload responseが正しくありません。")
                 return False
 
-            self._request_timer.stop()
+            if not self._claim_terminal(request, "succeeded"):
+                return True
+            if worker.request_timer is not None:
+                worker.request_timer.stop()
             self._active = None
+            worker.readiness_state = TtsPreloadState.READY
+            worker.readiness_request_id = request.request_id
             self._last_preload_failure = None
-            self._set_preload_state(TtsPreloadState.READY)
-            self.preload_succeeded.emit(
-                TtsPreloadResult(
-                    request_id=request.request_id,
-                    already_loaded=already_loaded,
+            request.notification_state = _NotificationState.EMITTING
+            try:
+                self._set_preload_state(TtsPreloadState.READY)
+                self.preload_succeeded.emit(
+                    TtsPreloadResult(
+                        request_id=request.request_id,
+                        already_loaded=already_loaded,
+                    )
                 )
-            )
+            finally:
+                request.notification_state = _NotificationState.EMITTED
+                self._settle_request(request)
             self._dispatch_next()
             return True
 
@@ -581,34 +1266,272 @@ class TtsService(QObject):
             self._protocol_failure("TTS workerの出力音声を確認できませんでした。")
             return False
 
-        self._request_timer.stop()
-        timing = self._complete_timing(request)
-        self._active = None
-        self._last_preload_failure = None
-        self._set_preload_state(TtsPreloadState.READY)
-        self.generation_succeeded.emit(
-            TtsGenerationResult(
-                request_id=request.request_id,
-                output_path=output_path,
-                used_seed=used_seed,
-                generation_seconds=float(generation_seconds),
-                timing=timing,
+        obligation = self._required_output_obligation(request)
+        obligation.writer_active = False
+        obligation.observed_facts.add(OwnedWavFact.WRITER_FINISHED)
+        try:
+            ready_ack = self.owned_wavs.acknowledge_ready(
+                obligation.reservation_key,
+                output_path,
             )
-        )
+        except (RuntimeError, ValueError):
+            self._protocol_failure("TTS workerの出力音声の所有権を確認できませんでした。")
+            return False
+        self._apply_output_ack(obligation, ready_ack)
+        if not ready_ack.persisted(OwnedWavFact.WRITER_FINISHED):
+            self._complete_active_failure(
+                "storage_failure",
+                "音声出力の所有情報を保存できませんでした。",
+            )
+            return True
+
+        if worker.request_timer is not None:
+            worker.request_timer.stop()
+        timing = self._complete_timing(request)
+        if not self._claim_terminal(request, "succeeded"):
+            return True
+        self._active = None
+        worker.readiness_state = TtsPreloadState.READY
+        self._last_preload_failure = None
+        obligation.awaiting_output_decision = True
+        request.cleanup_handed_off = True
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            self._set_preload_state(TtsPreloadState.READY)
+            self.generation_succeeded.emit(
+                TtsGenerationResult(
+                    request_id=request.request_id,
+                    output_path=output_path,
+                    used_seed=used_seed,
+                    generation_seconds=float(generation_seconds),
+                    reservation_key=obligation.reservation_key,
+                    timing=timing,
+                )
+            )
+        finally:
+            if self._closing:
+                # The receiver may already have referenced the WAV. Otherwise
+                # record cleanup intent before this request can settle and
+                # shutdown completion can become externally visible.
+                if obligation.media_active:
+                    request.cleanup_handed_off = True
+                else:
+                    obligation.awaiting_output_decision = False
+                    obligation.observed_facts.add(
+                        OwnedWavFact.CLEANUP_REQUESTED
+                    )
+                    self._retry_output_obligation(obligation)
+                    request.cleanup_handed_off = (
+                        OwnedWavFact.CLEANUP_REQUESTED
+                        in obligation.accepted_facts
+                    )
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
         self._dispatch_next()
         return True
 
+    def _register_request(self, request: _QueuedRequest) -> None:
+        self._acceptance_sequence += 1
+        request.acceptance_order = self._acceptance_sequence
+        request.lifecycle = _RequestLifecycle.PENDING
+        self._accepted_requests[request.acceptance_order] = request
+
+    def _settle_request(self, request: _QueuedRequest) -> None:
+        if not self._request_terminal_work_complete(request):
+            self._schedule_cleanup_handoff_retry(request)
+            return
+        current = self._accepted_requests.get(request.acceptance_order)
+        if current is request:
+            self._accepted_requests.pop(request.acceptance_order, None)
+        for batch in tuple(self._terminal_batches):
+            if any(item is request for item in batch.requests):
+                self._finish_terminal_batch(batch)
+        transition = self._generation_transition
+        if (
+            transition is not None
+            and request.dispatched_generation == transition.generation
+        ):
+            self._try_complete_generation_transition(transition)
+        self._maybe_finish_shutdown()
+
+    @staticmethod
+    def _request_terminal_work_complete(request: _QueuedRequest) -> bool:
+        return (
+            request.lifecycle is _RequestLifecycle.TERMINAL
+            and request.notification_state is _NotificationState.EMITTED
+            and request.cleanup_handed_off
+        )
+
+    def _begin_terminal_batch(
+        self,
+        kind: str,
+        requests: tuple[_QueuedRequest, ...],
+    ) -> _TerminalizationBatch:
+        self._batch_sequence += 1
+        batch = _TerminalizationBatch(
+            batch_id=self._batch_sequence,
+            kind=kind,
+            requests=requests,
+            generation=(
+                self._current_worker.generation
+                if self._current_worker is not None
+                else None
+            ),
+            process=(
+                self._current_worker.process
+                if self._current_worker is not None
+                else None
+            ),
+        )
+        self._terminal_batches.append(batch)
+        return batch
+
+    def _finish_terminal_batch(self, batch: _TerminalizationBatch) -> None:
+        if not batch.in_progress:
+            return
+        incomplete = tuple(
+            request
+            for request in batch.requests
+            if not self._request_terminal_work_complete(request)
+        )
+        if incomplete:
+            for request in incomplete:
+                self._schedule_cleanup_handoff_retry(request)
+            return
+        batch.in_progress = False
+        if batch in self._terminal_batches:
+            self._terminal_batches.remove(batch)
+        self._maybe_finish_shutdown()
+        if not self._closing and self._queue:
+            self._dispatch_next()
+
     def _complete_active_failure(self, code: str, message: str) -> None:
         request = self._active
+        worker = self._current_worker
         if request is None:
             return
-        self._request_timer.stop()
+        if worker is not None and worker.request_timer is not None:
+            worker.request_timer.stop()
         self._active = None
-        self._emit_failure(request, code, message)
+        batch = self._begin_terminal_batch("request_failure", (request,))
+        notification: object | None = None
+        if isinstance(request, _QueuedGenerationRequest):
+            request.cleanup_handed_off = self._cleanup_generation_after_terminal(
+                request
+            )
+        notification = self._prepare_failure(request, code, message)
+        try:
+            if notification is not None:
+                self._emit_claimed_failure(request, notification)
+        finally:
+            self._finish_terminal_batch(batch)
         self._dispatch_next()
 
+    def _freeze_retirement_cohort(
+        self,
+        transition: _WorkerGenerationTransition,
+    ) -> _TerminalizationBatch:
+        """Detach the old generation's fixed cohort before any callback."""
+
+        if transition.retirement_frozen:
+            batch = transition.retirement_batch
+            if batch is None:
+                raise RuntimeError("a frozen retirement cohort must own a batch")
+            return batch
+
+        if transition.failure_code is not None:
+            cohort = transition.failure_cohort
+        else:
+            requests: list[_QueuedRequest] = []
+            active = transition.worker.active_request
+            if active is not None:
+                requests.append(active)
+            requests.extend(self._queue)
+            self._queue.clear()
+            cohort = tuple(requests)
+
+        transition.retirement_frozen = True
+        transition.retirement_cohort = cohort
+        batch = self._begin_terminal_batch("worker_retirement", cohort)
+        transition.retirement_batch = batch
+        return batch
+
+    def _terminalize_frozen_failures(
+        self,
+        requests: tuple[_QueuedRequest, ...],
+        code: str,
+        message: str,
+    ) -> None:
+        """Complete one already-frozen failure cohort without global lookups."""
+
+        if self._active in requests:
+            self._active = None
+        notifications: list[tuple[_QueuedRequest, object]] = []
+        for request in requests:
+            if isinstance(request, _QueuedGenerationRequest):
+                request.cleanup_handed_off = (
+                    self._cleanup_generation_after_terminal(request)
+                )
+            notification = self._prepare_failure(request, code, message)
+            if notification is not None:
+                notifications.append((request, notification))
+        for request, notification in notifications:
+            self._emit_claimed_failure(request, notification)
+
+    def _terminalize_frozen_cancellations(
+        self,
+        requests: tuple[_QueuedRequest, ...],
+        *,
+        reason: str,
+    ) -> None:
+        """Complete one already-frozen cancellation cohort exactly once."""
+
+        if self._active in requests:
+            self._active = None
+        notifications: list[tuple[_QueuedRequest, object]] = []
+        for request in requests:
+            if isinstance(request, _QueuedGenerationRequest):
+                request.cleanup_handed_off = (
+                    self._cleanup_generation_after_terminal(request)
+                )
+                if self._claim_terminal(request, "cancelled"):
+                    notifications.append(
+                        (
+                            request,
+                            TtsCancellation(
+                                request_id=request.request_id,
+                                reason=reason,
+                                timing=self._complete_timing(request),
+                            ),
+                        )
+                    )
+            elif self._claim_terminal(request, "cancelled"):
+                notifications.append(
+                    (
+                        request,
+                        TtsPreloadCancellation(
+                            request_id=request.request_id,
+                            reason=reason,
+                        ),
+                    )
+                )
+        for request, notification in notifications:
+            if isinstance(request, _QueuedGenerationRequest):
+                if not isinstance(notification, TtsCancellation):
+                    raise TypeError("generation cancellation type mismatch")
+                self._emit_claimed_generation_cancelled(request, notification)
+            else:
+                if not isinstance(notification, TtsPreloadCancellation):
+                    raise TypeError("preload cancellation type mismatch")
+                self._emit_claimed_preload_cancelled(request, notification)
+
     def _send_shutdown_request(self) -> None:
-        if self._shutdown_request_id is not None or not self.is_running:
+        worker = self._current_worker
+        if (
+            worker is None
+            or self._shutdown_request_id is not None
+            or not self.is_running
+        ):
             return
         self._shutdown_request_id = f"shutdown-{uuid4().hex}"
         payload = {
@@ -616,25 +1539,32 @@ class TtsService(QObject):
             "type": "shutdown",
         }
         encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        if self._process.write(encoded) < 0:
+        if worker.process.write(encoded) < 0:
             self._begin_forced_stop()
 
-    def _drain_stderr(self) -> None:
-        raw = bytes(self._process.readAllStandardError())
+    def _drain_stderr(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
+            return
+        raw = bytes(worker.process.readAllStandardError())
         if not raw:
             return
         text = raw.decode("utf-8", errors="replace")
+        worker.stderr_tail = (worker.stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
         self._stderr_tail = (self._stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
         logger.info("Irodori-TTS worker: %s", text.rstrip())
         self.stderr_received.emit(text)
 
-    def _on_start_timeout(self) -> None:
+    def _on_start_timeout(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
+            return
         self._fail_and_force_stop(
             "process_start_timeout",
             "TTS workerの起動がtimeoutしました。",
         )
 
-    def _on_generation_timeout(self) -> None:
+    def _on_generation_timeout(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
+            return
         if isinstance(self._active, _QueuedPreloadRequest):
             self._fail_and_force_stop(
                 "preload_timeout",
@@ -646,117 +1576,568 @@ class TtsService(QObject):
             "音声生成がtimeoutしました。",
         )
 
-    def _on_shutdown_timeout(self) -> None:
+    def _on_shutdown_timeout(self, worker: _WorkerGenerationRecord) -> None:
+        if not self._owns_worker(worker):
+            return
         self._begin_forced_stop()
 
-    def _on_process_error(self, error: QProcess.ProcessError) -> None:
+    def _on_process_error(
+        self,
+        worker: _WorkerGenerationRecord,
+        error: QProcess.ProcessError,
+    ) -> None:
+        if not self._owns_worker(worker):
+            return
         if error == QProcess.ProcessError.FailedToStart:
-            self._start_timer.stop()
-            self._fail_all("process_start_failed", "TTS workerを起動できませんでした。")
+            if worker.start_timer is not None:
+                worker.start_timer.stop()
+            transition = self._enter_generation_transition(worker)
+            if transition is None:
+                return
+            transition.reason = "process_start_failed"
+            transition.initiator_depth += 1
+            try:
+                self._fail_all(
+                    "process_start_failed",
+                    "TTS workerを起動できませんでした。",
+                    transition=transition,
+                )
+                transition.residual_processing_complete = True
+                transition.process_finalized = True
+                worker.lifecycle = _WorkerLifecycle.RETIRED
+            finally:
+                transition.initiator_depth -= 1
+                self._try_complete_generation_transition(transition)
             return
         if error in {QProcess.ProcessError.ReadError, QProcess.ProcessError.WriteError}:
             self._protocol_failure("TTS workerとの通信に失敗しました。")
 
     def _on_process_finished(
         self,
+        worker: _WorkerGenerationRecord,
         exit_code: int,
         exit_status: QProcess.ExitStatus,
     ) -> None:
-        self._start_timer.stop()
-        self._request_timer.stop()
-        self._shutdown_timer.stop()
-        self._kill_timer.stop()
-        self._drain_stderr()
-        self._handling_process_finished = True
-        if self._process.bytesAvailable():
-            self._read_stdout()
-        self._handling_process_finished = False
+        if not self._owns_worker(worker):
+            return
+        process = worker.process
+        transition = self._enter_generation_transition(worker)
+        if transition is None or transition.finalizer_active or transition.process_finalized:
+            return
+        if transition.reason == "worker_retirement":
+            transition.reason = "process_finished"
+        retirement_batch = self._freeze_retirement_cohort(transition)
+        transition.finalizer_active = True
+        try:
+            self._stop_worker_timers(worker)
+            if transition.kill_timer is not None:
+                transition.kill_timer.stop()
 
-        was_forced = self._forced_stopping
-        self._forced_stopping = False
-        if not was_forced and not self._closing and (self._active or self._queue):
-            code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
-            message = (
-                "TTS workerがresponseを返さず終了しました。"
-                if exit_code == 0
-                else "TTS workerが異常終了しました。"
-            )
-            self._fail_all(code, message)
+            # A confirmed QProcess exit is the physical boundary after which
+            # no request owned by this worker generation can write again.
+            for obligation in tuple(self._output_obligations.values()):
+                if (
+                    obligation.worker_generation == worker.generation
+                    and obligation.writer_active
+                ):
+                    obligation.writer_active = False
+                    obligation.observed_facts.add(
+                        OwnedWavFact.WRITER_FINISHED
+                    )
+                    obligation.retry_attempt = 0
+                    self._retry_output_obligation(obligation)
+            self._drain_stderr(worker)
+            if process.bytesAvailable() or worker.stdout_buffer:
+                self._read_stdout(worker)
+            transition.residual_processing_complete = True
 
-        if (
-            not self._closing
-            and not was_forced
-            and self._preload_state == TtsPreloadState.READY
-        ):
-            code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
-            message = (
-                "TTS workerが終了したため、事前読み込み状態が失われました。"
-                if exit_code == 0
-                else "TTS workerが異常終了したため、事前読み込み状態が失われました。"
+            was_forced = self._forced_stopping
+            self._forced_stopping = False
+            preload_request_id = (
+                worker.readiness_request_id
+                if not self._closing
+                and not was_forced
+                and worker.readiness_state == TtsPreloadState.READY
+                else None
             )
-            failure = TtsPreloadFailure(
-                request_id=self._preload_request_id,
-                code=code,
-                message=message,
+            unresolved = tuple(
+                request
+                for request in transition.retirement_cohort
+                if request.terminal_kind is None
             )
-            self._record_preload_failure(failure)
-            self.preload_failed.emit(failure)
+            if unresolved:
+                if self._closing:
+                    self._terminalize_frozen_cancellations(
+                        unresolved,
+                        reason="service_shutting_down",
+                    )
+                else:
+                    code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
+                    message = (
+                        "TTS workerがresponseを返さず終了しました。"
+                        if exit_code == 0
+                        else "TTS workerが異常終了しました。"
+                    )
+                    if transition.failure_code is None:
+                        transition.failure_code = code
+                        transition.failure_message = message
+                        transition.failure_cohort = unresolved
+                    self._terminalize_frozen_failures(
+                        unresolved,
+                        transition.failure_code or code,
+                        transition.failure_message or message,
+                    )
 
-        self._active = None
-        self._stdout_buffer = b""
-        self._shutdown_request_id = None
-        if self._closing:
-            self._set_preload_state(TtsPreloadState.NOT_STARTED)
-            self._emit_shutdown_finished_once()
-        elif self._queue:
-            QTimer.singleShot(0, self._dispatch_next)
+            if preload_request_id is not None:
+                code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
+                message = (
+                    "TTS workerが終了したため、事前読み込み状態が失われました。"
+                    if exit_code == 0
+                    else "TTS workerが異常終了したため、事前読み込み状態が失われました。"
+                )
+                self._emit_worker_preload_failure(
+                    worker,
+                    preload_request_id,
+                    code,
+                    message,
+                )
+            worker.stdout_buffer = b""
+            self._shutdown_request_id = None
+            if self._closing:
+                self._set_preload_state(TtsPreloadState.NOT_STARTED)
+        finally:
+            transition.residual_processing_complete = True
+            transition.process_finalized = True
+            worker.lifecycle = _WorkerLifecycle.RETIRED
+            transition.finalizer_active = False
+            if retirement_batch is not None:
+                self._finish_terminal_batch(retirement_batch)
+                transition.retirement_batch = None
+            self._try_complete_generation_transition(transition)
 
     def _protocol_failure(self, message: str) -> None:
         self._fail_and_force_stop("protocol_error", message)
 
     def _fail_and_force_stop(self, code: str, message: str) -> None:
-        self._forced_stopping = True
-        self._fail_all(code, message)
-        if self._preload_state == TtsPreloadState.READY:
-            failure = TtsPreloadFailure(
-                request_id=self._preload_request_id,
-                code=code,
-                message=message,
-            )
-            self._record_preload_failure(failure)
-            self.preload_failed.emit(failure)
-        self._begin_forced_stop()
+        worker = self._current_worker
+        if worker is None:
+            return
+        transition = self._enter_generation_transition(worker)
+        if transition is None:
+            return
+        if transition.reason == "worker_retirement":
+            transition.reason = code
 
-    def _fail_all(self, code: str, message: str) -> None:
-        self._request_timer.stop()
-        requests: list[_QueuedRequest] = []
-        if self._active is not None:
-            requests.append(self._active)
-            self._active = None
-        requests.extend(self._queue)
-        self._queue.clear()
-        for request in requests:
-            self._emit_failure(request, code, message)
+        # Keep this boundary active across every external failure callback.
+        # A nested event loop may deliver this exact process's finished signal,
+        # but a callback-queued request must not replace it until the initiator
+        # has also completed the forced-stop sequence.
+        transition.initiator_depth += 1
+        try:
+            self._forced_stopping = True
+            preload_request_id = (
+                worker.readiness_request_id
+                if transition.failure_code is None
+                and worker.readiness_state == TtsPreloadState.READY
+                else None
+            )
+            claimed = self._fail_all(
+                code,
+                message,
+                transition=transition,
+                before_notifications=lambda: self._begin_forced_stop(transition),
+            )
+            if claimed and preload_request_id is not None:
+                self._emit_worker_preload_failure(
+                    worker,
+                    preload_request_id,
+                    code,
+                    message,
+                )
+            if not claimed:
+                self._begin_forced_stop(transition)
+        finally:
+            transition.initiator_depth -= 1
+            self._try_complete_generation_transition(transition)
+
+    def _fail_all(
+        self,
+        code: str,
+        message: str,
+        *,
+        transition: _WorkerGenerationTransition | None = None,
+        before_notifications: Callable[[], None] | None = None,
+    ) -> bool:
+        if transition is not None and transition.failure_code is not None:
+            return False
+        worker = self._current_worker
+        if worker is not None and worker.request_timer is not None:
+            worker.request_timer.stop()
+        requests: list[_QueuedRequest]
+        if transition is not None and transition.retirement_frozen:
+            requests = [
+                request
+                for request in transition.retirement_cohort
+                if request.terminal_kind is None
+            ]
+            if self._active in requests:
+                self._active = None
+        else:
+            requests = []
+            if self._active is not None:
+                requests.append(self._active)
+                self._active = None
+            requests.extend(self._queue)
+            self._queue.clear()
+        if transition is not None:
+            # Freeze the affected identities before the first external signal.
+            # Requests accepted by a reentrant callback belong to the next
+            # generation and can never be added to this tuple afterwards.
+            transition.failure_code = code
+            transition.failure_message = message
+            transition.failure_cohort = tuple(requests)
+        batch = self._begin_terminal_batch("failure", tuple(requests))
+        notifications: list[tuple[_QueuedRequest, object]] = []
+        try:
+            for request in requests:
+                if isinstance(request, _QueuedGenerationRequest):
+                    # If the process is still alive, Registry records cleanup
+                    # intent but stalls deletion while writer_finished is false.
+                    request.cleanup_handed_off = self._request_generation_cleanup(
+                        request
+                    )
+                notification = self._prepare_failure(request, code, message)
+                if notification is not None:
+                    notifications.append((request, notification))
+            if before_notifications is not None:
+                before_notifications()
+            for request, notification in notifications:
+                self._emit_claimed_failure(request, notification)
+        finally:
+            self._finish_terminal_batch(batch)
+        return True
+
+    def _cleanup_generation_after_terminal(
+        self,
+        request: _QueuedGenerationRequest,
+    ) -> bool:
+        request.generation_terminal_observed = True
+        obligation = self._required_output_obligation(request)
+        obligation.writer_active = False
+        obligation.awaiting_output_decision = False
+        obligation.observed_facts.update(
+            {
+                OwnedWavFact.WRITER_FINISHED,
+                OwnedWavFact.CLEANUP_REQUESTED,
+            }
+        )
+        self._retry_output_obligation(obligation)
+        return OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts
+
+    def _request_generation_cleanup(
+        self,
+        request: _QueuedGenerationRequest,
+    ) -> bool:
+        obligation = self._required_output_obligation(request)
+        obligation.awaiting_output_decision = False
+        obligation.observed_facts.add(OwnedWavFact.CLEANUP_REQUESTED)
+        self._retry_output_obligation(obligation)
+        return OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts
+
+    def _schedule_cleanup_handoff_retry(self, request: _QueuedRequest) -> None:
+        if not isinstance(request, _QueuedGenerationRequest):
+            return
+        obligation = self._find_output_obligation(
+            reservation_key=request.reservation_key
+        )
+        if obligation is None:
+            return
+        self._schedule_output_obligation_retry(obligation)
+
+    def _retry_output_obligation(self, obligation: _OutputObligation) -> None:
+        if self._output_obligations.get(obligation.reservation_key) is not obligation:
+            return
+        try:
+            if OwnedWavFact.WRITER_FINISHED in obligation.pending_facts:
+                self._apply_output_ack(
+                    obligation,
+                    self.owned_wavs.acknowledge_writer_finished(
+                        obligation.reservation_key
+                    ),
+                )
+            if OwnedWavFact.MEDIA_RELEASED in obligation.pending_facts:
+                self._apply_output_ack(
+                    obligation,
+                    self.owned_wavs.acknowledge_media_released(
+                        obligation.reservation_key
+                    ),
+                )
+            if OwnedWavFact.CLEANUP_REQUESTED in obligation.pending_facts:
+                self._apply_output_ack(
+                    obligation,
+                    self.owned_wavs.request_cleanup_ack(
+                        obligation.reservation_key
+                    ),
+                )
+        except (KeyError, OSError, RuntimeError, ValueError):
+            logger.exception(
+                "Failed to hand off WAV output facts for reservation %s",
+                obligation.reservation_key,
+            )
+
+        if obligation.pending_facts:
+            self._schedule_output_obligation_retry(obligation)
+        else:
+            obligation.retry_attempt = 0
+            obligation.retry_token = None
+        self._maybe_complete_output_obligation(obligation)
+        self._maybe_finish_shutdown()
+
+    def _schedule_output_obligation_retry(
+        self,
+        obligation: _OutputObligation,
+    ) -> None:
+        if (
+            self._output_obligations.get(obligation.reservation_key) is not obligation
+            or not obligation.pending_facts
+            or obligation.retry_token is not None
+            or obligation.retry_attempt >= len(DEFAULT_CLEANUP_RETRY_DELAYS_MS)
+        ):
+            return
+        delay_ms = DEFAULT_CLEANUP_RETRY_DELAYS_MS[obligation.retry_attempt]
+        obligation.retry_attempt += 1
+        token = object()
+        obligation.retry_token = token
+
+        def retry_callback(
+            owned_obligation: _OutputObligation = obligation,
+            owned_token: object = token,
+        ) -> None:
+            self._run_output_obligation_retry(owned_obligation, owned_token)
+
+        QTimer.singleShot(delay_ms, retry_callback)
+
+    def _run_output_obligation_retry(
+        self,
+        obligation: _OutputObligation,
+        token: object,
+    ) -> None:
+        if (
+            self._output_obligations.get(obligation.reservation_key) is not obligation
+            or obligation.retry_token is not token
+        ):
+            return
+        obligation.retry_token = None
+        self._retry_output_obligation(obligation)
+
+    def _apply_output_ack(
+        self,
+        obligation: _OutputObligation,
+        ack: OwnedWavHandoffAck,
+    ) -> None:
+        if ack.reservation_key != obligation.reservation_key:
+            raise ValueError("WAV handoff acknowledgement identity mismatch")
+        obligation.accepted_facts.update(ack.accepted_facts)
+        obligation.persisted_facts.update(ack.persisted_facts)
+        if OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts:
+            for request in tuple(self._accepted_requests.values()):
+                if (
+                    isinstance(request, _QueuedGenerationRequest)
+                    and request.reservation_key == obligation.reservation_key
+                ):
+                    request.cleanup_handed_off = True
+                    if request.lifecycle is _RequestLifecycle.TERMINAL:
+                        self._settle_request(request)
+
+    def _claim_unowned_outputs_for_shutdown(self) -> None:
+        for obligation in tuple(self._output_obligations.values()):
+            if obligation.awaiting_output_decision and not obligation.media_active:
+                obligation.awaiting_output_decision = False
+                obligation.observed_facts.add(OwnedWavFact.CLEANUP_REQUESTED)
+            if obligation.pending_facts:
+                obligation.retry_attempt = 0
+                self._retry_output_obligation(obligation)
+
+    def _compatibility_output_obligation(
+        self,
+        record: OwnedWavRecord,
+    ) -> _OutputObligation:
+        existing = self._output_obligations.get(record.reservation_key)
+        if existing is not None:
+            return existing
+        ack = self.owned_wavs.handoff_snapshot(record.reservation_key)
+        obligation = _OutputObligation(
+            reservation_key=record.reservation_key,
+            request_id=record.request_id,
+            output_path=record.path,
+            accepted_facts=set(ack.accepted_facts),
+            persisted_facts=set(ack.persisted_facts),
+            writer_active=record.writer_started and not record.writer_finished,
+            media_active=record.referenced and not record.released,
+            awaiting_output_decision=(
+                record.writer_finished
+                and not record.referenced
+                and not record.cleanup_requested
+                and not record.delete_confirmed
+            ),
+        )
+        self._output_obligations[record.reservation_key] = obligation
+        return obligation
+
+    def _required_output_obligation(
+        self,
+        request: _QueuedGenerationRequest,
+    ) -> _OutputObligation:
+        obligation = self._find_output_obligation(
+            reservation_key=request.reservation_key
+        )
+        if obligation is None:
+            raise RuntimeError("generation request lost its output obligation")
+        return obligation
+
+    def _find_output_obligation(
+        self,
+        *,
+        reservation_key: str | None = None,
+        request_id: str | None = None,
+        output_path: Path | None = None,
+    ) -> _OutputObligation | None:
+        normalized_path = (
+            output_path.expanduser().resolve(strict=False)
+            if output_path is not None
+            else None
+        )
+        for obligation in reversed(tuple(self._output_obligations.values())):
+            if reservation_key is not None and obligation.reservation_key != reservation_key:
+                continue
+            if request_id is not None and obligation.request_id != request_id:
+                continue
+            if (
+                normalized_path is not None
+                and obligation.output_path.resolve(strict=False) != normalized_path
+            ):
+                continue
+            return obligation
+        return None
+
+    def _maybe_complete_output_obligation(
+        self,
+        obligation: _OutputObligation,
+    ) -> None:
+        if (
+            OwnedWavFact.CLEANUP_REQUESTED not in obligation.accepted_facts
+            or obligation.pending_facts
+            or obligation.writer_active
+            or obligation.media_active
+            or obligation.awaiting_output_decision
+        ):
+            return
+        obligation.retry_token = None
+        self._output_obligations.pop(obligation.reservation_key, None)
 
     def _emit_failure(self, request: _QueuedRequest, code: str, message: str) -> None:
-        if isinstance(request, _QueuedPreloadRequest):
-            failure = TtsPreloadFailure(
-                request_id=request.request_id,
-                code=code,
-                message=message,
-            )
-            self._record_preload_failure(failure)
-            self.preload_failed.emit(failure)
+        notification = self._prepare_failure(request, code, message)
+        if notification is None:
             return
+        self._emit_claimed_failure(request, notification)
 
-        self.generation_failed.emit(
-            TtsFailure(
+    def _prepare_failure(
+        self,
+        request: _QueuedRequest,
+        code: str,
+        message: str,
+    ) -> TtsFailure | TtsPreloadFailure | None:
+        if not self._claim_terminal(request, "failed"):
+            return None
+        if isinstance(request, _QueuedPreloadRequest):
+            worker = self._current_worker
+            if (
+                worker is not None
+                and request.dispatched_generation == worker.generation
+            ):
+                worker.readiness_state = TtsPreloadState.FAILED
+                worker.readiness_request_id = request.request_id
+            return TtsPreloadFailure(
                 request_id=request.request_id,
                 code=code,
                 message=message,
-                timing=self._complete_timing(request),
             )
+        return TtsFailure(
+            request_id=request.request_id,
+            code=code,
+            message=message,
+            timing=self._complete_timing(request),
         )
+
+    def _emit_claimed_failure(
+        self,
+        request: _QueuedRequest,
+        failure: object,
+    ) -> None:
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            if isinstance(request, _QueuedPreloadRequest):
+                if not isinstance(failure, TtsPreloadFailure):
+                    raise TypeError("preload failure notification type mismatch")
+                self._record_preload_failure(failure)
+                self.preload_failed.emit(failure)
+            else:
+                if not isinstance(failure, TtsFailure):
+                    raise TypeError("generation failure notification type mismatch")
+                self.generation_failed.emit(failure)
+        finally:
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
+
+    @staticmethod
+    def _claim_terminal(request: _QueuedRequest, kind: str) -> bool:
+        if request.terminal_kind is not None:
+            return False
+        request.terminal_kind = kind
+        request.lifecycle = _RequestLifecycle.TERMINAL
+        return True
+
+    def _emit_generation_cancelled(
+        self,
+        request: _QueuedGenerationRequest,
+        cancellation: TtsCancellation,
+    ) -> None:
+        if not self._claim_terminal(request, "cancelled"):
+            return
+        self._emit_claimed_generation_cancelled(request, cancellation)
+
+    def _emit_claimed_generation_cancelled(
+        self,
+        request: _QueuedGenerationRequest,
+        cancellation: TtsCancellation,
+    ) -> None:
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            self.generation_cancelled.emit(cancellation)
+        finally:
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
+
+    def _emit_preload_cancelled(
+        self,
+        request: _QueuedPreloadRequest,
+        cancellation: TtsPreloadCancellation,
+    ) -> None:
+        if not self._claim_terminal(request, "cancelled"):
+            return
+        self._emit_claimed_preload_cancelled(request, cancellation)
+
+    def _emit_claimed_preload_cancelled(
+        self,
+        request: _QueuedPreloadRequest,
+        cancellation: TtsPreloadCancellation,
+    ) -> None:
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            self.preload_cancelled.emit(cancellation)
+        finally:
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
 
     def _complete_timing(self, request: _QueuedRequest) -> TtsTimingMetrics:
         if not isinstance(request, _QueuedGenerationRequest):
@@ -773,28 +2154,205 @@ class TtsService(QObject):
             worker_startup_required=request.worker_startup_required,
         )
 
-    def _begin_forced_stop(self) -> None:
+    def _enter_generation_transition(
+        self,
+        worker: _WorkerGenerationRecord,
+    ) -> _WorkerGenerationTransition | None:
+        transition = self._generation_transition
+        if transition is None:
+            worker.lifecycle = _WorkerLifecycle.RETIRING
+            transition = _WorkerGenerationTransition(
+                worker=worker,
+                reason="worker_retirement",
+            )
+            self._generation_transition = transition
+            return transition
+        if transition.worker is worker:
+            return transition
+        return None
+
+    def _try_complete_generation_transition(
+        self,
+        transition: _WorkerGenerationTransition,
+    ) -> None:
+        if self._generation_transition is not transition:
+            return
+        generation_requests = tuple(
+            request
+            for request in self._accepted_requests.values()
+            if request.dispatched_generation == transition.generation
+        )
+        if (
+            transition.initiator_depth != 0
+            or transition.finalizer_active
+            or not transition.process_finalized
+            or not transition.residual_processing_complete
+            or transition.process.state() != QProcess.ProcessState.NotRunning
+            or any(
+                not self._request_terminal_work_complete(request)
+                for request in generation_requests
+            )
+            or (
+                transition.retirement_batch is not None
+                and transition.retirement_batch.in_progress
+            )
+        ):
+            return
+        if transition.kill_timer is not None:
+            transition.kill_timer.stop()
+            transition.kill_timer.deleteLater()
+            transition.kill_timer = None
+        self._dispose_worker_timers(transition.worker)
+        transition.worker.lifecycle = _WorkerLifecycle.RETIRED
+        self._generation_transition = None
+        self._maybe_finish_shutdown()
+        # A dispatch scheduled from a synchronous callback may already have
+        # observed the boundary. Re-arm after all old-generation work ends.
+        if not self._closing and self._queue:
+            self._dispatch_next()
+
+    @staticmethod
+    def _stop_worker_timers(worker: _WorkerGenerationRecord) -> None:
+        for timer in (
+            worker.start_timer,
+            worker.request_timer,
+            worker.shutdown_timer,
+            worker.forced_stop_timer,
+        ):
+            if timer is not None:
+                timer.stop()
+
+    def _dispose_worker_timers(self, worker: _WorkerGenerationRecord) -> None:
+        for attribute in (
+            "start_timer",
+            "request_timer",
+            "shutdown_timer",
+            "forced_stop_timer",
+        ):
+            timer = getattr(worker, attribute)
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+                setattr(worker, attribute, None)
+
+    def _begin_forced_stop(
+        self,
+        transition: _WorkerGenerationTransition | None = None,
+    ) -> None:
+        if transition is None:
+            worker = self._current_worker
+            if worker is None:
+                self._maybe_finish_shutdown()
+                return
+            transition = self._enter_generation_transition(worker)
+            if transition is not None:
+                transition.reason = "forced_stop"
+        if transition is None:
+            return
+
         self._forced_stopping = True
-        if self._process.state() == QProcess.ProcessState.NotRunning:
-            if self._closing:
-                self._emit_shutdown_finished_once()
+        if transition.forced_stop_requested:
             return
-        self._process.terminate()
-        self._kill_timer.start(1_000)
-
-    def _kill_process(self) -> None:
-        if self._process.state() != QProcess.ProcessState.NotRunning:
-            self._process.kill()
-
-    def _emit_shutdown_finished_once(self) -> None:
-        if self._shutdown_finished_emitted:
+        transition.forced_stop_requested = True
+        process = transition.process
+        if process.state() == QProcess.ProcessState.NotRunning:
+            self._maybe_finish_shutdown()
+            self._try_complete_generation_transition(transition)
             return
-        self._shutdown_finished_emitted = True
-        self.shutdown_finished.emit()
+        if transition.kill_timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda owned_transition=transition: self._kill_process(
+                    owned_transition
+                )
+            )
+            transition.kill_timer = timer
+        transition.kill_timer.start(1_000)
+        # Timer ownership is established before terminate(), which may deliver
+        # process signals through a nested event loop on some Qt backends.
+        process.terminate()
+
+    def _kill_process(self, transition: _WorkerGenerationTransition) -> None:
+        if self._generation_transition is not transition:
+            return
+        if transition.process.state() != QProcess.ProcessState.NotRunning:
+            transition.process.kill()
+
+    def _maybe_finish_shutdown(self) -> None:
+        """Emit shutdown_finished only after every lifecycle owner is quiescent."""
+
+        if (
+            not self._closing
+            or self._shutdown_finished_emitted
+            or self._shutdown_completion_active
+            or self._process.state() != QProcess.ProcessState.NotRunning
+            or self._protocol_processing_depth != 0
+            or self._active is not None
+            or self._queue
+            or self._terminal_batches
+            or self._accepted_requests
+            or any(
+                obligation.pending_facts
+                or obligation.writer_active
+                or obligation.awaiting_output_decision
+                for obligation in self._output_obligations.values()
+            )
+            or self._generation_transition is not None
+            or self._dispatching
+            or self._dispatch_scheduled
+            or self._forced_stopping
+        ):
+            return
+
+        worker = self._current_worker
+        if worker is not None:
+            if worker.lifecycle not in {_WorkerLifecycle.RETIRED}:
+                return
+            if any(
+                timer is not None and timer.isActive()
+                for timer in (
+                    worker.start_timer,
+                    worker.request_timer,
+                    worker.shutdown_timer,
+                    worker.forced_stop_timer,
+                )
+            ):
+                return
+
+        self._shutdown_completion_active = True
+        try:
+            self._set_preload_state(TtsPreloadState.NOT_STARTED)
+            # Claim completion before the external callback so reentry cannot
+            # emit a second terminal notification.
+            self._shutdown_finished_emitted = True
+            self.shutdown_finished.emit()
+        finally:
+            self._shutdown_completion_active = False
 
     def _record_preload_failure(self, failure: TtsPreloadFailure) -> None:
         self._last_preload_failure = failure
         self._set_preload_state(TtsPreloadState.FAILED)
+
+    def _emit_worker_preload_failure(
+        self,
+        worker: _WorkerGenerationRecord,
+        request_id: str,
+        code: str,
+        message: str,
+    ) -> None:
+        failure = TtsPreloadFailure(
+            request_id=request_id,
+            code=code,
+            message=message,
+        )
+        worker.readiness_state = TtsPreloadState.FAILED
+        if (
+            self._preload_request_id == request_id
+            and self._preload_state == TtsPreloadState.READY
+        ):
+            self._record_preload_failure(failure)
+        self.preload_failed.emit(failure)
 
     def _set_preload_state(self, state: TtsPreloadState) -> None:
         if self._preload_state == state:

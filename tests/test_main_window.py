@@ -5,18 +5,27 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtMultimedia import QMediaPlayer
 
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
+from app.services.audio_player import AudioPlayer, PlaybackReleased
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
 from app.services.tts_service import (
     TtsFailure,
     TtsGenerationResult,
     TtsPreloadFailure,
+    TtsService,
     TtsTimingMetrics,
+)
+from app.services.owned_wav_registry import (
+    OwnedWavFact,
+    OwnedWavLimitExceeded,
+    OwnedWavState,
+    OwnershipBoundaryError,
 )
 
 
@@ -107,6 +116,11 @@ class FakeTtsService(QObject):
         super().__init__()
         self.requests: list[dict[str, object]] = []
         self.is_running = False
+        self.is_closing = False
+        self.referenced: list[tuple[str, Path]] = []
+        self.released: list[Path] = []
+        self.discarded: list[tuple[str, str]] = []
+        self.reference_result = True
 
     @property
     def worker_startup_required(self) -> bool:
@@ -132,21 +146,78 @@ class FakeTtsService(QObject):
         self.is_running = True
         return request_id
 
+    def reference_generated_output(self, request_id: str, output_path: Path) -> bool:
+        self.referenced.append((request_id, output_path))
+        return self.reference_result
+
+    def release_generated_output(self, output_path: Path) -> bool:
+        self.released.append(output_path)
+        return True
+
+    def discard_generated_output(
+        self,
+        request_id: str,
+        *,
+        reservation_key: str,
+    ) -> bool:
+        self.discarded.append((request_id, reservation_key))
+        return True
+
 
 class FakeAudioPlayer(QObject):
     playback_failed = Signal(object, str)
     playback_started = Signal(object)
+    source_released = Signal(object)
 
-    def __init__(self, *, auto_start: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        auto_start: bool = True,
+        auto_release: bool = False,
+    ) -> None:
         super().__init__()
         self.paths: list[Path] = []
+        self.playback_ids: list[str] = []
         self.auto_start = auto_start
+        self.auto_release = auto_release
 
-    def play(self, path: Path) -> bool:
+    def play(self, path: Path, *, playback_id: str | None = None) -> bool:
         self.paths.append(path)
+        resolved_id = playback_id or "fake"
+        self.playback_ids.append(resolved_id)
         if self.auto_start:
             self.playback_started.emit(path)
+        if self.auto_release:
+            self.source_released.emit(PlaybackReleased(resolved_id, path))
         return True
+
+
+class SyncFailingMediaPlayer(QObject):
+    errorOccurred = Signal(object, str)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+    positionChanged = Signal(int)
+    releaseCompleted = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_source_clear = True
+
+    def setAudioOutput(self, _output: object) -> None:
+        pass
+
+    def setSource(self, source: QUrl) -> None:
+        if source.isEmpty() and self.fail_source_clear:
+            raise RuntimeError("source still held")
+
+    def play(self) -> None:
+        self.errorOccurred.emit(QMediaPlayer.Error.ResourceError, "sync play failure")
+
+    def stop(self) -> None:
+        pass
+
+    def deleteLater(self) -> None:
+        self.releaseCompleted.emit()
 
 
 def make_profile(
@@ -523,10 +594,244 @@ def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -
     output_path = tmp_path / "reply.wav"
 
     tts_service.generation_succeeded.emit(
-        TtsGenerationResult("tts-request", output_path, 1234, 0.5)
+        TtsGenerationResult(
+            "tts-request",
+            output_path,
+            1234,
+            0.5,
+            "fake-reservation",
+        )
     )
 
     assert audio_player.paths == [output_path]
+    assert tts_service.referenced == [("tts-request", output_path.resolve())]
+
+
+def test_tts_cleanup_requires_matching_playback_id(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer(auto_release=False)
+    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    output_path = (tmp_path / "reply.wav").resolve()
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(
+            "tts-request",
+            output_path,
+            1,
+            0.1,
+            "fake-reservation",
+        )
+    )
+    playback_id = audio_player.playback_ids[0]
+
+    audio_player.source_released.emit(PlaybackReleased("stale", output_path))
+    assert tts_service.released == []
+
+    audio_player.source_released.emit(PlaybackReleased(playback_id, output_path))
+    assert tts_service.released == [output_path]
+
+
+def test_media_release_boundary_failure_retains_service_obligation(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = TtsService(output_dir=tmp_path / "outputs")
+    registry = service.owned_wavs
+    registry.max_files = 1
+    audio_player = FakeAudioPlayer(auto_release=False)
+    window = MainWindow(tts_service=service, audio_player=audio_player)
+    output_path = registry.reserve("release-boundary")
+    registry.mark_writing("release-boundary")
+    output_path.write_bytes(b"wav")
+    registry.mark_ready("release-boundary", output_path)
+    reservation_key = registry.get("release-boundary").reservation_key
+    boundary_available = True
+    original_assert_owned_path = registry._assert_owned_path
+
+    def fail_release_boundary(path: Path) -> None:
+        if not boundary_available and path.resolve(strict=False) == output_path:
+            raise OwnershipBoundaryError("temporary media release boundary failure")
+        original_assert_owned_path(path)
+
+    monkeypatch.setattr(registry, "_assert_owned_path", fail_release_boundary)
+
+    try:
+        service.generation_succeeded.emit(
+            TtsGenerationResult(
+                "release-boundary",
+                output_path,
+                1,
+                0.1,
+                reservation_key,
+            )
+        )
+        playback_id = audio_player.playback_ids[0]
+
+        boundary_available = False
+        audio_player.source_released.emit(
+            PlaybackReleased(playback_id, output_path)
+        )
+
+        assert playback_id not in window._owned_playback_paths
+        record = registry.get("release-boundary")
+        assert record is not None
+        assert record.referenced
+        assert not record.released
+        assert not record.cleanup_requested
+        obligation = service._output_obligations[reservation_key]
+        assert obligation.pending_facts == frozenset(
+            {
+                OwnedWavFact.MEDIA_RELEASED,
+                OwnedWavFact.CLEANUP_REQUESTED,
+            }
+        )
+        with pytest.raises(OwnedWavLimitExceeded):
+            registry.reserve("blocked")
+
+        boundary_available = True
+        service.retry_cleanup_handoffs()
+
+        assert registry.get("release-boundary").state is OwnedWavState.DELETED
+        assert service._output_obligations == {}
+        registry.reserve("replacement")
+    finally:
+        service.owned_wavs.close()
+
+
+def test_tts_success_during_closing_is_discarded_without_playback(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts_service = FakeTtsService()
+    tts_service.is_closing = True
+    audio_player = FakeAudioPlayer()
+    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    output_path = tmp_path / "closing.wav"
+
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(
+            "closing-request",
+            output_path,
+            1,
+            0.1,
+            "closing-reservation",
+        )
+    )
+
+    assert audio_player.paths == []
+    assert tts_service.discarded == [
+        ("closing-request", "closing-reservation")
+    ]
+
+
+def test_reference_failure_discards_exact_result_reservation(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts_service = FakeTtsService()
+    tts_service.reference_result = False
+    audio_player = FakeAudioPlayer()
+    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    output_path = (tmp_path / "reference-failure.wav").resolve()
+
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(
+            "reused",
+            output_path,
+            1,
+            0.1,
+            "result-reservation-A",
+        )
+    )
+
+    assert tts_service.referenced == [("reused", output_path)]
+    assert tts_service.discarded == [
+        ("reused", "result-reservation-A")
+    ]
+    assert audio_player.paths == []
+
+
+def test_full_response_playback_releases_more_than_registry_limit(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    service = TtsService(output_dir=tmp_path / "outputs")
+    audio_player = FakeAudioPlayer(auto_release=True)
+    window = MainWindow(tts_service=service, audio_player=audio_player)
+
+    try:
+        for index in range(65):
+            request_id = f"request-{index}"
+            output_path = service.owned_wavs.reserve(request_id)
+            service.owned_wavs.mark_writing(request_id)
+            output_path.write_bytes(b"wav")
+            service.owned_wavs.mark_ready(request_id, output_path)
+            reservation_key = service.owned_wavs.get(request_id).reservation_key
+            service.generation_succeeded.emit(
+                TtsGenerationResult(
+                    request_id,
+                    output_path,
+                    index,
+                    0.1,
+                    reservation_key,
+                )
+            )
+            assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
+    finally:
+        service.owned_wavs.close()
+
+    assert len(audio_player.paths) == 65
+
+
+def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    service = TtsService(output_dir=tmp_path / "outputs")
+    backend = SyncFailingMediaPlayer()
+    audio_player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=(
+            lambda owned, callback: owned.releaseCompleted.connect(callback)
+        ),
+    )
+    releases = []
+    audio_player.source_released.connect(releases.append)
+    window = MainWindow(tts_service=service, audio_player=audio_player)
+    output_path = service.owned_wavs.reserve("sync-failure")
+    service.owned_wavs.mark_writing("sync-failure")
+    output_path.write_bytes(b"wav")
+    service.owned_wavs.mark_ready("sync-failure", output_path)
+    reservation_key = service.owned_wavs.get("sync-failure").reservation_key
+
+    try:
+        service.generation_succeeded.emit(
+            TtsGenerationResult(
+                "sync-failure",
+                output_path,
+                1,
+                0.1,
+                reservation_key,
+            )
+        )
+
+        assert releases == []
+        assert output_path.exists()
+        assert (
+            service.owned_wavs.get("sync-failure").state
+            is OwnedWavState.REFERENCED
+        )
+
+        backend.fail_source_clear = False
+        playback_id = next(iter(audio_player._release_pending))
+        assert audio_player.retry_release(playback_id)
+        assert service.owned_wavs.get("sync-failure").state is OwnedWavState.DELETED
+    finally:
+        service.owned_wavs.close()
 
 
 def test_tts_timeline_logs_deterministic_correlated_metrics(
@@ -558,6 +863,7 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
             output_path,
             1234,
             0.5,
+            "timeline-reservation",
             timing=TtsTimingMetrics(
                 request_started_at=105.2,
                 generation_completed_at=109.5,
@@ -645,10 +951,22 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
     first_path = (tmp_path / "first.wav").resolve()
     second_path = (tmp_path / "second.wav").resolve()
     tts_service.generation_succeeded.emit(
-        TtsGenerationResult(first_request_id, first_path, 1, 0.1)
+        TtsGenerationResult(
+            first_request_id,
+            first_path,
+            1,
+            0.1,
+            "first-reservation",
+        )
     )
     tts_service.generation_succeeded.emit(
-        TtsGenerationResult(second_request_id, second_path, 2, 0.1)
+        TtsGenerationResult(
+            second_request_id,
+            second_path,
+            2,
+            0.1,
+            "second-reservation",
+        )
     )
     assert set(window._playback_timing_by_path) == {first_path, second_path}
 
