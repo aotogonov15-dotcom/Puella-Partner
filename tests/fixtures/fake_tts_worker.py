@@ -63,6 +63,8 @@ for raw_line in sys.stdin:
             continue
         if reference_name == "__preload_timeout__.wav":
             time.sleep(5)
+        if reference_name == "__preload_slow__.wav":
+            time.sleep(0.15)
         if reference_name == "__preload_crash__.wav":
             raise SystemExit(7)
 
@@ -82,7 +84,23 @@ for raw_line in sys.stdin:
         continue
 
     text = request.get("text")
+    if text in {
+        "__slow_error__",
+        "__slow_crash__",
+        "__slow_malformed__",
+        "__slow_id_mismatch__",
+    }:
+        time.sleep(0.15)
     if text == "__error__":
+        write_response(
+            {
+                "id": request_id,
+                "ok": False,
+                "error": {"code": "generation_failed", "message": "fake failure"},
+            }
+        )
+        continue
+    if text == "__slow_error__":
         write_response(
             {
                 "id": request_id,
@@ -95,8 +113,20 @@ for raw_line in sys.stdin:
         sys.stdout.write("{broken json}\n")
         sys.stdout.flush()
         continue
+    if text == "__malformed_then_exit__":
+        sys.stdout.write("{broken json}\n")
+        sys.stdout.flush()
+        time.sleep(0.05)
+        raise SystemExit(0)
+    if text == "__slow_malformed__":
+        sys.stdout.write("{late broken json}\n")
+        sys.stdout.flush()
+        continue
     if text == "__id_mismatch__":
         write_response({"id": "wrong-id", "ok": True})
+        continue
+    if text == "__slow_id_mismatch__":
+        write_response({"id": "late-wrong-id", "ok": True})
         continue
     if text == "__invalid_utf8__":
         sys.stdout.buffer.write(b"\xff\n")
@@ -104,10 +134,13 @@ for raw_line in sys.stdin:
         continue
     if text == "__eof__":
         raise SystemExit(0)
-    if text == "__crash__":
+    if text in {"__crash__", "__slow_crash__"}:
         raise SystemExit(7)
     if text == "__timeout__":
         time.sleep(5)
+    if text == "__timeout_then_exit__":
+        time.sleep(0.15)
+        raise SystemExit(0)
     if text == "__slow__":
         time.sleep(0.15)
     if text == "__stderr__":
@@ -128,3 +161,5 @@ for raw_line in sys.stdin:
             "generation_seconds": 0.01,
         }
     )
+    if text == "__success_then_exit__":
+        raise SystemExit(0)
