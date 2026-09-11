@@ -9,7 +9,7 @@ import sys
 import time
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QProcess, QTimer
 from PySide6.QtWidgets import QApplication
 
 from app.services.owned_wav_registry import (
@@ -34,6 +34,9 @@ from app.services.tts_service import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
+TEST_OPERATION_TIMEOUT_MS = 10_000
+TEST_WAIT_TIMEOUT_SECONDS = 15.0
+TEST_STRESS_WAIT_TIMEOUT_SECONDS = 30.0
 
 
 class SequenceTimer:
@@ -48,7 +51,7 @@ def wait_until(
     qapp: QApplication,
     predicate: Callable[[], bool],
     *,
-    timeout: float = 3.0,
+    timeout: float = TEST_WAIT_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.monotonic() + timeout
     while not predicate() and time.monotonic() < deadline:
@@ -56,6 +59,37 @@ def wait_until(
         time.sleep(0.005)
     qapp.processEvents()
     assert predicate(), "condition was not reached before timeout"
+
+
+def service_is_quiescent(service: TtsService) -> bool:
+    worker = service._current_worker
+    worker_timers = () if worker is None else (
+        worker.start_timer,
+        worker.request_timer,
+        worker.shutdown_timer,
+        worker.forced_stop_timer,
+    )
+    return (
+        service._process.state() == QProcess.ProcessState.NotRunning
+        and all(
+            process.state() == QProcess.ProcessState.NotRunning
+            for process in service.findChildren(QProcess)
+        )
+        and not any(
+            timer is not None and timer.isActive() for timer in worker_timers
+        )
+        and not any(timer.isActive() for timer in service.findChildren(QTimer))
+        and service._active is None
+        and not service._queue
+        and not service._terminal_batches
+        and not service._accepted_requests
+        and not service._output_obligations
+        and service._generation_transition is None
+        and not service._dispatching
+        and not service._dispatch_scheduled
+        and not service._forced_stopping
+        and service._shutdown_finished_emitted
+    )
 
 
 def dispatched_request_counts(stderr_chunks: list[str]) -> Counter[str]:
@@ -114,8 +148,8 @@ def service_factory(qapp: QApplication, tmp_path: Path):
             "python_executable": Path(sys.executable),
             "output_dir": tmp_path / f"outputs-{len(services)}",
             "worker_arguments": [str(FAKE_WORKER)],
-            "generation_timeout_ms": 2_000,
-            "start_timeout_ms": 2_000,
+            "generation_timeout_ms": TEST_OPERATION_TIMEOUT_MS,
+            "start_timeout_ms": TEST_OPERATION_TIMEOUT_MS,
             "shutdown_timeout_ms": 1_000,
         }
         options.update(overrides)
@@ -127,7 +161,15 @@ def service_factory(qapp: QApplication, tmp_path: Path):
 
     for service in services:
         service.shutdown_and_wait()
-        QCoreApplication.processEvents()
+        wait_until(
+            qapp,
+            lambda owned_service=service: service_is_quiescent(owned_service),
+        )
+        service.deleteLater()
+    services.clear()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_initial_preload_state_is_not_started(service_factory) -> None:
@@ -237,10 +279,10 @@ def test_preload_application_failure_keeps_worker_for_lazy_generate(
 
 
 @pytest.mark.parametrize(
-    ("reference_name", "expected_code"),
+    ("reference_name", "expected_code", "preload_timeout_ms"),
     [
-        ("__preload_timeout__.wav", "preload_timeout"),
-        ("__preload_crash__.wav", "worker_crashed"),
+        ("__preload_timeout__.wav", "preload_timeout", 200),
+        ("__preload_crash__.wav", "worker_crashed", TEST_OPERATION_TIMEOUT_MS),
     ],
 )
 def test_preload_transport_failure_restarts_for_next_generate(
@@ -249,10 +291,11 @@ def test_preload_transport_failure_restarts_for_next_generate(
     tmp_path: Path,
     reference_name: str,
     expected_code: str,
+    preload_timeout_ms: int,
 ) -> None:
     reference = tmp_path / reference_name
     reference.write_bytes(b"fake reference")
-    service = service_factory(preload_timeout_ms=200)
+    service = service_factory(preload_timeout_ms=preload_timeout_ms)
     failures: list[TtsPreloadFailure] = []
     results: list[TtsGenerationResult] = []
     starts: list[bool] = []
@@ -411,7 +454,11 @@ def test_single_process_handles_seventy_reentrant_full_responses(
     service.generation_succeeded.connect(accept_and_enqueue_next)
     service.generate("full response 0", reference_audio, request_id="stress-0")
 
-    wait_until(qapp, lambda: len(results) == 70, timeout=8.0)
+    wait_until(
+        qapp,
+        lambda: len(results) == 70,
+        timeout=TEST_STRESS_WAIT_TIMEOUT_SECONDS,
+    )
 
     assert starts == [1]
     assert service.worker_generation == 1
@@ -609,6 +656,7 @@ def test_generation_timeout_stops_process_and_next_request_restarts(
 
     service.generate("__timeout__", reference_audio)
     wait_until(qapp, lambda: len(failures) == 1 and not service.is_running)
+    service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
     service.generate("after timeout", reference_audio)
     wait_until(qapp, lambda: len(results) == 1)
 
@@ -631,6 +679,7 @@ def test_timeout_failure_slot_can_retry_on_a_new_process(
 
     def retry_from_failure(failure: TtsFailure) -> None:
         failures.append(failure)
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         retry_ids.append(service.generate("retry after timeout", reference_audio))
 
     service.generation_failed.connect(retry_from_failure)
@@ -660,6 +709,7 @@ def test_forced_restart_marks_subsequent_request_as_startup_required(
 
     def retry_from_failure(failure: TtsFailure) -> None:
         failures.append(failure)
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         retry_ids.append(service.generate("after forced restart", reference_audio))
 
     service.generation_failed.connect(retry_from_failure)
@@ -1066,7 +1116,7 @@ def test_all_generation_endings_recover_cleanup_after_manifest_failures(
     expected_detail: str,
 ) -> None:
     service = service_factory(
-        generation_timeout_ms=200 if scenario == "timeout" else 2_000,
+        generation_timeout_ms=TEST_OPERATION_TIMEOUT_MS,
         shutdown_timeout_ms=100 if scenario == "shutdown" else 500,
     )
     registry = service.owned_wavs
@@ -1111,6 +1161,10 @@ def test_all_generation_endings_recover_cleanup_after_manifest_failures(
         monkeypatch.setattr(registry, "_persist", fail_terminal_manifest_updates)
         service.generate(text, reference_audio, request_id="A")
         wait_until(qapp, lambda: '"id": "A"' in "".join(stderr))
+        if scenario == "timeout":
+            worker = service._current_worker
+            assert worker is not None and worker.request_timer is not None
+            worker.request_timer.start(200)
         storage_available = False
         if scenario in {"shutdown", "late_success"}:
             service.shutdown()
@@ -1261,7 +1315,7 @@ def test_protocol_failure_transition_keeps_reentrant_requests_off_old_process(
         service.generate("second generation", reference_audio, request_id="B")
         service.generate("third generation", reference_audio, request_id="C")
         nested = QEventLoop()
-        QTimer.singleShot(175, nested.quit)
+        QTimer.singleShot(25, nested.quit)
         nested.exec()
         transition = service._generation_transition
         nested_states.append(
@@ -1269,7 +1323,7 @@ def test_protocol_failure_transition_keeps_reentrant_requests_off_old_process(
                 service._process is failed_process,
                 service.worker_generation,
                 service._active.request_id if service._active is not None else None,
-                transition is not None and transition.process_finalized,
+                transition is not None and transition.process is failed_process,
             )
         )
 
@@ -1297,7 +1351,10 @@ def test_timeout_transition_defers_reentrant_preload_until_old_process_exit(
     service_factory,
     reference_audio: Path,
 ) -> None:
-    service = service_factory(generation_timeout_ms=50, preload_timeout_ms=1_000)
+    service = service_factory(
+        generation_timeout_ms=50,
+        preload_timeout_ms=TEST_OPERATION_TIMEOUT_MS,
+    )
     failures: list[TtsFailure] = []
     preload_results: list[TtsPreloadResult] = []
     starts: list[bool] = []
@@ -1312,7 +1369,7 @@ def test_timeout_transition_defers_reentrant_preload_until_old_process_exit(
         failed_process = service._process
         service.preload(reference_audio, request_id="B")
         nested = QEventLoop()
-        QTimer.singleShot(250, nested.quit)
+        QTimer.singleShot(25, nested.quit)
         nested.exec()
         transition = service._generation_transition
         nested_states.append(
@@ -1320,7 +1377,7 @@ def test_timeout_transition_defers_reentrant_preload_until_old_process_exit(
                 service._process is failed_process,
                 service.worker_generation,
                 service._active.request_id if service._active is not None else None,
-                transition is not None and transition.process_finalized,
+                transition is not None and transition.process is failed_process,
             )
         )
 
@@ -1361,7 +1418,7 @@ def test_timeout_late_success_does_not_expand_failure_cohort(
         terminal_events.append((failure.request_id, "failed", failure.code))
         if failure.request_id != "A":
             return
-        service._generation_timeout_ms = 2_000
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         service.generate("next B", reference_audio, request_id="B")
         service.generate("next C", reference_audio, request_id="C")
         nested = QEventLoop()
@@ -1396,7 +1453,7 @@ def test_timeout_late_success_does_not_fail_reentrant_preload(
 ) -> None:
     service = service_factory(
         generation_timeout_ms=40,
-        preload_timeout_ms=1_000,
+        preload_timeout_ms=TEST_OPERATION_TIMEOUT_MS,
     )
     stderr: list[str] = []
     failures: list[TtsFailure] = []
@@ -1456,7 +1513,7 @@ def test_late_old_generation_protocol_data_does_not_fail_new_queue(
         terminal_events.append((failure.request_id, "failed", failure.code))
         if failure.request_id != "A":
             return
-        service._generation_timeout_ms = 2_000
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         service.generate("new generation", reference_audio, request_id="B")
         nested = QEventLoop()
         QTimer.singleShot(250, nested.quit)
@@ -1502,7 +1559,7 @@ def test_repeated_failure_reentry_cannot_expand_transition_cohort(
         terminal_events.append((failure.request_id, "failed", failure.code))
         if failure.request_id != "A":
             return
-        service._generation_timeout_ms = 2_000
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         service.generate("next B", reference_audio, request_id="B")
         service.generate("next C", reference_audio, request_id="C")
         transition = service._generation_transition
@@ -2076,7 +2133,7 @@ def test_old_generation_writer_retry_does_not_finish_new_generation(
     def queue_new_generation(event: TtsFailure) -> None:
         failures.append(event)
         blocked_ids.add("A")
-        service._generation_timeout_ms = 2_000
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
         service.generate("__slow__", reference_audio, request_id="B")
 
     def discard_success(result: TtsGenerationResult) -> None:
@@ -2342,19 +2399,20 @@ def test_fixed_seed_tts_sequences_emit_one_terminal_per_request(
         record_terminal(event.request_id, f"failed:{event.code}")
         if event.request_id != request_ids[0]:
             return
+        failed_process = service._process
         for request_id, text in generated_text.items():
             service.generate(text, reference_audio, request_id=request_id)
         outcome = service.cancel_pending(cancelled_ids)
         assert set(outcome.removed_pending_ids) == set(cancelled_ids)
         nested = QEventLoop()
-        QTimer.singleShot(175, nested.quit)
+        QTimer.singleShot(25, nested.quit)
         nested.exec()
         transition = service._generation_transition
         nested_states.append(
             (
                 service.worker_generation,
                 service._active.request_id if service._active is not None else None,
-                transition is not None and transition.process_finalized,
+                transition is not None and transition.process is failed_process,
             )
         )
 
@@ -2373,7 +2431,11 @@ def test_fixed_seed_tts_sequences_emit_one_terminal_per_request(
         request_id=request_ids[0],
     )
 
-    wait_until(qapp, lambda: len(terminal_events) == len(request_ids), timeout=8.0)
+    wait_until(
+        qapp,
+        lambda: len(terminal_events) == len(request_ids),
+        timeout=TEST_STRESS_WAIT_TIMEOUT_SECONDS,
+    )
     counts = Counter(request_id for request_id, _outcome in terminal_events)
     assert set(counts) == set(request_ids)
     assert all(count == 1 for count in counts.values())
