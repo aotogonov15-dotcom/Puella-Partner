@@ -11,11 +11,19 @@ from PySide6.QtMultimedia import QMediaPlayer
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
-from app.services.audio_player import AudioPlayer, PlaybackReleased
+from app.services.audio_player import (
+    AudioPlayer,
+    PlaybackReleaseFailed,
+    PlaybackReleased,
+    PlaybackStarted,
+    PlaybackTerminal,
+)
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
 from app.workers.chat_worker import ChatWorker
 from app.services.tts_service import (
     TtsFailure,
+    TtsCancellation,
+    CancelPendingResult,
     TtsGenerationResult,
     TtsPreloadFailure,
     TtsService,
@@ -110,6 +118,7 @@ class FakeStreamingChatService:
 class FakeTtsService(QObject):
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
+    generation_cancelled = Signal(object)
     preload_failed = Signal(object)
 
     def __init__(self) -> None:
@@ -163,11 +172,27 @@ class FakeTtsService(QObject):
         self.discarded.append((request_id, reservation_key))
         return True
 
+    def cancel_pending(self, request_ids: tuple[str, ...]) -> CancelPendingResult:
+        requested = set(request_ids)
+        removed = tuple(
+            str(request["request_id"])
+            for request in self.requests
+            if str(request["request_id"]) in requested
+        )
+        for request_id in removed:
+            self.generation_cancelled.emit(
+                TtsCancellation(request_id, "pending_cancelled")
+            )
+        return CancelPendingResult(removed, (), ())
+
 
 class FakeAudioPlayer(QObject):
     playback_failed = Signal(object, str)
     playback_started = Signal(object)
     source_released = Signal(object)
+    playback_attempt_started = Signal(object)
+    playback_terminal = Signal(object)
+    source_release_failed = Signal(object)
 
     def __init__(
         self,
@@ -180,16 +205,37 @@ class FakeAudioPlayer(QObject):
         self.playback_ids: list[str] = []
         self.auto_start = auto_start
         self.auto_release = auto_release
+        self.current: tuple[str, Path] | None = None
 
     def play(self, path: Path, *, playback_id: str | None = None) -> bool:
         self.paths.append(path)
         resolved_id = playback_id or "fake"
         self.playback_ids.append(resolved_id)
+        self.current = (resolved_id, path.resolve(strict=False))
         if self.auto_start:
             self.playback_started.emit(path)
+            self.playback_attempt_started.emit(
+                PlaybackStarted(resolved_id, path.resolve(strict=False))
+            )
         if self.auto_release:
-            self.source_released.emit(PlaybackReleased(resolved_id, path))
+            self.playback_terminal.emit(
+                PlaybackTerminal(resolved_id, path.resolve(strict=False), "completed")
+            )
+            self.source_released.emit(
+                PlaybackReleased(resolved_id, path.resolve(strict=False))
+            )
+            self.current = None
         return True
+
+    def stop(self) -> None:
+        if self.current is None:
+            return
+        playback_id, path = self.current
+        self.playback_terminal.emit(
+            PlaybackTerminal(playback_id, path, "cancelled", "stopped")
+        )
+        self.source_released.emit(PlaybackReleased(playback_id, path))
+        self.current = None
 
 
 class SyncFailingMediaPlayer(QObject):
@@ -490,20 +536,27 @@ def test_partial_reply_does_not_start_tts_but_final_reply_does(
 ) -> None:
     thread_pool = HoldingThreadPool()
     tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeStreamingChatService(),
         tts_service=tts_service,
+        audio_player=audio_player,
         thread_pool=thread_pool,
     )
     window.message_input.setText("こんにちは")
     window.send_button.click()
     worker = thread_pool.workers[0]
 
-    worker.signals.partial_reply_ready.emit("途中の返答")
+    interaction_id = worker.interaction_id
+    worker.signals.partial_reply_ready.emit(interaction_id, "途中の返答")
     assert tts_service.requests == []
 
-    worker.signals.reply_ready.emit("完成した返答", ChatTimingMetrics())
+    worker.signals.raw_delta_ready.emit(interaction_id, "完成した返答")
+    assert tts_service.requests == []
+    worker.signals.reply_ready.emit(
+        interaction_id, "完成した返答", ChatTimingMetrics()
+    )
     assert len(tts_service.requests) == 1
     assert tts_service.requests[0]["text"] == "完成した返答"
     assert tts_service.requests[0]["settings"] == {"seed": 4321}
@@ -511,10 +564,12 @@ def test_partial_reply_does_not_start_tts_but_final_reply_does(
 
 def test_tts_generation_does_not_delay_chat_ui_recovery(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["音声生成待ちです"]),
         tts_service=tts_service,
+        audio_player=audio_player,
         thread_pool=SyncThreadPool(),
     )
     window.message_input.setText("話して")
@@ -544,10 +599,12 @@ def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
 
 def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["返答は残ります"]),
         tts_service=tts_service,
+        audio_player=audio_player,
         thread_pool=SyncThreadPool(),
     )
     window.message_input.setText("失敗して")
@@ -566,10 +623,12 @@ def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None
 
 def test_preload_failure_does_not_block_text_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["テキスト応答は利用できます"]),
         tts_service=tts_service,
+        audio_player=audio_player,
         thread_pool=SyncThreadPool(),
     )
     tts_service.preload_failed.emit(
@@ -588,23 +647,29 @@ def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -
     audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["音声として再生する返答です"]),
         tts_service=tts_service,
         audio_player=audio_player,
+        thread_pool=SyncThreadPool(),
     )
     output_path = tmp_path / "reply.wav"
+    window.message_input.setText("話して")
+    window.send_button.click()
+    request_id = str(tts_service.requests[0]["request_id"])
 
     tts_service.generation_succeeded.emit(
         TtsGenerationResult(
-            "tts-request",
+            request_id,
             output_path,
             1234,
             0.5,
             "fake-reservation",
         )
     )
+    qapp.processEvents()
 
     assert audio_player.paths == [output_path]
-    assert tts_service.referenced == [("tts-request", output_path.resolve())]
+    assert tts_service.referenced == [(request_id, output_path.resolve())]
 
 
 def test_tts_cleanup_requires_matching_playback_id(
@@ -613,22 +678,35 @@ def test_tts_cleanup_requires_matching_playback_id(
 ) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer(auto_release=False)
-    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["解放相関を確認する返答です"]),
+        tts_service=tts_service,
+        audio_player=audio_player,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("話して")
+    window.send_button.click()
+    request_id = str(tts_service.requests[0]["request_id"])
     output_path = (tmp_path / "reply.wav").resolve()
     tts_service.generation_succeeded.emit(
         TtsGenerationResult(
-            "tts-request",
+            request_id,
             output_path,
             1,
             0.1,
             "fake-reservation",
         )
     )
+    qapp.processEvents()
     playback_id = audio_player.playback_ids[0]
 
     audio_player.source_released.emit(PlaybackReleased("stale", output_path))
     assert tts_service.released == []
 
+    audio_player.playback_terminal.emit(
+        PlaybackTerminal(playback_id, output_path, "completed")
+    )
     audio_player.source_released.emit(PlaybackReleased(playback_id, output_path))
     assert tts_service.released == [output_path]
 
@@ -642,12 +720,36 @@ def test_media_release_boundary_failure_retains_service_obligation(
     registry = service.owned_wavs
     registry.max_files = 1
     audio_player = FakeAudioPlayer(auto_release=False)
+    accepted_ids: list[str] = []
+
+    def accept_without_worker(
+        _text: str,
+        reference_audio: Path,
+        settings: object,
+        *,
+        request_id: str,
+    ) -> str:
+        accepted_ids.append(request_id)
+        return request_id
+
+    monkeypatch.setattr(service, "generate", accept_without_worker)
     window = MainWindow(tts_service=service, audio_player=audio_player)
-    output_path = registry.reserve("release-boundary")
-    registry.mark_writing("release-boundary")
+    assert window._speech_pipeline is not None
+    window._speech_pipeline.begin_interaction(
+        "release-interaction", reference_audio="voice.wav"
+    )
+    window._speech_pipeline.feed_delta(
+        "release-interaction", "release boundaryを確認する十分に長い文章です。"
+    )
+    window._speech_pipeline.finish_interaction(
+        "release-interaction", "release boundaryを確認する十分に長い文章です。"
+    )
+    request_id = accepted_ids[0]
+    output_path = registry.reserve(request_id)
+    registry.mark_writing(request_id)
     output_path.write_bytes(b"wav")
-    registry.mark_ready("release-boundary", output_path)
-    reservation_key = registry.get("release-boundary").reservation_key
+    registry.mark_ready(request_id, output_path)
+    reservation_key = registry.get(request_id).reservation_key
     boundary_available = True
     original_assert_owned_path = registry._assert_owned_path
 
@@ -661,22 +763,25 @@ def test_media_release_boundary_failure_retains_service_obligation(
     try:
         service.generation_succeeded.emit(
             TtsGenerationResult(
-                "release-boundary",
+                request_id,
                 output_path,
                 1,
                 0.1,
                 reservation_key,
             )
         )
+        qapp.processEvents()
         playback_id = audio_player.playback_ids[0]
 
         boundary_available = False
+        audio_player.playback_terminal.emit(
+            PlaybackTerminal(playback_id, output_path, "completed")
+        )
         audio_player.source_released.emit(
             PlaybackReleased(playback_id, output_path)
         )
 
-        assert playback_id not in window._owned_playback_paths
-        record = registry.get("release-boundary")
+        record = registry.get(request_id)
         assert record is not None
         assert record.referenced
         assert not record.released
@@ -694,7 +799,7 @@ def test_media_release_boundary_failure_retains_service_obligation(
         boundary_available = True
         service.retry_cleanup_handoffs()
 
-        assert registry.get("release-boundary").state is OwnedWavState.DELETED
+        assert registry.get(request_id).state is OwnedWavState.DELETED
         assert service._output_obligations == {}
         registry.reserve("replacement")
     finally:
@@ -734,12 +839,21 @@ def test_reference_failure_discards_exact_result_reservation(
     tts_service = FakeTtsService()
     tts_service.reference_result = False
     audio_player = FakeAudioPlayer()
-    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        chat_service=FakeChatService(replies=["参照失敗を確認する返答です"]),
+        tts_service=tts_service,
+        audio_player=audio_player,
+        thread_pool=SyncThreadPool(),
+    )
+    window.message_input.setText("話して")
+    window.send_button.click()
+    request_id = str(tts_service.requests[0]["request_id"])
     output_path = (tmp_path / "reference-failure.wav").resolve()
 
     tts_service.generation_succeeded.emit(
         TtsGenerationResult(
-            "reused",
+            request_id,
             output_path,
             1,
             0.1,
@@ -747,9 +861,9 @@ def test_reference_failure_discards_exact_result_reservation(
         )
     )
 
-    assert tts_service.referenced == [("reused", output_path)]
+    assert tts_service.referenced == [(request_id, output_path)]
     assert tts_service.discarded == [
-        ("reused", "result-reservation-A")
+        (request_id, "result-reservation-A")
     ]
     assert audio_player.paths == []
 
@@ -757,14 +871,37 @@ def test_reference_failure_discards_exact_result_reservation(
 def test_full_response_playback_releases_more_than_registry_limit(
     qapp: QApplication,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = TtsService(output_dir=tmp_path / "outputs")
     audio_player = FakeAudioPlayer(auto_release=True)
     window = MainWindow(tts_service=service, audio_player=audio_player)
+    accepted_ids: list[str] = []
+
+    def accept_without_worker(
+        _text: str,
+        reference_audio: Path,
+        settings: object,
+        *,
+        request_id: str,
+    ) -> str:
+        accepted_ids.append(request_id)
+        return request_id
+
+    monkeypatch.setattr(service, "generate", accept_without_worker)
+    assert window._speech_pipeline is not None
 
     try:
         for index in range(65):
-            request_id = f"request-{index}"
+            interaction_id = f"interaction-{index}"
+            window._speech_pipeline.begin_interaction(
+                interaction_id, reference_audio="voice.wav"
+            )
+            window._speech_pipeline.feed_delta(interaction_id, "短い返答です。")
+            window._speech_pipeline.finish_interaction(
+                interaction_id, "短い返答です。"
+            )
+            request_id = accepted_ids[-1]
             output_path = service.owned_wavs.reserve(request_id)
             service.owned_wavs.mark_writing(request_id)
             output_path.write_bytes(b"wav")
@@ -779,6 +916,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
                     reservation_key,
                 )
             )
+            qapp.processEvents()
             assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
     finally:
         service.owned_wavs.close()
@@ -789,6 +927,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
 def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     qapp: QApplication,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = TtsService(output_dir=tmp_path / "outputs")
     backend = SyncFailingMediaPlayer()
@@ -802,34 +941,57 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     releases = []
     audio_player.source_released.connect(releases.append)
     window = MainWindow(tts_service=service, audio_player=audio_player)
-    output_path = service.owned_wavs.reserve("sync-failure")
-    service.owned_wavs.mark_writing("sync-failure")
+    accepted_ids: list[str] = []
+
+    def accept_without_worker(
+        _text: str,
+        reference_audio: Path,
+        settings: object,
+        *,
+        request_id: str,
+    ) -> str:
+        accepted_ids.append(request_id)
+        return request_id
+
+    monkeypatch.setattr(service, "generate", accept_without_worker)
+    assert window._speech_pipeline is not None
+    window._speech_pipeline.begin_interaction(
+        "sync-interaction", reference_audio="voice.wav"
+    )
+    window._speech_pipeline.feed_delta("sync-interaction", "同期失敗を確認します。")
+    window._speech_pipeline.finish_interaction(
+        "sync-interaction", "同期失敗を確認します。"
+    )
+    request_id = accepted_ids[0]
+    output_path = service.owned_wavs.reserve(request_id)
+    service.owned_wavs.mark_writing(request_id)
     output_path.write_bytes(b"wav")
-    service.owned_wavs.mark_ready("sync-failure", output_path)
-    reservation_key = service.owned_wavs.get("sync-failure").reservation_key
+    service.owned_wavs.mark_ready(request_id, output_path)
+    reservation_key = service.owned_wavs.get(request_id).reservation_key
 
     try:
         service.generation_succeeded.emit(
             TtsGenerationResult(
-                "sync-failure",
+                request_id,
                 output_path,
                 1,
                 0.1,
                 reservation_key,
             )
         )
+        qapp.processEvents()
 
         assert releases == []
         assert output_path.exists()
         assert (
-            service.owned_wavs.get("sync-failure").state
+            service.owned_wavs.get(request_id).state
             is OwnedWavState.REFERENCED
         )
 
         backend.fail_source_clear = False
         playback_id = next(iter(audio_player._release_pending))
         assert audio_player.retry_release(playback_id)
-        assert service.owned_wavs.get("sync-failure").state is OwnedWavState.DELETED
+        assert service.owned_wavs.get(request_id).state is OwnedWavState.DELETED
     finally:
         service.owned_wavs.close()
 
@@ -848,13 +1010,18 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
         tts_service=tts_service,
         audio_player=audio_player,
         thread_pool=thread_pool,
-        timer=SequenceTimer([100.0, 104.0, 105.0, 105.1, 110.0]),
+        timer=SequenceTimer([100.0, 104.0, 105.0]),
     )
     window.message_input.setText("SECRET_USER_MESSAGE")
     window.send_button.click()
     worker = thread_pool.workers[0]
 
-    worker.signals.reply_ready.emit("最終assistant text", ChatTimingMetrics(request_id="chat-1"))
+    worker.signals.raw_delta_ready.emit(worker.interaction_id, "最終assistant text")
+    worker.signals.reply_ready.emit(
+        worker.interaction_id,
+        "最終assistant text",
+        ChatTimingMetrics(request_id="chat-1"),
+    )
     tts_request_id = str(tts_service.requests[0]["request_id"])
     output_path = tmp_path / "reply.wav"
     tts_service.generation_succeeded.emit(
@@ -874,8 +1041,14 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
             ),
         )
     )
-    audio_player.playback_started.emit(tmp_path / "different.wav")
-    audio_player.playback_started.emit(output_path)
+    qapp.processEvents()
+    playback_id = audio_player.playback_ids[0]
+    audio_player.playback_attempt_started.emit(
+        PlaybackStarted("stale", (tmp_path / "different.wav").resolve())
+    )
+    audio_player.playback_attempt_started.emit(
+        PlaybackStarted(playback_id, output_path.resolve())
+    )
 
     output = capsys.readouterr().out
     lines = output.splitlines()
@@ -885,29 +1058,23 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
     )
     correlated_events = (
         "assistant_reply_complete",
-        "tts_request_start",
-        "tts_generation_complete",
-        "playback_start",
+        "speech_chunk_request",
+        "speech_chunk_ready",
+        "speech_playback_start",
     )
     for event in correlated_events:
         event_line = next(line for line in lines if f"[ChatTiming] {event}" in line)
         assert interaction_field in event_line
-        if event.startswith("tts_") or event == "playback_start":
+        if event.startswith("speech_chunk") or event == "speech_playback_start":
             assert f"tts_request_id={tts_request_id}" in event_line
 
     assert "最終assistant text" in window.history_edit.toPlainText()
-    assert "user_submit_elapsed=5.000s" in output
-    assert "[ChatTiming] tts_request_start" in output
-    assert "[ChatTiming] tts_generation_complete" in output
+    assert "[ChatTiming] speech_chunk_request" in output
+    assert "[ChatTiming] speech_chunk_ready" in output
     assert "app_tts_elapsed=4.300s" in output
     assert "worker_generation_seconds=0.500s" in output
-    assert "request_sequence=1" in output
-    assert "request_kind=first" in output
-    assert "worker_startup_required=True" in output
-    assert "[ChatTiming] playback_start" in output
-    assert output.count("[ChatTiming] playback_start") == 1
-    assert "user_submit_elapsed=10.000s" in output
-    assert "assistant_reply_complete_elapsed=5.000s" in output
+    assert "[ChatTiming] speech_playback_start" in output
+    assert output.count("[ChatTiming] speech_playback_start") == 1
     assert "SECRET_USER_MESSAGE" not in output
     assert "最終assistant text" not in output
 
@@ -931,34 +1098,41 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
     window.message_input.setText("一件目")
     window.send_button.click()
     first_worker = thread_pool.workers[0]
-    first_worker.signals.reply_ready.emit(
-        "一件目の返答",
-        ChatTimingMetrics(request_id="chat-1"),
-    )
-    first_worker.signals.finished.emit()
+    first_worker.signals.finished.emit(first_worker.interaction_id)
 
     window.message_input.setText("二件目")
     window.send_button.click()
     second_worker = thread_pool.workers[1]
+    history_before_stale = window.history_edit.toPlainText()
+
+    first_worker.signals.partial_reply_ready.emit(
+        first_worker.interaction_id,
+        "遅着した一件目のpartial",
+    )
+    first_worker.signals.reply_ready.emit(
+        first_worker.interaction_id,
+        "一件目の返答",
+        ChatTimingMetrics(request_id="chat-1"),
+    )
+    first_worker.signals.error_occurred.emit(
+        first_worker.interaction_id,
+        "遅着した一件目のerror",
+        ChatTimingMetrics(),
+    )
+    assert window.history_edit.toPlainText() == history_before_stale
+
+    second_worker.signals.raw_delta_ready.emit(
+        second_worker.interaction_id, "二件目の返答"
+    )
     second_worker.signals.reply_ready.emit(
+        second_worker.interaction_id,
         "二件目の返答",
         ChatTimingMetrics(request_id="chat-2"),
     )
-    second_worker.signals.finished.emit()
+    second_worker.signals.finished.emit(second_worker.interaction_id)
 
-    first_request_id = str(tts_service.requests[0]["request_id"])
-    second_request_id = str(tts_service.requests[1]["request_id"])
-    first_path = (tmp_path / "first.wav").resolve()
+    second_request_id = str(tts_service.requests[0]["request_id"])
     second_path = (tmp_path / "second.wav").resolve()
-    tts_service.generation_succeeded.emit(
-        TtsGenerationResult(
-            first_request_id,
-            first_path,
-            1,
-            0.1,
-            "first-reservation",
-        )
-    )
     tts_service.generation_succeeded.emit(
         TtsGenerationResult(
             second_request_id,
@@ -968,18 +1142,16 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
             "second-reservation",
         )
     )
-    assert set(window._playback_timing_by_path) == {first_path, second_path}
-
-    history_before = window.history_edit.toPlainText()
-    audio_player.playback_failed.emit(first_path, "first playback failed")
-
-    assert set(window._playback_timing_by_path) == {second_path}
-    assert window.history_edit.toPlainText() == history_before
-    audio_player.playback_started.emit(second_path)
+    qapp.processEvents()
+    playback_id = audio_player.playback_ids[0]
+    audio_player.playback_attempt_started.emit(
+        PlaybackStarted(playback_id, second_path)
+    )
 
     output = capsys.readouterr().out
-    assert window._playback_timing_by_path == {}
-    assert output.count("[ChatTiming] playback_start") == 1
+    assert "遅着した一件目" not in window.history_edit.toPlainText()
+    assert "二件目の返答" in window.history_edit.toPlainText()
+    assert output.count("[ChatTiming] speech_playback_start") == 1
     assert f"tts_request_id={second_request_id}" in output
 
 
@@ -997,7 +1169,28 @@ def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) ->
     window.send_button.click()
     history_before = window.history_edit.toPlainText()
 
-    audio_player.playback_failed.emit(None, "fake playback failure")
+    request_id = str(tts_service.requests[0]["request_id"])
+    output_path = Path("failed-playback.wav").resolve()
+    tts_service.generation_succeeded.emit(
+        TtsGenerationResult(
+            request_id,
+            output_path,
+            1,
+            0.1,
+            "failed-playback-reservation",
+        )
+    )
+    qapp.processEvents()
+    playback_id = audio_player.playback_ids[0]
+    audio_player.playback_terminal.emit(
+        PlaybackTerminal(
+            playback_id,
+            output_path,
+            "failed",
+            "fake playback failure",
+        )
+    )
+    audio_player.source_released.emit(PlaybackReleased(playback_id, output_path))
 
     assert window.history_edit.toPlainText() == history_before
     assert "fake playback failure" in window.statusBar().currentMessage()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from time import perf_counter
 from typing import Callable
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
@@ -14,10 +15,11 @@ from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServic
 class ChatWorkerSignals(QObject):
     """Signals emitted by ChatWorker."""
 
-    partial_reply_ready = Signal(str)
-    reply_ready = Signal(str, object)
-    error_occurred = Signal(str, object)
-    finished = Signal()
+    raw_delta_ready = Signal(str, str)
+    partial_reply_ready = Signal(str, str)
+    reply_ready = Signal(str, str, object)
+    error_occurred = Signal(str, str, object)
+    finished = Signal(str)
 
 
 class ChatWorker(QRunnable):
@@ -29,11 +31,13 @@ class ChatWorker(QRunnable):
         user_text: str,
         instructions: str | None = None,
         timer: Callable[[], float] = perf_counter,
+        interaction_id: str | None = None,
     ) -> None:
         super().__init__()
         self.service = service
         self.user_text = user_text
         self.instructions = instructions
+        self.interaction_id = interaction_id or uuid4().hex
         self._timer = timer
         self.signals = ChatWorkerSignals()
 
@@ -57,10 +61,10 @@ class ChatWorker(QRunnable):
         log_chat_timing("worker_complete", elapsed=timing.worker_elapsed_seconds)
 
         if error_message is not None:
-            self.signals.error_occurred.emit(error_message, timing)
+            self.signals.error_occurred.emit(self.interaction_id, error_message, timing)
         elif reply is not None:
-            self.signals.reply_ready.emit(reply, timing)
-        self.signals.finished.emit()
+            self.signals.reply_ready.emit(self.interaction_id, reply, timing)
+        self.signals.finished.emit(self.interaction_id)
 
     def _generate_reply(self) -> tuple[str, ChatTimingMetrics]:
         if hasattr(self.service, "stream_reply_with_metrics"):
@@ -69,8 +73,11 @@ class ChatWorker(QRunnable):
             def handle_delta(delta: str) -> None:
                 nonlocal accumulated_reply
                 accumulated_reply += delta
+                self.signals.raw_delta_ready.emit(self.interaction_id, delta)
                 if accumulated_reply:
-                    self.signals.partial_reply_ready.emit(accumulated_reply)
+                    self.signals.partial_reply_ready.emit(
+                        self.interaction_id, accumulated_reply
+                    )
 
             if self.instructions is None:
                 result = self.service.stream_reply_with_metrics(  # type: ignore[attr-defined]
@@ -93,6 +100,7 @@ class ChatWorker(QRunnable):
                     self.user_text,
                     instructions=self.instructions,
                 )
+            self.signals.raw_delta_ready.emit(self.interaction_id, result.reply)
             return result.reply, result.timing
 
         if self.instructions is None:
@@ -102,4 +110,5 @@ class ChatWorker(QRunnable):
                 self.user_text,
                 instructions=self.instructions,
             )
+        self.signals.raw_delta_ready.emit(self.interaction_id, reply)
         return reply, ChatTimingMetrics()

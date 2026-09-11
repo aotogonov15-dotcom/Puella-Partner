@@ -22,6 +22,7 @@ class QueueMediaPlayer(QObject):
         self.events = events
         self.name = name
         self.release_error: Exception | None = None
+        self.auto_release = True
 
     def _record(self, event: object) -> None:
         if self.events is not None:
@@ -45,7 +46,8 @@ class QueueMediaPlayer(QObject):
 
     def deleteLater(self) -> None:
         self._record("delete")
-        self.releaseCompleted.emit()
+        if self.auto_release:
+            self.releaseCompleted.emit()
 
 
 def connect_fake_destroyed(backend: QueueMediaPlayer, callback: object) -> None:
@@ -229,8 +231,10 @@ def test_release_failure_fails_queue_and_never_starts_next_item(
     queue, backends = make_queue()
     terminals = []
     failures = []
+    releases = []
     queue.item_terminal.connect(terminals.append)
     queue.queue_failed.connect(failures.append)
+    queue.item_released.connect(releases.append)
     queue.enqueue(first, item_id="first")
     queue.enqueue(second, item_id="second")
     process(qapp)
@@ -245,6 +249,81 @@ def test_release_failure_fails_queue_and_never_starts_next_item(
     ]
     assert len(failures) == 1
     assert len(backends) == 1
+    assert releases == []
+
+    backends[0].release_error = None
+    playback_id = terminals[0].playback_id
+    assert playback_id is not None
+    assert queue._player.retry_release(playback_id)
+    assert [event.item.item_id for event in releases] == ["first"]
+
+
+def test_failure_targets_are_fixed_before_delayed_release_and_new_work_survives(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    old_current = tmp_path / "old-current.wav"
+    old_pending = tmp_path / "old-pending.wav"
+    new_pending = tmp_path / "new-pending.wav"
+    for path in (old_current, old_pending, new_pending):
+        path.write_bytes(b"wav")
+
+    queue, backends = make_queue()
+    started: list[str] = []
+    terminals = []
+    releases = []
+    queue.item_started.connect(lambda event: started.append(event.item.item_id))
+
+    def on_terminal(event: object) -> None:
+        terminals.append(event)
+        if event.item.item_id == "old-current" and event.outcome == "failed":
+            queue.enqueue(new_pending, item_id="new-pending")
+
+    queue.item_terminal.connect(on_terminal)
+    queue.item_released.connect(releases.append)
+    queue.enqueue(old_current, item_id="old-current")
+    queue.enqueue(old_pending, item_id="old-pending")
+    process(qapp)
+    backends[0].auto_release = False
+
+    backends[0].errorOccurred.emit(QMediaPlayer.Error.ResourceError, "broken")
+
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("old-current", "failed"),
+        ("old-pending", "cancelled"),
+    ]
+    assert terminals[1].message == "previous_playback_failed"
+    assert releases == []
+    assert queue.current is not None
+    assert queue.current.item_id == "old-current"
+
+    process(qapp)
+    assert started == ["old-current"]
+    assert [item.item_id for item in queue.pending] == ["new-pending"]
+    assert len(backends) == 1
+
+    backends[0].releaseCompleted.emit()
+    process(qapp)
+
+    assert [event.item.item_id for event in releases] == ["old-current"]
+    assert started == ["old-current", "new-pending"]
+    assert all(event.item.item_id != "new-pending" for event in terminals)
+    assert len(backends) == 2
+
+    # A stale duplicate physical-release callback is identity-isolated.
+    backends[0].releaseCompleted.emit()
+    backends[1].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    process(qapp)
+
+    assert [event.item.item_id for event in releases] == [
+        "old-current",
+        "new-pending",
+    ]
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("old-current", "failed"),
+        ("old-pending", "cancelled"),
+        ("new-pending", "completed"),
+    ]
 
 
 def test_clear_and_stop_reentrant_enqueue_does_not_ghost_start_old_items(
