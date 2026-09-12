@@ -1,0 +1,1267 @@
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from typing import Callable
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl, Signal
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from app.main_window import MainWindow
+from app.services.app_close_coordinator import (
+    AppCloseCoordinator,
+    AppCloseState,
+)
+from app.services.audio_player import AudioPlayer
+from app.services.openai_chat_service import OpenAIChatServiceCancelled
+from app.services.owned_wav_registry import DEFAULT_CLEANUP_RETRY_DELAYS_MS
+from app.services.tts_service import TtsAcceptedRequestIdentity, TtsService
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FAKE_TTS_WORKER = Path(__file__).parent / "fixtures" / "fake_tts_worker.py"
+
+
+class ManualScheduler:
+    def __init__(self) -> None:
+        self.soon: deque[Callable[[], None]] = deque()
+        self.later: deque[tuple[int, Callable[[], None]]] = deque()
+
+    def schedule_soon(self, callback: Callable[[], None]) -> None:
+        self.soon.append(callback)
+
+    def schedule_later(
+        self,
+        delay_ms: int,
+        callback: Callable[[], None],
+    ) -> None:
+        self.later.append((delay_ms, callback))
+
+    def run_next(self) -> None:
+        self.soon.popleft()()
+
+    def run_all(self) -> None:
+        count = 0
+        while self.soon:
+            count += 1
+            assert count < 50, "zero-tick shutdown scheduling loop"
+            self.run_next()
+
+    def fire_diagnostic(self) -> int:
+        delay_ms, callback = self.later.popleft()
+        callback()
+        return delay_ms
+
+
+class RecordingApplication(QObject):
+    def __init__(self) -> None:
+        super().__init__()
+        self.quit_calls = 0
+
+    def quit(self) -> None:
+        self.quit_calls += 1
+
+
+class DeferredDeleteMediaPlayer(QObject):
+    errorOccurred = Signal(object, str)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+    positionChanged = Signal(int)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release_error: Exception | None = None
+
+    def setAudioOutput(self, _output: object) -> None:
+        pass
+
+    def setSource(self, source: QUrl) -> None:
+        if source.isEmpty() and self.release_error is not None:
+            raise self.release_error
+
+    def play(self) -> None:
+        self.playbackStateChanged.emit(
+            QMediaPlayer.PlaybackState.PlayingState
+        )
+
+    def stop(self) -> None:
+        pass
+
+    def deleteLater(self) -> None:  # noqa: N802
+        QObject.deleteLater(self)
+
+
+def wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout_ms: int = 5_000,
+) -> None:
+    elapsed = 0
+    while not predicate() and elapsed < timeout_ms:
+        QTest.qWait(5)
+        elapsed += 5
+    assert predicate()
+
+
+class FakeWindow(QObject):
+    close_requested = Signal()
+    chat_quiescence_changed = Signal()
+
+    def __init__(
+        self,
+        order: list[str],
+        *,
+        quiescent: bool = True,
+        complete_on_stop: bool = True,
+    ) -> None:
+        super().__init__()
+        self._order = order
+        self._quiescent = quiescent
+        self._complete_on_stop = complete_on_stop
+        self.is_closing = False
+        self.accepts_new_interactions = True
+        self.authorize_calls = 0
+        self.close_calls = 0
+        self.statuses: list[tuple[str, tuple[str, ...]]] = []
+        self.on_begin: Callable[[], None] | None = None
+        self.on_stop: Callable[[], None] | None = None
+
+    @property
+    def chat_quiescent(self) -> bool:
+        return self._quiescent
+
+    def close_admission(self) -> None:
+        self.is_closing = True
+        self.accepts_new_interactions = False
+
+    def begin_shutdown(self) -> None:
+        self._order.append("chat_admission")
+        self.close_admission()
+        if self.on_begin is not None:
+            self.on_begin()
+
+    def stop_all_chat_workers(self) -> None:
+        self._order.append("chat_stop")
+        if self.on_stop is not None:
+            self.on_stop()
+        if self._complete_on_stop:
+            self._quiescent = True
+        self.chat_quiescence_changed.emit()
+
+    def complete(self) -> None:
+        self._quiescent = True
+        self.chat_quiescence_changed.emit()
+
+    def authorize_final_close(self) -> None:
+        self.authorize_calls += 1
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+    def show_shutdown_status(
+        self,
+        state: str,
+        owners: tuple[str, ...],
+    ) -> None:
+        self.statuses.append((state, owners))
+
+
+class FakeOwner(QObject):
+    quiescence_changed = Signal()
+
+    def __init__(
+        self,
+        name: str,
+        gate_name: str,
+        order: list[str],
+        *,
+        quiescent: bool = True,
+        complete_on_shutdown: bool = True,
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.gate_name = gate_name
+        self._order = order
+        self._quiescent = quiescent
+        self.complete_on_shutdown = complete_on_shutdown
+        self.shutdown_failures = 0
+        self.on_shutdown: Callable[[], None] | None = None
+        setattr(self, gate_name, True)
+
+    def is_quiescent(self) -> bool:
+        return self._quiescent
+
+    def close_admission(self) -> None:
+        setattr(self, self.gate_name, False)
+
+    def shutdown(self) -> None:
+        self._order.append(self.name)
+        if self.shutdown_failures:
+            self.shutdown_failures -= 1
+            raise RuntimeError(f"{self.name} shutdown failed")
+        self.close_admission()
+        if self.on_shutdown is not None:
+            self.on_shutdown()
+        if self.complete_on_shutdown:
+            self._quiescent = True
+        self.quiescence_changed.emit()
+
+    def set_busy(self) -> None:
+        self._quiescent = False
+        self.quiescence_changed.emit()
+
+    def complete(self) -> None:
+        self._quiescent = True
+        self.quiescence_changed.emit()
+
+
+class FakeTtsService(QObject):
+    quiescence_changed = Signal()
+
+    def __init__(
+        self,
+        order: list[str],
+        *,
+        quiescent: bool = True,
+        complete_on_shutdown: bool = True,
+        registry_exists: bool = False,
+    ) -> None:
+        super().__init__()
+        self._order = order
+        self._quiescent = quiescent
+        self.complete_on_shutdown = complete_on_shutdown
+        self.is_closing = False
+        self.registry_exists = registry_exists
+        self.registry_safe = not registry_exists
+        self.registry_closed = not registry_exists
+        self.registry_close_succeeds = True
+        self.registry_close_exception: Exception | None = None
+        self.close_calls = 0
+        self.accepts_new_requests = True
+        self.maintenance_pending = False
+        self.maintenance_fault = False
+        self.maintenance_retry_calls = 0
+
+    def is_quiescent(self) -> bool:
+        return self._quiescent
+
+    def close_admission(self) -> None:
+        self.accepts_new_requests = False
+
+    def retry_shutdown_maintenance(self) -> None:
+        self.maintenance_retry_calls += 1
+        if self.maintenance_pending and not self.maintenance_fault:
+            self.maintenance_pending = False
+            self.registry_safe = True
+        self.quiescence_changed.emit()
+
+    @property
+    def owned_wav_registry_closed(self) -> bool:
+        return self.registry_closed
+
+    def can_close_owned_wav_registry(self) -> bool:
+        return self.registry_safe or self.registry_closed
+
+    def close_owned_wav_registry(self) -> bool:
+        self.close_calls += 1
+        if self.registry_close_exception is not None:
+            raise self.registry_close_exception
+        if self.registry_close_succeeds:
+            self.registry_closed = True
+        self.quiescence_changed.emit()
+        return self.registry_close_succeeds
+
+    def shutdown(self) -> None:
+        self._order.append("tts")
+        self.close_admission()
+        self.is_closing = True
+        if self.complete_on_shutdown:
+            self._quiescent = True
+        self.quiescence_changed.emit()
+
+    def complete(self) -> None:
+        self._quiescent = True
+        self.quiescence_changed.emit()
+
+
+@dataclass
+class Harness:
+    app: RecordingApplication
+    scheduler: ManualScheduler
+    window: FakeWindow
+    pipeline: FakeOwner
+    queue: FakeOwner
+    player: FakeOwner
+    tts: FakeTtsService
+    coordinator: AppCloseCoordinator
+    order: list[str]
+
+
+def make_harness(
+    qapp: QApplication,
+    *,
+    blocked_owner: str | None = None,
+    registry_exists: bool = False,
+) -> Harness:
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(
+        order,
+        quiescent=blocked_owner != "chat",
+        complete_on_stop=blocked_owner != "chat",
+    )
+    pipeline = FakeOwner(
+        "pipeline",
+        "accepts_new_interactions",
+        order,
+        quiescent=blocked_owner != "pipeline",
+        complete_on_shutdown=blocked_owner != "pipeline",
+    )
+    queue = FakeOwner(
+        "queue",
+        "accepts_new_items",
+        order,
+        quiescent=blocked_owner != "queue",
+        complete_on_shutdown=blocked_owner != "queue",
+    )
+    player = FakeOwner(
+        "player",
+        "accepts_new_playback",
+        order,
+        quiescent=blocked_owner != "player",
+        complete_on_shutdown=blocked_owner != "player",
+    )
+    tts = FakeTtsService(
+        order,
+        quiescent=blocked_owner != "tts",
+        complete_on_shutdown=blocked_owner != "tts",
+        registry_exists=registry_exists,
+    )
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,  # type: ignore[arg-type]
+        blocked_diagnostic_ms=1234,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    return Harness(
+        app,
+        scheduler,
+        window,
+        pipeline,
+        queue,
+        player,
+        tts,
+        coordinator,
+        order,
+    )
+
+
+def test_idle_close_commits_gates_then_quits_exactly_once(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    states: list[AppCloseState] = []
+    harness.coordinator.state_changed.connect(states.append)
+
+    harness.window.close_requested.emit()
+
+    assert harness.coordinator.state is AppCloseState.DRAINING
+    assert harness.coordinator.is_closing
+    assert harness.app.quit_calls == 0
+    assert harness.order == [
+        "chat_admission",
+        "pipeline",
+        "chat_stop",
+        "queue",
+        "player",
+        "tts",
+    ]
+    assert not harness.window.accepts_new_interactions
+    assert not harness.pipeline.accepts_new_interactions
+    assert not harness.queue.accepts_new_items
+    assert not harness.player.accepts_new_playback
+    assert harness.tts.is_closing
+
+    harness.scheduler.run_all()
+
+    assert states == [
+        AppCloseState.DRAINING,
+        AppCloseState.QUIESCENT,
+        AppCloseState.QUIT_REQUESTED,
+    ]
+    assert harness.app.quit_calls == 1
+    assert harness.window.authorize_calls == 1
+    assert harness.window.close_calls == 1
+
+
+@pytest.mark.parametrize("owner_name", ["chat", "pipeline", "queue", "player", "tts"])
+def test_completion_barrier_waits_for_each_owner_then_recovers(
+    qapp: QApplication,
+    owner_name: str,
+) -> None:
+    harness = make_harness(qapp, blocked_owner=owner_name)
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.DRAINING
+    assert harness.coordinator.blocking_owners == (owner_name,)
+    assert harness.app.quit_calls == 0
+
+    owner = harness.window if owner_name == "chat" else getattr(harness, owner_name)
+    owner.complete()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert harness.app.quit_calls == 1
+
+
+def test_synchronous_completion_cannot_quit_during_shutdown_initialization(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    observations: list[tuple[AppCloseState, int, tuple[str, ...]]] = []
+    for owner in (harness.pipeline, harness.queue, harness.player, harness.tts):
+        owner.quiescence_changed.connect(
+            lambda: observations.append(
+                (
+                    harness.coordinator.state,
+                    harness.app.quit_calls,
+                    tuple(harness.order),
+                )
+            )
+        )
+
+    harness.coordinator.request_close()
+
+    assert observations
+    assert all(state is AppCloseState.DRAINING for state, _quit, _order in observations)
+    assert all(quit_calls == 0 for _state, quit_calls, _order in observations)
+    assert harness.order[-1] == "tts"
+    assert harness.app.quit_calls == 0
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+
+
+def test_nested_completion_during_owner_callback_is_coalesced(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    harness.pipeline.on_shutdown = harness.player.complete
+    harness.window.on_stop = harness.queue.complete
+
+    harness.coordinator.request_close()
+
+    assert len(harness.scheduler.soon) == 1
+    assert harness.app.quit_calls == 0
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+
+
+def test_global_closing_state_and_owner_gates_precede_shutdown_callbacks(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    observations: list[tuple[AppCloseState, bool, bool]] = []
+    harness.pipeline.on_shutdown = lambda: observations.append(
+        (
+            harness.coordinator.state,
+            harness.window.is_closing,
+            harness.pipeline.accepts_new_interactions,
+        )
+    )
+    harness.window.on_stop = lambda: observations.append(
+        (
+            harness.coordinator.state,
+            harness.window.is_closing,
+            harness.pipeline.accepts_new_interactions,
+        )
+    )
+
+    harness.coordinator.request_close()
+
+    assert observations == [
+        (AppCloseState.DRAINING, True, False),
+        (AppCloseState.DRAINING, True, False),
+    ]
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_first_state_callback_observes_every_normal_admission_gate_closed(
+    qapp: QApplication,
+    _iteration: int,
+) -> None:
+    harness = make_harness(qapp)
+    observations: list[tuple[bool, bool, bool, bool, bool]] = []
+
+    def attack_from_first_callback(_state: AppCloseState) -> None:
+        if observations:
+            return
+        observations.append(
+            (
+                harness.window.accepts_new_interactions,
+                harness.pipeline.accepts_new_interactions,
+                harness.queue.accepts_new_items,
+                harness.player.accepts_new_playback,
+                harness.tts.accepts_new_requests,
+            )
+        )
+
+    harness.coordinator.state_changed.connect(attack_from_first_callback)
+    harness.coordinator.request_close()
+
+    assert observations == [(False, False, False, False, False)]
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+
+
+def test_reentrant_close_during_first_owner_callback_does_not_restart_shutdown(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    harness.window.on_begin = harness.coordinator.request_close
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.order == [
+        "chat_admission",
+        "pipeline",
+        "chat_stop",
+        "queue",
+        "player",
+        "tts",
+    ]
+    assert harness.app.quit_calls == 1
+
+
+def test_double_close_and_duplicate_notifications_still_quit_once(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+
+    harness.coordinator.request_close()
+    harness.coordinator.request_close()
+    harness.pipeline.quiescence_changed.emit()
+    harness.pipeline.quiescence_changed.emit()
+    harness.scheduler.run_all()
+    harness.coordinator.request_close()
+    harness.tts.quiescence_changed.emit()
+    harness.scheduler.run_all()
+
+    assert harness.order.count("pipeline") == 1
+    assert harness.app.quit_calls == 1
+    assert harness.window.close_calls == 1
+
+
+def test_duplicate_completion_after_quit_is_queued_does_not_duplicate_quit(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    harness.coordinator.request_close()
+    harness.scheduler.run_next()
+    assert harness.coordinator.state is AppCloseState.QUIESCENT
+
+    harness.pipeline.quiescence_changed.emit()
+    harness.tts.quiescence_changed.emit()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert harness.app.quit_calls == 1
+
+
+def test_already_quiescent_before_subscription_is_found_by_predicate_recheck(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert harness.app.quit_calls == 1
+
+
+def test_queued_quit_rechecks_predicates_and_defers_if_drain_work_appears(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    harness.coordinator.request_close()
+    harness.scheduler.run_next()
+
+    assert harness.coordinator.state is AppCloseState.QUIESCENT
+    assert harness.app.quit_calls == 0
+
+    harness.player.set_busy()
+    harness.scheduler.run_next()
+
+    assert harness.coordinator.state is AppCloseState.DRAINING
+    assert harness.app.quit_calls == 0
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 0
+
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+
+
+@pytest.mark.parametrize("owner_name", ["chat", "player", "tts"])
+def test_stalled_physical_owner_becomes_blocked_without_forced_exit_and_recovers(
+    qapp: QApplication,
+    owner_name: str,
+) -> None:
+    harness = make_harness(qapp, blocked_owner=owner_name)
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.scheduler.fire_diagnostic() == 1234
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.BLOCKED
+    assert harness.coordinator.blocking_owners == (owner_name,)
+    assert harness.app.quit_calls == 0
+
+    owner = harness.window if owner_name == "chat" else getattr(harness, owner_name)
+    owner.complete()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert harness.app.quit_calls == 1
+
+
+def test_registry_pending_persistence_blocks_close_until_late_completion(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, registry_exists=True)
+    harness.tts.registry_safe = False
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.tts.close_calls == 0
+    assert harness.coordinator.blocking_owners == ("registry",)
+    assert harness.app.quit_calls == 0
+    harness.scheduler.fire_diagnostic()
+    harness.scheduler.run_all()
+    assert harness.coordinator.state is AppCloseState.BLOCKED
+
+    harness.tts.registry_safe = True
+    harness.tts.quiescence_changed.emit()
+    harness.scheduler.run_all()
+
+    assert harness.tts.close_calls == 1
+    assert harness.tts.registry_closed
+    assert harness.app.quit_calls == 1
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_explicit_close_re_drives_exhausted_registry_maintenance_and_quits_once(
+    qapp: QApplication,
+    _iteration: int,
+) -> None:
+    harness = make_harness(qapp, registry_exists=True)
+    harness.tts.registry_safe = False
+    harness.tts.maintenance_pending = True
+    harness.tts.maintenance_fault = True
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    harness.scheduler.fire_diagnostic()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.BLOCKED
+    assert harness.coordinator.blocking_owners == ("registry",)
+    assert harness.app.quit_calls == 0
+
+    harness.tts.maintenance_fault = False
+    harness.coordinator.request_close()
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.tts.maintenance_retry_calls >= 1
+    assert not harness.tts.maintenance_pending
+    assert harness.tts.registry_closed
+    assert harness.coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert harness.app.quit_calls == 1
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_real_registry_retry_exhaustion_recovers_through_tts_owner_api(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    tts = TtsService(output_dir=tmp_path / f"registry-recovery-{_iteration}")
+    registry = tts.owned_wavs
+    maintenance: deque[tuple[int, Callable[[], None]]] = deque()
+    registry._cleanup_retry_scheduler = (
+        lambda delay_ms, callback: maintenance.append((delay_ms, callback))
+    )
+    registry.reserve("owned")
+    original_persist = registry._persist
+    storage_available = False
+
+    def fail_cleanup_persistence() -> None:
+        record = registry.get("owned")
+        if (
+            record is not None
+            and record.cleanup_requested
+            and not storage_available
+        ):
+            raise OSError("manifest unavailable")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_cleanup_persistence)
+    assert not registry.request_cleanup("owned")
+    retry_delays: list[int] = []
+    while maintenance:
+        delay_ms, callback = maintenance.popleft()
+        retry_delays.append(delay_ms)
+        callback()
+
+    assert retry_delays == list(DEFAULT_CLEANUP_RETRY_DELAYS_MS)
+    assert registry.pending_responsibility_keys
+
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        blocked_diagnostic_ms=1234,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    coordinator.request_close()
+    scheduler.run_all()
+    scheduler.fire_diagnostic()
+    scheduler.run_all()
+
+    assert coordinator.state is AppCloseState.BLOCKED
+    assert coordinator.blocking_owners == ("registry",)
+    assert app.quit_calls == 0
+
+    storage_available = True
+    coordinator.request_close()
+    coordinator.request_close()
+    scheduler.run_all()
+
+    assert not registry.pending_responsibility_keys
+    assert registry.is_closed
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_real_producers_reject_work_in_first_global_state_callback(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    reference = tmp_path / f"admission-reference-{_iteration}.wav"
+    reference.write_bytes(b"reference")
+    tts = TtsService(output_dir=tmp_path / f"admission-tts-{_iteration}")
+    player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
+    window = MainWindow(tts_service=tts, audio_player=player)
+    pipeline = window.speech_pipeline
+    queue = window.audio_playback_queue
+    assert pipeline is not None
+    assert queue is not None
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    observations: list[tuple[bool, ...]] = []
+
+    def attack_from_first_callback(_state: AppCloseState) -> None:
+        if observations:
+            return
+        chat_count = len(window._chat_records)
+        window._on_message_submitted("late submit")
+        pipeline_begin_rejected = not pipeline.begin_interaction(
+            "late-pipeline",
+            reference_audio=reference,
+        )
+        try:
+            queue.enqueue(reference, item_id="late-queue")
+        except RuntimeError:
+            queue_rejected = True
+        else:
+            queue_rejected = False
+        player_rejected = not player.play(reference, playback_id="late-player")
+        accepted_before = len(tts._accepted_requests)
+        tts.generate("late generate", reference, request_id="late-generate")
+        tts.preload(reference, request_id="late-preload")
+        tts_rejected = len(tts._accepted_requests) == accepted_before
+        openai_rejected = False
+        try:
+            window._chat_service.generate_reply("late OpenAI request")
+        except OpenAIChatServiceCancelled:
+            openai_rejected = True
+        maintenance_allowed = True
+        try:
+            tts.retry_shutdown_maintenance()
+        except Exception:
+            maintenance_allowed = False
+        observations.append(
+            (
+                not window.accepts_new_interactions,
+                len(window._chat_records) == chat_count,
+                pipeline_begin_rejected,
+                queue_rejected,
+                player_rejected,
+                tts_rejected,
+                openai_rejected,
+                maintenance_allowed,
+            )
+        )
+
+    coordinator.state_changed.connect(attack_from_first_callback)
+    coordinator.request_close()
+
+    assert observations == [(True, True, True, True, True, True, True, True)]
+    assert not pipeline.accepts_new_interactions
+    assert not queue.accepts_new_items
+    assert not player.accepts_new_playback
+    assert not tts.accepts_new_requests
+    scheduler.run_all()
+    assert app.quit_calls == 1
+
+
+def test_late_handoff_success_automatically_recovers_blocked_coordinator(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reference = tmp_path / "late-handoff-reference.wav"
+    reference.write_bytes(b"reference")
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "late-handoff-tts",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    results: list[object] = []
+    tts.generation_succeeded.connect(results.append)
+    tts.generate("late handoff", reference, request_id="late-handoff")
+    wait_until(lambda: len(results) == 1)
+    result = results[0]
+    assert tts.reference_generated_output(result.request_id, result.output_path)
+
+    order: list[str] = []
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        blocked_diagnostic_ms=1234,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    coordinator.request_close()
+    wait_until(tts.is_quiescent)
+    scheduler.run_all()
+    scheduler.fire_diagnostic()
+    scheduler.run_all()
+    assert coordinator.state is AppCloseState.BLOCKED
+    assert coordinator.blocking_owners == ("registry",)
+
+    registry = tts.owned_wavs
+    original_handoff = registry.acknowledge_media_released
+    attempts = 0
+
+    def fail_first_handoff(reservation_key: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary handoff failure")
+        return original_handoff(reservation_key)
+
+    monkeypatch.setattr(
+        registry,
+        "acknowledge_media_released",
+        fail_first_handoff,
+    )
+    assert not tts.release_generated_output(result.output_path)
+    wait_until(
+        lambda: (
+            attempts >= 2
+            and tts.is_quiescent()
+            and tts.can_close_owned_wav_registry()
+        )
+    )
+    scheduler.run_all()
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert tts.owned_wav_registry_closed
+    assert app.quit_calls == 1
+
+
+def test_registry_is_not_closed_before_other_owners_are_quiescent(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(
+        qapp,
+        blocked_owner="player",
+        registry_exists=True,
+    )
+    harness.tts.registry_safe = True
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.tts.close_calls == 0
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.tts.close_calls == 1
+    assert harness.app.quit_calls == 1
+
+
+def test_never_created_registry_is_observed_without_close_or_creation(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, registry_exists=False)
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert not harness.tts.registry_exists
+    assert harness.tts.close_calls == 0
+    assert harness.app.quit_calls == 1
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_registry_close_failure_blocks_quit_and_a_later_request_retries(
+    qapp: QApplication,
+    raises: bool,
+) -> None:
+    harness = make_harness(qapp, registry_exists=True)
+    harness.tts.registry_safe = True
+    if raises:
+        harness.tts.registry_close_exception = RuntimeError("lock release failed")
+    else:
+        harness.tts.registry_close_succeeds = False
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.coordinator.state is AppCloseState.BLOCKED
+    assert harness.coordinator.blocking_owners == ("registry",)
+    assert harness.app.quit_calls == 0
+    assert harness.tts.close_calls == 1
+
+    harness.tts.registry_close_exception = None
+    harness.tts.registry_close_succeeds = True
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.tts.close_calls == 2
+    assert harness.app.quit_calls == 1
+
+
+def test_shutdown_step_failure_is_isolated_and_retryable_on_double_close(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    harness.queue.shutdown_failures = 1
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.order[-2:] == ["player", "tts"]
+    assert harness.coordinator.state is AppCloseState.BLOCKED
+    assert harness.coordinator.blocking_owners == ("queue",)
+    assert harness.app.quit_calls == 0
+
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+
+    assert harness.order.count("queue") == 2
+    assert harness.app.quit_calls == 1
+
+
+def test_about_to_quit_never_starts_normal_shutdown(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+
+    harness.coordinator.on_about_to_quit()
+
+    assert harness.coordinator.about_to_quit_observed
+    assert harness.coordinator.unexpected_about_to_quit
+    assert harness.coordinator.state is AppCloseState.RUNNING
+    assert harness.order == []
+    assert harness.app.quit_calls == 0
+
+
+def test_real_player_release_and_qobject_destruction_delay_global_quit(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    wav_path = tmp_path / "active.wav"
+    wav_path.write_bytes(b"RIFF-fake-wave")
+    backend = DeferredDeleteMediaPlayer()
+    player = AudioPlayer(
+        media_player=backend,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+    )
+    tts = TtsService(output_dir=tmp_path / "tts-output")
+    window = MainWindow(tts_service=tts, audio_player=player)
+    queue = window.audio_playback_queue
+    pipeline = window.speech_pipeline
+    assert queue is not None
+    assert pipeline is not None
+    app = RecordingApplication()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        parent=app,
+    )
+
+    queue.enqueue(wav_path, item_id="active")
+    wait_until(lambda: queue.current is not None)
+    coordinator.request_close()
+
+    assert app.quit_calls == 0
+    assert coordinator.state is AppCloseState.DRAINING
+    assert player.has_pending_release()
+    assert not player.is_quiescent()
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    wait_until(lambda: app.quit_calls == 1)
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert queue.is_quiescent()
+    assert player.is_quiescent()
+    assert tts.is_quiescent()
+    assert tts.owned_wav_registry_closed
+
+
+def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "reference.wav"
+    reference.write_bytes(b"fake reference")
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "tts-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
+    window = MainWindow(tts_service=tts, audio_player=player)
+    queue = window.audio_playback_queue
+    pipeline = window.speech_pipeline
+    assert queue is not None
+    assert pipeline is not None
+    app = RecordingApplication()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        parent=app,
+    )
+    stderr: list[str] = []
+    tts.stderr_received.connect(stderr.append)
+
+    tts.generate(
+        "__slow__",
+        reference,
+        request_id="active-close",
+    )
+    wait_until(lambda: '"id": "active-close"' in "".join(stderr))
+
+    coordinator.request_close()
+
+    assert app.quit_calls == 0
+    wait_until(lambda: app.quit_calls == 1)
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert tts.is_quiescent()
+    assert tts.owned_wav_registry_closed
+    coordinator.on_about_to_quit()
+    assert not coordinator.unexpected_about_to_quit
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    reference = tmp_path / f"reference-{_iteration}.wav"
+    reference.write_bytes(b"fake reference")
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / f"tts-output-{_iteration}",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+
+    def cancel_before_pipeline(identity: TtsAcceptedRequestIdentity) -> None:
+        outcome = tts.cancel_pending((identity.request_id,))
+        assert outcome.removed_pending_ids == (identity.request_id,)
+
+    tts.generation_request_accepted.connect(cancel_before_pipeline)
+    player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
+    window = MainWindow(tts_service=tts, audio_player=player)
+    queue = window.audio_playback_queue
+    pipeline = window.speech_pipeline
+    assert queue is not None
+    assert pipeline is not None
+
+    interaction_id = f"reentrant-close-{_iteration}"
+    assert pipeline.begin_interaction(
+        interaction_id,
+        reference_audio=reference,
+    )
+    text = "同期cancel後の終了barrierを確認する十分に長い文章です。"
+    pipeline.feed_delta(interaction_id, text)
+    pipeline.finish_interaction(interaction_id, text)
+    assert pipeline._physical_tts_requests == set()
+
+    app = RecordingApplication()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        blocked_diagnostic_ms=25,
+        parent=app,
+    )
+    states: list[AppCloseState] = []
+    coordinator.state_changed.connect(states.append)
+
+    coordinator.request_close()
+    wait_until(lambda: app.quit_calls == 1)
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert AppCloseState.BLOCKED not in states
+    assert "pipeline" not in coordinator.blocking_owners
+    assert pipeline.is_quiescent()
+    assert tts.is_quiescent()
+
+
+def test_real_source_release_failure_enters_blocked_and_retry_recovers(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    wav_path = tmp_path / "release-retry.wav"
+    wav_path.write_bytes(b"RIFF-fake-wave")
+    backend = DeferredDeleteMediaPlayer()
+    player = AudioPlayer(
+        media_player=backend,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+    )
+    tts = TtsService(output_dir=tmp_path / "tts-output")
+    window = MainWindow(tts_service=tts, audio_player=player)
+    queue = window.audio_playback_queue
+    pipeline = window.speech_pipeline
+    assert queue is not None
+    assert pipeline is not None
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        blocked_diagnostic_ms=1234,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+
+    queue.enqueue(wav_path, item_id="release-retry")
+    wait_until(lambda: queue.current is not None)
+    backend.release_error = RuntimeError("source still busy")
+    coordinator.request_close()
+    scheduler.run_all()
+
+    assert player.has_pending_release()
+    assert coordinator.state is AppCloseState.DRAINING
+    assert "player" in coordinator.blocking_owners
+    assert app.quit_calls == 0
+
+    scheduler.fire_diagnostic()
+    scheduler.run_all()
+    assert coordinator.state is AppCloseState.BLOCKED
+    assert app.quit_calls == 0
+
+    backend.release_error = None
+    coordinator.request_close()
+    scheduler.run_all()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    wait_until(player.is_quiescent)
+    scheduler.run_all()
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert player.is_quiescent()
+    assert queue.is_quiescent()
+    assert app.quit_calls == 1

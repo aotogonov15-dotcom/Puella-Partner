@@ -19,6 +19,10 @@ OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"
 SUPPORTED_REASONING_EFFORTS = {"minimal"}
 
 
+def _never_cancelled() -> bool:
+    return False
+
+
 class OpenAIChatServiceError(Exception):
     """A user-facing error raised when a reply cannot be generated."""
 
@@ -29,6 +33,14 @@ class OpenAIChatServiceError(Exception):
         timing: ChatTimingMetrics | None = None,
     ) -> None:
         super().__init__(message)
+        self.timing = timing
+
+
+class OpenAIChatServiceCancelled(Exception):
+    """Raised when a streaming reply cooperatively observes cancellation."""
+
+    def __init__(self, *, timing: ChatTimingMetrics | None = None) -> None:
+        super().__init__("OpenAI streaming request was cancelled")
         self.timing = timing
 
 
@@ -61,6 +73,20 @@ class OpenAIChatService:
         self.model_name = model_name or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
         self.instructions = instructions
         self.reasoning_effort = self._resolve_reasoning_effort(reasoning_effort)
+        self._accepts_new_requests = True
+
+    @property
+    def accepts_new_requests(self) -> bool:
+        return self._accepts_new_requests
+
+    def close_admission(self) -> None:
+        """Permanently reject requests not admitted before app shutdown."""
+
+        self._accepts_new_requests = False
+
+    def _raise_if_admission_closed(self) -> None:
+        if not self._accepts_new_requests:
+            raise OpenAIChatServiceCancelled()
 
     def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         """Send user text to OpenAI and return the generated reply."""
@@ -72,10 +98,11 @@ class OpenAIChatService:
         instructions: str | None = None,
     ) -> OpenAIChatResult:
         """Send user text to OpenAI and return the generated reply with metrics."""
+        self._raise_if_admission_closed()
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
 
-        client = self._client or self._create_client()
+        client, owns_client = self._acquire_client()
         selected_instructions = instructions if instructions is not None else self.instructions
 
         log_chat_timing("reasoning_effort", value=self.reasoning_effort or "default")
@@ -97,6 +124,9 @@ class OpenAIChatService:
                 "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
                 timing=timing,
             ) from exc
+        finally:
+            if owns_client:
+                self._close_client(client)
 
         timing = self._build_timing_metrics(
             response,
@@ -119,12 +149,16 @@ class OpenAIChatService:
         user_text: str,
         instructions: str | None = None,
         on_delta: Callable[[str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> OpenAIChatResult:
         """Stream a reply through the Responses API and report text deltas."""
+        self._raise_if_admission_closed()
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
 
-        client = self._client or self._create_client()
+        cancellation_requested = is_cancelled or _never_cancelled
+        self._raise_if_cancelled(cancellation_requested)
+        client, owns_client = self._acquire_client()
         selected_instructions = instructions if instructions is not None else self.instructions
 
         log_chat_timing("reasoning_effort", value=self.reasoning_effort or "default")
@@ -135,27 +169,48 @@ class OpenAIChatService:
         reply_parts: list[str] = []
 
         try:
-            with client.responses.stream(
+            self._raise_if_cancelled(cancellation_requested)
+            streaming_client = client.with_options(max_retries=0)
+            stream_manager = streaming_client.responses.stream(
                 **self._build_response_create_kwargs(user_text, selected_instructions)
-            ) as stream:
+            )
+            self._raise_if_cancelled(cancellation_requested)
+            with stream_manager as stream:
+                self._raise_if_cancelled(cancellation_requested)
                 request_id = self._read_stream_request_id(stream)
                 for event in stream:
+                    self._raise_if_cancelled(cancellation_requested)
                     if self._read_string(event, "type") != "response.output_text.delta":
                         continue
 
                     delta = self._read_string(event, "delta")
                     if not delta:
                         continue
+                    self._raise_if_cancelled(cancellation_requested)
 
                     if first_delta_elapsed is None:
                         first_delta_elapsed = self._timer() - api_started_at
                         log_chat_timing("first_delta", elapsed=first_delta_elapsed)
 
                     reply_parts.append(delta)
+                    self._raise_if_cancelled(cancellation_requested)
                     if on_delta is not None:
                         on_delta(delta)
+                    self._raise_if_cancelled(cancellation_requested)
 
+                self._raise_if_cancelled(cancellation_requested)
                 response = stream.get_final_response()
+                self._raise_if_cancelled(cancellation_requested)
+        except OpenAIChatServiceCancelled as exc:
+            if exc.timing is None:
+                exc.timing = ChatTimingMetrics(
+                    api_elapsed_seconds=self._timer() - api_started_at,
+                    api_first_delta_elapsed_seconds=first_delta_elapsed,
+                    model=self.model_name,
+                    request_id=request_id,
+                )
+            log_chat_timing("api_cancelled", elapsed=exc.timing.api_elapsed_seconds)
+            raise
         except OpenAIChatServiceError:
             raise
         except Exception as exc:
@@ -164,11 +219,17 @@ class OpenAIChatService:
                 api_first_delta_elapsed_seconds=first_delta_elapsed,
                 model=self.model_name,
             )
+            if cancellation_requested():
+                log_chat_timing("api_cancelled", elapsed=timing.api_elapsed_seconds)
+                raise OpenAIChatServiceCancelled(timing=timing) from exc
             log_chat_timing("api_error", elapsed=timing.api_elapsed_seconds)
             raise OpenAIChatServiceError(
                 "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
                 timing=timing,
             ) from exc
+        finally:
+            if owns_client:
+                self._close_client(client)
 
         timing = self._build_timing_metrics(
             response,
@@ -186,7 +247,31 @@ class OpenAIChatService:
                 timing=timing,
             )
 
+        self._raise_if_cancelled(cancellation_requested, timing=timing)
         return OpenAIChatResult(reply=reply.strip(), timing=timing)
+
+    def _acquire_client(self) -> tuple[Any, bool]:
+        if self._client is not None:
+            return self._client, False
+        return self._create_client(), True
+
+    def _close_client(self, client: Any) -> None:
+        close = getattr(client, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            log_chat_timing("client_close_error")
+
+    def _raise_if_cancelled(
+        self,
+        is_cancelled: Callable[[], bool],
+        *,
+        timing: ChatTimingMetrics | None = None,
+    ) -> None:
+        if is_cancelled():
+            raise OpenAIChatServiceCancelled(timing=timing)
 
     def _create_client(self) -> Any:
         api_key = self._api_key or os.getenv("OPENAI_API_KEY")
@@ -197,7 +282,7 @@ class OpenAIChatService:
 
         from openai import OpenAI
 
-        return OpenAI(api_key=api_key, timeout=self._timeout)
+        return OpenAI(api_key=api_key, timeout=self._timeout, max_retries=0)
 
     def _build_text_input(self, user_text: str) -> str:
         return user_text

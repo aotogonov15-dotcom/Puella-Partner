@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 import json
 from pathlib import Path
 import random
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import (
@@ -25,7 +26,7 @@ from app.services.assistant_speech_pipeline import (
     SpeechChunkStatus,
     SpeechInteractionStatus,
 )
-from app.services.audio_playback_queue import PlaybackQueueItem
+from app.services.audio_playback_queue import PlaybackQueueItem, PlaybackQueueTerminal
 from app.services.owned_wav_registry import (
     OwnedWavLimitExceeded,
     OwnedWavFact,
@@ -35,6 +36,7 @@ from app.services.owned_wav_registry import (
 )
 from app.services.tts_service import (
     CancelPendingResult,
+    TtsAcceptedRequestIdentity,
     TtsCancellation,
     TtsFailure,
     TtsGenerationResult,
@@ -211,6 +213,185 @@ def test_initial_preload_state_is_not_started(service_factory) -> None:
 
     assert service.preload_state == TtsPreloadState.NOT_STARTED
     assert service.last_preload_failure is None
+
+
+def test_quiescence_and_registry_observation_are_read_only_and_missed_signal_safe(
+    service_factory,
+) -> None:
+    service = service_factory()
+
+    assert not service.is_quiescent()
+    assert not service.has_owned_wav_registry
+    assert service.can_close_owned_wav_registry()
+    assert service.owned_wav_registry_closed
+    assert not service.has_owned_wav_registry
+
+    observations: list[bool] = []
+    service.quiescence_changed.connect(
+        lambda: observations.append(service.is_quiescent())
+    )
+    service.shutdown()
+
+    assert service.is_quiescent()
+    assert observations[-1] is True
+    assert service.close_owned_wav_registry()
+    assert not service.has_owned_wav_registry
+
+
+def test_registry_owner_surface_reports_pending_ready_and_closed(
+    service_factory,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    registry.reserve("owned")
+    registry.mark_writing("owned")
+
+    assert service.has_owned_wav_registry
+    assert not service.can_close_owned_wav_registry()
+    assert not service.owned_wav_registry_closed
+    assert not service.close_owned_wav_registry()
+
+    record = registry.get("owned")
+    assert record is not None
+    registry.acknowledge_writer_finished(record.reservation_key)
+    registry.request_cleanup_ack(record.reservation_key)
+    assert service.can_close_owned_wav_registry()
+    assert service.close_owned_wav_registry()
+    assert service.owned_wav_registry_closed
+
+
+def test_tts_quiescence_excludes_media_after_formal_player_registry_handoff(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(results.append)
+    service.generate("handoff", reference_audio, request_id="handoff")
+    assert not service.is_quiescent()
+    wait_until(qapp, lambda: len(results) == 1)
+    result = results[0]
+
+    assert service.reference_generated_output(result.request_id, result.output_path)
+    service.shutdown()
+    wait_until(qapp, service.is_quiescent)
+
+    assert not service.can_close_owned_wav_registry()
+    assert service.release_generated_output(result.output_path)
+    assert service.can_close_owned_wav_registry()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_late_output_handoff_retry_publishes_readiness_after_shutdown_finished(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    results: list[TtsGenerationResult] = []
+    shutdowns: list[bool] = []
+    readiness: list[tuple[bool, bool]] = []
+    service.generation_succeeded.connect(results.append)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    service.generate("late handoff", reference_audio, request_id="late-handoff")
+    wait_until(qapp, lambda: len(results) == 1)
+    result = results[0]
+    assert service.reference_generated_output(result.request_id, result.output_path)
+
+    service.shutdown()
+    wait_until(qapp, service.is_quiescent)
+    assert shutdowns == [True]
+    assert not service.can_close_owned_wav_registry()
+
+    registry = service.owned_wavs
+    original_handoff = registry.acknowledge_media_released
+    attempts = 0
+
+    def fail_first_handoff(reservation_key: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary Registry handoff failure")
+        return original_handoff(reservation_key)
+
+    monkeypatch.setattr(
+        registry,
+        "acknowledge_media_released",
+        fail_first_handoff,
+    )
+    service.quiescence_changed.connect(
+        lambda: readiness.append(
+            (service.is_quiescent(), service.can_close_owned_wav_registry())
+        )
+    )
+
+    assert not service.release_generated_output(result.output_path)
+    assert not service.is_quiescent()
+    wait_until(
+        qapp,
+        lambda: (
+            attempts >= 2
+            and service.is_quiescent()
+            and service.can_close_owned_wav_registry()
+        ),
+    )
+
+    assert readiness
+    assert readiness[-1] == (True, True)
+    assert shutdowns == [True]
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_shutdown_maintenance_re_drive_rearms_exhausted_registry_retry_budget(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    scheduled: deque[tuple[int, Callable[[], None]]] = deque()
+    registry._cleanup_retry_scheduler = (
+        lambda delay_ms, callback: scheduled.append((delay_ms, callback))
+    )
+    registry.reserve("owned")
+    original_persist = registry._persist
+    storage_available = False
+
+    def fail_cleanup_persistence() -> None:
+        record = registry.get("owned")
+        if (
+            record is not None
+            and record.cleanup_requested
+            and not storage_available
+        ):
+            raise OSError("manifest unavailable")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_cleanup_persistence)
+    assert not registry.request_cleanup("owned")
+    while scheduled:
+        _delay_ms, callback = scheduled.popleft()
+        callback()
+
+    assert registry.pending_responsibility_keys
+    assert not service.can_close_owned_wav_registry()
+    service.shutdown()
+    assert service.is_quiescent()
+
+    readiness: list[bool] = []
+    service.quiescence_changed.connect(
+        lambda: readiness.append(service.can_close_owned_wav_registry())
+    )
+    storage_available = True
+    service.retry_shutdown_maintenance()
+    service.retry_shutdown_maintenance()
+
+    assert service.can_close_owned_wav_registry()
+    assert not registry.pending_responsibility_keys
+    assert readiness[-1] is True
 
 
 def test_preload_transitions_to_ready_and_coalesces_duplicates(
@@ -698,6 +879,140 @@ def test_generation_timeout_stops_process_and_next_request_restarts(
     assert len(starts) == 2
 
 
+def test_physical_completion_waits_for_delayed_timeout_process_exit(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(generation_timeout_ms=40)
+    failures: list[TtsFailure] = []
+    physical_completions: list[TtsAcceptedRequestIdentity] = []
+    failure_boundary: list[
+        tuple[bool, bool, tuple[TtsAcceptedRequestIdentity, ...]]
+    ] = []
+
+    def observe_logical_failure(failure: TtsFailure) -> None:
+        failures.append(failure)
+        obligation = next(
+            obligation
+            for obligation in service._output_obligations.values()
+            if obligation.request_id == failure.request_id
+        )
+        failure_boundary.append(
+            (
+                service.is_running,
+                obligation.writer_active,
+                tuple(physical_completions),
+            )
+        )
+
+    service.generation_failed.connect(observe_logical_failure)
+    service.request_physically_completed.connect(physical_completions.append)
+    service.generate("__timeout_then_exit__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(failures) == 1)
+    assert [(failure.request_id, failure.code) for failure in failures] == [
+        ("A", "generation_timeout")
+    ]
+    assert failure_boundary == [(True, True, ())]
+
+    wait_until(qapp, lambda: len(physical_completions) == 1)
+    assert not service.is_running
+    assert service.owned_wavs.get("A").writer_finished
+    assert [identity.request_id for identity in physical_completions] == ["A"]
+    for _ in range(3):
+        qapp.processEvents()
+    assert [identity.request_id for identity in physical_completions] == ["A"]
+
+
+def test_application_terminal_precedes_exactly_once_physical_completion(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    events: list[tuple[str, str]] = []
+    service.generation_failed.connect(
+        lambda failure: events.append(("logical", failure.request_id))
+    )
+    service.request_physically_completed.connect(
+        lambda identity: events.append(("physical", identity.request_id))
+    )
+    service.generate("__error__", reference_audio, request_id="application-error")
+
+    wait_until(qapp, lambda: len(events) == 2)
+    assert events == [
+        ("logical", "application-error"),
+        ("physical", "application-error"),
+    ]
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_rejected_duplicate_cannot_complete_delayed_accepted_request(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    _iteration: int,
+) -> None:
+    service = service_factory(generation_timeout_ms=40)
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    accepted_requests: list[TtsAcceptedRequestIdentity] = []
+    physical_completions: list[TtsAcceptedRequestIdentity] = []
+    duplicate_boundaries: list[
+        tuple[tuple[TtsAcceptedRequestIdentity, ...], bool, bool]
+    ] = []
+
+    def discard_success(result: TtsGenerationResult) -> None:
+        results.append(result)
+        assert service.discard_generated_output(
+            result.request_id,
+            reservation_key=result.reservation_key,
+        )
+
+    def generate_during_delayed_exit(failure: TtsFailure) -> None:
+        failures.append(failure)
+        if failure.code != "generation_timeout":
+            return
+        service._generation_timeout_ms = TEST_OPERATION_TIMEOUT_MS
+        service.generate("next B", reference_audio, request_id="B")
+        old_obligation = next(
+            obligation
+            for obligation in service._output_obligations.values()
+            if obligation.request_id == "A"
+        )
+        writer_before_duplicate = old_obligation.writer_active
+        service.generate("rejected duplicate A", reference_audio, request_id="A")
+        duplicate_boundaries.append(
+            (
+                tuple(physical_completions),
+                writer_before_duplicate,
+                old_obligation.writer_active,
+            )
+        )
+
+    service.generation_succeeded.connect(discard_success)
+    service.generation_failed.connect(generate_during_delayed_exit)
+    service.generation_request_accepted.connect(accepted_requests.append)
+    service.request_physically_completed.connect(physical_completions.append)
+    service.generate("__timeout_then_exit__", reference_audio, request_id="A")
+
+    wait_until(qapp, lambda: len(failures) == 2)
+    assert [(failure.request_id, failure.code) for failure in failures] == [
+        ("A", "generation_timeout"),
+        ("A", "duplicate_request_id"),
+    ]
+    assert duplicate_boundaries == [((), True, True)]
+    wait_until(qapp, lambda: [result.request_id for result in results] == ["B"])
+    wait_until(qapp, lambda: len(physical_completions) == 2)
+
+    assert service.owned_wavs.get("A").writer_finished
+    assert service.owned_wavs.get("B").writer_finished
+    assert [identity.request_id for identity in physical_completions] == ["A", "B"]
+    assert len({identity.reservation_key for identity in physical_completions}) == 2
+    assert physical_completions == accepted_requests
+
+
 def test_timeout_failure_slot_can_retry_on_a_new_process(
     qapp: QApplication,
     service_factory,
@@ -952,6 +1267,457 @@ def test_cancel_pending_does_not_remove_preload_and_is_reentrancy_safe(
     assert [event.request_id for event in cancellations] == [pending_id]
 
 
+@pytest.mark.parametrize("_iteration", range(10))
+def test_accepted_callback_reentrant_cancel_registers_before_physical_completion(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queue = RecordingPlaybackQueue()
+    callback_boundaries: list[tuple[str, frozenset[TtsAcceptedRequestIdentity]]] = []
+    pipeline_box: list[AssistantSpeechPipeline] = []
+
+    def cancel_before_pipeline(identity: TtsAcceptedRequestIdentity) -> None:
+        pipeline = pipeline_box[0]
+        callback_boundaries.append(
+            ("begin", frozenset(pipeline._physical_tts_requests))
+        )
+        outcome = service.cancel_pending((identity.request_id,))
+        assert outcome.removed_pending_ids == (identity.request_id,)
+        callback_boundaries.append(
+            ("end", frozenset(pipeline._physical_tts_requests))
+        )
+
+    # Connection order is the attack: this receiver re-enters TtsService before
+    # Pipeline receives the accepted identity from the same synchronous signal.
+    service.generation_request_accepted.connect(cancel_before_pipeline)
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    pipeline_box.append(pipeline)
+    interaction_id = f"reentrant-accept-{_iteration}"
+    assert pipeline.begin_interaction(
+        interaction_id,
+        reference_audio=reference_audio,
+    )
+
+    pipeline.feed_delta(interaction_id, "同期再入の順序を確認する十分に長い文章です。")
+    pipeline.finish_interaction(
+        interaction_id,
+        "同期再入の順序を確認する十分に長い文章です。",
+    )
+
+    assert callback_boundaries == [("begin", frozenset()), ("end", frozenset())]
+    assert pipeline._physical_tts_requests == set()
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_accepted_callback_duplicate_rejection_cannot_fail_original_interaction(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queue = RecordingPlaybackQueue()
+    failures: list[TtsFailure] = []
+    accepted: list[TtsAcceptedRequestIdentity] = []
+
+    def reject_duplicate_before_pipeline(identity: TtsAcceptedRequestIdentity) -> None:
+        accepted.append(identity)
+        service.generate(
+            "rejected duplicate",
+            reference_audio,
+            request_id=identity.request_id,
+        )
+
+    service.generation_request_accepted.connect(reject_duplicate_before_pipeline)
+    service.generation_failed.connect(failures.append)
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    interaction_id = f"duplicate-during-accept-{_iteration}"
+    assert pipeline.begin_interaction(
+        interaction_id,
+        reference_audio=reference_audio,
+    )
+    text = "重複拒否の順序を確認する十分に長い文章です。"
+    pipeline.feed_delta(interaction_id, text)
+    pipeline.finish_interaction(interaction_id, text)
+
+    assert [failure.code for failure in failures] == ["duplicate_request_id"]
+    assert pipeline.interaction_status(interaction_id) is SpeechInteractionStatus.ACTIVE
+    assert pipeline._physical_tts_requests == {accepted[0]}
+
+    # A duplicate accepted delivery is idempotent and owns no second slot.
+    service.generation_request_accepted.emit(accepted[0])
+    assert pipeline._physical_tts_requests == {accepted[0]}
+
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+    service.generation_request_accepted.emit(accepted[0])
+    assert pipeline._physical_tts_requests == set()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_accepted_callback_can_begin_new_interaction_without_cross_releasing_slot(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queue = RecordingPlaybackQueue()
+    pipeline_box: list[AssistantSpeechPipeline] = []
+    nested_started = False
+
+    def begin_nested_before_pipeline(_identity: TtsAcceptedRequestIdentity) -> None:
+        nonlocal nested_started
+        if nested_started:
+            return
+        nested_started = True
+        pipeline = pipeline_box[0]
+        nested_id = f"nested-B-{_iteration}"
+        assert pipeline.begin_interaction(
+            nested_id,
+            reference_audio=reference_audio,
+        )
+        nested_text = "新しいinteractionの分離を確認する十分に長い文章です。"
+        pipeline.feed_delta(nested_id, nested_text)
+        pipeline.finish_interaction(nested_id, nested_text)
+
+    service.generation_request_accepted.connect(begin_nested_before_pipeline)
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    pipeline_box.append(pipeline)
+    original_id = f"original-A-{_iteration}"
+    assert pipeline.begin_interaction(
+        original_id,
+        reference_audio=reference_audio,
+    )
+    original_text = "古いinteractionの完了順序を確認する十分に長い文章です。"
+    pipeline.feed_delta(original_id, original_text)
+    pipeline.finish_interaction(original_id, original_text)
+
+    nested_id = f"nested-B-{_iteration}"
+    nested_chunk = pipeline.chunks_for_interaction(nested_id)[0]
+    assert nested_chunk.request_id is not None
+    nested_identity = pipeline._requests[nested_chunk.request_id].accepted_request
+    assert nested_identity is not None
+    assert pipeline.interaction_status(original_id) is SpeechInteractionStatus.CANCELLED
+    assert pipeline.interaction_status(nested_id) is SpeechInteractionStatus.ACTIVE
+    assert pipeline._physical_tts_requests == {nested_identity}
+
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_reentrant_same_id_acceptance_binds_to_exact_source_pipeline(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queue_a = RecordingPlaybackQueue()
+    queue_b = RecordingPlaybackQueue()
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    pipelines: dict[str, AssistantSpeechPipeline] = {}
+
+    def cancel_a_and_submit_b(identity: TtsAcceptedRequestIdentity) -> None:
+        accepted.append(identity)
+        if len(accepted) != 1:
+            return
+        pipelines["A"].cancel_interaction("A")
+        assert pipelines["B"].begin_interaction(
+            "B",
+            reference_audio=reference_audio,
+        )
+        text_b = "Bの音声だけへ帰属する十分に長い文章です。"
+        pipelines["B"].feed_delta("B", text_b)
+        pipelines["B"].finish_interaction("B", text_b)
+
+    # This receiver deliberately runs before either Pipeline accepted handler.
+    service.generation_request_accepted.connect(cancel_a_and_submit_b)
+    pipelines["A"] = AssistantSpeechPipeline(
+        service,
+        queue_a,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    pipelines["B"] = AssistantSpeechPipeline(
+        service,
+        queue_b,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    monkeypatch.setattr(
+        "app.services.assistant_speech_pipeline.uuid4",
+        lambda: SimpleNamespace(hex="shared-X"),
+    )
+
+    assert pipelines["A"].begin_interaction(
+        "A",
+        reference_audio=reference_audio,
+    )
+    text_a = "Aの取り消される音声を表す十分に長い文章です。"
+    pipelines["A"].feed_delta("A", text_a)
+    pipelines["A"].finish_interaction("A", text_a)
+
+    assert len(accepted) == 2
+    assert accepted[0].request_id == accepted[1].request_id == "shared-X"
+    assert accepted[0].reservation_key != accepted[1].reservation_key
+    record_a = pipelines["A"]._requests["shared-X"]
+    record_b = pipelines["B"]._requests["shared-X"]
+    assert record_a.accepted_request == accepted[0]
+    assert record_b.accepted_request == accepted[1]
+
+    wait_until(qapp, lambda: len(queue_b.enqueued) == 1)
+    assert queue_a.enqueued == []
+    assert len(queue_b.enqueued) == 1
+    assert queue_b.enqueued[0].path == record_b.output_path
+    queue_b.item_terminal.emit(
+        PlaybackQueueTerminal(queue_b.enqueued[0], None, "completed")
+    )
+
+    pipelines["A"].shutdown()
+    pipelines["B"].shutdown()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_three_level_reentrant_same_id_acceptance_keeps_each_source(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queues = {name: RecordingPlaybackQueue() for name in ("A", "B", "C")}
+    pipelines: dict[str, AssistantSpeechPipeline] = {}
+    accepted: list[TtsAcceptedRequestIdentity] = []
+
+    def submit(name: str) -> None:
+        assert pipelines[name].begin_interaction(
+            name,
+            reference_audio=reference_audio,
+        )
+        text = f"{name}のsubmissionへだけ帰属する十分に長い文章です。"
+        pipelines[name].feed_delta(name, text)
+        pipelines[name].finish_interaction(name, text)
+
+    def submit_next(identity: TtsAcceptedRequestIdentity) -> None:
+        accepted.append(identity)
+        if len(accepted) == 1:
+            pipelines["A"].cancel_interaction("A")
+            submit("B")
+        elif len(accepted) == 2:
+            pipelines["B"].cancel_interaction("B")
+            submit("C")
+
+    service.generation_request_accepted.connect(submit_next)
+    for name in ("A", "B", "C"):
+        pipelines[name] = AssistantSpeechPipeline(
+            service,
+            queues[name],  # type: ignore[arg-type]
+            ahead_chunks=1,
+        )
+    monkeypatch.setattr(
+        "app.services.assistant_speech_pipeline.uuid4",
+        lambda: SimpleNamespace(hex="shared-X"),
+    )
+
+    submit("A")
+
+    assert len(accepted) == 3
+    assert {identity.request_id for identity in accepted} == {"shared-X"}
+    assert len({identity.reservation_key for identity in accepted}) == 3
+    for index, name in enumerate(("A", "B", "C")):
+        assert pipelines[name]._requests["shared-X"].accepted_request == accepted[index]
+    assert pipelines["A"]._physical_tts_requests == set()
+    assert pipelines["B"]._physical_tts_requests == set()
+    assert pipelines["C"]._physical_tts_requests == {accepted[2]}
+
+    wait_until(qapp, lambda: len(queues["C"].enqueued) == 1)
+    assert queues["A"].enqueued == []
+    assert queues["B"].enqueued == []
+    item_c = queues["C"].enqueued[0]
+    assert item_c.path == pipelines["C"]._requests["shared-X"].output_path
+    queues["C"].item_terminal.emit(PlaybackQueueTerminal(item_c, None, "completed"))
+
+    for pipeline in pipelines.values():
+        pipeline.shutdown()
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_shutdown_during_accepted_callback_settles_exact_submission(
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    queue = RecordingPlaybackQueue()
+    pipeline_box: list[AssistantSpeechPipeline] = []
+    accepted: list[TtsAcceptedRequestIdentity] = []
+
+    def shutdown_before_pipeline(identity: TtsAcceptedRequestIdentity) -> None:
+        accepted.append(identity)
+        pipeline_box[0].shutdown()
+        service.shutdown()
+
+    service.generation_request_accepted.connect(shutdown_before_pipeline)
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    pipeline_box.append(pipeline)
+    monkeypatch.setattr(
+        "app.services.assistant_speech_pipeline.uuid4",
+        lambda: SimpleNamespace(hex="shutdown-X"),
+    )
+    assert pipeline.begin_interaction("A", reference_audio=reference_audio)
+    text = "accepted callback中のshutdownを確認する十分に長い文章です。"
+
+    pipeline.feed_delta("A", text)
+    pipeline.finish_interaction("A", text)
+
+    assert len(accepted) == 1
+    record = pipeline._requests["shutdown-X"]
+    assert record.accepted_request == accepted[0]
+    assert record.status is SpeechChunkStatus.CANCELLED
+    assert pipeline._physical_tts_requests == set()
+    assert pipeline.is_quiescent()
+    assert not service._post_acceptance_notifications
+    assert not service._draining_post_acceptance_notifications
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_post_acceptance_notification_drain_preserves_reentrant_fifo(
+    service_factory,
+    reference_audio: Path,
+    _iteration: int,
+) -> None:
+    service = service_factory()
+    observed: list[str] = []
+
+    def record_cancellation(event: TtsCancellation) -> None:
+        observed.append(event.request_id)
+        if event.request_id == "A":
+            service.generate("", reference_audio, request_id="C")
+
+    def record_failure(event: TtsFailure) -> None:
+        observed.append(event.request_id)
+
+    def cancel_nested(identity: TtsAcceptedRequestIdentity) -> None:
+        outcome = service.cancel_pending((identity.request_id,))
+        assert outcome.removed_pending_ids == (identity.request_id,)
+        if identity.request_id == "A":
+            service.generate("queued B", reference_audio, request_id="B")
+
+    service.generation_cancelled.connect(record_cancellation)
+    service.generation_failed.connect(record_failure)
+    service.generation_request_accepted.connect(cancel_nested)
+
+    service.generate("queued A", reference_audio, request_id="A")
+
+    assert observed == ["A", "B", "C"]
+    assert not service._post_acceptance_notifications
+    assert not service._draining_post_acceptance_notifications
+
+
+def test_post_acceptance_notification_drain_recovers_after_callback_exception(
+    service_factory,
+) -> None:
+    service = service_factory()
+    observed: list[str] = []
+
+    def fail_once() -> None:
+        raise RuntimeError("deferred callback failed")
+
+    service._post_acceptance_notifications.extend(
+        (fail_once, lambda: observed.append("retained"))
+    )
+
+    with pytest.raises(RuntimeError, match="deferred callback failed"):
+        service._drain_post_acceptance_notifications()
+
+    assert not service._draining_post_acceptance_notifications
+    assert len(service._post_acceptance_notifications) == 1
+    service._drain_post_acceptance_notifications()
+    assert observed == ["retained"]
+    assert not service._post_acceptance_notifications
+    assert not service._draining_post_acceptance_notifications
+
+
+def test_reused_textual_id_keeps_each_accepted_reservation_isolated(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    queue = RecordingPlaybackQueue()
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    service.generation_request_accepted.connect(accepted.append)
+    pipeline = AssistantSpeechPipeline(
+        service,
+        queue,  # type: ignore[arg-type]
+        ahead_chunks=1,
+    )
+    monkeypatch.setattr(
+        "app.services.assistant_speech_pipeline.uuid4",
+        lambda: SimpleNamespace(hex="reused"),
+    )
+    stale_identity: TtsAcceptedRequestIdentity | None = None
+
+    for iteration in range(10):
+        interaction_id = f"reused-identity-{iteration}"
+        assert pipeline.begin_interaction(
+            interaction_id,
+            reference_audio=reference_audio,
+        )
+        text = f"同じ文字列IDの予約分離を確認する十分に長い文章です。{iteration}"
+        pipeline.feed_delta(interaction_id, text)
+        pipeline.finish_interaction(interaction_id, text)
+        current_identity = accepted[-1]
+
+        assert current_identity.request_id == "reused"
+        assert current_identity != stale_identity
+        assert pipeline._physical_tts_requests == {current_identity}
+
+        if stale_identity is not None:
+            service.request_physically_completed.emit(stale_identity)
+        service.request_physically_completed.emit("reused")
+        service.request_physically_completed.emit(
+            TtsAcceptedRequestIdentity(
+                "reused",
+                f"rejected-or-wrong-reservation-{iteration}",
+            )
+        )
+        assert pipeline._physical_tts_requests == {current_identity}
+
+        outcome = service.cancel_pending(("reused",))
+        assert outcome.removed_pending_ids == ("reused",)
+        assert pipeline._physical_tts_requests == set()
+        stale_identity = current_identity
+
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+
+
 def test_validated_generation_during_shutdown_remains_success_and_is_discarded(
     qapp: QApplication,
     service_factory,
@@ -1019,7 +1785,7 @@ def test_pipeline_discards_registered_active_success_during_shutdown(
     assert chunk.reservation_key == record.reservation_key
     assert chunk.status is SpeechChunkStatus.DISCARDED
     assert queue.enqueued == []
-    assert queue.clear_calls == 1
+    assert queue.clear_calls == 0
     assert not record.referenced
     assert record.cleanup_requested
     assert record.delete_confirmed

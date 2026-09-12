@@ -477,6 +477,8 @@ class OwnedWavRegistry:
         return self._delete_after_acceptance(reservation_key)
 
     def retry_cleanup(self) -> tuple[str, ...]:
+        """Explicitly retry and re-arm automatic maintenance for live records."""
+
         self._ensure_open()
         self._validate_session_identity()
         completed: list[str] = []
@@ -485,6 +487,10 @@ class OwnedWavRegistry:
             for record in self._records.values()
             if self._maintenance_retry_pending(record)
         )
+        # An explicit owner request starts a fresh bounded retry epoch. Any
+        # already queued callback retains an obsolete token and is harmless.
+        for reservation_key, _delete_confirmed in retry_targets:
+            self._clear_cleanup_retry(reservation_key)
         for reservation_key, initially_delete_confirmed in retry_targets:
             # A prior retry can persist several dirty records and then compact
             # their clean DELETED history. Re-read the live record rather than

@@ -21,12 +21,16 @@ from app.services.audio_playback_queue import (
     PlaybackQueueStarted,
     PlaybackQueueTerminal,
 )
+from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 from app.services.streaming_text_chunker import StreamingTextChunker, TextChunk
 from app.services.tts_service import (
     TtsCancellation,
+    TtsAcceptedRequestIdentity,
     TtsFailure,
+    TtsGenerationRequestAccepted,
     TtsGenerationResult,
     TtsService,
+    TtsSubmissionToken,
 )
 
 
@@ -117,7 +121,9 @@ class _SpeechChunkRecord:
     raw_text: str
     speech_text: str | None
     status: SpeechChunkStatus
+    submission_token: TtsSubmissionToken | None = None
     request_id: str | None = None
+    accepted_request: TtsAcceptedRequestIdentity | None = None
     output_path: Path | None = None
     reservation_key: str | None = None
     playback_item_id: str | None = None
@@ -152,12 +158,22 @@ class _Interaction:
     next_playback_index: int = 0
 
 
+@dataclass(frozen=True)
+class _CancellationOperation:
+    operation_id: int
+    interaction_id: str
+    request_ids: tuple[str, ...]
+    playback_item_ids: tuple[str, ...]
+    ready_outputs: tuple[tuple[str, str], ...]
+
+
 class AssistantSpeechPipeline(QObject):
     """Bridge raw text deltas to bounded, ordered TTS playback."""
 
     speech_failed = Signal(object)
     chunk_playback_started = Signal(object)
     interaction_completed = Signal(str)
+    quiescence_changed = Signal()
 
     def __init__(
         self,
@@ -192,11 +208,36 @@ class AssistantSpeechPipeline(QObject):
         self._current_interaction_id: str | None = None
         self._interactions: dict[str, _Interaction] = {}
         self._requests: dict[str, _SpeechChunkRecord] = {}
+        self._submissions: dict[TtsSubmissionToken, _SpeechChunkRecord] = {}
         self._playback_items: dict[str, _SpeechChunkRecord] = {}
+        self._physical_tts_requests: set[TtsAcceptedRequestIdentity] = set()
+        self._begin_generation = 0
+        self._cancellation_generation = 0
+        self._closing = False
+        self._accepts_new_interactions = True
+        self._quiescence = QuiescenceTracker(
+            self.is_quiescent,
+            self.quiescence_changed,
+        )
 
         tts_service.generation_succeeded.connect(self._on_generation_succeeded)
         tts_service.generation_failed.connect(self._on_generation_failed)
         tts_service.generation_cancelled.connect(self._on_generation_cancelled)
+        submission_signal = getattr(
+            tts_service,
+            "generation_submission_accepted",
+            None,
+        )
+        self._uses_submission_binding = submission_signal is not None
+        if submission_signal is not None:
+            submission_signal.connect(self._on_generation_submission_accepted)
+        else:
+            accepted_signal = getattr(tts_service, "generation_request_accepted", None)
+            if accepted_signal is not None:
+                accepted_signal.connect(self._on_generation_request_accepted)
+        tts_service.request_physically_completed.connect(
+            self._on_request_physically_completed
+        )
         playback_queue.item_started.connect(self._on_playback_started)
         playback_queue.item_released.connect(self._on_playback_released)
         playback_queue.item_terminal.connect(self._on_playback_terminal)
@@ -204,6 +245,60 @@ class AssistantSpeechPipeline(QObject):
     @property
     def current_interaction_id(self) -> str | None:
         return self._current_interaction_id
+
+    @property
+    def accepts_new_interactions(self) -> bool:
+        return self._accepts_new_interactions
+
+    def is_quiescent(self) -> bool:
+        """Whether shutdown admission is closed and all pipeline work settled."""
+
+        tracker = getattr(self, "_quiescence", None)
+        return (
+            not self._accepts_new_interactions
+            and (tracker is None or not tracker.activity_in_progress)
+            and not any(
+                interaction.status is SpeechInteractionStatus.ACTIVE
+                for interaction in self._interactions.values()
+            )
+            and not self._physical_tts_requests
+            and not any(
+                not record.output_released
+                for record in self._playback_items.values()
+            )
+        )
+
+    def close_admission(self) -> None:
+        """Close normal begin/feed/refill admission without emitting signals."""
+
+        if not self._accepts_new_interactions:
+            return
+        self._accepts_new_interactions = False
+        self._begin_generation += 1
+
+    @tracks_quiescence
+    def shutdown(self) -> None:
+        """Close new-work admission and cancel live pipeline responsibilities."""
+
+        if self._closing:
+            return
+        # Commit admission closure and invalidate every in-progress begin before
+        # cancellation crosses an external callback boundary.
+        self._closing = True
+        self.close_admission()
+        active = tuple(
+            interaction
+            for interaction in self._interactions.values()
+            if interaction.status is SpeechInteractionStatus.ACTIVE
+        )
+        for interaction in active:
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.CANCELLED,
+                "pipeline_shutting_down",
+                "音声pipelineは終了処理中です。",
+                notify=False,
+            )
 
     def interaction_status(
         self, interaction_id: str
@@ -219,15 +314,23 @@ class AssistantSpeechPipeline(QObject):
             return ()
         return tuple(chunk.snapshot() for chunk in interaction.chunks)
 
+    @tracks_quiescence
     def begin_interaction(
         self,
         interaction_id: str,
         *,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
-    ) -> None:
+    ) -> bool:
+        if self._closing or not self._accepts_new_interactions:
+            return False
         if not interaction_id:
             raise ValueError("interaction_id must not be empty")
+        if interaction_id in self._interactions:
+            raise ValueError("interaction_id is already registered")
+        voice = VoiceSnapshot.create(reference_audio, settings)
+        self._begin_generation += 1
+        begin_generation = self._begin_generation
         previous_id = self._current_interaction_id
         if previous_id is not None and previous_id != interaction_id:
             previous = self._interactions.get(previous_id)
@@ -239,18 +342,30 @@ class AssistantSpeechPipeline(QObject):
                     "新しいinteractionが開始されました。",
                     notify=False,
                 )
-        if interaction_id in self._interactions:
-            raise ValueError("interaction_id is already registered")
+
+        # begin_interaction() can synchronously re-enter while the previous
+        # interaction is notifying cancellation.  Only the newest accepted
+        # begin operation may commit current state.
+        if (
+            begin_generation != self._begin_generation
+            or self._closing
+            or not self._accepts_new_interactions
+        ):
+            return False
 
         self._current_interaction_id = interaction_id
         self._interactions[interaction_id] = _Interaction(
             interaction_id=interaction_id,
-            voice=VoiceSnapshot.create(reference_audio, settings),
+            voice=voice,
             chunker=StreamingTextChunker(),
         )
         log_chat_timing("speech_interaction_start", interaction_id=interaction_id)
+        return True
 
+    @tracks_quiescence
     def feed_delta(self, interaction_id: str, raw_delta: str) -> None:
+        if not self._accepts_new_interactions:
+            return
         interaction = self._active_current(interaction_id)
         if interaction is None or not raw_delta:
             return
@@ -277,7 +392,10 @@ class AssistantSpeechPipeline(QObject):
             return
         self._accept_chunks(interaction, chunks)
 
+    @tracks_quiescence
     def finish_interaction(self, interaction_id: str, final_reply: str) -> None:
+        if not self._accepts_new_interactions:
+            return
         interaction = self._active_current(interaction_id)
         if interaction is None or interaction.stream_finished:
             return
@@ -310,6 +428,7 @@ class AssistantSpeechPipeline(QObject):
         self._accept_chunks(interaction, chunks)
         self._maybe_complete(interaction)
 
+    @tracks_quiescence
     def abort_interaction(self, interaction_id: str, reason: str = "stream_error") -> None:
         interaction = self._interactions.get(interaction_id)
         if interaction is None or interaction.status is not SpeechInteractionStatus.ACTIVE:
@@ -322,6 +441,7 @@ class AssistantSpeechPipeline(QObject):
             notify=False,
         )
 
+    @tracks_quiescence
     def cancel_interaction(self, interaction_id: str) -> None:
         interaction = self._interactions.get(interaction_id)
         if interaction is None or interaction.status is not SpeechInteractionStatus.ACTIVE:
@@ -386,53 +506,148 @@ class AssistantSpeechPipeline(QObject):
             self._enqueue_ready_in_order(interaction)
 
     def _ahead_count(self, interaction: _Interaction) -> int:
-        return sum(
-            chunk.status
+        count = len(self._physical_tts_requests)
+        count += sum(
+            1
+            for chunk in interaction.chunks
+            if chunk.request_id is not None
+            and chunk.status
             in {
                 SpeechChunkStatus.GENERATING,
                 SpeechChunkStatus.READY,
                 SpeechChunkStatus.QUEUED,
                 SpeechChunkStatus.PLAYING,
             }
-            for chunk in interaction.chunks
+            and (
+                chunk.accepted_request is None
+                or chunk.accepted_request not in self._physical_tts_requests
+            )
         )
+        return count
 
     def _refill(self, interaction: _Interaction) -> None:
         while (
-            interaction.status is SpeechInteractionStatus.ACTIVE
+            self._accepts_new_interactions
+            and interaction.status is SpeechInteractionStatus.ACTIVE
             and interaction.backlog
             and self._ahead_count(interaction) < self._ahead_chunks
         ):
             record = interaction.backlog.popleft()
             interaction.backlog_chars -= len(record.raw_text)
             request_id = uuid4().hex
+            submission_token = TtsSubmissionToken()
+            record.submission_token = submission_token
             record.request_id = request_id
             record.status = SpeechChunkStatus.GENERATING
             # Establish correlation before generate(), which may synchronously emit.
             self._requests[request_id] = record
+            self._submissions[submission_token] = record
             log_chat_timing(
                 "speech_chunk_request",
                 interaction_id=record.interaction_id,
                 chunk_index=record.chunk_index,
                 tts_request_id=request_id,
             )
-            self._tts_service.generate(
-                record.speech_text or "",
-                reference_audio=interaction.voice.reference_audio,
-                settings=interaction.voice.settings,
-                request_id=request_id,
-            )
+            if self._uses_submission_binding:
+                self._tts_service.generate(
+                    record.speech_text or "",
+                    reference_audio=interaction.voice.reference_audio,
+                    settings=interaction.voice.settings,
+                    request_id=request_id,
+                    submission_token=submission_token,
+                )
+            else:
+                self._tts_service.generate(
+                    record.speech_text or "",
+                    reference_audio=interaction.voice.reference_audio,
+                    settings=interaction.voice.settings,
+                    request_id=request_id,
+                )
 
-    def _on_generation_succeeded(self, result: TtsGenerationResult) -> None:
-        record = self._requests.get(result.request_id)
+    @tracks_quiescence
+    def _on_generation_submission_accepted(
+        self,
+        event: TtsGenerationRequestAccepted,
+    ) -> None:
+        if not isinstance(event, TtsGenerationRequestAccepted):
+            return
+        record = self._submissions.get(event.submission_token)
         if record is None:
+            return
+        self._bind_accepted_request(record, event.accepted_request)
+
+    @tracks_quiescence
+    def _on_generation_request_accepted(
+        self,
+        identity: TtsAcceptedRequestIdentity,
+    ) -> None:
+        record = self._requests.get(identity.request_id)
+        if record is None:
+            return
+        self._bind_accepted_request(record, identity)
+
+    def _bind_accepted_request(
+        self,
+        record: _SpeechChunkRecord,
+        identity: TtsAcceptedRequestIdentity,
+    ) -> None:
+        if record.request_id != identity.request_id:
+            return
+        if record.accepted_request is None:
+            record.accepted_request = identity
+            self._physical_tts_requests.add(identity)
+        elif record.accepted_request != identity:
+            return
+        elif record.status is SpeechChunkStatus.GENERATING:
+            # A duplicate delivery before terminal completion is idempotent.
+            self._physical_tts_requests.add(identity)
+
+    @tracks_quiescence
+    def _on_generation_succeeded(self, result: TtsGenerationResult) -> None:
+        record = self._record_for_tts_notification(
+            result.request_id,
+            result.submission_token,
+        )
+        if record is None:
+            if not self._uses_submission_binding:
+                self._tts_service.discard_generated_output(
+                    result.request_id,
+                    reservation_key=result.reservation_key,
+                )
+            return
+        identity = result.accepted_request
+        if record.accepted_request is None:
+            # Compatibility for simple service fakes; production establishes
+            # this identity at the acceptance boundary before dispatch.
+            record.accepted_request = identity
+            self._physical_tts_requests.add(identity)
+        elif record.accepted_request != identity:
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+        normalized_output = result.output_path.expanduser().resolve(strict=False)
+        if record.status is not SpeechChunkStatus.GENERATING:
+            if (
+                record.output_path == normalized_output
+                and record.reservation_key == result.reservation_key
+            ):
+                return
+            record.output_path = normalized_output
+            record.reservation_key = result.reservation_key
+            record.status = SpeechChunkStatus.DISCARDED
             self._tts_service.discard_generated_output(
                 result.request_id,
                 reservation_key=result.reservation_key,
             )
             return
         interaction = self._interactions.get(record.interaction_id)
-        if self._tts_service.is_closing:
+        if (
+            self._closing
+            or not self._accepts_new_interactions
+            or self._tts_service.is_closing
+        ):
             closing_interaction = (
                 interaction
                 if interaction is not None
@@ -442,7 +657,7 @@ class AssistantSpeechPipeline(QObject):
             )
             # Preserve the registered request and immutable reservation
             # correlation before crossing either shutdown boundary below.
-            record.output_path = result.output_path.expanduser().resolve(strict=False)
+            record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
             if closing_interaction is not None:
@@ -464,7 +679,7 @@ class AssistantSpeechPipeline(QObject):
             or interaction.interaction_id != self._current_interaction_id
             or record.status is not SpeechChunkStatus.GENERATING
         ):
-            record.output_path = result.output_path.resolve(strict=False)
+            record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
             self._tts_service.discard_generated_output(
@@ -473,7 +688,7 @@ class AssistantSpeechPipeline(QObject):
             )
             return
 
-        record.output_path = result.output_path.expanduser().resolve(strict=False)
+        record.output_path = normalized_output
         record.reservation_key = result.reservation_key
         record.status = SpeechChunkStatus.READY
         log_chat_timing(
@@ -491,6 +706,8 @@ class AssistantSpeechPipeline(QObject):
         self._enqueue_ready_in_order(interaction)
 
     def _enqueue_ready_in_order(self, interaction: _Interaction) -> None:
+        if not self._accepts_new_interactions:
+            return
         while interaction.next_playback_index < len(interaction.chunks):
             record = interaction.chunks[interaction.next_playback_index]
             if record.status is SpeechChunkStatus.SILENT:
@@ -525,11 +742,19 @@ class AssistantSpeechPipeline(QObject):
             interaction.next_playback_index += 1
             self._playback_queue.enqueue(record.output_path, item_id=item_id)
 
+    @tracks_quiescence
     def _on_generation_failed(self, failure: TtsFailure) -> None:
-        record = self._requests.get(failure.request_id)
-        if record is None:
+        record = self._record_for_tts_notification(
+            failure.request_id,
+            failure.submission_token,
+        )
+        if record is None or record.status is not SpeechChunkStatus.GENERATING:
             return
-        record.status = SpeechChunkStatus.FAILED
+        if failure.accepted_request is None:
+            if record.accepted_request is not None:
+                return
+        elif failure.accepted_request != record.accepted_request:
+            return
         interaction = self._interactions.get(record.interaction_id)
         if (
             interaction is None
@@ -537,6 +762,7 @@ class AssistantSpeechPipeline(QObject):
             or interaction.interaction_id != self._current_interaction_id
         ):
             return
+        record.status = SpeechChunkStatus.FAILED
         self._stop_interaction(
             interaction,
             SpeechInteractionStatus.FAILED,
@@ -545,9 +771,18 @@ class AssistantSpeechPipeline(QObject):
             chunk_index=record.chunk_index,
         )
 
+    @tracks_quiescence
     def _on_generation_cancelled(self, cancellation: TtsCancellation) -> None:
-        record = self._requests.get(cancellation.request_id)
-        if record is None:
+        record = self._record_for_tts_notification(
+            cancellation.request_id,
+            cancellation.submission_token,
+        )
+        if record is None or record.status is not SpeechChunkStatus.GENERATING:
+            return
+        if cancellation.accepted_request is None:
+            if record.accepted_request is not None:
+                return
+        elif cancellation.accepted_request != record.accepted_request:
             return
         record.status = SpeechChunkStatus.CANCELLED
         interaction = self._interactions.get(record.interaction_id)
@@ -564,6 +799,27 @@ class AssistantSpeechPipeline(QObject):
                 chunk_index=record.chunk_index,
             )
 
+    def _record_for_tts_notification(
+        self,
+        request_id: str,
+        submission_token: TtsSubmissionToken | None,
+    ) -> _SpeechChunkRecord | None:
+        if submission_token is not None:
+            return self._submissions.get(submission_token)
+        if self._uses_submission_binding:
+            return None
+        return self._requests.get(request_id)
+
+    @tracks_quiescence
+    def _on_request_physically_completed(
+        self,
+        identity: TtsAcceptedRequestIdentity,
+    ) -> None:
+        self._refill_after_physical_terminal(
+            self._claim_physical_tts_terminal(identity)
+        )
+
+    @tracks_quiescence
     def _on_playback_started(self, event: PlaybackQueueStarted) -> None:
         record = self._playback_items.get(event.item.item_id)
         if record is None or record.output_path != event.item.path:
@@ -592,6 +848,7 @@ class AssistantSpeechPipeline(QObject):
                 )
             )
 
+    @tracks_quiescence
     def _on_playback_terminal(self, event: PlaybackQueueTerminal) -> None:
         record = self._playback_items.get(event.item.item_id)
         if record is None or record.output_path != event.item.path:
@@ -627,6 +884,7 @@ class AssistantSpeechPipeline(QObject):
                 chunk_index=record.chunk_index,
             )
 
+    @tracks_quiescence
     def _on_playback_released(self, event: PlaybackQueueReleased) -> None:
         record = self._playback_items.get(event.item.item_id)
         if (
@@ -658,35 +916,67 @@ class AssistantSpeechPipeline(QObject):
     ) -> None:
         if interaction.status is not SpeechInteractionStatus.ACTIVE:
             return
-        interaction.status = status
-        interaction.chunker.abort()
-        interaction.backlog.clear()
-        interaction.backlog_chars = 0
-
+        self._cancellation_generation += 1
         request_ids = tuple(
             chunk.request_id
             for chunk in interaction.chunks
             if chunk.request_id is not None
             and chunk.status is SpeechChunkStatus.GENERATING
         )
-        if request_ids:
-            self._tts_service.cancel_pending(request_ids)
+        playback_item_ids = tuple(
+            chunk.playback_item_id
+            for chunk in interaction.chunks
+            if chunk.playback_item_id is not None and not chunk.output_released
+        )
+        ready_outputs = tuple(
+            (chunk.request_id, chunk.reservation_key)
+            for chunk in interaction.chunks
+            if chunk.status is SpeechChunkStatus.READY
+            and chunk.request_id is not None
+            and chunk.reservation_key is not None
+        )
+        operation = _CancellationOperation(
+            self._cancellation_generation,
+            interaction.interaction_id,
+            request_ids,
+            playback_item_ids,
+            ready_outputs,
+        )
+
+        # Close every logical gate and freeze every target before crossing a
+        # service or signal boundary that may synchronously start new work.
+        interaction.status = status
+        if self._current_interaction_id == interaction.interaction_id:
+            self._current_interaction_id = None
+        interaction.chunker.abort()
+        interaction.backlog.clear()
+        interaction.backlog_chars = 0
 
         for chunk in interaction.chunks:
-            if chunk.status is SpeechChunkStatus.READY:
+            if chunk.status is SpeechChunkStatus.GENERATING:
+                chunk.status = SpeechChunkStatus.CANCELLED
+            elif chunk.status is SpeechChunkStatus.READY:
                 chunk.status = SpeechChunkStatus.DISCARDED
-                if chunk.request_id is not None and chunk.reservation_key is not None:
-                    self._tts_service.discard_generated_output(
-                        chunk.request_id,
-                        reservation_key=chunk.reservation_key,
-                    )
             elif chunk.status is SpeechChunkStatus.BACKLOG:
                 chunk.status = SpeechChunkStatus.CANCELLED
+            elif chunk.status in {
+                SpeechChunkStatus.QUEUED,
+                SpeechChunkStatus.PLAYING,
+            }:
+                chunk.status = SpeechChunkStatus.CANCELLED
 
-        self._playback_queue.clear_and_stop()
+        if operation.request_ids:
+            self._tts_service.cancel_pending(operation.request_ids)
+        for request_id, reservation_key in operation.ready_outputs:
+            self._tts_service.discard_generated_output(
+                request_id,
+                reservation_key=reservation_key,
+            )
+        if operation.playback_item_ids:
+            self._playback_queue.cancel_items(operation.playback_item_ids)
         log_chat_timing(
             "speech_interaction_terminal",
-            interaction_id=interaction.interaction_id,
+            interaction_id=operation.interaction_id,
             outcome=status.value,
             code=code,
             chunk_index=chunk_index,
@@ -694,12 +984,39 @@ class AssistantSpeechPipeline(QObject):
         if notify and status is SpeechInteractionStatus.FAILED:
             self.speech_failed.emit(
                 SpeechFailure(
-                    interaction.interaction_id,
+                    operation.interaction_id,
                     code,
                     message,
                     chunk_index,
                 )
             )
+
+    def _claim_physical_tts_terminal(
+        self,
+        identity: TtsAcceptedRequestIdentity,
+    ) -> bool:
+        if not isinstance(identity, TtsAcceptedRequestIdentity):
+            return False
+        if identity not in self._physical_tts_requests:
+            return False
+        self._physical_tts_requests.remove(identity)
+        return True
+
+    def _refill_after_physical_terminal(self, released: bool) -> None:
+        if not released or not self._accepts_new_interactions:
+            return
+        current_id = self._current_interaction_id
+        if current_id is None:
+            return
+        interaction = self._interactions.get(current_id)
+        if (
+            interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+        ):
+            return
+        self._refill(interaction)
+        self._enqueue_ready_in_order(interaction)
+        self._maybe_complete(interaction)
 
     def _maybe_complete(self, interaction: _Interaction) -> None:
         if (

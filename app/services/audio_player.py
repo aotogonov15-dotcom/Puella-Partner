@@ -14,6 +14,8 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 import shiboken6
 
+from app.services.quiescence import QuiescenceTracker, tracks_quiescence
+
 
 DEFAULT_START_WATCHDOG_MS = 10_000
 DEFAULT_PROGRESS_WATCHDOG_MS = 10_000
@@ -95,7 +97,8 @@ class _PlayOperation:
 
 @dataclass(frozen=True)
 class _StopOperation:
-    generation: int
+    generation: int | None = None
+    attempt: _Attempt | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +136,7 @@ class AudioPlayer(QObject):
     playback_terminal = Signal(object)
     source_released = Signal(object)
     source_release_failed = Signal(object)
+    quiescence_changed = Signal()
 
     def __init__(
         self,
@@ -161,16 +165,61 @@ class AudioPlayer(QObject):
         self._release_pending: dict[str, _Attempt] = {}
         self._retired: dict[str, _Attempt] = {}
         self._waiting_play: _PlayOperation | None = None
+        self._in_flight_play: _PlayOperation | None = None
         self._operations: deque[_Operation] = deque()
         self._operating = False
         self._operation_generation = 0
         self._stop_generation = 0
+        self._accepts_new_playback = True
+        self._quiescence = QuiescenceTracker(
+            self.is_quiescent,
+            self.quiescence_changed,
+        )
 
     @property
     def current_playback_id(self) -> str | None:
         return self._current.playback_id if self._current is not None else None
 
+    @property
+    def accepts_new_playback(self) -> bool:
+        return self._accepts_new_playback
+
+    def has_pending_release(self) -> bool:
+        """Whether a source detach/destruction responsibility remains."""
+
+        return bool(self._release_pending or self._retired)
+
+    def is_quiescent(self) -> bool:
+        """Whether every accepted playback and physical source is settled."""
+
+        tracker = getattr(self, "_quiescence", None)
+        return (
+            (tracker is None or not tracker.activity_in_progress)
+            and self._current is None
+            and self._waiting_play is None
+            and self._in_flight_play is None
+            and not self._operations
+            and not self._operating
+            and not self._release_pending
+            and not self._retired
+        )
+
+    def close_admission(self) -> None:
+        """Close new playback admission without publishing callbacks."""
+
+        self._accepts_new_playback = False
+
+    @tracks_quiescence
+    def shutdown(self) -> None:
+        """Close playback admission and stop all already accepted attempts."""
+
+        self.close_admission()
+        self.stop()
+
+    @tracks_quiescence
     def play(self, path: Path | str, *, playback_id: str | None = None) -> bool:
+        if not self._accepts_new_playback:
+            return False
         self._operation_generation += 1
         attempt = _Attempt(
             path=Path(path).expanduser().resolve(strict=False),
@@ -183,11 +232,41 @@ class AudioPlayer(QObject):
         # A reentrant call is accepted into the serialized operation queue.
         return True if operation.result is None else operation.result
 
-    def stop(self) -> None:
-        self._operation_generation += 1
-        generation = self._operation_generation
-        self._stop_generation = generation
-        cancelled = self._take_unstarted_before(generation)
+    @tracks_quiescence
+    def stop(self, *, playback_id: str | None = None) -> None:
+        if playback_id is None:
+            self._operation_generation += 1
+            generation: int | None = self._operation_generation
+            self._stop_generation = generation
+            target_attempt = None
+        else:
+            generation = None
+            current = self._current
+            in_flight = self._in_flight_play
+            target_attempt = None
+            for candidate in (
+                current,
+                in_flight.attempt if in_flight is not None else None,
+            ):
+                if (
+                    candidate is not None
+                    and candidate.playback_id == playback_id
+                    and candidate.terminal_outcome is None
+                ):
+                    target_attempt = candidate
+                    break
+            if target_attempt is not None:
+                # Invalidate this exact attempt before a synchronous backend
+                # callback can return to another playback side effect.
+                self._decide_terminal(
+                    target_attempt,
+                    "cancelled",
+                    "playback_stopped",
+                )
+        cancelled = self._take_unstarted_before(
+            generation,
+            playback_id=playback_id,
+        )
         for operation in cancelled:
             operation.result = False
             self._decide_unstarted_terminal(
@@ -199,7 +278,11 @@ class AudioPlayer(QObject):
         # Stop is a barrier: run it before any surviving post-stop work, then
         # notify every invalidated attempt through the serialized operation
         # drain.  All queue mutation is complete before signals can re-enter.
-        prefix: list[_Operation] = [_StopOperation(generation)]
+        prefix: list[_Operation] = []
+        if playback_id is None:
+            prefix.append(_StopOperation(generation=generation))
+        elif target_attempt is not None:
+            prefix.append(_StopOperation(attempt=target_attempt))
         prefix.extend(
             _CancelUnstartedOperation(operation)
             for operation in cancelled
@@ -207,6 +290,7 @@ class AudioPlayer(QObject):
         self._operations.extendleft(reversed(prefix))
         self._drain_operations()
 
+    @tracks_quiescence
     def retry_release(self, playback_id: str) -> bool:
         attempt = self._release_pending.get(playback_id)
         if attempt is None:
@@ -214,6 +298,16 @@ class AudioPlayer(QObject):
         self._operations.append(_RetryReleaseOperation(playback_id))
         self._drain_operations()
         return attempt.released
+
+    @tracks_quiescence
+    def retry_pending_releases(self) -> bool:
+        """Retry all owner-held source releases without exposing its registry."""
+
+        playback_ids = tuple(self._release_pending)
+        for playback_id in playback_ids:
+            self._operations.append(_RetryReleaseOperation(playback_id))
+        self._drain_operations()
+        return not self.has_pending_release()
 
     def _drain_operations(self) -> None:
         if self._operating:
@@ -225,7 +319,12 @@ class AudioPlayer(QObject):
                     break
                 operation = self._operations.popleft()
                 if isinstance(operation, _PlayOperation):
-                    self._execute_play(operation)
+                    self._in_flight_play = operation
+                    try:
+                        self._execute_play(operation)
+                    finally:
+                        if self._in_flight_play is operation:
+                            self._in_flight_play = None
                 elif isinstance(operation, _StopOperation):
                     self._execute_stop(operation)
                 elif isinstance(operation, _CancelUnstartedOperation):
@@ -326,6 +425,13 @@ class AudioPlayer(QObject):
 
         try:
             self._connect_backend(attempt)
+            # A synchronous factory callback can target this accepted attempt
+            # before it reaches _current.  Adopt the created backend so its
+            # physical release remains owned, but cross no playback boundary
+            # after that callback has cancelled or superseded the attempt.
+            if not self._attempt_is_current(attempt):
+                operation.result = False
+                return
             backend.setAudioOutput(self._audio_output)
             if not self._attempt_is_current(attempt):
                 operation.result = False
@@ -358,12 +464,19 @@ class AudioPlayer(QObject):
         operation.result = attempt.terminal_outcome is None
 
     def _execute_stop(self, operation: _StopOperation) -> None:
-        attempt = self._current
-        if (
-            attempt is None
-            or attempt.operation_generation >= operation.generation
-        ):
-            return
+        if operation.attempt is not None:
+            attempt = operation.attempt
+            if attempt is not self._current:
+                return
+        else:
+            attempt = self._current
+            generation = operation.generation
+            if (
+                attempt is None
+                or generation is None
+                or attempt.operation_generation >= generation
+            ):
+                return
         self._current = None
         self._set_terminal(attempt, "cancelled", "playback_stopped")
         self._stop_backend(attempt)
@@ -382,6 +495,7 @@ class AudioPlayer(QObject):
         if attempt is not None:
             self._release(attempt)
 
+    @tracks_quiescence
     def _request_terminal(
         self,
         attempt: _Attempt,
@@ -491,6 +605,7 @@ class AudioPlayer(QObject):
         else:
             self._backend_destroyed_connector(backend, destroyed_callback)
 
+    @tracks_quiescence
     def _on_state_changed(
         self,
         attempt: _Attempt,
@@ -513,6 +628,7 @@ class AudioPlayer(QObject):
         if self._attempt_is_current(attempt):
             self.playback_started.emit(attempt.path)
 
+    @tracks_quiescence
     def _on_position_changed(self, attempt: _Attempt, position: int) -> None:
         if (
             not self._attempt_is_current(attempt)
@@ -524,6 +640,7 @@ class AudioPlayer(QObject):
         if attempt.progress_watchdog is not None:
             attempt.progress_watchdog.start(self._progress_watchdog_ms)
 
+    @tracks_quiescence
     def _on_media_status_changed(
         self,
         attempt: _Attempt,
@@ -598,6 +715,7 @@ class AudioPlayer(QObject):
         attempt.release_notified = True
         self.source_released.emit(PlaybackReleased(attempt.playback_id, attempt.path))
 
+    @tracks_quiescence
     def _on_backend_destroyed(self, attempt: _Attempt) -> None:
         if attempt.released or self._retired.get(attempt.playback_id) is not attempt:
             return
@@ -648,10 +766,22 @@ class AudioPlayer(QObject):
             and attempt.operation_generation > self._stop_generation
         )
 
-    def _take_unstarted_before(self, generation: int) -> list[_PlayOperation]:
+    def _take_unstarted_before(
+        self,
+        generation: int | None,
+        *,
+        playback_id: str | None = None,
+    ) -> list[_PlayOperation]:
         cancelled: list[_PlayOperation] = []
         waiting = self._waiting_play
-        if waiting is not None and waiting.generation < generation:
+        if (
+            waiting is not None
+            and (generation is None or waiting.generation < generation)
+            and (
+                playback_id is None
+                or waiting.playback_id == playback_id
+            )
+        ):
             self._waiting_play = None
             cancelled.append(waiting)
 
@@ -660,7 +790,11 @@ class AudioPlayer(QObject):
             operation = self._operations.popleft()
             if (
                 isinstance(operation, _PlayOperation)
-                and operation.generation < generation
+                and (generation is None or operation.generation < generation)
+                and (
+                    playback_id is None
+                    or operation.playback_id == playback_id
+                )
             ):
                 cancelled.append(operation)
             else:

@@ -35,6 +35,7 @@ class ChatPanel(QWidget):
         self.message_input = QLineEdit()
         self.send_button = QPushButton("送信")
         self._is_submitting = False
+        self._accepts_messages = True
         self._messages: list[_ChatMessage] = []
         self._next_message_id = 1
 
@@ -82,8 +83,16 @@ class ChatPanel(QWidget):
             message.text = error_text
         self._render_history()
 
+    def cancel_assistant_message(self, message_id: int) -> None:
+        """Remove an empty placeholder while preserving any partial reply."""
+        message = self._find_message(message_id)
+        if message is None or message.text.strip():
+            return
+        self._messages.remove(message)
+        self._render_history()
+
     def submit_current_message(self) -> None:
-        if self._is_submitting:
+        if not self._accepts_messages:
             return
 
         message = self.message_input.text().strip()
@@ -95,10 +104,15 @@ class ChatPanel(QWidget):
         self.message_input.clear()
 
     def set_submitting(self, is_submitting: bool) -> None:
+        """Present response activity without using it as a submit gate."""
         self._is_submitting = is_submitting
-        self.message_input.setEnabled(not is_submitting)
-        self.send_button.setEnabled(not is_submitting)
-        self.send_button.setText("送信中..." if is_submitting else "送信")
+        self.send_button.setText("割り込み送信" if is_submitting else "送信")
+
+    def set_accepting_messages(self, accepts_messages: bool) -> None:
+        """Enable or disable new input independently of response activity."""
+        self._accepts_messages = accepts_messages
+        self.message_input.setEnabled(accepts_messages)
+        self.send_button.setEnabled(accepts_messages)
 
     def _build_ui(self) -> None:
         chat_layout = QVBoxLayout(self)

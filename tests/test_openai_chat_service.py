@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -10,6 +10,7 @@ from app.services.openai_chat_service import (
     DEFAULT_MODEL,
     OPENAI_REASONING_EFFORT_ENV,
     OpenAIChatService,
+    OpenAIChatServiceCancelled,
     OpenAIChatServiceError,
 )
 
@@ -36,6 +37,7 @@ class FakeResponses:
         self.stream_enter_error = stream_enter_error
         self.calls: list[dict[str, Any]] = []
         self.stream_calls: list[dict[str, Any]] = []
+        self.stream_manager: FakeStreamManager | None = None
 
     def create(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
@@ -55,13 +57,14 @@ class FakeResponses:
             usage=self.usage,
             model=self.model,
         )
-        return FakeStreamManager(
+        self.stream_manager = FakeStreamManager(
             events=self.stream_events,
             final_response=final_response,
             request_id=self.request_id,
             stream_error=self.stream_error,
             enter_error=self.stream_enter_error,
         )
+        return self.stream_manager
 
 
 class FakeStreamManager:
@@ -79,18 +82,24 @@ class FakeStreamManager:
         self.request_id = request_id
         self.stream_error = stream_error
         self.enter_error = enter_error
+        self.enter_calls = 0
+        self.exit_calls = 0
+        self.stream: FakeStream | None = None
 
     def __enter__(self) -> FakeStream:
+        self.enter_calls += 1
         if self.enter_error is not None:
             raise self.enter_error
-        return FakeStream(
+        self.stream = FakeStream(
             events=self.events,
             final_response=self.final_response,
             request_id=self.request_id,
             stream_error=self.stream_error,
         )
+        return self.stream
 
     def __exit__(self, *args: object) -> None:
+        self.exit_calls += 1
         return None
 
 
@@ -107,6 +116,7 @@ class FakeStream:
         self.final_response = final_response
         self._response = SimpleNamespace(headers={"x-request-id": request_id})
         self.stream_error = stream_error
+        self.get_final_response_calls = 0
 
     def __iter__(self) -> Iterator[object]:
         yield from self.events
@@ -114,12 +124,22 @@ class FakeStream:
             raise self.stream_error
 
     def get_final_response(self) -> object:
+        self.get_final_response_calls += 1
         return self.final_response
 
 
 class FakeClient:
     def __init__(self, responses: FakeResponses) -> None:
         self.responses = responses
+        self.with_options_calls: list[dict[str, Any]] = []
+        self.close_calls = 0
+
+    def with_options(self, **kwargs: Any) -> FakeClient:
+        self.with_options_calls.append(kwargs)
+        return self
+
+    def close(self) -> None:
+        self.close_calls += 1
 
 
 class SequenceTimer:
@@ -128,6 +148,30 @@ class SequenceTimer:
 
     def __call__(self) -> float:
         return next(self._values)
+
+
+class CancelOnCheck:
+    def __init__(self, check_number: int) -> None:
+        self._check_number = check_number
+        self.checks = 0
+
+    def __call__(self) -> bool:
+        self.checks += 1
+        return self.checks >= self._check_number
+
+
+def assert_cancelled(
+    service: OpenAIChatService,
+    predicate: Callable[[], bool],
+    *,
+    on_delta: Callable[[str], None] | None = None,
+) -> None:
+    with pytest.raises(OpenAIChatServiceCancelled):
+        service.stream_reply_with_metrics(
+            "こんにちは",
+            on_delta=on_delta,
+            is_cancelled=predicate,
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -341,6 +385,225 @@ def test_openai_chat_service_streams_text_deltas_and_returns_metrics() -> None:
     assert result.timing.output_tokens == 4
     assert result.timing.reasoning_tokens == 1
     assert result.timing.request_id == "req_stream"
+
+
+def test_stream_cancelled_before_request_never_touches_client() -> None:
+    responses = FakeResponses()
+    client = FakeClient(responses)
+    service = OpenAIChatService(client=client)
+
+    assert_cancelled(service, CancelOnCheck(1))
+
+    assert client.with_options_calls == []
+    assert responses.stream_calls == []
+
+
+def test_stream_cancelled_before_context_entry_does_not_enter_manager() -> None:
+    responses = FakeResponses()
+    client = FakeClient(responses)
+    service = OpenAIChatService(client=client)
+
+    assert_cancelled(service, CancelOnCheck(3))
+
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.enter_calls == 0
+    assert client.with_options_calls == [{"max_retries": 0}]
+    assert len(responses.stream_calls) == 1
+
+
+def test_stream_cancelled_immediately_after_context_entry_exits_manager() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    assert_cancelled(service, CancelOnCheck(4))
+
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.enter_calls == 1
+    assert responses.stream_manager.exit_calls == 1
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_checks_cancel_at_head_of_non_text_event() -> None:
+    responses = FakeResponses(
+        stream_events=[SimpleNamespace(type="response.created")]
+    )
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    assert_cancelled(service, CancelOnCheck(5))
+
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_checks_cancel_before_delta_callback() -> None:
+    responses = FakeResponses(
+        stream_events=[
+            SimpleNamespace(type="response.output_text.delta", delta="late")
+        ]
+    )
+    service = OpenAIChatService(client=FakeClient(responses))
+    delivered: list[str] = []
+
+    assert_cancelled(service, CancelOnCheck(7), on_delta=delivered.append)
+
+    assert delivered == []
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_checks_cancel_before_delta_processing() -> None:
+    responses = FakeResponses(
+        stream_events=[
+            SimpleNamespace(type="response.output_text.delta", delta="late")
+        ]
+    )
+    service = OpenAIChatService(client=FakeClient(responses))
+    delivered: list[str] = []
+
+    assert_cancelled(service, CancelOnCheck(6), on_delta=delivered.append)
+
+    assert delivered == []
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_stops_immediately_after_delta_callback_requests_cancel() -> None:
+    responses = FakeResponses(
+        stream_events=[
+            SimpleNamespace(type="response.output_text.delta", delta="first"),
+            SimpleNamespace(type="response.output_text.delta", delta="late"),
+        ]
+    )
+    service = OpenAIChatService(client=FakeClient(responses))
+    cancelled = False
+    delivered: list[str] = []
+
+    def on_delta(delta: str) -> None:
+        nonlocal cancelled
+        delivered.append(delta)
+        cancelled = True
+
+    assert_cancelled(service, lambda: cancelled, on_delta=on_delta)
+
+    assert delivered == ["first"]
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_cancelled_before_final_response_never_requests_final() -> None:
+    responses = FakeResponses()
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    assert_cancelled(service, CancelOnCheck(5))
+
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 0
+
+
+def test_stream_discards_late_success_when_cancel_wins_after_final_response() -> None:
+    responses = FakeResponses(
+        stream_events=[
+            SimpleNamespace(type="response.output_text.delta", delta="late")
+        ]
+    )
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    assert_cancelled(service, CancelOnCheck(10))
+
+    assert responses.stream_manager is not None
+    assert responses.stream_manager.stream is not None
+    assert responses.stream_manager.stream.get_final_response_calls == 1
+
+
+def test_streaming_request_uses_sdk_retry_zero_without_retrying_failure() -> None:
+    responses = FakeResponses(stream_error=RuntimeError("network failed"))
+    client = FakeClient(responses)
+    service = OpenAIChatService(client=client)
+
+    with pytest.raises(OpenAIChatServiceError):
+        service.stream_reply_with_metrics("こんにちは")
+
+    assert client.with_options_calls == [{"max_retries": 0}]
+    assert len(responses.stream_calls) == 1
+
+
+def test_stream_exception_after_stop_is_classified_as_cancelled() -> None:
+    cancelled = False
+
+    class CancelThenFailEvent:
+        @property
+        def type(self) -> str:
+            nonlocal cancelled
+            cancelled = True
+            raise RuntimeError("transport closed after stop")
+
+    responses = FakeResponses(stream_events=[CancelThenFailEvent()])
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    assert_cancelled(service, lambda: cancelled)
+
+
+def test_stream_error_claimed_before_stop_remains_an_error() -> None:
+    cancelled = False
+    responses = FakeResponses(stream_error=RuntimeError("real failure"))
+    service = OpenAIChatService(client=FakeClient(responses))
+
+    with pytest.raises(OpenAIChatServiceError):
+        service.stream_reply_with_metrics(
+            "こんにちは",
+            is_cancelled=lambda: cancelled,
+        )
+    cancelled = True
+
+    assert len(responses.stream_calls) == 1
+
+
+def test_owned_stream_client_is_closed_even_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient(FakeResponses())
+    service = OpenAIChatService(api_key="owned-key")
+    monkeypatch.setattr(service, "_create_client", lambda: client)
+
+    assert_cancelled(service, CancelOnCheck(3))
+
+    assert client.close_calls == 1
+
+
+def test_owned_sdk_client_is_created_with_retry_zero_and_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient(FakeResponses())
+    constructor_calls: list[dict[str, Any]] = []
+
+    def create_client(**kwargs: Any) -> FakeClient:
+        constructor_calls.append(kwargs)
+        return client
+
+    monkeypatch.setattr("openai.OpenAI", create_client)
+    service = OpenAIChatService(api_key="owned-key", timeout=12.0)
+
+    service.stream_reply_with_metrics("こんにちは")
+
+    assert constructor_calls == [
+        {"api_key": "owned-key", "timeout": 12.0, "max_retries": 0}
+    ]
+    assert client.close_calls == 1
+
+
+def test_injected_shared_stream_client_is_not_closed() -> None:
+    client = FakeClient(FakeResponses())
+    service = OpenAIChatService(client=client)
+
+    service.stream_reply_with_metrics("こんにちは")
+
+    assert client.close_calls == 0
 
 
 def test_openai_chat_service_allows_missing_reasoning_tokens() -> None:

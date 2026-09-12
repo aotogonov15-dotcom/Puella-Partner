@@ -11,6 +11,7 @@ from uuid import UUID
 import pytest
 
 from app.services.owned_wav_registry import (
+    DEFAULT_CLEANUP_RETRY_DELAYS_MS,
     OwnedWavLimitExceeded,
     OwnedWavFact,
     OwnedWavRegistry,
@@ -692,6 +693,62 @@ def test_close_refuses_memory_accepted_pending_maintenance(
     assert registry.get("owned").delete_confirmed
     assert registry.close()
     assert registry.is_closed
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_explicit_retry_rearms_exhausted_maintenance_without_duplicate_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _iteration: int,
+) -> None:
+    scheduled: list[tuple[int, Callable[[], None]]] = []
+    registry = OwnedWavRegistry(
+        tmp_path / str(_iteration),
+        cleanup_retry_scheduler=lambda delay, callback: scheduled.append(
+            (delay, callback)
+        ),
+    )
+    registry.reserve("owned")
+    original_persist = registry._persist
+    storage_available = False
+
+    def fail_cleanup_persist() -> None:
+        current = registry.get("owned")
+        if (
+            current is not None
+            and current.cleanup_requested
+            and not storage_available
+        ):
+            raise OSError("manifest unavailable")
+        original_persist()
+
+    monkeypatch.setattr(registry, "_persist", fail_cleanup_persist)
+    assert not registry.request_cleanup("owned")
+    exhausted_delays: list[int] = []
+    while scheduled:
+        delay_ms, callback = scheduled.pop(0)
+        exhausted_delays.append(delay_ms)
+        callback()
+    assert exhausted_delays == list(DEFAULT_CLEANUP_RETRY_DELAYS_MS)
+    assert registry.pending_responsibility_keys
+
+    assert registry.retry_cleanup() == ()
+    assert [delay for delay, _callback in scheduled] == [
+        DEFAULT_CLEANUP_RETRY_DELAYS_MS[0]
+    ]
+    assert registry.retry_cleanup() == ()
+    assert len(scheduled) == 2
+
+    stale_callback = scheduled.pop(0)[1]
+    stale_callback()
+    assert len(scheduled) == 1
+    storage_available = True
+    scheduled.pop(0)[1]()
+
+    assert not scheduled
+    assert not registry.pending_responsibility_keys
+    assert registry.get("owned").delete_confirmed
+    assert registry.close()
 
 
 def test_fixed_seed_registry_sequences_preserve_cleanup_invariants(
