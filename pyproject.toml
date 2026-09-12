@@ -15,3 +15,6 @@ dev = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = [
+    "phase3_red: Phase 3 lifecycle suite containing pre-implementation RED contracts",
+]

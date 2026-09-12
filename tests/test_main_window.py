@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtWidgets import QApplication
@@ -23,10 +24,12 @@ from app.workers.chat_worker import ChatWorker
 from app.services.tts_service import (
     TtsFailure,
     TtsCancellation,
+    TtsAcceptedRequestIdentity,
     CancelPendingResult,
     TtsGenerationResult,
     TtsPreloadFailure,
     TtsService,
+    TtsSubmissionToken,
     TtsTimingMetrics,
 )
 from app.services.owned_wav_registry import (
@@ -48,6 +51,19 @@ class HoldingThreadPool:
 
     def start(self, worker: ChatWorker) -> None:
         self.workers.append(worker)
+
+
+class CompletionAwareThreadPool(HoldingThreadPool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed = True
+
+    def start(self, worker: ChatWorker) -> None:
+        self.completed = False
+        super().start(worker)
+
+    def all_executions_completed(self) -> bool:
+        return self.completed
 
 
 class SequenceTimer:
@@ -95,6 +111,7 @@ class FakeStreamingChatService:
         user_text: str,
         instructions: str | None = None,
         on_delta: object | None = None,
+        is_cancelled: object | None = None,
     ) -> OpenAIChatResult:
         self.requests.append(user_text)
         self.instructions.append(instructions)
@@ -119,6 +136,8 @@ class FakeTtsService(QObject):
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
     generation_cancelled = Signal(object)
+    generation_request_accepted = Signal(object)
+    request_physically_completed = Signal(object)
     preload_failed = Signal(object)
 
     def __init__(self) -> None:
@@ -129,6 +148,7 @@ class FakeTtsService(QObject):
         self.referenced: list[tuple[str, Path]] = []
         self.released: list[Path] = []
         self.discarded: list[tuple[str, str]] = []
+        self.identities: dict[str, TtsAcceptedRequestIdentity] = {}
         self.reference_result = True
 
     @property
@@ -153,6 +173,12 @@ class FakeTtsService(QObject):
             }
         )
         self.is_running = True
+        identity = TtsAcceptedRequestIdentity(
+            request_id,
+            f"fake-reservation-{request_id}",
+        )
+        self.identities[request_id] = identity
+        self.generation_request_accepted.emit(identity)
         return request_id
 
     def reference_generated_output(self, request_id: str, output_path: Path) -> bool:
@@ -180,9 +206,15 @@ class FakeTtsService(QObject):
             if str(request["request_id"]) in requested
         )
         for request_id in removed:
+            identity = self.identities[request_id]
             self.generation_cancelled.emit(
-                TtsCancellation(request_id, "pending_cancelled")
+                TtsCancellation(
+                    request_id,
+                    "pending_cancelled",
+                    accepted_request=identity,
+                )
             )
+            self.request_physically_completed.emit(identity)
         return CancelPendingResult(removed, (), ())
 
 
@@ -403,7 +435,7 @@ def test_character_profile_display_name_is_used_for_api_error(
     assert "彩音: APIエラーです" in window.history_edit.toPlainText()
 
 
-def test_submitting_prevents_duplicate_send(qapp: QApplication) -> None:
+def test_active_response_allows_interrupting_submit(qapp: QApplication) -> None:
     service = FakeChatService()
     thread_pool = HoldingThreadPool()
     window = MainWindow(chat_service=service, thread_pool=thread_pool)
@@ -414,9 +446,54 @@ def test_submitting_prevents_duplicate_send(qapp: QApplication) -> None:
     window.send_current_message()
 
     assert service.requests == []
-    assert len(thread_pool.workers) == 1
-    assert window.history_edit.toPlainText().count("あなた:") == 1
-    assert not window.send_button.isEnabled()
+    assert len(thread_pool.workers) == 2
+    assert thread_pool.workers[0].is_stop_requested()
+    assert window._chat_worker is thread_pool.workers[1]
+    assert window.history_edit.toPlainText().count("あなた:") == 2
+    assert window.send_button.isEnabled()
+
+
+def test_owner_waits_for_physical_runner_completion_after_finished_signal(
+    qapp: QApplication,
+) -> None:
+    runner = CompletionAwareThreadPool()
+    window = MainWindow(chat_service=FakeChatService(), thread_pool=runner)
+    window.message_input.setText("A")
+    window.send_button.click()
+    first = runner.workers[0]
+
+    first.signals.finished.emit(first.interaction_id)
+
+    assert window._chat_worker is None
+    assert not window.chat_worker_runs_completed
+    assert window.send_button.isEnabled()
+    assert first.interaction_id in window._chat_records
+    window.message_input.setText("B")
+    window.send_button.click()
+    assert len(runner.workers) == 2
+
+    runner.completed = True
+    window._on_chat_execution_completed(
+        SimpleNamespace(
+            identity=SimpleNamespace(interaction_id=first.interaction_id)
+        )
+    )
+    assert first.interaction_id not in window._chat_records
+    assert not window.chat_worker_runs_completed
+    assert window.send_button.isEnabled()
+
+
+def test_main_window_exposes_idempotent_current_chat_stop(
+    qapp: QApplication,
+) -> None:
+    runner = HoldingThreadPool()
+    window = MainWindow(chat_service=FakeChatService(), thread_pool=runner)
+    window.message_input.setText("stop")
+    window.send_button.click()
+
+    assert window.request_chat_stop()
+    assert window.request_chat_stop()
+    assert runner.workers[0].is_stop_requested()
 
 
 def test_streaming_reply_updates_one_assistant_message(qapp: QApplication) -> None:
@@ -613,7 +690,12 @@ def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None
 
     request_id = str(tts_service.requests[0]["request_id"])
     tts_service.generation_failed.emit(
-        TtsFailure(request_id, "generation_failed", "fake failure")
+        TtsFailure(
+            request_id,
+            "generation_failed",
+            "fake failure",
+            accepted_request=tts_service.identities[request_id],
+        )
     )
 
     assert window.history_edit.toPlainText() == history_before
@@ -663,7 +745,7 @@ def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -
             output_path,
             1234,
             0.5,
-            "fake-reservation",
+            tts_service.identities[request_id].reservation_key,
         )
     )
     qapp.processEvents()
@@ -695,7 +777,7 @@ def test_tts_cleanup_requires_matching_playback_id(
             output_path,
             1,
             0.1,
-            "fake-reservation",
+            tts_service.identities[request_id].reservation_key,
         )
     )
     qapp.processEvents()
@@ -721,6 +803,7 @@ def test_media_release_boundary_failure_retains_service_obligation(
     registry.max_files = 1
     audio_player = FakeAudioPlayer(auto_release=False)
     accepted_ids: list[str] = []
+    submission_tokens: list[TtsSubmissionToken] = []
 
     def accept_without_worker(
         _text: str,
@@ -728,8 +811,10 @@ def test_media_release_boundary_failure_retains_service_obligation(
         settings: object,
         *,
         request_id: str,
+        submission_token: TtsSubmissionToken,
     ) -> str:
         accepted_ids.append(request_id)
+        submission_tokens.append(submission_token)
         return request_id
 
     monkeypatch.setattr(service, "generate", accept_without_worker)
@@ -768,6 +853,7 @@ def test_media_release_boundary_failure_retains_service_obligation(
                 1,
                 0.1,
                 reservation_key,
+                submission_token=submission_tokens[0],
             )
         )
         qapp.processEvents()
@@ -857,13 +943,13 @@ def test_reference_failure_discards_exact_result_reservation(
             output_path,
             1,
             0.1,
-            "result-reservation-A",
+            tts_service.identities[request_id].reservation_key,
         )
     )
 
     assert tts_service.referenced == [(request_id, output_path)]
     assert tts_service.discarded == [
-        (request_id, "result-reservation-A")
+        (request_id, tts_service.identities[request_id].reservation_key)
     ]
     assert audio_player.paths == []
 
@@ -877,6 +963,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
     audio_player = FakeAudioPlayer(auto_release=True)
     window = MainWindow(tts_service=service, audio_player=audio_player)
     accepted_ids: list[str] = []
+    submission_tokens: list[TtsSubmissionToken] = []
 
     def accept_without_worker(
         _text: str,
@@ -884,8 +971,10 @@ def test_full_response_playback_releases_more_than_registry_limit(
         settings: object,
         *,
         request_id: str,
+        submission_token: TtsSubmissionToken,
     ) -> str:
         accepted_ids.append(request_id)
+        submission_tokens.append(submission_token)
         return request_id
 
     monkeypatch.setattr(service, "generate", accept_without_worker)
@@ -914,6 +1003,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
                     index,
                     0.1,
                     reservation_key,
+                    submission_token=submission_tokens[-1],
                 )
             )
             qapp.processEvents()
@@ -942,6 +1032,7 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     audio_player.source_released.connect(releases.append)
     window = MainWindow(tts_service=service, audio_player=audio_player)
     accepted_ids: list[str] = []
+    submission_tokens: list[TtsSubmissionToken] = []
 
     def accept_without_worker(
         _text: str,
@@ -949,8 +1040,10 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
         settings: object,
         *,
         request_id: str,
+        submission_token: TtsSubmissionToken,
     ) -> str:
         accepted_ids.append(request_id)
+        submission_tokens.append(submission_token)
         return request_id
 
     monkeypatch.setattr(service, "generate", accept_without_worker)
@@ -977,6 +1070,7 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
                 1,
                 0.1,
                 reservation_key,
+                submission_token=submission_tokens[0],
             )
         )
         qapp.processEvents()
@@ -1030,7 +1124,7 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
             output_path,
             1234,
             0.5,
-            "timeline-reservation",
+            tts_service.identities[tts_request_id].reservation_key,
             timing=TtsTimingMetrics(
                 request_started_at=105.2,
                 generation_completed_at=109.5,
@@ -1139,7 +1233,7 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
             second_path,
             2,
             0.1,
-            "second-reservation",
+            tts_service.identities[second_request_id].reservation_key,
         )
     )
     qapp.processEvents()
@@ -1177,7 +1271,7 @@ def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) ->
             output_path,
             1,
             0.1,
-            "failed-playback-reservation",
+            tts_service.identities[request_id].reservation_key,
         )
     )
     qapp.processEvents()

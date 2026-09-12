@@ -99,3 +99,34 @@ def test_chat_panel_clears_input_after_submit(qapp: QApplication) -> None:
     panel.send_button.click()
 
     assert panel.message_input.text() == ""
+
+
+def test_chat_panel_allows_submit_while_response_is_active(
+    qapp: QApplication,
+) -> None:
+    panel = ChatPanel()
+    submitted_messages: list[str] = []
+    panel.message_submitted.connect(submitted_messages.append)
+    panel.set_submitting(True)
+    panel.message_input.setText("割り込み")
+
+    panel.send_button.click()
+
+    assert submitted_messages == ["割り込み"]
+    assert panel.send_button.isEnabled()
+
+
+def test_chat_panel_preserves_input_while_new_messages_are_disabled(
+    qapp: QApplication,
+) -> None:
+    panel = ChatPanel()
+    submitted_messages: list[str] = []
+    panel.message_submitted.connect(submitted_messages.append)
+    panel.set_accepting_messages(False)
+    panel.message_input.setText("終了中の入力")
+
+    panel.submit_current_message()
+
+    assert submitted_messages == []
+    assert panel.message_input.text() == "終了中の入力"
+    assert not panel.send_button.isEnabled()

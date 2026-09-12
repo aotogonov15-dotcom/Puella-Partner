@@ -18,6 +18,7 @@ from app.services.audio_playback_queue import (
 )
 from app.services.tts_service import (
     CancelPendingResult,
+    TtsAcceptedRequestIdentity,
     TtsCancellation,
     TtsFailure,
     TtsGenerationResult,
@@ -36,11 +37,14 @@ class FakeTtsService(QObject):
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
     generation_cancelled = Signal(object)
+    generation_request_accepted = Signal(object)
+    request_physically_completed = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
         self.requests: list[dict[str, object]] = []
         self.pending: list[str] = []
+        self.identities: dict[str, TtsAcceptedRequestIdentity] = {}
         self.active_id: str | None = None
         self.sync_failure: TtsFailure | None = None
         self.on_generate: object | None = None
@@ -73,20 +77,35 @@ class FakeTtsService(QObject):
                 "request_id": request_id,
             }
         )
-        self.pending.append(request_id)
-        if callable(self.on_generate):
-            self.on_generate(request_id)
         if self.sync_failure is not None:
             self.generation_failed.emit(
                 TtsFailure(request_id, self.sync_failure.code, self.sync_failure.message)
             )
+            return request_id
+        identity = TtsAcceptedRequestIdentity(
+            request_id,
+            f"reservation-{request_id}",
+        )
+        self.identities[request_id] = identity
+        self.pending.append(request_id)
+        self.generation_request_accepted.emit(identity)
+        if callable(self.on_generate):
+            self.on_generate(request_id)
         return request_id
 
     def cancel_pending(self, request_ids: tuple[str, ...]) -> CancelPendingResult:
         removed = tuple(request_id for request_id in request_ids if request_id in self.pending)
         self.pending = [request_id for request_id in self.pending if request_id not in removed]
         for request_id in removed:
-            self.generation_cancelled.emit(TtsCancellation(request_id, "pending_cancelled"))
+            identity = self.identities[request_id]
+            self.generation_cancelled.emit(
+                TtsCancellation(
+                    request_id,
+                    "pending_cancelled",
+                    accepted_request=identity,
+                )
+            )
+            self.request_physically_completed.emit(identity)
         active = tuple(
             request_id for request_id in request_ids if request_id == self.active_id
         )
@@ -109,14 +128,35 @@ class FakeTtsService(QObject):
             path or Path(f"{request_id}.wav"),
             1,
             0.1,
-            f"reservation-{request_id}",
+            self.identities[request_id].reservation_key,
         )
         self.generation_succeeded.emit(result)
+        self.request_physically_completed.emit(self.identities[request_id])
         return result
 
-    def fail(self, request_id: str, code: str = "generation_failed") -> None:
+    def fail(
+        self,
+        request_id: str,
+        code: str = "generation_failed",
+        *,
+        physically_complete: bool = True,
+    ) -> None:
         self.pending = [candidate for candidate in self.pending if candidate != request_id]
-        self.generation_failed.emit(TtsFailure(request_id, code, "fake failure"))
+        if self.active_id == request_id:
+            self.active_id = None
+        self.generation_failed.emit(
+            TtsFailure(
+                request_id,
+                code,
+                "fake failure",
+                accepted_request=self.identities[request_id],
+            )
+        )
+        if physically_complete:
+            self.complete_physically(request_id)
+
+    def complete_physically(self, request_id: str) -> None:
+        self.request_physically_completed.emit(self.identities[request_id])
 
     def reference_generated_output(self, request_id: str, path: Path) -> bool:
         self.referenced.append((request_id, path))
@@ -140,6 +180,7 @@ class FakePlaybackQueue(QObject):
         super().__init__()
         self.enqueued: list[PlaybackQueueItem] = []
         self.clear_calls = 0
+        self.cancel_calls: list[tuple[str, ...]] = []
 
     def enqueue(self, path: Path, *, item_id: str) -> str:
         self.enqueued.append(PlaybackQueueItem(item_id, path.resolve(strict=False)))
@@ -153,6 +194,21 @@ class FakePlaybackQueue(QObject):
             self.item_terminal.emit(
                 PlaybackQueueTerminal(item, None, "cancelled", "queue_cleared")
             )
+
+    def cancel_items(self, item_ids: tuple[str, ...]) -> tuple[PlaybackQueueItem, ...]:
+        requested = frozenset(dict.fromkeys(item_ids))
+        self.cancel_calls.append(tuple(item_ids))
+        removed = tuple(
+            item for item in self.enqueued if item.item_id in requested
+        )
+        self.enqueued = [
+            item for item in self.enqueued if item.item_id not in requested
+        ]
+        for item in removed:
+            self.item_terminal.emit(
+                PlaybackQueueTerminal(item, None, "cancelled", "item_cancelled")
+            )
+        return removed
 
     def start(self, position: int = 0) -> None:
         item = self.enqueued[position]
@@ -203,6 +259,261 @@ def stream_sentences(
 
 def request_ids(tts: FakeTtsService) -> list[str]:
     return [str(request["request_id"]) for request in tts.requests]
+
+
+def physical_request_ids(pipeline: AssistantSpeechPipeline) -> set[str]:
+    return {
+        identity.request_id for identity in pipeline._physical_tts_requests
+    }
+
+
+def test_shutdown_reentrancy_invalidates_in_progress_and_nested_begins(
+    qapp: QApplication,
+) -> None:
+    for iteration in range(10):
+        pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+        assert pipeline.begin_interaction(
+            f"A-{iteration}",
+            reference_audio=Path("voice-a.wav"),
+        )
+        stream_sentences(pipeline, 1, f"A-{iteration}")
+        original_request_count = len(tts.requests)
+        nested_results: list[bool] = []
+
+        def shutdown_and_try_nested_begin(cancellation: TtsCancellation) -> None:
+            if cancellation.request_id != request_ids(tts)[0]:
+                return
+            pipeline.shutdown()
+            nested_results.append(
+                pipeline.begin_interaction(
+                    f"C-{iteration}",
+                    reference_audio=Path("voice-c.wav"),
+                )
+            )
+
+        tts.generation_cancelled.connect(shutdown_and_try_nested_begin)
+        committed = pipeline.begin_interaction(
+            f"B-{iteration}",
+            reference_audio=Path("voice-b.wav"),
+        )
+
+        assert not committed
+        assert nested_results == [False]
+        assert not pipeline.accepts_new_interactions
+        assert pipeline.current_interaction_id is None
+        assert pipeline.interaction_status(f"B-{iteration}") is None
+        assert pipeline.interaction_status(f"C-{iteration}") is None
+        assert pipeline.is_quiescent()
+
+        pipeline.feed_delta(f"B-{iteration}", SENTENCES[0])
+        pipeline.finish_interaction(f"B-{iteration}", SENTENCES[0])
+        pipeline.shutdown()
+        assert len(tts.requests) == original_request_count
+        assert pipeline.is_quiescent()
+
+
+def test_logical_failure_keeps_old_physical_ahead_slot_until_completion(
+    qapp: QApplication,
+) -> None:
+    for iteration in range(10):
+        pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
+        a_id = f"A-{iteration}"
+        b_id = f"B-{iteration}"
+        assert pipeline.begin_interaction(
+            a_id,
+            reference_audio=Path("voice-a.wav"),
+        )
+        stream_sentences(pipeline, 1, a_id)
+        old_request_id = request_ids(tts)[0]
+        tts.pending.remove(old_request_id)
+        tts.active_id = old_request_id
+
+        assert pipeline.begin_interaction(
+            b_id,
+            reference_audio=Path("voice-b.wav"),
+        )
+        stream_sentences(pipeline, 3, b_id)
+        assert len(tts.requests) == 2
+        assert len(pipeline._physical_tts_requests) == 2
+
+        tts.fail(
+            old_request_id,
+            code="generation_timeout",
+            physically_complete=False,
+        )
+        assert len(tts.requests) == 2
+        assert old_request_id in physical_request_ids(pipeline)
+        assert pipeline.interaction_status(b_id) is SpeechInteractionStatus.ACTIVE
+
+        tts.complete_physically(old_request_id)
+        assert len(tts.requests) == 3
+        assert old_request_id not in physical_request_ids(pipeline)
+        assert len(pipeline._physical_tts_requests) == 2
+
+        # Duplicate physical completion and late logical callbacks from A are
+        # identity-isolated and cannot release another slot or fail B.
+        tts.complete_physically(old_request_id)
+        tts.generation_failed.emit(
+            TtsFailure(old_request_id, "stale_failure", "late old failure")
+        )
+        tts.succeed(old_request_id, Path(f"late-{iteration}.wav"))
+        assert len(tts.requests) == 3
+        assert len(pipeline._physical_tts_requests) == 2
+        assert pipeline.interaction_status(b_id) is SpeechInteractionStatus.ACTIVE
+
+        pipeline.shutdown()
+        assert pipeline.is_quiescent()
+
+
+def test_duplicate_rejection_and_stale_completion_cannot_release_old_slot(
+    qapp: QApplication,
+) -> None:
+    for iteration in range(10):
+        pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
+        a_id = f"accepted-A-{iteration}"
+        b_id = f"new-B-{iteration}"
+        assert pipeline.begin_interaction(a_id, reference_audio=Path("voice-a.wav"))
+        stream_sentences(pipeline, 1, a_id)
+        old_request_id = request_ids(tts)[0]
+        old_identity = tts.identities[old_request_id]
+        tts.pending.remove(old_request_id)
+        tts.active_id = old_request_id
+
+        # A rejected request object with the same caller ID cannot fail the
+        # accepted A chunk while it is still logically active.
+        tts.generation_failed.emit(
+            TtsFailure(
+                old_request_id,
+                "duplicate_request_id",
+                "rejected duplicate",
+            )
+        )
+        assert pipeline.interaction_status(a_id) is SpeechInteractionStatus.ACTIVE
+        assert old_identity in pipeline._physical_tts_requests
+
+        assert pipeline.begin_interaction(b_id, reference_audio=Path("voice-b.wav"))
+        stream_sentences(pipeline, 3, b_id)
+        assert len(tts.requests) == 2
+        assert len(pipeline._physical_tts_requests) == 2
+
+        # Neither the logical rejection nor a forged/stale physical identity
+        # sharing the same textual ID can release accepted A's slot.
+        tts.generation_failed.emit(
+            TtsFailure(
+                old_request_id,
+                "duplicate_request_id",
+                "rejected duplicate",
+            )
+        )
+        tts.request_physically_completed.emit(
+            TtsAcceptedRequestIdentity(
+                old_request_id,
+                f"rejected-reservation-{iteration}",
+            )
+        )
+        assert old_identity in pipeline._physical_tts_requests
+        assert len(tts.requests) == 2
+
+        tts.complete_physically(old_request_id)
+        assert old_identity not in pipeline._physical_tts_requests
+        assert len(tts.requests) == 3
+        assert len(pipeline._physical_tts_requests) == 2
+
+        # Exact duplicates after settlement are inert and cannot free B.
+        tts.request_physically_completed.emit(old_identity)
+        assert len(tts.requests) == 3
+        assert len(pipeline._physical_tts_requests) == 2
+        assert pipeline.interaction_status(b_id) is SpeechInteractionStatus.ACTIVE
+
+        pipeline.shutdown()
+        assert pipeline.is_quiescent()
+
+
+def test_physical_completion_requires_exact_accepted_identity(
+    qapp: QApplication,
+) -> None:
+    for iteration in range(10):
+        pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+        interaction_id = f"identity-authority-{iteration}"
+        assert pipeline.begin_interaction(
+            interaction_id,
+            reference_audio=Path("voice-a.wav"),
+        )
+        stream_sentences(pipeline, 1, interaction_id)
+        request_id = request_ids(tts)[0]
+        exact_identity = tts.identities[request_id]
+        wrong_identity = TtsAcceptedRequestIdentity(
+            request_id,
+            f"wrong-reservation-{iteration}",
+        )
+
+        tts.request_physically_completed.emit(request_id)
+        tts.request_physically_completed.emit(wrong_identity)
+
+        assert pipeline._physical_tts_requests == {exact_identity}
+        assert not pipeline.is_quiescent()
+
+        tts.request_physically_completed.emit(exact_identity)
+        tts.request_physically_completed.emit(exact_identity)
+
+        assert pipeline._physical_tts_requests == set()
+        pipeline.shutdown()
+        assert pipeline.is_quiescent()
+
+
+def test_quiescence_waits_for_physical_tts_and_playback_responsibilities(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+    changes: list[bool] = []
+    pipeline.quiescence_changed.connect(lambda: changes.append(pipeline.is_quiescent()))
+
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    request_id = request_ids(tts)[0]
+    tts.pending.remove(request_id)
+    tts.active_id = request_id
+    pipeline.shutdown()
+
+    assert not pipeline.accepts_new_interactions
+    assert not pipeline.is_quiescent()
+    tts.succeed(request_id)
+    assert pipeline.is_quiescent()
+    assert changes[-1] is True
+
+    other, other_tts, other_queue = make_pipeline(ahead_chunks=1)
+    begin(other, "B")
+    stream_sentences(other, 1, "B")
+    other_tts.succeed(request_ids(other_tts)[0])
+    assert len(other_queue.enqueued) == 1
+    other.shutdown()
+
+    assert len(other_queue.enqueued) == 0
+    assert other.is_quiescent()
+
+
+def test_completed_history_does_not_block_pipeline_quiescence(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=1)
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    tts.succeed(request_ids(tts)[0])
+    queue.finish()
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.COMPLETED
+    assert pipeline.chunks_for_interaction("A")
+    observations: list[bool] = []
+    pipeline.quiescence_changed.connect(
+        lambda: observations.append(pipeline.is_quiescent())
+    )
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+    assert observations == [True]
+    assert not pipeline.begin_interaction(
+        "late",
+        reference_audio=Path("voice-late.wav"),
+    )
 
 
 def test_raw_delta_chunks_and_final_text_is_not_fed_twice(qapp: QApplication) -> None:
@@ -269,7 +580,8 @@ def test_request_correlation_exists_before_synchronous_failure_and_reentry(
     assert failures[0].interaction_id == "A"
     assert failures[0].chunk_index == 0
     assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
-    assert queue.clear_calls == 1
+    assert queue.clear_calls == 0
+    assert queue.cancel_calls == []
 
 
 def test_generate_callback_reentrancy_preserves_request_and_chunk_ownership(
@@ -368,7 +680,8 @@ def test_tts_failure_cancels_pending_discards_ready_and_keeps_text_independent(
 
     assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
     assert len(failures) == 1
-    assert queue.clear_calls == 1
+    assert queue.clear_calls == 0
+    assert len(queue.cancel_calls) == 1
     assert (ids[2], f"reservation-{ids[2]}") in tts.discarded
 
 

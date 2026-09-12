@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 import json
 import logging
 import os
@@ -52,6 +53,35 @@ class TtsTimingMetrics:
 
 
 @dataclass(frozen=True)
+class TtsAcceptedRequestIdentity:
+    """Immutable identity assigned only after a generation request is accepted."""
+
+    request_id: str
+    reservation_key: str
+
+
+@dataclass(frozen=True, eq=False)
+class TtsSubmissionToken:
+    """Opaque identity for one exact caller invocation of generate()."""
+
+
+@dataclass(frozen=True)
+class TtsGenerationRequestAccepted:
+    """Bind an accepted request identity to its exact generate() invocation."""
+
+    submission_token: TtsSubmissionToken
+    accepted_request: TtsAcceptedRequestIdentity
+
+    @property
+    def request_id(self) -> str:
+        return self.accepted_request.request_id
+
+    @property
+    def reservation_key(self) -> str:
+        return self.accepted_request.reservation_key
+
+
+@dataclass(frozen=True)
 class TtsGenerationResult:
     """Successful result returned by the local TTS worker."""
 
@@ -61,6 +91,11 @@ class TtsGenerationResult:
     generation_seconds: float
     reservation_key: str
     timing: TtsTimingMetrics | None = None
+    submission_token: TtsSubmissionToken | None = None
+
+    @property
+    def accepted_request(self) -> TtsAcceptedRequestIdentity:
+        return TtsAcceptedRequestIdentity(self.request_id, self.reservation_key)
 
 
 @dataclass(frozen=True)
@@ -71,6 +106,8 @@ class TtsFailure:
     code: str
     message: str
     timing: TtsTimingMetrics | None = None
+    accepted_request: TtsAcceptedRequestIdentity | None = None
+    submission_token: TtsSubmissionToken | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +117,8 @@ class TtsCancellation:
     request_id: str
     reason: str
     timing: TtsTimingMetrics | None = None
+    accepted_request: TtsAcceptedRequestIdentity | None = None
+    submission_token: TtsSubmissionToken | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +195,7 @@ class _QueuedGenerationRequest:
     request_sequence: int
     is_first_request: bool
     worker_startup_required: bool
+    submission_token: TtsSubmissionToken | None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -163,6 +203,7 @@ class _QueuedGenerationRequest:
     notification_state: _NotificationState = _NotificationState.PENDING
     cleanup_handed_off: bool = False
     generation_terminal_observed: bool = False
+    physical_completion_emitted: bool = False
 
     @property
     def kind(self) -> str:
@@ -200,6 +241,8 @@ class _OutputObligation:
     writer_active: bool = False
     media_active: bool = False
     awaiting_output_decision: bool = False
+    logical_terminal_observed: bool = False
+    physical_completion_emitted: bool = False
     retry_attempt: int = 0
     retry_token: object | None = None
 
@@ -273,6 +316,9 @@ class TtsService(QObject):
     generation_succeeded = Signal(object)
     generation_failed = Signal(object)
     generation_cancelled = Signal(object)
+    generation_request_accepted = Signal(object)
+    generation_submission_accepted = Signal(object)
+    request_physically_completed = Signal(object)
     preload_state_changed = Signal(object)
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
@@ -280,6 +326,7 @@ class TtsService(QObject):
     process_started = Signal()
     stderr_received = Signal(str)
     shutdown_finished = Signal()
+    quiescence_changed = Signal()
 
     def __init__(
         self,
@@ -328,6 +375,7 @@ class TtsService(QObject):
 
         self._queue: deque[_QueuedRequest] = deque()
         self._stderr_tail = ""
+        self._accepts_new_requests = True
         self._closing = False
         self._shutdown_request_id: str | None = None
         self._shutdown_acknowledged = False
@@ -338,6 +386,9 @@ class TtsService(QObject):
         self._batch_sequence = 0
         self._accepted_requests: dict[int, _QueuedRequest] = {}
         self._acceptance_sequence = 0
+        self._acceptance_notification_depth = 0
+        self._draining_post_acceptance_notifications = False
+        self._post_acceptance_notifications: deque[Callable[[], None]] = deque()
         self._output_obligations: dict[str, _OutputObligation] = {}
         self._protocol_processing_depth = 0
         self._shutdown_completion_active = False
@@ -400,6 +451,15 @@ class TtsService(QObject):
         return self._closing
 
     @property
+    def accepts_new_requests(self) -> bool:
+        return self._accepts_new_requests
+
+    def close_admission(self) -> None:
+        """Close normal generate/preload admission without emitting signals."""
+
+        self._accepts_new_requests = False
+
+    @property
     def owned_wavs(self) -> OwnedWavRegistry:
         if self._owned_wavs is None:
             self._owned_wavs = OwnedWavRegistry(
@@ -408,12 +468,69 @@ class TtsService(QObject):
             )
         return self._owned_wavs
 
-    @staticmethod
     def _schedule_cleanup_retry(
+        self,
         delay_ms: int,
         callback: Callable[[], None],
     ) -> None:
-        QTimer.singleShot(delay_ms, callback)
+        def retry_and_notify() -> None:
+            try:
+                callback()
+            finally:
+                # Registry readiness is observable through its QObject owner.
+                try:
+                    self.quiescence_changed.emit()
+                except RuntimeError:
+                    # A stale zero-delay callback may outlive QObject teardown.
+                    pass
+
+        QTimer.singleShot(delay_ms, retry_and_notify)
+
+    def is_quiescent(self) -> bool:
+        """Whether shutdown completed for every TtsService-owned responsibility."""
+
+        return self._shutdown_finished_emitted and self._shutdown_prerequisites_met()
+
+    @property
+    def has_owned_wav_registry(self) -> bool:
+        """Observe Registry construction without triggering lazy creation."""
+
+        return self._owned_wavs is not None
+
+    def can_close_owned_wav_registry(self) -> bool:
+        """Whether the Registry is absent, closed, or safe to close now."""
+
+        registry = self._owned_wavs
+        return registry is None or registry.is_closed or registry.can_close_safely()
+
+    @property
+    def owned_wav_registry_closed(self) -> bool:
+        """Whether no live Registry lock remains (including never constructed)."""
+
+        registry = self._owned_wavs
+        return registry is None or registry.is_closed
+
+    def close_owned_wav_registry(self) -> bool:
+        """Close the Registry if present, without constructing it for observation."""
+
+        registry = self._owned_wavs
+        if registry is None:
+            return True
+        result = registry.close()
+        self.quiescence_changed.emit()
+        return result
+
+    def retry_shutdown_maintenance(self) -> None:
+        """Re-drive retained output and Registry work after a close retry."""
+
+        self.retry_cleanup_handoffs()
+        registry = self._owned_wavs
+        if registry is not None and not registry.is_closed:
+            registry.retry_cleanup()
+        self._maybe_finish_shutdown()
+        # Readiness is independently observable after shutdown_finished and
+        # can change more than once as physical handoffs recover.
+        self.quiescence_changed.emit()
 
     def preload(
         self,
@@ -424,7 +541,7 @@ class TtsService(QObject):
         """Queue model/runtime initialization without generating audio."""
 
         request_id = request_id or uuid4().hex
-        if self._closing:
+        if self._closing or not self._accepts_new_requests:
             request = _QueuedPreloadRequest(
                 request_id=request_id,
                 reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
@@ -494,7 +611,7 @@ class TtsService(QObject):
         self._register_request(request)
         self._queue.append(request)
         self._set_preload_state(TtsPreloadState.LOADING)
-        if self._closing:
+        if self._closing or not self._accepts_new_requests:
             return request_id
         self._dispatch_next()
         return request_id
@@ -506,6 +623,7 @@ class TtsService(QObject):
         settings: Mapping[str, Any] | None = None,
         *,
         request_id: str | None = None,
+        submission_token: TtsSubmissionToken | None = None,
     ) -> str:
         """Queue one generation request and return its unique request ID."""
 
@@ -525,9 +643,10 @@ class TtsService(QObject):
             request_sequence=request_sequence,
             is_first_request=request_sequence == 1,
             worker_startup_required=self.worker_startup_required,
+            submission_token=submission_token,
         )
 
-        if self._closing:
+        if self._closing or not self._accepts_new_requests:
             self._emit_failure(
                 request,
                 "service_shutting_down",
@@ -617,6 +736,7 @@ class TtsService(QObject):
             request_sequence=request.request_sequence,
             is_first_request=request.is_first_request,
             worker_startup_required=request.worker_startup_required,
+            submission_token=request.submission_token,
         )
         self._output_obligations[record.reservation_key] = _OutputObligation(
             reservation_key=record.reservation_key,
@@ -626,6 +746,7 @@ class TtsService(QObject):
 
         self._register_request(request)
         self._queue.append(request)
+        self._emit_generation_request_accepted(request)
         self._dispatch_next()
         return request_id
 
@@ -687,6 +808,8 @@ class TtsService(QObject):
                                 request_id=request.request_id,
                                 reason="pending_cancelled",
                                 timing=self._complete_timing(request),
+                                accepted_request=self._accepted_request_identity(request),
+                                submission_token=request.submission_token,
                             ),
                         )
                     )
@@ -708,6 +831,7 @@ class TtsService(QObject):
             request_id=request_id,
             output_path=candidate,
         )
+        compatibility_created = obligation is None
         try:
             if obligation is None:
                 record = self.owned_wavs.get(request_id)
@@ -727,6 +851,11 @@ class TtsService(QObject):
         self._apply_output_ack(obligation, ack)
         obligation.awaiting_output_decision = False
         obligation.media_active = True
+        if compatibility_created:
+            # A recovered ready Registry record proves that its writer boundary
+            # completed before this successful media handoff.
+            obligation.logical_terminal_observed = True
+            self._maybe_emit_request_physically_completed(obligation)
         return True
 
     def release_generated_output(self, output_path: Path | str) -> bool:
@@ -794,9 +923,10 @@ class TtsService(QObject):
         """Request graceful asynchronous worker shutdown."""
 
         if self._closing:
-            self.retry_cleanup_handoffs()
+            self.retry_shutdown_maintenance()
             self._maybe_finish_shutdown()
             return
+        self.close_admission()
         self._closing = True
         self._claim_unowned_outputs_for_shutdown()
 
@@ -818,6 +948,10 @@ class TtsService(QObject):
                                     request_id=request.request_id,
                                     reason="service_shutting_down",
                                     timing=self._complete_timing(request),
+                                    accepted_request=(
+                                        self._accepted_request_identity(request)
+                                    ),
+                                    submission_token=request.submission_token,
                                 ),
                             )
                         )
@@ -904,6 +1038,8 @@ class TtsService(QObject):
         return True
 
     def _dispatch_next(self) -> None:
+        if not self._accepts_new_requests and not self._closing:
+            return
         if self._dispatch_scheduled:
             return
         self._dispatch_scheduled = True
@@ -922,6 +1058,8 @@ class TtsService(QObject):
             self._maybe_finish_shutdown()
 
     def _pump_queue(self) -> None:
+        if not self._accepts_new_requests and not self._closing:
+            return
         if self._closing:
             if (
                 self._active is None
@@ -963,6 +1101,7 @@ class TtsService(QObject):
             or self._protocol_processing_depth != 0
             or self._generation_transition is not None
             or self._terminal_batches
+            or self._post_acceptance_notifications
         ):
             return False
         worker = self._current_worker
@@ -1065,6 +1204,8 @@ class TtsService(QObject):
         if self._closing:
             if self._active is None:
                 self._send_shutdown_request()
+            return
+        if not self._accepts_new_requests:
             return
         self._dispatch_next()
 
@@ -1295,38 +1436,19 @@ class TtsService(QObject):
         self._last_preload_failure = None
         obligation.awaiting_output_decision = True
         request.cleanup_handed_off = True
-        request.notification_state = _NotificationState.EMITTING
-        try:
-            self._set_preload_state(TtsPreloadState.READY)
-            self.generation_succeeded.emit(
-                TtsGenerationResult(
-                    request_id=request.request_id,
-                    output_path=output_path,
-                    used_seed=used_seed,
-                    generation_seconds=float(generation_seconds),
-                    reservation_key=obligation.reservation_key,
-                    timing=timing,
-                )
-            )
-        finally:
-            if self._closing:
-                # The receiver may already have referenced the WAV. Otherwise
-                # record cleanup intent before this request can settle and
-                # shutdown completion can become externally visible.
-                if obligation.media_active:
-                    request.cleanup_handed_off = True
-                else:
-                    obligation.awaiting_output_decision = False
-                    obligation.observed_facts.add(
-                        OwnedWavFact.CLEANUP_REQUESTED
-                    )
-                    self._retry_output_obligation(obligation)
-                    request.cleanup_handed_off = (
-                        OwnedWavFact.CLEANUP_REQUESTED
-                        in obligation.accepted_facts
-                    )
-            request.notification_state = _NotificationState.EMITTED
-            self._settle_request(request)
+        self._emit_claimed_generation_succeeded(
+            request,
+            obligation,
+            TtsGenerationResult(
+                request_id=request.request_id,
+                output_path=output_path,
+                used_seed=used_seed,
+                generation_seconds=float(generation_seconds),
+                reservation_key=obligation.reservation_key,
+                timing=timing,
+                submission_token=request.submission_token,
+            ),
+        )
         self._dispatch_next()
         return True
 
@@ -1336,7 +1458,68 @@ class TtsService(QObject):
         request.lifecycle = _RequestLifecycle.PENDING
         self._accepted_requests[request.acceptance_order] = request
 
+    def _emit_generation_request_accepted(
+        self,
+        request: _QueuedGenerationRequest,
+    ) -> None:
+        """Publish admission before any reentrant terminal notification."""
+
+        identity = self._accepted_request_identity(request)
+        self._acceptance_notification_depth += 1
+        try:
+            self.generation_request_accepted.emit(identity)
+            if request.submission_token is not None:
+                self.generation_submission_accepted.emit(
+                    TtsGenerationRequestAccepted(
+                        request.submission_token,
+                        identity,
+                    )
+                )
+        finally:
+            self._acceptance_notification_depth -= 1
+            if self._acceptance_notification_depth == 0:
+                self._drain_post_acceptance_notifications()
+
+    def _defer_during_acceptance(self, callback: Callable[[], None]) -> bool:
+        if (
+            self._acceptance_notification_depth == 0
+            and not self._draining_post_acceptance_notifications
+        ):
+            return False
+        self._post_acceptance_notifications.append(callback)
+        return True
+
+    def _drain_post_acceptance_notifications(self) -> None:
+        if (
+            self._acceptance_notification_depth != 0
+            or self._draining_post_acceptance_notifications
+        ):
+            return
+        self._draining_post_acceptance_notifications = True
+        try:
+            while (
+                self._acceptance_notification_depth == 0
+                and self._post_acceptance_notifications
+            ):
+                self._post_acceptance_notifications.popleft()()
+        finally:
+            self._draining_post_acceptance_notifications = False
+        if self._accepts_new_requests and not self._closing and self._queue:
+            self._dispatch_next()
+        self._maybe_finish_shutdown()
+
+    @staticmethod
+    def _accepted_request_identity(
+        request: _QueuedGenerationRequest,
+    ) -> TtsAcceptedRequestIdentity:
+        reservation_key = request.reservation_key
+        if reservation_key is None:
+            raise RuntimeError("unaccepted generation request has no identity")
+        return TtsAcceptedRequestIdentity(request.request_id, reservation_key)
+
     def _settle_request(self, request: _QueuedRequest) -> None:
+        if isinstance(request, _QueuedGenerationRequest):
+            self._mark_generation_logically_terminal(request)
         if not self._request_terminal_work_complete(request):
             self._schedule_cleanup_handoff_retry(request)
             return
@@ -1402,7 +1585,7 @@ class TtsService(QObject):
         if batch in self._terminal_batches:
             self._terminal_batches.remove(batch)
         self._maybe_finish_shutdown()
-        if not self._closing and self._queue:
+        if self._accepts_new_requests and not self._closing and self._queue:
             self._dispatch_next()
 
     def _complete_active_failure(self, code: str, message: str) -> None:
@@ -1502,6 +1685,10 @@ class TtsService(QObject):
                                 request_id=request.request_id,
                                 reason=reason,
                                 timing=self._complete_timing(request),
+                                accepted_request=(
+                                    self._accepted_request_identity(request)
+                                ),
+                                submission_token=request.submission_token,
                             ),
                         )
                     )
@@ -1709,6 +1896,9 @@ class TtsService(QObject):
             transition.residual_processing_complete = True
             transition.process_finalized = True
             worker.lifecycle = _WorkerLifecycle.RETIRED
+            for obligation in tuple(self._output_obligations.values()):
+                if obligation.worker_generation == worker.generation:
+                    self._maybe_complete_output_obligation(obligation)
             transition.finalizer_active = False
             if retirement_batch is not None:
                 self._finish_terminal_batch(retirement_batch)
@@ -1892,6 +2082,7 @@ class TtsService(QObject):
             obligation.retry_token = None
         self._maybe_complete_output_obligation(obligation)
         self._maybe_finish_shutdown()
+        self.quiescence_changed.emit()
 
     def _schedule_output_obligation_retry(
         self,
@@ -2024,16 +2215,121 @@ class TtsService(QObject):
         self,
         obligation: _OutputObligation,
     ) -> None:
+        self._maybe_emit_request_physically_completed(obligation)
+        accepted_request_exists = any(
+            isinstance(request, _QueuedGenerationRequest)
+            and request.reservation_key == obligation.reservation_key
+            for request in self._accepted_requests.values()
+        )
         if (
             OwnedWavFact.CLEANUP_REQUESTED not in obligation.accepted_facts
             or obligation.pending_facts
             or obligation.writer_active
             or obligation.media_active
             or obligation.awaiting_output_decision
+            or (
+                not obligation.physical_completion_emitted
+                and (
+                    obligation.logical_terminal_observed
+                    or accepted_request_exists
+                )
+            )
         ):
             return
         obligation.retry_token = None
         self._output_obligations.pop(obligation.reservation_key, None)
+
+    def _mark_generation_logically_terminal(
+        self,
+        request: _QueuedGenerationRequest,
+    ) -> None:
+        if (
+            request.lifecycle is not _RequestLifecycle.TERMINAL
+            or request.notification_state is not _NotificationState.EMITTED
+        ):
+            return
+        if request.reservation_key is None:
+            # A pre-admission rejection owns no process, writer, or output.
+            # It must not impersonate an accepted request that reused the same
+            # caller-provided textual ID.
+            return
+        obligation = self._find_output_obligation(
+            reservation_key=request.reservation_key
+        )
+        if obligation is None:
+            raise RuntimeError("generation request lost physical output completion")
+        obligation.logical_terminal_observed = True
+        self._maybe_emit_request_physically_completed(obligation)
+        self._maybe_complete_output_obligation(obligation)
+
+    def _maybe_emit_request_physically_completed(
+        self,
+        obligation: _OutputObligation,
+    ) -> None:
+        transition = self._generation_transition
+        if (
+            obligation.physical_completion_emitted
+            or not obligation.logical_terminal_observed
+            or obligation.writer_active
+            or obligation.pending_facts
+            or (
+                transition is not None
+                and obligation.worker_generation == transition.generation
+                and not transition.process_finalized
+            )
+        ):
+            return
+        # Claim before notifying so duplicate/stale settlement paths are inert
+        # even if a receiver synchronously re-enters TtsService.
+        obligation.physical_completion_emitted = True
+        identity = TtsAcceptedRequestIdentity(
+            obligation.request_id,
+            obligation.reservation_key,
+        )
+        if self._defer_during_acceptance(
+            partial(self.request_physically_completed.emit, identity)
+        ):
+            return
+        self.request_physically_completed.emit(identity)
+
+    def _emit_claimed_generation_succeeded(
+        self,
+        request: _QueuedGenerationRequest,
+        obligation: _OutputObligation,
+        result: TtsGenerationResult,
+        *,
+        _deferred_delivery: bool = False,
+    ) -> None:
+        if not _deferred_delivery and self._defer_during_acceptance(
+            partial(
+                self._emit_claimed_generation_succeeded,
+                request,
+                obligation,
+                result,
+                _deferred_delivery=True,
+            )
+        ):
+            return
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            self._set_preload_state(TtsPreloadState.READY)
+            self.generation_succeeded.emit(result)
+        finally:
+            if self._closing:
+                # The receiver may already have referenced the WAV. Otherwise
+                # record cleanup intent before this request can settle and
+                # shutdown completion can become externally visible.
+                if obligation.media_active:
+                    request.cleanup_handed_off = True
+                else:
+                    obligation.awaiting_output_decision = False
+                    obligation.observed_facts.add(OwnedWavFact.CLEANUP_REQUESTED)
+                    self._retry_output_obligation(obligation)
+                    request.cleanup_handed_off = (
+                        OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts
+                    )
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
 
     def _emit_failure(self, request: _QueuedRequest, code: str, message: str) -> None:
         notification = self._prepare_failure(request, code, message)
@@ -2067,13 +2363,30 @@ class TtsService(QObject):
             code=code,
             message=message,
             timing=self._complete_timing(request),
+            accepted_request=(
+                self._accepted_request_identity(request)
+                if request.reservation_key is not None
+                else None
+            ),
+            submission_token=request.submission_token,
         )
 
     def _emit_claimed_failure(
         self,
         request: _QueuedRequest,
         failure: object,
+        *,
+        _deferred_delivery: bool = False,
     ) -> None:
+        if not _deferred_delivery and self._defer_during_acceptance(
+            partial(
+                self._emit_claimed_failure,
+                request,
+                failure,
+                _deferred_delivery=True,
+            )
+        ):
+            return
         request.notification_state = _NotificationState.EMITTING
         try:
             if isinstance(request, _QueuedPreloadRequest):
@@ -2110,7 +2423,18 @@ class TtsService(QObject):
         self,
         request: _QueuedGenerationRequest,
         cancellation: TtsCancellation,
+        *,
+        _deferred_delivery: bool = False,
     ) -> None:
+        if not _deferred_delivery and self._defer_during_acceptance(
+            partial(
+                self._emit_claimed_generation_cancelled,
+                request,
+                cancellation,
+                _deferred_delivery=True,
+            )
+        ):
+            return
         request.notification_state = _NotificationState.EMITTING
         try:
             self.generation_cancelled.emit(cancellation)
@@ -2208,7 +2532,7 @@ class TtsService(QObject):
         self._maybe_finish_shutdown()
         # A dispatch scheduled from a synchronous callback may already have
         # observed the boundary. Re-arm after all old-generation work ends.
-        if not self._closing and self._queue:
+        if self._accepts_new_requests and not self._closing and self._queue:
             self._dispatch_next()
 
     @staticmethod
@@ -2283,9 +2607,28 @@ class TtsService(QObject):
         """Emit shutdown_finished only after every lifecycle owner is quiescent."""
 
         if (
-            not self._closing
-            or self._shutdown_finished_emitted
+            self._shutdown_finished_emitted
             or self._shutdown_completion_active
+            or not self._shutdown_prerequisites_met()
+        ):
+            return
+
+        self._shutdown_completion_active = True
+        try:
+            self._set_preload_state(TtsPreloadState.NOT_STARTED)
+            # Claim completion before the external callback so reentry cannot
+            # emit a second terminal notification.
+            self._shutdown_finished_emitted = True
+            self.quiescence_changed.emit()
+            self.shutdown_finished.emit()
+        finally:
+            self._shutdown_completion_active = False
+
+    def _shutdown_prerequisites_met(self) -> bool:
+        """Return the physical TtsService boundary, excluding handed-off media."""
+
+        if (
+            not self._closing
             or self._process.state() != QProcess.ProcessState.NotRunning
             or self._protocol_processing_depth != 0
             or self._active is not None
@@ -2302,14 +2645,18 @@ class TtsService(QObject):
             or self._dispatching
             or self._dispatch_scheduled
             or self._forced_stopping
+            or self._acceptance_notification_depth != 0
+            or self._draining_post_acceptance_notifications
+            or self._post_acceptance_notifications
         ):
-            return
+            return False
 
         worker = self._current_worker
-        if worker is not None:
-            if worker.lifecycle not in {_WorkerLifecycle.RETIRED}:
-                return
-            if any(
+        if worker is None:
+            return True
+        return (
+            worker.lifecycle is _WorkerLifecycle.RETIRED
+            and not any(
                 timer is not None and timer.isActive()
                 for timer in (
                     worker.start_timer,
@@ -2317,18 +2664,8 @@ class TtsService(QObject):
                     worker.shutdown_timer,
                     worker.forced_stop_timer,
                 )
-            ):
-                return
-
-        self._shutdown_completion_active = True
-        try:
-            self._set_preload_state(TtsPreloadState.NOT_STARTED)
-            # Claim completion before the external callback so reentry cannot
-            # emit a second terminal notification.
-            self._shutdown_finished_emitted = True
-            self.shutdown_finished.emit()
-        finally:
-            self._shutdown_completion_active = False
+            )
+        )
 
     def _record_preload_failure(self, failure: TtsPreloadFailure) -> None:
         self._last_preload_failure = failure

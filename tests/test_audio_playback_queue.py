@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
@@ -74,6 +75,54 @@ def process(qapp: QApplication) -> None:
     qapp.processEvents()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
+
+
+def test_queue_quiescence_waits_for_release_and_scheduled_pump(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queued.wav"
+    path.write_bytes(b"wav")
+    queue, backends = make_queue()
+    changes: list[bool] = []
+    queue.quiescence_changed.connect(lambda: changes.append(queue.is_quiescent()))
+
+    assert queue.is_quiescent()
+    queue.enqueue(path, item_id="queued")
+    assert not queue.is_quiescent()
+    process(qapp)
+    backends[0].release_error = RuntimeError("source busy")
+    backends[0].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+
+    assert not queue.is_quiescent()
+    backends[0].release_error = None
+    assert queue._player.retry_release(queue._current_playback_id or "")
+    assert not queue.is_quiescent()
+    process(qapp)
+
+    assert queue.is_quiescent()
+    assert changes[-1] is True
+
+
+def test_queue_shutdown_closes_admission_and_is_synchronously_observable(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    queue, _backends = make_queue()
+    observations: list[bool] = []
+    queue.quiescence_changed.connect(lambda: observations.append(queue.is_quiescent()))
+
+    queue.shutdown()
+
+    assert not queue.accepts_new_items
+    assert queue.is_quiescent()
+    assert not observations  # Already quiescent; the current predicate prevents a miss.
+    queue.quiescence_changed.emit()
+    queue.quiescence_changed.emit()
+    assert observations == [True, True]
+    assert queue.is_quiescent()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        queue.enqueue(tmp_path / "late.wav", item_id="late")
 
 
 def test_fifo_and_sequential_advancement(qapp: QApplication, tmp_path: Path) -> None:
@@ -220,7 +269,7 @@ def test_next_item_starts_only_after_previous_source_release(
     process(qapp)
 
 
-def test_release_failure_fails_queue_and_never_starts_next_item(
+def test_release_failure_preserves_completed_result_and_pending_until_retry(
     qapp: QApplication,
     tmp_path: Path,
 ) -> None:
@@ -243,19 +292,58 @@ def test_release_failure_fails_queue_and_never_starts_next_item(
     backends[0].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
     process(qapp)
 
-    assert [(event.item.item_id, event.outcome) for event in terminals] == [
-        ("first", "failed"),
-        ("second", "cancelled"),
-    ]
-    assert len(failures) == 1
+    assert terminals == []
+    assert failures == []
     assert len(backends) == 1
     assert releases == []
+    assert queue.current is not None
+    assert queue.current.item_id == "first"
+    assert [item.item_id for item in queue.pending] == ["second"]
 
     backends[0].release_error = None
-    playback_id = terminals[0].playback_id
+    playback_id = queue._current_playback_id
     assert playback_id is not None
     assert queue._player.retry_release(playback_id)
     assert [event.item.item_id for event in releases] == ["first"]
+    process(qapp)
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("first", "completed"),
+    ]
+    assert len(backends) == 2
+    assert queue.current is not None
+    assert queue.current.item_id == "second"
+
+
+def test_cancel_items_is_targeted_idempotent_and_unknown_safe(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    paths = {name: tmp_path / f"{name}.wav" for name in "ABC"}
+    for path in paths.values():
+        path.write_bytes(b"wav")
+    queue, backends = make_queue()
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+    for name in "ABC":
+        queue.enqueue(paths[name], item_id=name)
+    process(qapp)
+
+    removed = queue.cancel_items(("B", "B", "unknown"))
+    assert [item.item_id for item in removed] == ["B"]
+    assert queue.cancel_items(("B", "unknown")) == ()
+    assert queue.current is not None
+    assert queue.current.item_id == "A"
+    assert [item.item_id for item in queue.pending] == ["C"]
+
+    queue.cancel_items(("A", "unknown"))
+    process(qapp)
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("B", "cancelled"),
+        ("A", "cancelled"),
+    ]
+    assert len(backends) == 2
+    assert queue.current is not None
+    assert queue.current.item_id == "C"
 
 
 def test_failure_targets_are_fixed_before_delayed_release_and_new_work_survives(
@@ -360,3 +448,66 @@ def test_clear_and_stop_reentrant_enqueue_does_not_ghost_start_old_items(
     assert queue.current.item_id == "third"
     queue.clear_and_stop()
     process(qapp)
+
+
+def test_factory_reentrant_targeted_cancel_does_not_start_old_queue_item(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    paths = {name: tmp_path / f"factory-queue-{name}.wav" for name in "ABC"}
+    for path in paths.values():
+        path.write_bytes(b"wav")
+
+    for _iteration in range(10):
+        backends: list[QueueMediaPlayer] = []
+        backend_events: list[object] = []
+        queue: AudioPlaybackQueue
+
+        def factory() -> QueueMediaPlayer:
+            backend = QueueMediaPlayer(backend_events, name=str(len(backends)))
+            backends.append(backend)
+            if len(backends) == 1:
+                assert [item.item_id for item in queue.cancel_items(("A",))] == ["A"]
+                assert queue.cancel_items(("unknown",)) == ()
+                queue.enqueue(paths["B"], item_id="B")
+                queue.enqueue(paths["C"], item_id="C")
+            return backend
+
+        player = AudioPlayer(
+            media_player_factory=factory,
+            audio_output=QObject(),
+            backend_destroyed_connector=connect_fake_destroyed,
+        )
+        queue = AudioPlaybackQueue(player)
+        started: list[str] = []
+        terminals = []
+        releases: list[str] = []
+        queue.item_started.connect(lambda event: started.append(event.item.item_id))
+        queue.item_terminal.connect(terminals.append)
+        queue.item_released.connect(lambda event: releases.append(event.item.item_id))
+
+        queue.enqueue(paths["A"], item_id="A")
+        process(qapp)
+        process(qapp)
+
+        assert started == ["B"]
+        assert [(event.item.item_id, event.outcome) for event in terminals] == [
+            ("A", "cancelled"),
+        ]
+        assert releases == ["A"]
+        assert ("0", "play") not in backend_events
+        assert backend_events.count(("0", "delete")) == 1
+        assert queue.current is not None and queue.current.item_id == "B"
+        assert [item.item_id for item in queue.pending] == ["C"]
+
+        backends[1].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+        process(qapp)
+        assert started == ["B", "C"]
+        backends[2].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+        process(qapp)
+        assert [(event.item.item_id, event.outcome) for event in terminals] == [
+            ("A", "cancelled"),
+            ("B", "completed"),
+            ("C", "completed"),
+        ]
+        assert releases == ["A", "B", "C"]

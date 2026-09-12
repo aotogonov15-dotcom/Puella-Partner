@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 import random
 
+import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
@@ -37,6 +38,7 @@ class FakeMediaPlayer(QObject):
         self.stop_emits_error = False
         self.play_error: Exception | None = None
         self.release_error: Exception | None = None
+        self.on_set_source: object | None = None
         self.on_play: object | None = None
 
     def _record(self, event: object) -> None:
@@ -63,6 +65,8 @@ class FakeMediaPlayer(QObject):
         self._record(("source", source))
         if source.isEmpty() and self.release_error is not None:
             raise self.release_error
+        if not source.isEmpty() and callable(self.on_set_source):
+            self.on_set_source()
 
     def play(self) -> None:
         self._record("play")
@@ -96,6 +100,64 @@ def make_player(**backend_options: object) -> tuple[AudioPlayer, FakeMediaPlayer
 def flush_deletes(qapp: QApplication) -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
+
+
+def test_player_quiescence_waits_for_physical_backend_release(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "held.wav"
+    path.write_bytes(b"wav")
+    backend = FakeMediaPlayer()
+    release_callbacks: list[object] = []
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=lambda _backend, callback: release_callbacks.append(
+            callback
+        ),
+    )
+    observations: list[bool] = []
+    player.quiescence_changed.connect(
+        lambda: observations.append(player.is_quiescent())
+    )
+
+    assert player.is_quiescent()
+    assert player.play(path, playback_id="held")
+    assert not player.is_quiescent()
+    backend.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+
+    assert player.current_playback_id is None
+    assert not player.is_quiescent()
+    release_callbacks[0]()
+
+    assert player.is_quiescent()
+    assert observations[-1] is True
+    assert player.is_quiescent()
+    assert player.is_quiescent()
+
+
+def test_player_release_retry_and_shutdown_gate_are_part_of_readiness(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "retry.wav"
+    path.write_bytes(b"wav")
+    player, backend = make_player()
+    assert player.play(path, playback_id="retry")
+    backend.release_error = RuntimeError("source busy")
+    backend.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+
+    assert player.has_pending_release()
+    assert not player.is_quiescent()
+    backend.release_error = None
+    assert player.retry_pending_releases()
+    assert not player.has_pending_release()
+    assert player.is_quiescent()
+
+    player.shutdown()
+    assert not player.accepts_new_playback
+    assert not player.play(path, playback_id="late")
 
 
 def test_missing_file_emits_playback_failure(
@@ -247,6 +309,81 @@ def test_attempt_identity_ignores_late_events_from_stopped_backend(
     assert player.current_playback_id == "B"
     player.stop()
     flush_deletes(qapp)
+
+
+def test_targeted_stale_stop_does_not_stop_current_attempt(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.wav"
+    second = tmp_path / "second.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends: list[FakeMediaPlayer] = []
+
+    def factory() -> FakeMediaPlayer:
+        backend = FakeMediaPlayer(name=str(len(backends)))
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(
+        media_player_factory=factory,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    terminals = []
+    player.playback_terminal.connect(terminals.append)
+
+    assert player.play(first, playback_id="A")
+    player.stop(playback_id="A")
+    assert player.play(second, playback_id="B")
+    player.stop(playback_id="A")
+
+    assert player.current_playback_id == "B"
+    assert all(event.playback_id != "B" for event in terminals)
+    assert backends[-1].calls.count("stop") == 0
+    player.stop()
+    flush_deletes(qapp)
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_targeted_stop_during_set_source_prevents_play_side_effects(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    path = tmp_path / f"reentrant-{_iteration}.wav"
+    path.write_bytes(b"wav")
+    events: list[object] = []
+    backend = FakeMediaPlayer(events=events, name="A")
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    started = []
+    terminals = []
+    releases = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.source_released.connect(releases.append)
+
+    def targeted_stop() -> None:
+        events.append("targeted-stop-A")
+        player.stop(playback_id="A")
+
+    backend.on_set_source = targeted_stop
+
+    assert not player.play(path, playback_id="A")
+
+    assert "play" not in backend.calls
+    assert started == []
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert [event.playback_id for event in releases] == ["A"]
+    assert events.index("targeted-stop-A") < events.index(("A", "stop"))
+    assert events.index(("A", "stop")) < events.index(("A", "delete"))
 
 
 def test_end_and_error_are_terminal_once_and_release_source(
@@ -572,6 +709,159 @@ class DeferredDeleteMediaPlayer(FakeMediaPlayer):
         QObject.deleteLater(self)
 
 
+@pytest.mark.parametrize("_iteration", range(10))
+def test_stale_duplicate_targeted_stop_does_not_supersede_waiting_playback(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    first = tmp_path / f"first-{_iteration}.wav"
+    second = tmp_path / f"second-{_iteration}.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends: list[DeferredDeleteMediaPlayer] = []
+
+    def factory() -> DeferredDeleteMediaPlayer:
+        backend = DeferredDeleteMediaPlayer(name="A" if not backends else "B")
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(media_player_factory=factory, audio_output=QObject())
+    started = []
+    terminals = []
+    releases = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.source_released.connect(releases.append)
+
+    assert player.play(first, playback_id="A")
+    player.stop(playback_id="A")
+    assert player.play(second, playback_id="B")
+    player.stop(playback_id="A")
+    player.stop(playback_id="unknown")
+
+    assert len(backends) == 1
+    assert player.current_playback_id is None
+    assert [event.playback_id for event in started] == ["A"]
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert releases == []
+
+    flush_deletes(qapp)
+
+    assert len(backends) == 2
+    assert player.current_playback_id == "B"
+    assert [event.playback_id for event in started] == ["A", "B"]
+    assert all(event.playback_id != "B" for event in terminals)
+    assert [event.playback_id for event in releases] == ["A"]
+    player.stop()
+    flush_deletes(qapp)
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_targeted_stop_terminal_callback_can_queue_surviving_playback(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    first = tmp_path / f"callback-first-{_iteration}.wav"
+    second = tmp_path / f"callback-second-{_iteration}.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends: list[DeferredDeleteMediaPlayer] = []
+
+    def factory() -> DeferredDeleteMediaPlayer:
+        backend = DeferredDeleteMediaPlayer(name="A" if not backends else "B")
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(media_player_factory=factory, audio_output=QObject())
+    started = []
+    terminals = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.playback_terminal.connect(
+        lambda event: (
+            player.play(second, playback_id="B")
+            if event.playback_id == "A"
+            else None
+        )
+    )
+
+    assert player.play(first, playback_id="A")
+    player.stop(playback_id="A")
+    player.stop(playback_id="A")
+
+    assert len(backends) == 1
+    assert [event.playback_id for event in started] == ["A"]
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+
+    flush_deletes(qapp)
+
+    assert len(backends) == 2
+    assert player.current_playback_id == "B"
+    assert [event.playback_id for event in started] == ["A", "B"]
+    assert all(event.playback_id != "B" for event in terminals)
+    player.stop()
+    flush_deletes(qapp)
+
+
+@pytest.mark.parametrize("_iteration", range(10))
+def test_duplicate_targeted_stop_during_release_retry_preserves_waiting_playback(
+    qapp: QApplication,
+    tmp_path: Path,
+    _iteration: int,
+) -> None:
+    first = tmp_path / f"retry-first-{_iteration}.wav"
+    second = tmp_path / f"retry-second-{_iteration}.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends: list[DeferredDeleteMediaPlayer] = []
+
+    def factory() -> DeferredDeleteMediaPlayer:
+        backend = DeferredDeleteMediaPlayer(name="A" if not backends else "B")
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(media_player_factory=factory, audio_output=QObject())
+    started = []
+    terminals = []
+    releases = []
+    release_failures = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.source_released.connect(releases.append)
+    player.source_release_failed.connect(release_failures.append)
+
+    assert player.play(first, playback_id="A")
+    backends[0].release_error = RuntimeError("source busy")
+    player.stop(playback_id="A")
+    backends[0].release_error = None
+    assert not player.retry_release("A")
+    assert player.play(second, playback_id="B")
+    player.stop(playback_id="A")
+
+    assert len(backends) == 1
+    assert [event.playback_id for event in started] == ["A"]
+    assert [event.playback_id for event in release_failures] == ["A"]
+    assert releases == []
+
+    flush_deletes(qapp)
+
+    assert len(backends) == 2
+    assert player.current_playback_id == "B"
+    assert [event.playback_id for event in started] == ["A", "B"]
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert [event.playback_id for event in releases] == ["A"]
+    player.stop()
+    flush_deletes(qapp)
+
+
 def test_actual_qobject_destruction_precedes_release_and_next_playback(
     qapp: QApplication,
     tmp_path: Path,
@@ -800,3 +1090,72 @@ def test_fixed_seed_operation_sequences_preserve_audio_invariants(
     assert set(terminal_counts) == accepted
     assert accepted <= set(release_counts) | set(release_failure_counts)
     assert set(started_counts) <= set(terminal_counts)
+
+
+def test_targeted_stop_owns_attempt_during_backend_factory_reentry(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    paths = {name: tmp_path / f"factory-{name}.wav" for name in "ABC"}
+    for path in paths.values():
+        path.write_bytes(b"wav")
+
+    for iteration in range(10):
+        backends: list[FakeMediaPlayer] = []
+        player: AudioPlayer
+        observed_factory_quiescence: list[bool] = []
+
+        def factory() -> FakeMediaPlayer:
+            backend = FakeMediaPlayer(name=f"backend-{len(backends)}")
+            backends.append(backend)
+            if len(backends) == 1:
+                observed_factory_quiescence.append(player.is_quiescent())
+                player.stop(playback_id="A")
+                player.stop(playback_id="A")
+                player.stop(playback_id="unknown")
+                assert player.play(paths["B"], playback_id="B")
+            return backend
+
+        player = AudioPlayer(
+            media_player_factory=factory,
+            audio_output=QObject(),
+            backend_destroyed_connector=connect_fake_destroyed,
+        )
+        started = []
+        terminals = []
+        releases = []
+        player.playback_attempt_started.connect(started.append)
+        player.playback_terminal.connect(terminals.append)
+        player.source_released.connect(releases.append)
+
+        assert not player.play(paths["A"], playback_id="A")
+        assert observed_factory_quiescence == [False]
+        assert [event.playback_id for event in started] == ["B"]
+        assert [(event.playback_id, event.outcome) for event in terminals] == [
+            ("A", "cancelled"),
+        ]
+        assert [event.playback_id for event in releases] == ["A"]
+        assert "play" not in backends[0].calls
+        assert backends[0].calls.count("delete") == 1
+
+        player.stop(playback_id="A")
+        assert [event.playback_id for event in started] == ["B"]
+        assert len(terminals) == 1
+        assert len(releases) == 1
+
+        backends[1].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+        assert player.play(paths["C"], playback_id="C")
+        assert [event.playback_id for event in started] == ["B", "C"]
+        player.stop()
+        flush_deletes(qapp)
+
+        assert Counter(event.playback_id for event in terminals) == {
+            "A": 1,
+            "B": 1,
+            "C": 1,
+        }
+        assert Counter(event.playback_id for event in releases) == {
+            "A": 1,
+            "B": 1,
+            "C": 1,
+        }

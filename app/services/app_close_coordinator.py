@@ -1,0 +1,613 @@
+"""Event-driven application shutdown composition for GUI-owned resources."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from enum import Enum
+import logging
+
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication
+
+from app.main_window import MainWindow
+from app.services.assistant_speech_pipeline import AssistantSpeechPipeline
+from app.services.audio_playback_queue import AudioPlaybackQueue
+from app.services.audio_player import AudioPlayer
+from app.services.tts_service import TtsService
+
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BLOCKED_DIAGNOSTIC_MS = 35_000
+
+_ScheduleSoon = Callable[[Callable[[], None]], None]
+_ScheduleLater = Callable[[int, Callable[[], None]], None]
+
+
+class AppCloseState(str, Enum):
+    """Monotonic shutdown states, except for recoverable BLOCKED work."""
+
+    RUNNING = "running"
+    DRAINING = "draining"
+    BLOCKED = "blocked"
+    QUIESCENT = "quiescent"
+    QUIT_REQUESTED = "quit_requested"
+
+
+_ALLOWED_TRANSITIONS: dict[AppCloseState, frozenset[AppCloseState]] = {
+    AppCloseState.RUNNING: frozenset({AppCloseState.DRAINING}),
+    AppCloseState.DRAINING: frozenset(
+        {AppCloseState.BLOCKED, AppCloseState.QUIESCENT}
+    ),
+    AppCloseState.BLOCKED: frozenset(
+        {AppCloseState.DRAINING, AppCloseState.QUIESCENT}
+    ),
+    AppCloseState.QUIESCENT: frozenset(
+        {
+            AppCloseState.DRAINING,
+            AppCloseState.BLOCKED,
+            AppCloseState.QUIT_REQUESTED,
+        }
+    ),
+    AppCloseState.QUIT_REQUESTED: frozenset(),
+}
+
+
+def _qt_schedule_soon(callback: Callable[[], None]) -> None:
+    QTimer.singleShot(0, callback)
+
+
+def _qt_schedule_later(delay_ms: int, callback: Callable[[], None]) -> None:
+    QTimer.singleShot(delay_ms, callback)
+
+
+class AppCloseCoordinator(QObject):
+    """Compose owner shutdown surfaces into one safe, exactly-once quit."""
+
+    state_changed = Signal(object)
+    blocking_owners_changed = Signal(object)
+
+    def __init__(
+        self,
+        app: QApplication,
+        window: MainWindow,
+        *,
+        pipeline: AssistantSpeechPipeline | None = None,
+        playback_queue: AudioPlaybackQueue | None = None,
+        audio_player: AudioPlayer,
+        tts_service: TtsService,
+        blocked_diagnostic_ms: int = DEFAULT_BLOCKED_DIAGNOSTIC_MS,
+        schedule_soon: _ScheduleSoon | None = None,
+        schedule_later: _ScheduleLater | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent if parent is not None else app)
+        self._app = app
+        self._window = window
+        self._pipeline = pipeline
+        self._playback_queue = playback_queue
+        self._audio_player = audio_player
+        self._tts_service = tts_service
+        self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
+        self._schedule_soon_callback = schedule_soon or _qt_schedule_soon
+        self._schedule_later_callback = schedule_later or _qt_schedule_later
+
+        self._state = AppCloseState.RUNNING
+        self._blocking_owners: tuple[str, ...] = ()
+        self._initializing_shutdown = False
+        self._reevaluation_scheduled = False
+        self._reevaluating = False
+        self._reevaluation_deferred = False
+        self._registry_close_in_progress = False
+        self._quit_scheduled = False
+        self._quit_requested = False
+        self._diagnostic_scheduled = False
+        self._diagnostic_deadline_reached = False
+        self._shutdown_errors: dict[str, str] = {}
+        self._observation_errors: dict[str, str] = {}
+        self._registry_close_error: str | None = None
+        self._about_to_quit_observed = False
+        self._unexpected_about_to_quit = False
+
+        admission_steps: list[Callable[[], None]] = [window.close_admission]
+        if pipeline is not None:
+            admission_steps.append(pipeline.close_admission)
+        if playback_queue is not None:
+            admission_steps.append(playback_queue.close_admission)
+        admission_steps.extend(
+            (
+                audio_player.close_admission,
+                tts_service.close_admission,
+            )
+        )
+        self._admission_steps = tuple(admission_steps)
+
+        shutdown_steps: list[tuple[str, str, Callable[[], object]]] = [
+            ("chat_admission", "chat", window.begin_shutdown),
+        ]
+        if pipeline is not None:
+            shutdown_steps.append(("pipeline", "pipeline", pipeline.shutdown))
+        shutdown_steps.append(
+            ("chat_stop", "chat", window.stop_all_chat_workers)
+        )
+        if playback_queue is not None:
+            shutdown_steps.append(("queue", "queue", playback_queue.shutdown))
+        shutdown_steps.extend(
+            (
+                ("player", "player", audio_player.shutdown),
+                ("tts", "tts", tts_service.shutdown),
+            )
+        )
+        self._shutdown_steps = tuple(shutdown_steps)
+        self._step_owners = {
+            step_name: owner_name
+            for step_name, owner_name, _callback in self._shutdown_steps
+        }
+
+        self._connect_completion_notifications()
+        window.close_requested.connect(self.request_close)
+
+    @property
+    def state(self) -> AppCloseState:
+        return self._state
+
+    @property
+    def is_closing(self) -> bool:
+        return self._state is not AppCloseState.RUNNING
+
+    @property
+    def blocking_owners(self) -> tuple[str, ...]:
+        return self._blocking_owners
+
+    @property
+    def quit_requested(self) -> bool:
+        return self._quit_requested
+
+    @property
+    def about_to_quit_observed(self) -> bool:
+        return self._about_to_quit_observed
+
+    @property
+    def unexpected_about_to_quit(self) -> bool:
+        return self._unexpected_about_to_quit
+
+    @Slot()
+    def request_close(self) -> None:
+        """Begin shutdown once, or use a later request to retry failed steps."""
+
+        if self._state is AppCloseState.QUIT_REQUESTED:
+            return
+        if self._state is not AppCloseState.RUNNING:
+            self._retry_shutdown_maintenance()
+            self._retry_failed_shutdown_steps()
+            self.schedule_reevaluation()
+            return
+
+        self._initializing_shutdown = True
+        try:
+            # Commit the global closing gate before the first external callback.
+            # These owner methods only mutate monotonic admission state: they
+            # must not emit completion or UI notifications.
+            for close_admission in self._admission_steps:
+                close_admission()
+            self._transition(AppCloseState.DRAINING)
+            for step_name, _owner_name, callback in self._shutdown_steps:
+                self._invoke_shutdown_step(step_name, callback)
+        finally:
+            self._initializing_shutdown = False
+
+        # The explicit post-initialization pass subsumes every synchronous
+        # notification observed while stop requests were being issued.
+        self._reevaluation_deferred = False
+        self._schedule_blocked_diagnostic()
+        self.schedule_reevaluation()
+
+    @Slot()
+    def schedule_reevaluation(self) -> None:
+        """Coalesce owner notifications and always re-read current predicates."""
+
+        if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
+            return
+        if self._registry_close_in_progress:
+            # close_owned_wav_registry() deliberately publishes its result.
+            # The current reevaluation verifies that result synchronously, so
+            # feeding this notification back would create a zero-tick retry
+            # loop for a persistent close failure.
+            return
+        if self._initializing_shutdown or self._reevaluating:
+            self._reevaluation_deferred = True
+            return
+        if self._reevaluation_scheduled:
+            return
+        self._reevaluation_scheduled = True
+        self._schedule_soon_callback(self._run_scheduled_reevaluation)
+
+    @Slot()
+    def on_about_to_quit(self) -> None:
+        """Observe teardown only; normal asynchronous cleanup starts earlier."""
+
+        self._about_to_quit_observed = True
+        if self._state is AppCloseState.QUIT_REQUESTED and self._final_ready():
+            return
+        self._unexpected_about_to_quit = True
+        logger.error(
+            "QApplication is quitting before the app-close barrier completed; "
+            "state=%s blockers=%s",
+            self._state.value,
+            self._blocking_owners,
+        )
+
+    def _connect_completion_notifications(self) -> None:
+        notifications = (
+            (self._window, "chat_quiescence_changed"),
+            (self._pipeline, "quiescence_changed"),
+            (self._playback_queue, "quiescence_changed"),
+            (self._audio_player, "quiescence_changed"),
+            (self._audio_player, "source_release_failed"),
+            (self._tts_service, "quiescence_changed"),
+        )
+        for owner, signal_name in notifications:
+            if owner is None:
+                continue
+            signal = getattr(owner, signal_name, None)
+            if signal is None:
+                continue
+            signal.connect(self._on_owner_notification)
+
+    def _on_owner_notification(self, *_args: object) -> None:
+        self.schedule_reevaluation()
+
+    def _invoke_shutdown_step(
+        self,
+        step_name: str,
+        callback: Callable[[], object],
+    ) -> None:
+        try:
+            callback()
+        except Exception as exc:
+            self._shutdown_errors[step_name] = str(exc) or type(exc).__name__
+            logger.exception("Application shutdown step failed: %s", step_name)
+        else:
+            self._shutdown_errors.pop(step_name, None)
+
+    def _retry_failed_shutdown_steps(self) -> None:
+        if not self._shutdown_errors:
+            return
+        callbacks = {
+            step_name: callback
+            for step_name, _owner_name, callback in self._shutdown_steps
+        }
+        for step_name in tuple(self._shutdown_errors):
+            callback = callbacks.get(step_name)
+            if callback is not None:
+                self._invoke_shutdown_step(step_name, callback)
+
+    def _retry_shutdown_maintenance(self) -> None:
+        """Ask the TTS owner to re-drive retained shutdown responsibilities."""
+
+        try:
+            self._tts_service.retry_shutdown_maintenance()
+        except Exception as exc:
+            self._shutdown_errors["tts_maintenance"] = (
+                str(exc) or type(exc).__name__
+            )
+            self._step_owners["tts_maintenance"] = "tts"
+            logger.exception("TTS shutdown maintenance retry failed")
+        else:
+            self._shutdown_errors.pop("tts_maintenance", None)
+
+    def _schedule_blocked_diagnostic(self) -> None:
+        if self._diagnostic_scheduled:
+            return
+        self._diagnostic_scheduled = True
+        self._schedule_later_callback(
+            self._blocked_diagnostic_ms,
+            self._on_blocked_diagnostic_timeout,
+        )
+
+    def _on_blocked_diagnostic_timeout(self) -> None:
+        self._diagnostic_scheduled = False
+        if self._state in {
+            AppCloseState.RUNNING,
+            AppCloseState.QUIT_REQUESTED,
+        }:
+            return
+        self._diagnostic_deadline_reached = True
+        self.schedule_reevaluation()
+
+    def _run_scheduled_reevaluation(self) -> None:
+        self._reevaluation_scheduled = False
+        if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
+            return
+        if self._initializing_shutdown or self._reevaluating:
+            self._reevaluation_deferred = True
+            return
+
+        self._reevaluating = True
+        try:
+            self._reevaluate()
+        finally:
+            self._reevaluating = False
+        if self._reevaluation_deferred:
+            self._reevaluation_deferred = False
+            self.schedule_reevaluation()
+
+    def _reevaluate(self) -> None:
+        self._retry_player_pending_releases()
+        blockers = self._collect_owner_blockers()
+        if blockers:
+            self._record_waiting(blockers)
+            return
+
+        if not self._registry_closed():
+            if not self._registry_can_close():
+                self._record_waiting(("registry",))
+                return
+            try:
+                self._registry_close_in_progress = True
+                closed = bool(self._tts_service.close_owned_wav_registry())
+            except Exception as exc:
+                self._registry_close_error = str(exc) or type(exc).__name__
+                logger.exception("Owned WAV Registry close failed")
+                self._record_waiting(("registry",), hard_blocked=True)
+                return
+            finally:
+                self._registry_close_in_progress = False
+            if not closed:
+                self._registry_close_error = "close returned false"
+                self._record_waiting(("registry",), hard_blocked=True)
+                return
+            self._registry_close_error = None
+        else:
+            self._registry_close_error = None
+
+        # Registry close emits a completion notification. Re-read every owner
+        # instead of trusting that notification or any earlier snapshot.
+        blockers = self._collect_owner_blockers()
+        if not self._registry_closed():
+            blockers = self._merge_blockers(blockers, ("registry",))
+        if blockers:
+            self._record_waiting(blockers)
+            return
+
+        if self._state is AppCloseState.BLOCKED:
+            self._transition(AppCloseState.DRAINING)
+        self._set_blocking_owners(())
+        self._transition(AppCloseState.QUIESCENT)
+        self._schedule_quit()
+
+    def _retry_player_pending_releases(self) -> None:
+        has_pending = getattr(self._audio_player, "has_pending_release", None)
+        retry_pending = getattr(
+            self._audio_player,
+            "retry_pending_releases",
+            None,
+        )
+        if not callable(has_pending) or not callable(retry_pending):
+            return
+        try:
+            if has_pending():
+                retry_pending()
+        except Exception as exc:
+            self._shutdown_errors["player_release_retry"] = (
+                str(exc) or type(exc).__name__
+            )
+            self._step_owners["player_release_retry"] = "player"
+            logger.exception("Pending audio source release retry failed")
+        else:
+            self._shutdown_errors.pop("player_release_retry", None)
+
+    def _record_waiting(
+        self,
+        blockers: tuple[str, ...],
+        *,
+        hard_blocked: bool = False,
+    ) -> None:
+        self._set_blocking_owners(blockers)
+        should_block = (
+            hard_blocked
+            or self._diagnostic_deadline_reached
+            or bool(self._shutdown_errors)
+            or bool(self._observation_errors)
+            or self._registry_close_error is not None
+        )
+        target = (
+            AppCloseState.BLOCKED if should_block else AppCloseState.DRAINING
+        )
+        self._transition(target)
+
+    def _collect_owner_blockers(self) -> tuple[str, ...]:
+        blockers: list[str] = []
+        checks: tuple[tuple[str, Callable[[], bool]], ...] = (
+            (
+                "chat",
+                lambda: (
+                    self._read_bool(self._window, "is_closing")
+                    and not self._read_bool(
+                        self._window, "accepts_new_interactions"
+                    )
+                    and self._read_bool(self._window, "chat_quiescent")
+                ),
+            ),
+            *(
+                (
+                    (
+                        "pipeline",
+                        lambda: (
+                            not self._read_bool(
+                                self._pipeline, "accepts_new_interactions"
+                            )
+                            and self._read_bool(self._pipeline, "is_quiescent")
+                        ),
+                    ),
+                )
+                if self._pipeline is not None
+                else ()
+            ),
+            *(
+                (
+                    (
+                        "queue",
+                        lambda: (
+                            not self._read_bool(
+                                self._playback_queue, "accepts_new_items"
+                            )
+                            and self._read_bool(
+                                self._playback_queue, "is_quiescent"
+                            )
+                        ),
+                    ),
+                )
+                if self._playback_queue is not None
+                else ()
+            ),
+            (
+                "player",
+                lambda: (
+                    not self._read_bool(
+                        self._audio_player, "accepts_new_playback"
+                    )
+                    and self._read_bool(self._audio_player, "is_quiescent")
+                ),
+            ),
+            (
+                "tts",
+                lambda: (
+                    self._read_bool(self._tts_service, "is_closing")
+                    and self._read_bool(self._tts_service, "is_quiescent")
+                ),
+            ),
+        )
+        for owner_name, check in checks:
+            try:
+                ready = bool(check())
+            except Exception as exc:
+                ready = False
+                self._observation_errors[owner_name] = (
+                    str(exc) or type(exc).__name__
+                )
+                logger.exception(
+                    "Application shutdown predicate failed: %s", owner_name
+                )
+            else:
+                self._observation_errors.pop(owner_name, None)
+            if not ready:
+                blockers.append(owner_name)
+
+        for step_name in self._shutdown_errors:
+            owner_name = self._step_owners.get(step_name, step_name)
+            if owner_name not in blockers:
+                blockers.append(owner_name)
+        return tuple(blockers)
+
+    @staticmethod
+    def _read_bool(owner: object, attribute_name: str) -> bool:
+        value = getattr(owner, attribute_name)
+        return bool(value() if callable(value) else value)
+
+    def _registry_can_close(self) -> bool:
+        try:
+            result = bool(self._tts_service.can_close_owned_wav_registry())
+        except Exception as exc:
+            self._observation_errors["registry"] = (
+                str(exc) or type(exc).__name__
+            )
+            logger.exception("Owned WAV Registry readiness observation failed")
+            return False
+        self._observation_errors.pop("registry", None)
+        return result
+
+    def _registry_closed(self) -> bool:
+        try:
+            result = self._read_bool(
+                self._tts_service,
+                "owned_wav_registry_closed",
+            )
+        except Exception as exc:
+            self._observation_errors["registry"] = (
+                str(exc) or type(exc).__name__
+            )
+            logger.exception("Owned WAV Registry closed-state observation failed")
+            return False
+        self._observation_errors.pop("registry", None)
+        return result
+
+    def _final_ready(self) -> bool:
+        if self._initializing_shutdown or self._shutdown_errors:
+            return False
+        blockers = self._collect_owner_blockers()
+        registry_closed = self._registry_closed()
+        return (
+            not blockers
+            and not self._observation_errors
+            and registry_closed
+        )
+
+    def _schedule_quit(self) -> None:
+        if self._quit_scheduled or self._quit_requested:
+            return
+        self._quit_scheduled = True
+        self._schedule_soon_callback(self._request_quit_if_still_ready)
+
+    def _request_quit_if_still_ready(self) -> None:
+        self._quit_scheduled = False
+        if self._quit_requested:
+            return
+        if not self._final_ready():
+            blockers = self._collect_owner_blockers()
+            if not self._registry_closed():
+                blockers = self._merge_blockers(blockers, ("registry",))
+            self._record_waiting(blockers or ("unknown",))
+            self.schedule_reevaluation()
+            return
+
+        # Claim quit before close()/quit(), both of which can synchronously
+        # re-enter through Qt callbacks.
+        self._quit_requested = True
+        self._transition(AppCloseState.QUIT_REQUESTED)
+        try:
+            self._window.authorize_final_close()
+            self._window.close()
+        finally:
+            self._app.quit()
+
+    def _transition(self, target: AppCloseState) -> None:
+        if target is self._state:
+            self._render_status()
+            return
+        if target not in _ALLOWED_TRANSITIONS[self._state]:
+            raise RuntimeError(
+                f"invalid app-close transition: {self._state.value} -> "
+                f"{target.value}"
+            )
+        self._state = target
+        self.state_changed.emit(target)
+        self._render_status()
+
+    def _set_blocking_owners(self, owners: tuple[str, ...]) -> None:
+        normalized = self._merge_blockers((), owners)
+        if normalized == self._blocking_owners:
+            return
+        self._blocking_owners = normalized
+        self.blocking_owners_changed.emit(normalized)
+        self._render_status()
+
+    def _render_status(self) -> None:
+        if self._state is AppCloseState.RUNNING:
+            return
+        try:
+            self._window.show_shutdown_status(
+                self._state.value,
+                self._blocking_owners,
+            )
+        except Exception:
+            # A stale or faulty UX callback must not restart or weaken the
+            # already-committed shutdown state.
+            logger.exception("Unable to update application shutdown status")
+
+    @staticmethod
+    def _merge_blockers(
+        first: tuple[str, ...],
+        second: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*first, *second)))
