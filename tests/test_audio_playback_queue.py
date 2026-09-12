@@ -314,6 +314,60 @@ def test_release_failure_preserves_completed_result_and_pending_until_retry(
     assert queue.current.item_id == "second"
 
 
+def test_end_of_media_timestamp_survives_delayed_release_and_duplicates(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.wav"
+    second = tmp_path / "second.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends: list[QueueMediaPlayer] = []
+    timestamps = iter((110.0, 210.0))
+
+    def factory() -> QueueMediaPlayer:
+        backend = QueueMediaPlayer()
+        backend.auto_release = False
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(
+        media_player_factory=factory,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+        timer=lambda: next(timestamps),
+    )
+    queue = AudioPlaybackQueue(player)
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+    queue.enqueue(first, item_id="first")
+    queue.enqueue(second, item_id="second")
+    process(qapp)
+
+    backends[0].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    backends[0].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    assert terminals == []
+    assert queue.current is not None
+    assert queue.current.item_id == "first"
+
+    backends[0].releaseCompleted.emit()
+    process(qapp)
+    assert len(terminals) == 1
+    assert terminals[0].item.item_id == "first"
+    assert terminals[0].completed_at == pytest.approx(110.0)
+    assert queue.current is not None
+    assert queue.current.item_id == "second"
+
+    # A stale duplicate from the old backend cannot consume the new attempt's
+    # timestamp or complete its queue item.
+    backends[0].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    assert len(terminals) == 1
+    backends[1].mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    backends[1].releaseCompleted.emit()
+    process(qapp)
+    assert [event.completed_at for event in terminals] == [110.0, 210.0]
+
+
 def test_cancel_items_is_targeted_idempotent_and_unknown_safe(
     qapp: QApplication,
     tmp_path: Path,

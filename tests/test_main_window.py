@@ -20,6 +20,7 @@ from app.services.audio_player import (
     PlaybackTerminal,
 )
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
+from app.services.assistant_speech_pipeline import SpeechInteractionStatus
 from app.workers.chat_worker import ChatWorker
 from app.services.tts_service import (
     TtsFailure,
@@ -660,10 +661,12 @@ def test_tts_generation_does_not_delay_chat_ui_recovery(qapp: QApplication) -> N
 
 def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
+    audio_player = FakeAudioPlayer()
     window = MainWindow(
         character_profile=make_profile(voice=make_voice_config(enabled=False)),
         chat_service=FakeChatService(replies=["テキストだけです"]),
         tts_service=tts_service,
+        audio_player=audio_player,
         thread_pool=SyncThreadPool(),
     )
     window.message_input.setText("話して")
@@ -672,6 +675,11 @@ def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
 
     assert tts_service.requests == []
     assert "彩音: テキストだけです" in window.history_edit.toPlainText()
+    assert window.speech_pipeline is not None
+    metrics = window.speech_pipeline.interaction_metrics(window._chat_interaction_id)
+    assert metrics.status is SpeechInteractionStatus.TEXT_ONLY
+    assert metrics.first_playback_started_at is None
+    assert metrics.final_playback_completed_at is None
 
 
 def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
@@ -1104,7 +1112,7 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
         tts_service=tts_service,
         audio_player=audio_player,
         thread_pool=thread_pool,
-        timer=SequenceTimer([100.0, 104.0, 105.0]),
+        timer=SequenceTimer([100.0, 104.0, 105.0, 109.0]),
     )
     window.message_input.setText("SECRET_USER_MESSAGE")
     window.send_button.click()
@@ -1169,6 +1177,8 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
     assert "worker_generation_seconds=0.500s" in output
     assert "[ChatTiming] speech_playback_start" in output
     assert output.count("[ChatTiming] speech_playback_start") == 1
+    assert "[ChatTiming] user_submit_to_first_playback" in output
+    assert "elapsed_ms=9000.000" in output
     assert "SECRET_USER_MESSAGE" not in output
     assert "最終assistant text" not in output
 

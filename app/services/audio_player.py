@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from time import perf_counter
 from typing import Callable
 from uuid import uuid4
 import weakref
@@ -33,6 +34,7 @@ class PlaybackTerminal:
     path: Path
     outcome: str
     message: str | None = None
+    completed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,7 @@ class _Attempt:
     started: bool = False
     terminal_outcome: str | None = None
     terminal_message: str | None = None
+    playback_completed_at: float | None = None
     terminal_notified: bool = False
     released: bool = False
     release_notified: bool = False
@@ -149,6 +152,7 @@ class AudioPlayer(QObject):
         audio_output: QAudioOutput | None = None,
         start_watchdog_ms: int = DEFAULT_START_WATCHDOG_MS,
         progress_watchdog_ms: int = DEFAULT_PROGRESS_WATCHDOG_MS,
+        timer: Callable[[], float] = perf_counter,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -161,6 +165,7 @@ class AudioPlayer(QObject):
         self._backend_destroyed_connector = backend_destroyed_connector
         self._start_watchdog_ms = max(1, start_watchdog_ms)
         self._progress_watchdog_ms = max(1, progress_watchdog_ms)
+        self._timer = timer
         self._current: _Attempt | None = None
         self._release_pending: dict[str, _Attempt] = {}
         self._retired: dict[str, _Attempt] = {}
@@ -502,7 +507,15 @@ class AudioPlayer(QObject):
         outcome: str,
         message: str | None = None,
     ) -> None:
-        if not self._decide_terminal(attempt, outcome, message):
+        if attempt.terminal_outcome is not None:
+            return
+        completed_at = self._timer() if outcome == "completed" else None
+        if not self._decide_terminal(
+            attempt,
+            outcome,
+            message,
+            completed_at=completed_at,
+        ):
             return
         self._operations.append(_TerminalOperation(attempt))
         self._drain_operations()
@@ -521,11 +534,14 @@ class AudioPlayer(QObject):
         attempt: _Attempt,
         outcome: str,
         message: str | None,
+        *,
+        completed_at: float | None = None,
     ) -> bool:
         if attempt.terminal_outcome is not None:
             return False
         attempt.terminal_outcome = outcome
         attempt.terminal_message = message
+        attempt.playback_completed_at = completed_at
         if attempt.start_watchdog is not None:
             attempt.start_watchdog.stop()
         if attempt.progress_watchdog is not None:
@@ -566,6 +582,7 @@ class AudioPlayer(QObject):
             attempt.path,
             outcome,
             attempt.terminal_message,
+            attempt.playback_completed_at,
         )
         self.playback_terminal.emit(terminal)
         if outcome == "failed":
