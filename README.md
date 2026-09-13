@@ -46,7 +46,7 @@ AIの表示名や返答の性格づけは`config/characters/madoka.json`で設�
 
 JSONを編集すると、表示名、性格、話し方、返答ルールを変更できます。APIキーなどの機密情報はキャラクターJSONには書かず、`OPENAI_API_KEY`などの環境変数で管理してください。
 
-音声設定の`voice.enabled`が`true`の場合、アプリのevent loop開始直後にIrodori-TTS worker/modelを事前読み込みします。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
+音声設定の`voice.enabled`が`true`の場合、アプリのevent loop開始直後に参照音声とは独立してIrodori-TTS worker/modelなどのglobal runtimeを事前読み込みします。参照音声はこのpreloadでは使わず、各interactionで固定したvoice snapshotから生成requestへ渡します。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
 
 新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。事前読み込みに失敗してもtext chatは利用でき、後続の音声生成で再試行します。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
 
