@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
@@ -16,6 +18,7 @@ from app.services.audio_playback_queue import (
     PlaybackQueueStarted,
     PlaybackQueueTerminal,
 )
+from app.services.streaming_text_chunker import StreamingTextChunker
 from app.services.tts_service import (
     CancelPendingResult,
     TtsAcceptedRequestIdentity,
@@ -214,7 +217,13 @@ class FakePlaybackQueue(QObject):
         item = self.enqueued[position]
         self.item_started.emit(PlaybackQueueStarted(item, f"play-{item.item_id}"))
 
-    def finish(self, position: int = 0, outcome: str = "completed") -> None:
+    def finish(
+        self,
+        position: int = 0,
+        outcome: str = "completed",
+        *,
+        completed_at: float | None = None,
+    ) -> None:
         item = self.enqueued.pop(position)
         self.item_released.emit(
             PlaybackQueueReleased(item, f"play-{item.item_id}")
@@ -225,6 +234,7 @@ class FakePlaybackQueue(QObject):
                 f"play-{item.item_id}",
                 outcome,
                 "playback broke" if outcome == "failed" else None,
+                completed_at,
             )
         )
 
@@ -265,6 +275,26 @@ def physical_request_ids(pipeline: AssistantSpeechPipeline) -> set[str]:
     return {
         identity.request_id for identity in pipeline._physical_tts_requests
     }
+
+
+def outstanding_usage(
+    pipeline: AssistantSpeechPipeline,
+    interaction_id: str,
+) -> tuple[int, int, int]:
+    interaction = pipeline._interactions[interaction_id]
+    return (
+        interaction.outstanding_speech_chunks,
+        interaction.outstanding_speech_chars,
+        len(interaction.chunker.remainder),
+    )
+
+
+class SequenceTimer:
+    def __init__(self, values: list[float]) -> None:
+        self._values = iter(values)
+
+    def __call__(self) -> float:
+        return next(self._values)
 
 
 def test_shutdown_reentrancy_invalidates_in_progress_and_nested_begins(
@@ -499,6 +529,7 @@ def test_completed_history_does_not_block_pipeline_quiescence(
     begin(pipeline)
     stream_sentences(pipeline, 1)
     tts.succeed(request_ids(tts)[0])
+    queue.start()
     queue.finish()
 
     assert pipeline.interaction_status("A") is SpeechInteractionStatus.COMPLETED
@@ -646,8 +677,339 @@ def test_backlog_chunk_and_char_limits_fail_without_refill(
     pipeline2, tts2, _queue2 = make_pipeline(ahead_chunks=1, backlog_chars=10)
     begin(pipeline2, "B")
     pipeline2.feed_delta("B", "".join(SENTENCES[:2]) + "次の")
-    assert len(tts2.requests) == 1
+    assert len(tts2.requests) == 0
     assert pipeline2.interaction_status("B") is SpeechInteractionStatus.FAILED
+
+
+@pytest.mark.parametrize(
+    ("chunk_count", "expected_status"),
+    [
+        (63, SpeechInteractionStatus.ACTIVE),
+        (64, SpeechInteractionStatus.ACTIVE),
+        (65, SpeechInteractionStatus.FAILED),
+    ],
+)
+def test_speech_backlog_chunk_boundary_counts_all_unconsumed_chunks(
+    qapp: QApplication,
+    chunk_count: int,
+    expected_status: SpeechInteractionStatus,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(
+        ahead_chunks=2,
+        backlog_chunks=64,
+        backlog_chars=10_000,
+    )
+    begin(pipeline)
+
+    pipeline.feed_delta("A", SENTENCES[0] * chunk_count + "次の")
+
+    assert len(tts.requests) == 2
+    assert pipeline.interaction_status("A") is expected_status
+    if expected_status is SpeechInteractionStatus.ACTIVE:
+        chunks, finalized_chars, remainder_chars = outstanding_usage(pipeline, "A")
+        assert chunks == chunk_count
+        assert finalized_chars == len(SENTENCES[0]) * chunk_count
+        assert remainder_chars == len("次の")
+    else:
+        assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_audit_reproduction_counts_two_dispatched_plus_sixty_four_queued_chunks(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(
+        ahead_chunks=2,
+        backlog_chunks=64,
+        backlog_chars=10_000,
+    )
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] * 2 + "次の")
+
+    assert len(tts.requests) == 2
+    assert len(pipeline._interactions["A"].backlog) == 0
+    assert outstanding_usage(pipeline, "A")[0] == 2
+
+    pipeline.feed_delta("A", SENTENCES[0] * 64 + "次の")
+
+    assert len(tts.requests) == 2
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_ready_chunk_remains_in_interaction_backlog_accounting(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(
+        ahead_chunks=2,
+        backlog_chunks=2,
+        backlog_chars=10_000,
+    )
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] * 2 + "次の")
+    ids = request_ids(tts)
+    tts.succeed(ids[1])
+
+    assert pipeline.chunks_for_interaction("A")[1].status is SpeechChunkStatus.READY
+    assert outstanding_usage(pipeline, "A")[0] == 2
+
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+@pytest.mark.parametrize("start_playback", [False, True])
+def test_queued_and_playing_chunks_remain_in_interaction_backlog_accounting(
+    qapp: QApplication,
+    start_playback: bool,
+) -> None:
+    pipeline, tts, queue = make_pipeline(
+        ahead_chunks=1,
+        backlog_chunks=1,
+        backlog_chars=10_000,
+    )
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+    tts.succeed(request_ids(tts)[0])
+    if start_playback:
+        queue.start()
+
+    expected = SpeechChunkStatus.PLAYING if start_playback else SpeechChunkStatus.QUEUED
+    assert pipeline.chunks_for_interaction("A")[0].status is expected
+    assert outstanding_usage(pipeline, "A")[0] == 1
+
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("char_count", "expected_status"),
+    [
+        (4_095, SpeechInteractionStatus.ACTIVE),
+        (4_096, SpeechInteractionStatus.ACTIVE),
+        (4_097, SpeechInteractionStatus.FAILED),
+    ],
+)
+def test_speech_backlog_char_boundary_includes_chunker_remainder(
+    qapp: QApplication,
+    char_count: int,
+    expected_status: SpeechInteractionStatus,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(
+        ahead_chunks=2,
+        backlog_chunks=64,
+        backlog_chars=4_096,
+    )
+    begin(pipeline)
+    pipeline._interactions["A"].chunker = StreamingTextChunker(
+        min_chars=1,
+        soft_max_chars=500,
+        hard_max_chars=500,
+    )
+
+    pipeline.feed_delta("A", "あ" * char_count)
+
+    assert len(tts.requests) == 2
+    assert pipeline.interaction_status("A") is expected_status
+    if expected_status is SpeechInteractionStatus.ACTIVE:
+        chunks, finalized_chars, remainder_chars = outstanding_usage(pipeline, "A")
+        assert chunks == 8
+        assert finalized_chars + remainder_chars == char_count
+    else:
+        assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_audit_reproduction_counts_four_thousand_finalized_plus_remainder(
+    qapp: QApplication,
+) -> None:
+    text = "あ" * 4_201
+    fixture_chunker = StreamingTextChunker(
+        min_chars=1,
+        soft_max_chars=500,
+        hard_max_chars=500,
+    )
+    chunks = fixture_chunker.feed(text)
+    assert sum(len(chunk.raw_text) for chunk in chunks) == 4_000
+    assert len(fixture_chunker.remainder) == 201
+
+    pipeline, _tts, _queue = make_pipeline(
+        ahead_chunks=2,
+        backlog_chunks=64,
+        backlog_chars=4_096,
+    )
+    begin(pipeline)
+    pipeline._interactions["A"].chunker = StreamingTextChunker(
+        min_chars=1,
+        soft_max_chars=500,
+        hard_max_chars=500,
+    )
+
+    pipeline.feed_delta("A", text)
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_duplicate_playback_terminal_settles_backlog_exactly_once(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline()
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    queue.start()
+    queue.finish()
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.COMPLETED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            item,
+            f"play-{item.item_id}",
+            "completed",
+            None,
+        )
+    )
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.COMPLETED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_duplicate_tts_terminals_do_not_release_speech_backlog(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline()
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    request_id = request_ids(tts)[0]
+    result = tts.succeed(request_id)
+
+    tts.generation_succeeded.emit(result)
+    tts.generation_failed.emit(
+        TtsFailure(
+            request_id,
+            "late_duplicate_failure",
+            "late duplicate",
+            accepted_request=tts.identities[request_id],
+        )
+    )
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.ACTIVE
+    assert outstanding_usage(pipeline, "A")[0] == 1
+
+    queue.start()
+    queue.finish()
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.COMPLETED
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+
+def test_playback_consumption_releases_capacity_for_the_next_chunk(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(
+        ahead_chunks=1,
+        backlog_chunks=1,
+        backlog_chars=10_000,
+    )
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+    tts.succeed(request_ids(tts)[0])
+    queue.start()
+    queue.finish()
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.ACTIVE
+    assert outstanding_usage(pipeline, "A")[0] == 0
+
+    pipeline.feed_delta("A", SENTENCES[1] + "次の")
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.ACTIVE
+    assert len(tts.requests) == 2
+    assert outstanding_usage(pipeline, "A")[0] == 1
+
+
+def test_cancel_and_late_tts_or_playback_callbacks_do_not_touch_new_accounting(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=2)
+    begin(pipeline, "A")
+    pipeline.feed_delta("A", SENTENCES[0] * 2 + "次の")
+    old_ids = request_ids(tts)
+    tts.succeed(old_ids[0])
+    old_item = queue.enqueued[0]
+
+    pipeline.cancel_interaction("A")
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+
+    begin(pipeline, "B")
+    pipeline.feed_delta("B", SENTENCES[1] + "次の")
+    before = outstanding_usage(pipeline, "B")
+
+    tts.succeed(old_ids[1])
+    queue.item_started.emit(PlaybackQueueStarted(old_item, "late-old-playback"))
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            old_item,
+            "late-old-playback",
+            "completed",
+            None,
+        )
+    )
+
+    assert pipeline.interaction_status("B") is SpeechInteractionStatus.ACTIVE
+    assert outstanding_usage(pipeline, "B") == before
+
+
+def test_tts_and_playback_failures_settle_all_backlog_accounting(
+    qapp: QApplication,
+) -> None:
+    failed_tts, tts, _queue = make_pipeline()
+    begin(failed_tts, "tts")
+    failed_tts.feed_delta("tts", SENTENCES[0] * 2 + "次の")
+    request_id = request_ids(tts)[0]
+    tts.fail(request_id)
+    tts.fail(request_id)
+
+    assert failed_tts.interaction_status("tts") is SpeechInteractionStatus.FAILED
+    assert outstanding_usage(failed_tts, "tts") == (0, 0, 0)
+
+    failed_playback, playback_tts, queue = make_pipeline()
+    begin(failed_playback, "playback")
+    stream_sentences(failed_playback, 1, "playback")
+    playback_tts.succeed(request_ids(playback_tts)[0])
+    queue.start()
+    queue.finish(outcome="failed")
+
+    assert (
+        failed_playback.interaction_status("playback")
+        is SpeechInteractionStatus.FAILED
+    )
+    assert outstanding_usage(failed_playback, "playback") == (0, 0, 0)
+
+
+def test_shutdown_settles_logical_backlog_but_waits_for_physical_tts(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    request_id = request_ids(tts)[0]
+    tts.pending.remove(request_id)
+    tts.active_id = request_id
+
+    pipeline.shutdown()
+
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+    assert not pipeline.is_quiescent()
+
+    tts.fail(request_id)
+
+    assert outstanding_usage(pipeline, "A") == (0, 0, 0)
+    assert pipeline.is_quiescent()
 
 
 def test_interaction_char_and_chunk_limits_stop_speech(qapp: QApplication) -> None:
@@ -742,6 +1104,7 @@ def test_old_playback_failure_and_release_do_not_change_new_interaction(
     assert queue.enqueued == [new_item]
     assert tts.released.count(old_item.path) == 1
 
+    queue.start()
     queue.finish()
     assert pipeline.interaction_status("B") is SpeechInteractionStatus.COMPLETED
 
@@ -861,3 +1224,324 @@ def test_registered_active_success_while_closing_is_correlated_and_discarded(
     assert tts.discarded == [(request_id, result.reservation_key)]
     assert queue.enqueued == []
     assert len(tts.requests) == 1
+
+
+def test_final_reply_exact_and_outer_whitespace_only_matches_complete_normally(
+    qapp: QApplication,
+) -> None:
+    for interaction_id, streamed, final in (
+        ("exact", SENTENCES[0], SENTENCES[0]),
+        ("trim", f" {SENTENCES[0]}\n", SENTENCES[0]),
+    ):
+        pipeline, tts, queue = make_pipeline()
+        begin(pipeline, interaction_id)
+        pipeline.feed_delta(interaction_id, streamed)
+        pipeline.finish_interaction(interaction_id, final)
+        tts.succeed(request_ids(tts)[0])
+        queue.start()
+        queue.finish()
+
+        assert (
+            pipeline.interaction_status(interaction_id)
+            is SpeechInteractionStatus.COMPLETED
+        )
+        assert (
+            pipeline.interaction_metrics(interaction_id).terminal_reason
+            == "normal_playback_complete"
+        )
+
+
+def test_substantive_stream_mismatch_cancels_pending_and_ready_tts(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=3)
+    begin(pipeline)
+    streamed = "".join(SENTENCES[:2]) + "次の"
+    pipeline.feed_delta("A", streamed)
+    ids = request_ids(tts)
+    tts.succeed(ids[1])
+
+    pipeline.finish_interaction("A", streamed.replace("二番目", "別の語"))
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.TEXT_ONLY
+    assert pipeline.interaction_metrics("A").terminal_reason == "stream_text_mismatch"
+    assert tts.pending == []
+    assert (ids[1], f"reservation-{ids[1]}") in tts.discarded
+    assert queue.enqueued == []
+
+
+def test_substantive_mismatch_stops_current_and_ready_playback(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=2)
+    begin(pipeline)
+    streamed = "".join(SENTENCES[:2]) + "次の"
+    pipeline.feed_delta("A", streamed)
+    for request_id in request_ids(tts):
+        tts.succeed(request_id)
+    items = tuple(queue.enqueued)
+    queue.start()
+
+    pipeline.finish_interaction("A", streamed + "追加")
+
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.CANCELLED
+    assert pipeline.interaction_metrics("A").terminal_reason == "stream_text_mismatch"
+    assert queue.cancel_calls == [(items[0].item_id, items[1].item_id)]
+    assert queue.enqueued == []
+    assert all(
+        chunk.status is SpeechChunkStatus.CANCELLED
+        for chunk in pipeline.chunks_for_interaction("A")
+    )
+
+
+def test_mismatch_late_tts_and_playback_callbacks_cannot_revive_speech(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=1)
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+    request_id = request_ids(tts)[0]
+    tts.active_id = request_id
+    pipeline.finish_interaction("A", SENTENCES[0] + "次のchanged")
+
+    result = tts.succeed(request_id)
+    assert (request_id, result.reservation_key) in tts.discarded
+    assert queue.enqueued == []
+
+    late_item = PlaybackQueueItem("late-item", result.output_path.resolve())
+    queue.item_started.emit(PlaybackQueueStarted(late_item, "late-playback"))
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(late_item, "late-playback", "completed", None)
+    )
+
+    metrics = pipeline.interaction_metrics("A")
+    assert metrics.status is SpeechInteractionStatus.TEXT_ONLY
+    assert metrics.first_playback_started_at is None
+    assert metrics.final_playback_completed_at is None
+
+
+def test_mismatch_is_targeted_and_reentrant_cancellation_accepts_new_interaction(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=1)
+    begin(pipeline)
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+    tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    nested: list[bool] = []
+
+    def begin_b(_event: object) -> None:
+        if nested:
+            return
+        nested.append(
+            pipeline.begin_interaction(
+                "B",
+                reference_audio=Path("voice-b.wav"),
+            )
+        )
+        pipeline.feed_delta("B", SENTENCES[1] + "次の")
+
+    queue.item_terminal.connect(begin_b)
+    pipeline.finish_interaction("A", SENTENCES[0] + "次のchanged")
+
+    assert nested == [True]
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.TEXT_ONLY
+    assert pipeline.interaction_status("B") is SpeechInteractionStatus.ACTIVE
+    assert len(tts.requests) == 2
+
+    queue.item_started.emit(PlaybackQueueStarted(old_item, "old-late"))
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(old_item, "old-late", "completed", None)
+    )
+    assert pipeline.interaction_status("B") is SpeechInteractionStatus.ACTIVE
+    assert len(tts.requests) == 2
+
+
+def test_first_and_final_playback_metrics_are_correlated_and_exactly_once(
+    qapp: QApplication,
+) -> None:
+    timer = SequenceTimer([104.0])
+    pipeline, tts, queue = make_pipeline(timer=timer)
+    pipeline.begin_interaction(
+        "A",
+        reference_audio=Path("voice-a.wav"),
+        user_submitted_at=100.0,
+    )
+    stream_sentences(pipeline, 1)
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+
+    queue.start()
+    first = pipeline.interaction_metrics("A")
+    queue.item_started.emit(PlaybackQueueStarted(item, f"play-{item.item_id}"))
+    duplicate = pipeline.interaction_metrics("A")
+    queue.finish(completed_at=110.0)
+    completed = pipeline.interaction_metrics("A")
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            item,
+            f"play-{item.item_id}",
+            "completed",
+            None,
+            125.0,
+        )
+    )
+    final_duplicate = pipeline.interaction_metrics("A")
+
+    assert first.first_playback_started_at == pytest.approx(104.0)
+    assert first.user_submit_to_first_playback_ms == pytest.approx(4_000.0)
+    assert duplicate == first
+    assert completed.status is SpeechInteractionStatus.COMPLETED
+    assert completed.final_playback_completed_at == pytest.approx(110.0)
+    assert final_duplicate == completed
+
+
+@pytest.mark.parametrize("final_before_end", [True, False])
+def test_final_metric_uses_end_of_media_for_both_final_reply_orders(
+    qapp: QApplication,
+    final_before_end: bool,
+) -> None:
+    pipeline, tts, queue = make_pipeline(timer=SequenceTimer([100.0]))
+    begin(pipeline)
+    streamed = SENTENCES[0] + "、 "
+    pipeline.feed_delta("A", streamed)
+    assert len(tts.requests) == 1
+    if final_before_end:
+        pipeline.finish_interaction("A", streamed)
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    queue.start()
+
+    # The queue may deliver its logical terminal only after physical release,
+    # but it must preserve the EndOfMedia timestamp fixed by AudioPlayer.
+    queue.item_released.emit(
+        PlaybackQueueReleased(item, f"play-{item.item_id}")
+    )
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            item,
+            f"play-{item.item_id}",
+            "completed",
+            None,
+            110.0,
+        )
+    )
+    if not final_before_end:
+        assert pipeline.interaction_status("A") is SpeechInteractionStatus.ACTIVE
+        pipeline.finish_interaction("A", streamed)
+
+    metrics = pipeline.interaction_metrics("A")
+    assert metrics.status is SpeechInteractionStatus.COMPLETED
+    assert metrics.first_playback_started_at == pytest.approx(100.0)
+    assert metrics.final_playback_completed_at == pytest.approx(110.0)
+
+
+def test_no_started_end_of_media_completes_text_only_without_metrics(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(timer=SequenceTimer([]))
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    tts.succeed(request_ids(tts)[0])
+
+    queue.finish(completed_at=110.0)
+
+    metrics = pipeline.interaction_metrics("A")
+    assert metrics.status is SpeechInteractionStatus.TEXT_ONLY
+    assert metrics.terminal_reason == "no_playback_started"
+    assert metrics.first_playback_started_at is None
+    assert metrics.user_submit_to_first_playback_ms is None
+    assert metrics.final_playback_completed_at is None
+
+
+def test_stale_no_start_end_of_media_cannot_change_new_interaction_metrics(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(timer=SequenceTimer([]))
+    begin(pipeline, "A")
+    stream_sentences(pipeline, 1, "A")
+    tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    begin(pipeline, "B")
+
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            old_item,
+            f"play-{old_item.item_id}",
+            "completed",
+            None,
+            110.0,
+        )
+    )
+
+    old_metrics = pipeline.interaction_metrics("A")
+    new_metrics = pipeline.interaction_metrics("B")
+    assert old_metrics.status is SpeechInteractionStatus.CANCELLED
+    assert old_metrics.final_playback_completed_at is None
+    assert new_metrics.status is SpeechInteractionStatus.ACTIVE
+    assert new_metrics.first_playback_started_at is None
+    assert new_metrics.final_playback_completed_at is None
+
+
+def test_stale_started_cancel_and_failure_do_not_write_completion_metrics(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline(timer=SequenceTimer([101.0, 102.0]))
+    pipeline.begin_interaction(
+        "A", reference_audio=Path("voice-a.wav"), user_submitted_at=100.0
+    )
+    stream_sentences(pipeline, 1)
+    tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    begin(pipeline, "B")
+
+    queue.item_started.emit(PlaybackQueueStarted(old_item, "stale"))
+    assert pipeline.interaction_metrics("A").first_playback_started_at is None
+    assert pipeline.interaction_metrics("B").first_playback_started_at is None
+
+    pipeline.feed_delta("B", SENTENCES[1] + "次の")
+    b_id = request_ids(tts)[-1]
+    tts.succeed(b_id)
+    queue.start()
+    pipeline.cancel_interaction("B")
+    assert pipeline.interaction_metrics("B").final_playback_completed_at is None
+
+    failed, failed_tts, failed_queue = make_pipeline(
+        timer=SequenceTimer([201.0])
+    )
+    begin(failed, "failed")
+    stream_sentences(failed, 1, "failed")
+    failed_tts.succeed(request_ids(failed_tts)[0])
+    failed_queue.start()
+    failed_queue.finish(outcome="failed")
+    failed_metrics = failed.interaction_metrics("failed")
+    assert failed_metrics.status is SpeechInteractionStatus.FAILED
+    assert failed_metrics.final_playback_completed_at is None
+
+
+def test_text_only_terminal_has_no_playback_metrics(qapp: QApplication) -> None:
+    pipeline, _tts, _queue = make_pipeline()
+    pipeline.complete_text_only_interaction(
+        "disabled",
+        reason="voice_disabled_or_unavailable",
+        user_submitted_at=100.0,
+    )
+
+    metrics = pipeline.interaction_metrics("disabled")
+    assert metrics.status is SpeechInteractionStatus.TEXT_ONLY
+    assert metrics.terminal_reason == "voice_disabled_or_unavailable"
+    assert metrics.first_playback_started_at is None
+    assert metrics.user_submit_to_first_playback_ms is None
+    assert metrics.final_playback_completed_at is None
+
+
+def test_warm_stream_dispatches_tts_before_final_reply_signal(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, _queue = make_pipeline()
+    begin(pipeline)
+
+    pipeline.feed_delta("A", SENTENCES[0] + "次の")
+
+    assert [request["text"] for request in tts.requests] == [SENTENCES[0]]
+    assert not pipeline._interactions["A"].stream_finished

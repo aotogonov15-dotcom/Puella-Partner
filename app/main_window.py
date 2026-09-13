@@ -136,6 +136,7 @@ class MainWindow(QMainWindow):
             self._speech_pipeline = AssistantSpeechPipeline(
                 tts_service,
                 self._audio_playback_queue,
+                timer=self._timer,
                 parent=self,
             )
 
@@ -517,7 +518,14 @@ class MainWindow(QMainWindow):
         assistant_reply_completed_at = self._record_ui_complete_timing(record, timing)
         self._record_assistant_reply_complete_timing(record, assistant_reply_completed_at)
         if self._speech_pipeline is not None:
-            self._speech_pipeline.finish_interaction(interaction_id, reply)
+            if self._speech_pipeline.interaction_status(interaction_id) is None:
+                self._speech_pipeline.complete_text_only_interaction(
+                    interaction_id,
+                    reason="voice_disabled_or_unavailable",
+                    user_submitted_at=record.request_started_at,
+                )
+            else:
+                self._speech_pipeline.finish_interaction(interaction_id, reply)
         self._sync_current_record_aliases(record)
         self._refresh_chat_panel_state()
         self._try_reclaim_chat_record(record)
@@ -832,6 +840,7 @@ class MainWindow(QMainWindow):
             interaction_id,
             reference_audio=reference_audio,
             settings=voice.settings,
+            user_submitted_at=self._chat_records[interaction_id].request_started_at,
         )
 
     def _on_speech_failed(self, failure: SpeechFailure) -> None:

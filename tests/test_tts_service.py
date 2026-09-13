@@ -2056,6 +2056,7 @@ def test_owned_wav_cleanup_uses_qt_scheduled_retry(
     service = service_factory()
     results: list[TtsGenerationResult] = []
     original_unlink = Path.unlink
+    original_disposition = service.owned_wavs._set_windows_delete_disposition
     wav_failures_remaining = 1
 
     def fail_first_wav_unlink(
@@ -2069,7 +2070,21 @@ def test_owned_wav_cleanup_uses_qt_scheduled_retry(
             raise PermissionError("media file is temporarily busy")
         original_unlink(candidate, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "unlink", fail_first_wav_unlink)
+    def fail_first_wav_disposition(handle: int) -> None:
+        nonlocal wav_failures_remaining
+        if wav_failures_remaining:
+            wav_failures_remaining -= 1
+            raise PermissionError("media file is temporarily busy")
+        original_disposition(handle)
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(
+            service.owned_wavs,
+            "_set_windows_delete_disposition",
+            fail_first_wav_disposition,
+        )
+    else:
+        monkeypatch.setattr(Path, "unlink", fail_first_wav_unlink)
 
     def accept_success(result: TtsGenerationResult) -> None:
         results.append(result)

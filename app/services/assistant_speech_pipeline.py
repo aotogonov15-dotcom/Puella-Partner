@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 import logging
 from pathlib import Path
+from time import perf_counter
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Signal
@@ -48,6 +49,7 @@ class SpeechInteractionStatus(Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     COMPLETED = "completed"
+    TEXT_ONLY = "text_only"
 
 
 class SpeechChunkStatus(Enum):
@@ -100,6 +102,19 @@ class SpeechPlaybackStarted:
 
 
 @dataclass(frozen=True)
+class SpeechInteractionMetrics:
+    """Stable terminal and user-facing playback timing for one interaction."""
+
+    interaction_id: str
+    status: SpeechInteractionStatus
+    terminal_reason: str | None
+    user_submitted_at: float | None
+    first_playback_started_at: float | None
+    user_submit_to_first_playback_ms: float | None
+    final_playback_completed_at: float | None
+
+
+@dataclass(frozen=True)
 class SpeechChunkSnapshot:
     """Stable correlation data suitable for a future history/retention layer."""
 
@@ -128,6 +143,7 @@ class _SpeechChunkRecord:
     reservation_key: str | None = None
     playback_item_id: str | None = None
     output_released: bool = False
+    outstanding_accounted: bool = False
 
     def snapshot(self) -> SpeechChunkSnapshot:
         return SpeechChunkSnapshot(
@@ -146,16 +162,23 @@ class _SpeechChunkRecord:
 @dataclass
 class _Interaction:
     interaction_id: str
-    voice: VoiceSnapshot
+    voice: VoiceSnapshot | None
     chunker: StreamingTextChunker
     status: SpeechInteractionStatus = SpeechInteractionStatus.ACTIVE
     chunks: list[_SpeechChunkRecord] = field(default_factory=list)
     backlog: deque[_SpeechChunkRecord] = field(default_factory=deque)
-    backlog_chars: int = 0
+    outstanding_speech_chunks: int = 0
+    outstanding_speech_chars: int = 0
     raw_parts: list[str] = field(default_factory=list)
     raw_chars: int = 0
     stream_finished: bool = False
     next_playback_index: int = 0
+    terminal_reason: str | None = None
+    user_submitted_at: float | None = None
+    first_playback_started_at: float | None = None
+    user_submit_to_first_playback_ms: float | None = None
+    last_playback_completed_at: float | None = None
+    final_playback_completed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +208,7 @@ class AssistantSpeechPipeline(QObject):
         backlog_chars: int = DEFAULT_BACKLOG_CHARS,
         interaction_chars: int = DEFAULT_INTERACTION_CHARS,
         interaction_chunks: int = DEFAULT_INTERACTION_CHUNKS,
+        timer: Callable[[], float] = perf_counter,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -205,6 +229,7 @@ class AssistantSpeechPipeline(QObject):
         self._backlog_chars = backlog_chars
         self._interaction_chars = interaction_chars
         self._interaction_chunks = interaction_chunks
+        self._timer = timer
         self._current_interaction_id: str | None = None
         self._interactions: dict[str, _Interaction] = {}
         self._requests: dict[str, _SpeechChunkRecord] = {}
@@ -306,6 +331,24 @@ class AssistantSpeechPipeline(QObject):
         interaction = self._interactions.get(interaction_id)
         return interaction.status if interaction is not None else None
 
+    def interaction_metrics(
+        self, interaction_id: str
+    ) -> SpeechInteractionMetrics | None:
+        interaction = self._interactions.get(interaction_id)
+        if interaction is None:
+            return None
+        return SpeechInteractionMetrics(
+            interaction_id=interaction.interaction_id,
+            status=interaction.status,
+            terminal_reason=interaction.terminal_reason,
+            user_submitted_at=interaction.user_submitted_at,
+            first_playback_started_at=interaction.first_playback_started_at,
+            user_submit_to_first_playback_ms=(
+                interaction.user_submit_to_first_playback_ms
+            ),
+            final_playback_completed_at=interaction.final_playback_completed_at,
+        )
+
     def chunks_for_interaction(
         self, interaction_id: str
     ) -> tuple[SpeechChunkSnapshot, ...]:
@@ -321,6 +364,7 @@ class AssistantSpeechPipeline(QObject):
         *,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
+        user_submitted_at: float | None = None,
     ) -> bool:
         if self._closing or not self._accepts_new_interactions:
             return False
@@ -358,9 +402,53 @@ class AssistantSpeechPipeline(QObject):
             interaction_id=interaction_id,
             voice=voice,
             chunker=StreamingTextChunker(),
+            user_submitted_at=user_submitted_at,
         )
         log_chat_timing("speech_interaction_start", interaction_id=interaction_id)
         return True
+
+    @tracks_quiescence
+    def complete_text_only_interaction(
+        self,
+        interaction_id: str,
+        *,
+        reason: str,
+        user_submitted_at: float | None = None,
+    ) -> None:
+        """Record a successful text reply for which speech was never started."""
+
+        if self._closing or not self._accepts_new_interactions or not interaction_id:
+            return
+        existing = self._interactions.get(interaction_id)
+        if existing is not None:
+            if (
+                existing.status is SpeechInteractionStatus.ACTIVE
+                and existing.first_playback_started_at is None
+            ):
+                self._stop_interaction(
+                    existing,
+                    SpeechInteractionStatus.TEXT_ONLY,
+                    reason,
+                    "音声再生を開始せずテキスト応答として完了しました。",
+                    notify=False,
+                )
+            return
+        interaction = _Interaction(
+            interaction_id=interaction_id,
+            voice=None,
+            chunker=StreamingTextChunker(),
+            status=SpeechInteractionStatus.TEXT_ONLY,
+            stream_finished=True,
+            terminal_reason=reason,
+            user_submitted_at=user_submitted_at,
+        )
+        self._interactions[interaction_id] = interaction
+        log_chat_timing(
+            "speech_interaction_terminal",
+            interaction_id=interaction_id,
+            outcome=SpeechInteractionStatus.TEXT_ONLY.value,
+            code=reason,
+        )
 
     @tracks_quiescence
     def feed_delta(self, interaction_id: str, raw_delta: str) -> None:
@@ -401,7 +489,7 @@ class AssistantSpeechPipeline(QObject):
             return
         interaction.stream_finished = True
         raw_reply = "".join(interaction.raw_parts)
-        if raw_reply != final_reply:
+        if raw_reply.strip() != final_reply.strip():
             logger.warning(
                 "Assistant stream/final mismatch for interaction %s: raw=%d final=%d",
                 interaction_id,
@@ -414,6 +502,19 @@ class AssistantSpeechPipeline(QObject):
                 raw_chars=len(raw_reply),
                 final_chars=len(final_reply),
             )
+            mismatch_status = (
+                SpeechInteractionStatus.TEXT_ONLY
+                if interaction.first_playback_started_at is None
+                else SpeechInteractionStatus.CANCELLED
+            )
+            self._stop_interaction(
+                interaction,
+                mismatch_status,
+                "stream_text_mismatch",
+                "streamと最終応答が一致しないため未完了の音声を停止しました。",
+                notify=False,
+            )
+            return
         try:
             chunks = interaction.chunker.finish()
         except Exception as exc:
@@ -467,8 +568,28 @@ class AssistantSpeechPipeline(QObject):
     def _accept_chunks(
         self, interaction: _Interaction, chunks: list[TextChunk]
     ) -> None:
+        if interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
+        if self._speech_backlog_limit_exceeded(interaction):
+            self._fail_limit(
+                interaction,
+                "speech_backlog_limit",
+                "音声生成backlogの上限を超えました。",
+            )
+            return
+
         for chunk in chunks:
             if interaction.status is not SpeechInteractionStatus.ACTIVE:
+                return
+            if chunk.is_speakable and self._speech_backlog_limit_exceeded(
+                interaction,
+                extra_chunk_chars=len(chunk.raw_text),
+            ):
+                self._fail_limit(
+                    interaction,
+                    "speech_backlog_limit",
+                    "音声生成backlogの上限を超えました。",
+                )
                 return
             if len(interaction.chunks) >= self._interaction_chunks:
                 self._fail_limit(
@@ -490,20 +611,54 @@ class AssistantSpeechPipeline(QObject):
             )
             interaction.chunks.append(record)
             if chunk.is_speakable:
+                self._register_outstanding(interaction, record)
                 interaction.backlog.append(record)
-                interaction.backlog_chars += len(chunk.raw_text)
                 self._refill(interaction)
-                if (
-                    len(interaction.backlog) > self._backlog_chunks
-                    or interaction.backlog_chars > self._backlog_chars
-                ):
-                    self._fail_limit(
-                        interaction,
-                        "speech_backlog_limit",
-                        "音声生成backlogの上限を超えました。",
-                    )
-                    return
             self._enqueue_ready_in_order(interaction)
+
+    def _speech_backlog_limit_exceeded(
+        self,
+        interaction: _Interaction,
+        *,
+        extra_chunk_chars: int | None = None,
+    ) -> bool:
+        extra_chunks = 1 if extra_chunk_chars is not None else 0
+        return (
+            interaction.outstanding_speech_chunks + extra_chunks
+            > self._backlog_chunks
+            or interaction.outstanding_speech_chars
+            + (extra_chunk_chars or 0)
+            + len(interaction.chunker.remainder)
+            > self._backlog_chars
+        )
+
+    @staticmethod
+    def _register_outstanding(
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+    ) -> None:
+        if record.outstanding_accounted:
+            return
+        record.outstanding_accounted = True
+        interaction.outstanding_speech_chunks += 1
+        interaction.outstanding_speech_chars += len(record.raw_text)
+
+    @staticmethod
+    def _settle_outstanding(
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+    ) -> bool:
+        if not record.outstanding_accounted:
+            return False
+        record.outstanding_accounted = False
+        interaction.outstanding_speech_chunks -= 1
+        interaction.outstanding_speech_chars -= len(record.raw_text)
+        if (
+            interaction.outstanding_speech_chunks < 0
+            or interaction.outstanding_speech_chars < 0
+        ):
+            raise RuntimeError("speech backlog accounting became negative")
+        return True
 
     def _ahead_count(self, interaction: _Interaction) -> int:
         count = len(self._physical_tts_requests)
@@ -533,12 +688,13 @@ class AssistantSpeechPipeline(QObject):
             and self._ahead_count(interaction) < self._ahead_chunks
         ):
             record = interaction.backlog.popleft()
-            interaction.backlog_chars -= len(record.raw_text)
             request_id = uuid4().hex
             submission_token = TtsSubmissionToken()
             record.submission_token = submission_token
             record.request_id = request_id
             record.status = SpeechChunkStatus.GENERATING
+            if interaction.voice is None:
+                raise RuntimeError("active speech interaction has no voice snapshot")
             # Establish correlation before generate(), which may synchronously emit.
             self._requests[request_id] = record
             self._submissions[submission_token] = record
@@ -829,9 +985,28 @@ class AssistantSpeechPipeline(QObject):
             interaction is None
             or interaction.status is not SpeechInteractionStatus.ACTIVE
             or interaction.interaction_id != self._current_interaction_id
+            or record.status is not SpeechChunkStatus.QUEUED
         ):
             return
         record.status = SpeechChunkStatus.PLAYING
+        if interaction.first_playback_started_at is None:
+            started_at = self._timer()
+            interaction.first_playback_started_at = started_at
+            if interaction.user_submitted_at is not None:
+                interaction.user_submit_to_first_playback_ms = max(
+                    0.0,
+                    (started_at - interaction.user_submitted_at) * 1_000,
+                )
+            log_chat_timing(
+                "user_submit_to_first_playback",
+                interaction_id=record.interaction_id,
+                elapsed_ms=(
+                    f"{interaction.user_submit_to_first_playback_ms:.3f}"
+                    if interaction.user_submit_to_first_playback_ms is not None
+                    else None
+                ),
+                monotonic_at=started_at,
+            )
         if record.request_id is not None:
             log_chat_timing(
                 "speech_playback_start",
@@ -857,14 +1032,25 @@ class AssistantSpeechPipeline(QObject):
             record.output_released = True
             self._tts_service.release_generated_output(event.item.path)
         interaction = self._interactions.get(record.interaction_id)
-        if interaction is None:
+        if (
+            interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+        ):
             return
         if event.outcome == "completed":
+            if record.status not in {
+                SpeechChunkStatus.QUEUED,
+                SpeechChunkStatus.PLAYING,
+            }:
+                return
+            playback_started = record.status is SpeechChunkStatus.PLAYING
             record.status = SpeechChunkStatus.CONSUMED
-            if interaction.status is SpeechInteractionStatus.ACTIVE:
-                self._refill(interaction)
-                self._enqueue_ready_in_order(interaction)
-                self._maybe_complete(interaction)
+            self._settle_outstanding(interaction, record)
+            if playback_started and event.completed_at is not None:
+                interaction.last_playback_completed_at = event.completed_at
+            self._refill(interaction)
+            self._enqueue_ready_in_order(interaction)
+            self._maybe_complete(interaction)
             return
 
         record.status = (
@@ -872,10 +1058,7 @@ class AssistantSpeechPipeline(QObject):
             if event.outcome == "failed"
             else SpeechChunkStatus.CANCELLED
         )
-        if (
-            interaction.status is SpeechInteractionStatus.ACTIVE
-            and interaction.interaction_id == self._current_interaction_id
-        ):
+        if interaction.interaction_id == self._current_interaction_id:
             self._stop_interaction(
                 interaction,
                 SpeechInteractionStatus.FAILED,
@@ -946,11 +1129,11 @@ class AssistantSpeechPipeline(QObject):
         # Close every logical gate and freeze every target before crossing a
         # service or signal boundary that may synchronously start new work.
         interaction.status = status
+        interaction.terminal_reason = code
         if self._current_interaction_id == interaction.interaction_id:
             self._current_interaction_id = None
         interaction.chunker.abort()
         interaction.backlog.clear()
-        interaction.backlog_chars = 0
 
         for chunk in interaction.chunks:
             if chunk.status is SpeechChunkStatus.GENERATING:
@@ -964,6 +1147,7 @@ class AssistantSpeechPipeline(QObject):
                 SpeechChunkStatus.PLAYING,
             }:
                 chunk.status = SpeechChunkStatus.CANCELLED
+            self._settle_outstanding(interaction, chunk)
 
         if operation.request_ids:
             self._tts_service.cancel_pending(operation.request_ids)
@@ -1029,10 +1213,27 @@ class AssistantSpeechPipeline(QObject):
                 for chunk in interaction.chunks
             )
         ):
-            interaction.status = SpeechInteractionStatus.COMPLETED
+            if interaction.first_playback_started_at is None:
+                interaction.status = SpeechInteractionStatus.TEXT_ONLY
+                interaction.terminal_reason = "no_playback_started"
+            else:
+                interaction.status = SpeechInteractionStatus.COMPLETED
+                interaction.terminal_reason = "normal_playback_complete"
+                interaction.final_playback_completed_at = (
+                    interaction.last_playback_completed_at
+                )
+                log_chat_timing(
+                    "final_playback_complete",
+                    interaction_id=interaction.interaction_id,
+                    monotonic_at=interaction.final_playback_completed_at,
+                )
             log_chat_timing(
                 "speech_interaction_terminal",
                 interaction_id=interaction.interaction_id,
-                outcome=SpeechInteractionStatus.COMPLETED.value,
+                outcome=interaction.status.value,
+                code=interaction.terminal_reason,
+                final_playback_completed_at=(
+                    interaction.final_playback_completed_at
+                ),
             )
             self.interaction_completed.emit(interaction.interaction_id)

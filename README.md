@@ -46,13 +46,19 @@ AIの表示名や返答の性格づけは`config/characters/madoka.json`で設�
 
 JSONを編集すると、表示名、性格、話し方、返答ルールを変更できます。APIキーなどの機密情報はキャラクターJSONには書かず、`OPENAI_API_KEY`などの環境変数で管理してください。
 
-音声設定の`voice.enabled`が`true`の場合、アプリのevent loop開始直後にIrodori-TTS worker/modelを事前読み込みし、OpenAIの返答完成後に音声を生成します。事前読み込みに失敗してもtext chatは利用でき、後続の音声生成で再試行します。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
+音声設定の`voice.enabled`が`true`の場合、アプリのevent loop開始直後にIrodori-TTS worker/modelを事前読み込みします。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
+
+新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。事前読み込みに失敗してもtext chatは利用でき、後続の音声生成で再試行します。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
 
 既定では、隣接する`../Irodori-TTS` repositoryと、その`.venv/Scripts/python.exe`を使用します。別の場所を使う場合は`IRODORI_TTS_ROOT`と`IRODORI_TTS_PYTHON`で上書きできます。生成timeoutは`IRODORI_TTS_TIMEOUT_SECONDS`で変更できます。
 
 実modelを使った手動確認は、private参照音声を配置したうえで`uv run python -m scripts.manual_tts_smoke`を実行します。既定ではpreload後に生成し、比較用のcold generateは`--no-preload`、同一workerでの繰り返しは`--repeat 2`で確認できます。
 
-TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_complete`、`tts_request_start`、`tts_generation_complete`、`playback_start`で、入力から実再生開始までを追跡できます。`app_tts_elapsed`はPartnerがTTS requestを受け付けてから成功responseを確定するまでのwall time、`worker_generation_seconds`はIrodori-TTS workerが報告する生成処理時間です。
+TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_complete`、`speech_chunk_request`、`speech_chunk_ready`、`speech_playback_start`で処理を相関できます。`user_submit_to_first_playback` / `user_submit_to_first_playback_ms`はユーザー送信から最初の実playback startedまでをinteractionごとに一度だけ記録します。`final_playback_complete` / `final_playback_completed_at`は、正常完了した最後のchunkのlogical EndOfMedia時刻であり、TTS生成完了やqueue投入時刻でも、物理source解放時刻でもありません。`app_tts_elapsed`はPartnerがTTS requestを受け付けてから成功responseを確定するまでのwall time、`worker_generation_seconds`はIrodori-TTS workerが報告する生成処理時間です。
+
+音声interactionのterminal outcomeは`completed`（実再生の正常完了）、`text_only`（assistant textは正常完了したが再生開始なし）、`cancelled`（ユーザー操作・切替・安全停止）、`failed`（TTSまたは再生失敗）を区別します。`text_only`、`cancelled`、`failed`には正常完了の`final_playback_completed_at`を設定しません。
+
+現在、生成したWAVはその場の再生と安全なsource解放のためだけに扱い、会話履歴からの音声再生、音声履歴、WAV retentionは提供していません。実機でのOpenAI/Irodori-TTSを通したlatency・音切れ評価は環境依存のため、fakeによるcontract testとは別に確認が必要です。
 
 ## 起動
 

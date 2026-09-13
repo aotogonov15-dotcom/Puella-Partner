@@ -37,6 +37,7 @@ class PlaybackQueueTerminal:
     playback_id: str | None
     outcome: str
     message: str | None = None
+    completed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -349,6 +350,7 @@ class AudioPlaybackQueue(QObject):
                     terminal.playback_id,
                     terminal.outcome,
                     terminal.message,
+                    terminal.completed_at,
                 )
             )
         self._schedule_pump()
