@@ -213,7 +213,7 @@ class _QueuedGenerationRequest:
 @dataclass
 class _QueuedPreloadRequest:
     request_id: str
-    reference_audio: Path
+    reference_audio: Path | None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -534,17 +534,22 @@ class TtsService(QObject):
 
     def preload(
         self,
-        reference_audio: Path | str,
+        reference_audio: Path | str | None = None,
         *,
         request_id: str | None = None,
     ) -> str:
         """Queue model/runtime initialization without generating audio."""
 
         request_id = request_id or uuid4().hex
+        resolved_reference = (
+            Path(reference_audio).expanduser().resolve(strict=False)
+            if reference_audio is not None
+            else None
+        )
         if self._closing or not self._accepts_new_requests:
             request = _QueuedPreloadRequest(
                 request_id=request_id,
-                reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+                reference_audio=resolved_reference,
             )
             self._emit_failure(
                 request,
@@ -566,11 +571,14 @@ class TtsService(QObject):
 
         request = _QueuedPreloadRequest(
             request_id=request_id,
-            reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+            reference_audio=resolved_reference,
         )
         self._preload_request_id = request_id
 
-        if not request.reference_audio.is_file():
+        if (
+            request.reference_audio is not None
+            and not request.reference_audio.is_file()
+        ):
             self._emit_failure(
                 request,
                 "missing_reference",
@@ -580,7 +588,7 @@ class TtsService(QObject):
         if _REQUEST_ID_RE.fullmatch(request_id) is None:
             request = _QueuedPreloadRequest(
                 request_id=request_id,
-                reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+                reference_audio=resolved_reference,
             )
             self._emit_failure(
                 request,
@@ -1221,9 +1229,10 @@ class TtsService(QObject):
             payload = {
                 "id": request.request_id,
                 "type": "preload",
-                "reference_audio": str(request.reference_audio),
                 "output_dir": str(self._output_dir),
             }
+            if request.reference_audio is not None:
+                payload["reference_audio"] = str(request.reference_audio)
             timeout_ms = self._preload_timeout_ms
         else:
             payload = {

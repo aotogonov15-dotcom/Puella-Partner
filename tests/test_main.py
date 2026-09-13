@@ -11,9 +11,9 @@ from app.models.character_profile import CharacterProfile, VoiceConfig
 
 class RecordingTtsService:
     def __init__(self) -> None:
-        self.preload_requests: list[Path] = []
+        self.preload_requests: list[Path | None] = []
 
-    def preload(self, reference_audio: Path) -> str:
+    def preload(self, reference_audio: Path | None = None) -> str:
         self.preload_requests.append(reference_audio)
         return "preload-1"
 
@@ -52,14 +52,12 @@ def make_profile(*, voice_enabled: bool) -> CharacterProfile:
     )
 
 
-def test_application_lifecycle_preloads_enabled_voice() -> None:
+def test_application_lifecycle_preloads_runtime_without_character_reference() -> None:
     service = RecordingTtsService()
 
     app_main._preload_tts_for_profile(make_profile(voice_enabled=True), service)
 
-    assert service.preload_requests == [
-        (app_main.PROJECT_ROOT / "assets/private/test/reference.wav").resolve()
-    ]
+    assert service.preload_requests == [None]
 
 
 def test_application_lifecycle_does_not_preload_disabled_voice() -> None:

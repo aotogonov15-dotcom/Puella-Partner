@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -19,19 +18,16 @@ from app.services.character_profile_loader import (
 from app.services.tts_service import TtsService
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
 def _preload_tts_for_profile(
     character_profile: CharacterProfile,
     tts_service: TtsService,
 ) -> None:
-    """Start TTS preparation explicitly from the application lifecycle."""
+    """Start global TTS runtime preparation when voice output is enabled."""
 
     voice = character_profile.voice
     if voice is None or not voice.enabled:
         return
-    tts_service.preload(voice.resolve_reference_audio(PROJECT_ROOT))
+    tts_service.preload()
 
 
 def _configure_shutdown(

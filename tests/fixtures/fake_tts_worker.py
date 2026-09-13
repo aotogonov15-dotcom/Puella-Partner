@@ -42,7 +42,12 @@ for raw_line in sys.stdin:
         break
 
     if request.get("type") == "preload":
-        reference_name = Path(request["reference_audio"]).name
+        reference_value = request.get("reference_audio")
+        reference_name = (
+            Path(reference_value).name
+            if isinstance(reference_value, str)
+            else Path(request["output_dir"]).name
+        )
         if reference_name == "__preload_error__.wav":
             write_response(
                 {
