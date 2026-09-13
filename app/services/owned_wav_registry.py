@@ -5,15 +5,55 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import Enum
 import json
+import logging
 import os
 from pathlib import Path
+import stat as stat_module
 from typing import Callable
 from uuid import UUID, uuid4
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _WindowsByHandleFileInformation(ctypes.Structure):
+        _fields_ = (
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        )
+
+    class _WindowsFileDispositionInfo(ctypes.Structure):
+        _fields_ = (("DeleteFile", ctypes.c_ubyte),)
 
 
 DEFAULT_MAX_OWNED_WAV_FILES = 64
 DEFAULT_MAX_DELETED_WAV_RECORDS = 256
 DEFAULT_CLEANUP_RETRY_DELAYS_MS = (100, 500, 2_000)
+MAX_RECOVERY_MANIFEST_BYTES = 1_048_576
+OWNED_WAV_MANIFEST_SCHEMA_VERSION = 2
+RECOVERY_FILE_IDENTITY_FIELD = "recovery_file_identity"
+
+_WINDOWS_DELETE_ACCESS = 0x00010000
+_WINDOWS_FILE_READ_ATTRIBUTES = 0x00000080
+_WINDOWS_FILE_SHARE_READ = 0x00000001
+_WINDOWS_FILE_SHARE_WRITE = 0x00000002
+_WINDOWS_FILE_SHARE_DELETE = 0x00000004
+_WINDOWS_OPEN_EXISTING = 3
+_WINDOWS_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WINDOWS_FILE_DISPOSITION_INFO_CLASS = 4
+
+
+logger = logging.getLogger(__name__)
 
 
 class OwnedWavLimitExceeded(RuntimeError):
@@ -30,6 +70,15 @@ class OwnershipBoundaryError(RuntimeError):
 
 class RegistryClosedError(RuntimeError):
     """A mutation was attempted after the registry released its session lock."""
+
+
+@dataclass(frozen=True)
+class OldSessionRecoveryFailure:
+    """Observable failure that left an old session wholly or partly untouched."""
+
+    session_id: str
+    stage: str
+    detail: str
 
 
 class OwnedWavState(Enum):
@@ -73,6 +122,7 @@ class OwnedWavRecord:
     reservation_key: str
     request_id: str
     path: Path
+    original_file_identity: tuple[int, int] | None = None
     writer_started: bool = False
     writer_finished: bool = False
     referenced: bool = False
@@ -143,6 +193,10 @@ class OwnedWavRegistry:
         self._cleanup_retry_scheduler = cleanup_retry_scheduler
         self._cleanup_retry_attempts: dict[str, int] = {}
         self._cleanup_retry_scheduled: dict[str, object] = {}
+        self._old_session_recovery_failures: list[OldSessionRecoveryFailure] = []
+        self._recovered_old_session_ids: list[str] = []
+        self._live_old_session_ids: list[str] = []
+        self._recovered_old_wav_count = 0
         self._manifest_path = self.session_root / "manifest.json"
         self._lock_handle = (self.session_root / ".lock").open("a+b")
         if self._lock_handle.seek(0, os.SEEK_END) == 0:
@@ -154,6 +208,14 @@ class OwnedWavRegistry:
         except Exception:
             self._lock_handle.close()
             raise
+        try:
+            self._recover_old_sessions()
+        except Exception as exc:  # pragma: no cover - final startup safety net
+            self._record_old_session_recovery_failure(
+                "<output-root>",
+                "scan",
+                exc,
+            )
 
     def reserve(self, request_id: str) -> Path:
         self._ensure_open()
@@ -282,19 +344,39 @@ class OwnedWavRegistry:
             raise ValueError("worker response path does not match the owned expected path")
         if record.delete_confirmed:
             raise ValueError("a deleted WAV cannot become ready")
-        # A validated worker response proves the writer is physically done.
-        # Never roll that fact back when the manifest update fails.
-        updated = replace(
-            record,
-            writer_started=True,
-            writer_finished=True,
-            manifest_dirty=True,
+        identity_handle, observed_identity = self._open_owned_wav_identity_handle(
+            record.path
         )
-        self._replace_record(record, updated)
         try:
-            self._persist()
-        except (OSError, OwnershipBoundaryError):
-            self._schedule_cleanup_retry(reservation_key)
+            if (
+                record.original_file_identity is not None
+                and record.original_file_identity != observed_identity
+            ):
+                raise OwnershipBoundaryError(
+                    "owned WAV identity changed before ownership acceptance"
+                )
+            # This is the ownership boundary for a generated WAV. Keep the
+            # exact object fixed until its original native identity and the
+            # writer-finished fact are both durably represented by the atomic
+            # manifest replacement. Never roll either accepted fact back when
+            # persistence fails: a retry may persist only this captured A
+            # identity, never a later object found at the pathname.
+            updated = replace(
+                record,
+                original_file_identity=(
+                    record.original_file_identity or observed_identity
+                ),
+                writer_started=True,
+                writer_finished=True,
+                manifest_dirty=True,
+            )
+            self._replace_record(record, updated)
+            try:
+                self._persist()
+            except (OSError, OwnershipBoundaryError):
+                self._schedule_cleanup_retry(reservation_key)
+        finally:
+            self._close_owned_wav_identity_handle(identity_handle)
         return self._ack_for_reservation(reservation_key, fallback=updated)
 
     def mark_referenced(self, request_id: str) -> None:
@@ -530,6 +612,26 @@ class OwnedWavRegistry:
             or (record.cleanup_requested and not record.delete_confirmed)
         )
 
+    @property
+    def old_session_recovery_failures(
+        self,
+    ) -> tuple[OldSessionRecoveryFailure, ...]:
+        """Failures observed during this registry's best-effort startup pass."""
+
+        return tuple(self._old_session_recovery_failures)
+
+    @property
+    def recovered_old_session_ids(self) -> tuple[str, ...]:
+        return tuple(self._recovered_old_session_ids)
+
+    @property
+    def live_old_session_ids(self) -> tuple[str, ...]:
+        return tuple(self._live_old_session_ids)
+
+    @property
+    def recovered_old_wav_count(self) -> int:
+        return self._recovered_old_wav_count
+
     def can_close_safely(self) -> bool:
         return not self.pending_responsibility_keys
 
@@ -577,6 +679,914 @@ class OwnedWavRegistry:
                 f"session output directory is already locked: {self.session_root}"
             ) from exc
 
+    def _recover_old_sessions(self) -> None:
+        """Best-effort recovery of manifest-owned WAVs from dead sessions."""
+
+        try:
+            candidates = tuple(self.output_root.iterdir())
+        except OSError as exc:
+            self._record_old_session_recovery_failure(
+                "<output-root>",
+                "scan",
+                exc,
+            )
+            return
+
+        for candidate in candidates:
+            if self._path_key(candidate) == self._path_key(self.session_root):
+                continue
+            session_id = candidate.name
+            if not self._is_canonical_session_id(session_id):
+                continue
+            try:
+                self._recover_old_session(candidate, session_id)
+            except Exception as exc:
+                # Recovery must never prevent the current session from starting.
+                self._record_old_session_recovery_failure(
+                    session_id,
+                    "session",
+                    exc,
+                )
+
+    def _recover_old_session(self, session_root: Path, session_id: str) -> None:
+        session_identity = self._validated_old_session_identity(session_root)
+        lock_path = session_root / ".lock"
+        session_guard = self._open_windows_session_guard(
+            session_root,
+            session_identity,
+            lock_path,
+        )
+        try:
+            lock_handle = self._open_validated_old_file(
+                session_root,
+                session_identity,
+                lock_path,
+                require_nonempty=True,
+            )
+            lock_acquired = False
+            try:
+                lock_acquired = self._try_acquire_file_lock(lock_handle)
+                if not lock_acquired:
+                    self._live_old_session_ids.append(session_id)
+                    return
+                self._verify_opened_old_file(
+                    session_root,
+                    session_identity,
+                    lock_path,
+                    lock_handle,
+                    require_nonempty=True,
+                )
+                manifest_path = session_root / "manifest.json"
+                payload, manifest_identity = self._read_old_manifest(
+                    session_root,
+                    session_identity,
+                    manifest_path,
+                    session_id,
+                )
+                entries = self._validated_old_manifest_entries(
+                    session_root,
+                    session_identity,
+                    session_id,
+                    payload,
+                )
+
+                remaining = [raw_entry for raw_entry, _wav_path, _expected in entries]
+                made_progress = False
+                deleted_count = 0
+
+                for raw_entry, wav_path, expected_identity in entries:
+                    if expected_identity is None:
+                        try:
+                            self._validate_old_wav(
+                                session_root,
+                                session_identity,
+                                wav_path,
+                            )
+                        except FileNotFoundError:
+                            recovered_remaining = self._remove_old_manifest_entry(
+                                remaining,
+                                raw_entry,
+                            )
+                            recovered_payload = self._old_manifest_with_files(
+                                payload,
+                                recovered_remaining,
+                            )
+                            try:
+                                manifest_identity = self._persist_old_manifest(
+                                    session_root,
+                                    session_identity,
+                                    manifest_path,
+                                    manifest_identity,
+                                    recovered_payload,
+                                )
+                            except (OSError, OwnershipBoundaryError) as exc:
+                                self._record_old_session_recovery_failure(
+                                    session_id,
+                                    f"manifest:{wav_path.name}",
+                                    exc,
+                                )
+                                continue
+                            remaining = recovered_remaining
+                            payload = recovered_payload
+                            made_progress = True
+                            continue
+                        except (OSError, OwnershipBoundaryError) as exc:
+                            self._record_old_session_recovery_failure(
+                                session_id,
+                                f"legacy-identity:{wav_path.name}",
+                                exc,
+                            )
+                            continue
+                        self._record_old_session_recovery_failure(
+                            session_id,
+                            f"legacy-identity:{wav_path.name}",
+                            ValueError(
+                                "old WAV manifest lacks a durable original identity"
+                            ),
+                        )
+                        continue
+
+                    delete_handle: int | None = None
+                    try:
+                        if os.name == "nt":
+                            delete_handle = self._open_verified_windows_delete_handle(
+                                session_root,
+                                session_identity,
+                                wav_path,
+                                expected_identity,
+                            )
+                            # The exact object is now protected from replacement.
+                            # Mark that handle for deletion, durably remove its
+                            # manifest responsibility, then close the handle.
+                            self._set_windows_delete_disposition(delete_handle)
+                        else:
+                            self._validate_old_wav(
+                                session_root,
+                                session_identity,
+                                wav_path,
+                                expected_identity=expected_identity,
+                            )
+                            wav_path.unlink()
+
+                        recovered_remaining = self._remove_old_manifest_entry(
+                            remaining,
+                            raw_entry,
+                        )
+                        recovered_payload = self._old_manifest_with_files(
+                            payload,
+                            recovered_remaining,
+                        )
+                        manifest_identity = self._persist_old_manifest(
+                            session_root,
+                            session_identity,
+                            manifest_path,
+                            manifest_identity,
+                            recovered_payload,
+                        )
+                        remaining = recovered_remaining
+                        payload = recovered_payload
+                    except FileNotFoundError:
+                        try:
+                            recovered_remaining = self._remove_old_manifest_entry(
+                                remaining,
+                                raw_entry,
+                            )
+                            recovered_payload = self._old_manifest_with_files(
+                                payload,
+                                recovered_remaining,
+                            )
+                            manifest_identity = self._persist_old_manifest(
+                                session_root,
+                                session_identity,
+                                manifest_path,
+                                manifest_identity,
+                                recovered_payload,
+                            )
+                            remaining = recovered_remaining
+                            payload = recovered_payload
+                            made_progress = True
+                        except (OSError, OwnershipBoundaryError) as exc:
+                            self._record_old_session_recovery_failure(
+                                session_id,
+                                f"manifest:{wav_path.name}",
+                                exc,
+                            )
+                        continue
+                    except (OSError, OwnershipBoundaryError) as exc:
+                        self._record_old_session_recovery_failure(
+                            session_id,
+                            f"delete:{wav_path.name}",
+                            exc,
+                        )
+                        continue
+                    finally:
+                        if delete_handle is not None:
+                            self._close_windows_handle(delete_handle)
+                    made_progress = True
+                    deleted_count += 1
+
+                if made_progress:
+                    self._recovered_old_session_ids.append(session_id)
+                    self._recovered_old_wav_count += deleted_count
+            finally:
+                if lock_acquired:
+                    self._release_file_lock(lock_handle)
+                lock_handle.close()
+        finally:
+            if session_guard is not None:
+                self._close_windows_handle(session_guard)
+
+    def _validated_old_session_identity(
+        self,
+        session_root: Path,
+    ) -> tuple[int, int]:
+        self._assert_output_contained(session_root)
+        session_stat = session_root.stat(follow_symlinks=False)
+        if not stat_module.S_ISDIR(session_stat.st_mode):
+            raise OwnershipBoundaryError("old session path is not a real directory")
+        if self._is_reparse_point(session_stat):
+            raise OwnershipBoundaryError("old session directory is a reparse point")
+        resolved = session_root.resolve(strict=True)
+        if self._path_key(resolved) != self._path_key(session_root):
+            raise OwnershipBoundaryError("old session directory redirects elsewhere")
+        return (session_stat.st_dev, session_stat.st_ino)
+
+    def _validate_old_session_identity(
+        self,
+        session_root: Path,
+        expected_identity: tuple[int, int],
+    ) -> None:
+        current = self._validated_old_session_identity(session_root)
+        if current != expected_identity:
+            raise OwnershipBoundaryError("old session directory identity changed")
+
+    def _open_windows_session_guard(
+        self,
+        session_root: Path,
+        expected_identity: tuple[int, int],
+        lock_path: Path,
+    ) -> int | None:
+        """Fix a child object so its validated session cannot be replaced."""
+
+        if os.name != "nt":
+            return None
+        self._validate_old_session_identity(session_root, expected_identity)
+        path_stat = self._validated_old_regular_file(
+            session_root,
+            lock_path,
+            require_nonempty=True,
+        )
+        handle = self._open_windows_handle(
+            lock_path,
+            desired_access=_WINDOWS_FILE_READ_ATTRIBUTES,
+            share_mode=_WINDOWS_FILE_SHARE_READ | _WINDOWS_FILE_SHARE_WRITE,
+            flags=_WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        try:
+            identity, attributes, link_count = self._windows_handle_information(
+                handle
+            )
+            if (
+                identity != (path_stat.st_dev, path_stat.st_ino)
+                or attributes & _WINDOWS_FILE_ATTRIBUTE_DIRECTORY
+                or attributes & _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
+                or link_count != 1
+            ):
+                raise OwnershipBoundaryError(
+                    "old session lock identity changed"
+                )
+            # A no-FILE_SHARE_DELETE child handle prevents replacement of both
+            # the lock pathname and its containing session directory.
+            self._validate_old_session_identity(session_root, expected_identity)
+        except Exception:
+            self._close_windows_handle(handle)
+            raise
+        return handle
+
+    def _open_validated_old_file(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        path: Path,
+        *,
+        require_nonempty: bool = False,
+    ):
+        self._validate_old_session_identity(session_root, session_identity)
+        path_stat = self._validated_old_regular_file(
+            session_root,
+            path,
+            require_nonempty=require_nonempty,
+        )
+        handle = path.open("r+b")
+        try:
+            opened = os.fstat(handle.fileno())
+            if (
+                (opened.st_dev, opened.st_ino)
+                != (path_stat.st_dev, path_stat.st_ino)
+                or opened.st_nlink != 1
+                or not stat_module.S_ISREG(opened.st_mode)
+                or (require_nonempty and opened.st_size < 1)
+            ):
+                raise OwnershipBoundaryError("old session file identity changed")
+            self._validate_old_session_identity(session_root, session_identity)
+        except Exception:
+            handle.close()
+            raise
+        return handle
+
+    def _verify_opened_old_file(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        path: Path,
+        handle,
+        *,
+        require_nonempty: bool = False,
+    ) -> tuple[int, int]:
+        self._validate_old_session_identity(session_root, session_identity)
+        path_stat = self._validated_old_regular_file(
+            session_root,
+            path,
+            require_nonempty=require_nonempty,
+        )
+        opened = os.fstat(handle.fileno())
+        identity = (opened.st_dev, opened.st_ino)
+        if (
+            identity != (path_stat.st_dev, path_stat.st_ino)
+            or opened.st_nlink != 1
+            or not stat_module.S_ISREG(opened.st_mode)
+            or (require_nonempty and opened.st_size < 1)
+        ):
+            raise OwnershipBoundaryError("old session file identity changed")
+        return identity
+
+    def _validated_old_regular_file(
+        self,
+        session_root: Path,
+        path: Path,
+        *,
+        require_nonempty: bool = False,
+    ):
+        if self._path_key(path.parent) != self._path_key(session_root):
+            raise OwnershipBoundaryError("old session file is outside its directory")
+        path_stat = path.stat(follow_symlinks=False)
+        if (
+            not stat_module.S_ISREG(path_stat.st_mode)
+            or path_stat.st_nlink != 1
+            or self._is_reparse_point(path_stat)
+            or (require_nonempty and path_stat.st_size < 1)
+        ):
+            raise OwnershipBoundaryError("old session file is not an owned regular file")
+        resolved = path.resolve(strict=True)
+        if self._path_key(resolved.parent) != self._path_key(session_root):
+            raise OwnershipBoundaryError("old session file redirects elsewhere")
+        return path_stat
+
+    def _read_old_manifest(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        manifest_path: Path,
+        session_id: str,
+    ) -> tuple[dict[str, object], tuple[int, int]]:
+        handle = self._open_validated_old_file(
+            session_root,
+            session_identity,
+            manifest_path,
+        )
+        try:
+            raw = handle.read(MAX_RECOVERY_MANIFEST_BYTES + 1)
+            if len(raw) > MAX_RECOVERY_MANIFEST_BYTES:
+                raise ValueError("old session manifest is too large")
+            manifest_identity = self._verify_opened_old_file(
+                session_root,
+                session_identity,
+                manifest_path,
+                handle,
+            )
+        finally:
+            handle.close()
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("old session manifest is invalid JSON") from exc
+        if not isinstance(payload, dict) or payload.get("session_id") != session_id:
+            raise ValueError("old session manifest identity does not match")
+        schema_version = payload.get("schema_version")
+        if schema_version is not None and (
+            type(schema_version) is not int
+            or schema_version != OWNED_WAV_MANIFEST_SCHEMA_VERSION
+        ):
+            raise ValueError("old session manifest schema version is unsupported")
+        if not isinstance(payload.get("files"), list):
+            raise ValueError("old session manifest files are invalid")
+        return payload, manifest_identity
+
+    def _validated_old_manifest_entries(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        session_id: str,
+        payload: dict[str, object],
+    ) -> list[tuple[dict[str, object], Path, tuple[int, int] | None]]:
+        entries: list[tuple[dict[str, object], Path, tuple[int, int] | None]] = []
+        request_ids: set[str] = set()
+        filenames: set[str] = set()
+        reservation_keys: set[str] = set()
+        raw_files = payload["files"]
+        assert isinstance(raw_files, list)
+        for raw_entry in raw_files:
+            if not isinstance(raw_entry, dict):
+                raise ValueError("old session manifest contains a non-object entry")
+            filename = raw_entry.get("filename")
+            request_id = raw_entry.get("request_id")
+            reservation_key = raw_entry.get("reservation_key")
+            state = raw_entry.get("state")
+            if (
+                not isinstance(filename, str)
+                or not self._is_owned_wav_filename(filename)
+                or not isinstance(request_id, str)
+                or not isinstance(reservation_key, str)
+                or reservation_key != f"{session_id}:{filename}"
+                or state not in {item.value for item in OwnedWavState}
+            ):
+                raise ValueError("old session manifest ownership entry is invalid")
+            bool_fields = (
+                "writer_started",
+                "writer_finished",
+                "referenced",
+                "released",
+                "cleanup_requested",
+            )
+            if any(type(raw_entry.get(field)) is not bool for field in bool_fields):
+                raise ValueError("old session manifest facts are invalid")
+            if (
+                request_id in request_ids
+                or filename in filenames
+                or reservation_key in reservation_keys
+            ):
+                raise ValueError("old session manifest contains duplicate ownership")
+            request_ids.add(request_id)
+            filenames.add(filename)
+            reservation_keys.add(reservation_key)
+
+            wav_path = session_root / filename
+            candidate_record = OwnedWavRecord(
+                reservation_key=reservation_key,
+                request_id=request_id,
+                path=wav_path,
+                writer_started=raw_entry["writer_started"],
+                writer_finished=raw_entry["writer_finished"],
+                referenced=raw_entry["referenced"],
+                released=raw_entry["released"],
+                cleanup_requested=raw_entry["cleanup_requested"],
+                cleanup_intent_durable=raw_entry["cleanup_requested"],
+            )
+            if candidate_record.state.value != state:
+                raise ValueError("old session manifest state contradicts its facts")
+            if candidate_record.referenced and not candidate_record.writer_finished:
+                raise ValueError("old session manifest reference lacks a finished writer")
+            if candidate_record.released and not candidate_record.referenced:
+                raise ValueError("old session manifest release lacks a reference")
+
+            # Recovery consumes the identity captured at original ownership.
+            # It must never inspect the current pathname and promote that
+            # object's identity into the expected identity.
+            expected_identity = self._recovery_identity_from_entry(raw_entry)
+            entries.append((raw_entry, wav_path, expected_identity))
+        return entries
+
+    def _validate_old_wav(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        wav_path: Path,
+        *,
+        expected_identity: tuple[int, int] | None = None,
+    ):
+        self._validate_old_session_identity(session_root, session_identity)
+        wav_stat = self._validated_old_regular_file(session_root, wav_path)
+        identity = (wav_stat.st_dev, wav_stat.st_ino)
+        if expected_identity is not None and identity != expected_identity:
+            raise OwnershipBoundaryError("old WAV identity changed before deletion")
+        return wav_stat
+
+    def _open_owned_wav_identity_handle(
+        self,
+        wav_path: Path,
+    ) -> tuple[int, tuple[int, int]]:
+        """Open the generated object and keep it fixed through manifest commit."""
+
+        self._assert_owned_path(wav_path)
+        if os.name == "nt":
+            try:
+                handle = self._open_windows_handle(
+                    wav_path,
+                    desired_access=(
+                        _WINDOWS_DELETE_ACCESS | _WINDOWS_FILE_READ_ATTRIBUTES
+                    ),
+                    # Attribute-only handles do not make pathname rename/delete
+                    # operations conflict with this open, even when share mode
+                    # is zero. Holding DELETE access while omitting
+                    # FILE_SHARE_DELETE fixes this exact pathname binding until
+                    # the ownership facts are durable.
+                    share_mode=0,
+                    flags=_WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+            except OSError as exc:
+                raise OwnershipBoundaryError(
+                    "generated WAV could not be fixed for ownership acceptance"
+                ) from exc
+            try:
+                identity, attributes, link_count = self._windows_handle_information(
+                    handle
+                )
+                self._validate_windows_old_wav_information(attributes, link_count)
+                self._validate_session_identity()
+            except Exception:
+                self._close_windows_handle(handle)
+                raise
+            return handle, identity
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            handle = os.open(wav_path, flags)
+        except OSError as exc:
+            raise OwnershipBoundaryError(
+                "generated WAV could not be fixed for ownership acceptance"
+            ) from exc
+        try:
+            opened = os.fstat(handle)
+            if not stat_module.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise OwnershipBoundaryError(
+                    "generated WAV handle is not an owned regular file"
+                )
+            self._validate_session_identity()
+        except Exception:
+            os.close(handle)
+            raise
+        return handle, (opened.st_dev, opened.st_ino)
+
+    @staticmethod
+    def _close_owned_wav_identity_handle(handle: int) -> None:
+        if os.name == "nt":
+            OwnedWavRegistry._close_windows_handle(handle)
+        else:
+            os.close(handle)
+
+    def _open_verified_windows_delete_handle(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        wav_path: Path,
+        expected_identity: tuple[int, int],
+    ) -> int:
+        """Open and fix the exact verified object until disposition and commit."""
+
+        handle = self._open_windows_handle(
+            wav_path,
+            desired_access=(
+                _WINDOWS_DELETE_ACCESS | _WINDOWS_FILE_READ_ATTRIBUTES
+            ),
+            # Exclusive sharing also omits FILE_SHARE_DELETE. No later open can
+            # obtain rename/delete access while this handle is alive.
+            share_mode=0,
+            flags=_WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        try:
+            identity, attributes, link_count = self._windows_handle_information(handle)
+            self._validate_windows_old_wav_information(
+                attributes,
+                link_count,
+            )
+            if identity != expected_identity:
+                raise OwnershipBoundaryError(
+                    "old WAV object changed after identity verification"
+                )
+            self._validate_old_session_identity(session_root, session_identity)
+        except Exception:
+            self._close_windows_handle(handle)
+            raise
+        return handle
+
+    @staticmethod
+    def _validate_windows_old_wav_information(
+        attributes: int,
+        link_count: int,
+    ) -> None:
+        if (
+            attributes & _WINDOWS_FILE_ATTRIBUTE_DIRECTORY
+            or attributes & _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
+            or link_count != 1
+        ):
+            raise OwnershipBoundaryError(
+                "old WAV handle is not an owned regular file"
+            )
+
+    @staticmethod
+    def _serialized_recovery_identity(
+        identity: tuple[int, int],
+    ) -> dict[str, int]:
+        return {
+            "volume_serial_number": identity[0],
+            "file_id": identity[1],
+        }
+
+    @staticmethod
+    def _recovery_identity_from_entry(
+        raw_entry: dict[str, object],
+    ) -> tuple[int, int] | None:
+        if RECOVERY_FILE_IDENTITY_FIELD not in raw_entry:
+            return None
+        raw_identity = raw_entry[RECOVERY_FILE_IDENTITY_FIELD]
+        if not isinstance(raw_identity, dict):
+            raise ValueError("old WAV durable recovery identity is invalid")
+        volume_serial = raw_identity.get("volume_serial_number")
+        file_id = raw_identity.get("file_id")
+        if (
+            set(raw_identity) != {"volume_serial_number", "file_id"}
+            or type(volume_serial) is not int
+            or type(file_id) is not int
+            or not 0 <= volume_serial <= 0xFFFFFFFF
+            or not 0 <= file_id <= 0xFFFFFFFFFFFFFFFF
+        ):
+            raise ValueError("old WAV durable recovery identity is invalid")
+        return volume_serial, file_id
+
+    @staticmethod
+    def _old_manifest_with_files(
+        payload: dict[str, object],
+        files: list[dict[str, object]],
+    ) -> dict[str, object]:
+        updated = dict(payload)
+        updated["files"] = files
+        return updated
+
+    @staticmethod
+    def _remove_old_manifest_entry(
+        entries: list[dict[str, object]],
+        removed: dict[str, object],
+    ) -> list[dict[str, object]]:
+        reservation_key = removed["reservation_key"]
+        updated = [
+            entry
+            for entry in entries
+            if entry["reservation_key"] != reservation_key
+        ]
+        if len(updated) != len(entries) - 1:
+            raise ValueError("old WAV recovery entry identity is ambiguous")
+        return updated
+
+    @staticmethod
+    def _open_windows_handle(
+        path: Path,
+        *,
+        desired_access: int,
+        share_mode: int,
+        flags: int,
+    ) -> int:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create_file.restype = wintypes.HANDLE
+        handle = create_file(
+            os.fspath(path),
+            desired_access,
+            share_mode,
+            None,
+            _WINDOWS_OPEN_EXISTING,
+            flags,
+            None,
+        )
+        if handle == ctypes.c_void_p(-1).value:
+            OwnedWavRegistry._raise_windows_error(path)
+        return int(handle)
+
+    @staticmethod
+    def _windows_handle_information(
+        handle: int,
+    ) -> tuple[tuple[int, int], int, int]:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_information = kernel32.GetFileInformationByHandle
+        get_information.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(_WindowsByHandleFileInformation),
+        )
+        get_information.restype = wintypes.BOOL
+        information = _WindowsByHandleFileInformation()
+        if not get_information(wintypes.HANDLE(handle), ctypes.byref(information)):
+            OwnedWavRegistry._raise_windows_error()
+        file_id = information.nFileIndexHigh << 32 | information.nFileIndexLow
+        return (
+            (information.dwVolumeSerialNumber, file_id),
+            information.dwFileAttributes,
+            information.nNumberOfLinks,
+        )
+
+    @staticmethod
+    def _set_windows_delete_disposition(handle: int) -> None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        set_information = kernel32.SetFileInformationByHandle
+        set_information.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        )
+        set_information.restype = wintypes.BOOL
+        disposition = _WindowsFileDispositionInfo(1)
+        if not set_information(
+            wintypes.HANDLE(handle),
+            _WINDOWS_FILE_DISPOSITION_INFO_CLASS,
+            ctypes.byref(disposition),
+            ctypes.sizeof(disposition),
+        ):
+            OwnedWavRegistry._raise_windows_error()
+
+    @staticmethod
+    def _close_windows_handle(handle: int) -> None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        if not close_handle(wintypes.HANDLE(handle)):
+            OwnedWavRegistry._raise_windows_error()
+
+    @staticmethod
+    def _raise_windows_error(path: Path | None = None) -> None:
+        error = ctypes.WinError(ctypes.get_last_error())
+        if path is not None:
+            error.filename = os.fspath(path)
+        raise error
+
+    def _persist_old_manifest(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        manifest_path: Path,
+        manifest_identity: tuple[int, int],
+        payload: dict[str, object],
+    ) -> tuple[int, int]:
+        serialized = json.dumps(payload, ensure_ascii=False)
+        temporary = session_root / f".manifest-recovery-{uuid4().hex}.tmp"
+        handle = None
+        created_identity: tuple[int, int] | None = None
+        try:
+            self._validate_old_session_identity(session_root, session_identity)
+            handle = temporary.open("x", encoding="utf-8", newline="\n")
+            opened = os.fstat(handle.fileno())
+            created_identity = (opened.st_dev, opened.st_ino)
+            if opened.st_nlink != 1 or not stat_module.S_ISREG(opened.st_mode):
+                raise OwnershipBoundaryError("recovery manifest temp is not owned")
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+            self._verify_recovery_temp(
+                session_root,
+                session_identity,
+                temporary,
+                created_identity,
+            )
+            handle.close()
+            handle = None
+            self._verify_recovery_temp(
+                session_root,
+                session_identity,
+                temporary,
+                created_identity,
+            )
+            manifest_stat = self._validated_old_regular_file(
+                session_root,
+                manifest_path,
+            )
+            if (manifest_stat.st_dev, manifest_stat.st_ino) != manifest_identity:
+                raise OwnershipBoundaryError("old manifest identity changed")
+            os.replace(temporary, manifest_path)
+            return created_identity
+        except Exception:
+            if handle is not None:
+                handle.close()
+            if created_identity is not None:
+                self._remove_recovery_temp(
+                    session_root,
+                    session_identity,
+                    temporary,
+                    created_identity,
+                )
+            raise
+
+    def _verify_recovery_temp(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        temporary: Path,
+        expected_identity: tuple[int, int],
+    ) -> None:
+        self._validate_old_session_identity(session_root, session_identity)
+        temp_stat = self._validated_old_regular_file(session_root, temporary)
+        if (temp_stat.st_dev, temp_stat.st_ino) != expected_identity:
+            raise OwnershipBoundaryError("recovery manifest temp identity changed")
+
+    def _remove_recovery_temp(
+        self,
+        session_root: Path,
+        session_identity: tuple[int, int],
+        temporary: Path,
+        expected_identity: tuple[int, int],
+    ) -> None:
+        try:
+            self._verify_recovery_temp(
+                session_root,
+                session_identity,
+                temporary,
+                expected_identity,
+            )
+            temporary.unlink()
+        except (FileNotFoundError, OSError, OwnershipBoundaryError):
+            return
+
+    @staticmethod
+    def _try_acquire_file_lock(handle) -> bool:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
+    def _release_file_lock(handle) -> None:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            # Closing the handle still releases an OS-owned lock.
+            return
+
+    def _record_old_session_recovery_failure(
+        self,
+        session_id: str,
+        stage: str,
+        error: Exception,
+    ) -> None:
+        failure = OldSessionRecoveryFailure(
+            session_id=session_id,
+            stage=stage,
+            detail=str(error) or type(error).__name__,
+        )
+        self._old_session_recovery_failures.append(failure)
+        logger.warning(
+            "Owned WAV recovery left old session %s untouched during %s: %s",
+            session_id,
+            stage,
+            failure.detail,
+        )
+
+    @staticmethod
+    def _is_canonical_session_id(value: str) -> bool:
+        try:
+            return len(value) == 32 and UUID(value).hex == value
+        except (ValueError, AttributeError):
+            return False
+
+    @staticmethod
+    def _is_owned_wav_filename(value: str) -> bool:
+        if len(value) != 36 or not value.endswith(".wav"):
+            return False
+        try:
+            return UUID(value[:-4]).hex == value[:-4]
+        except (ValueError, AttributeError):
+            return False
+
+    @staticmethod
+    def _is_reparse_point(path_stat) -> bool:
+        attributes = getattr(path_stat, "st_file_attributes", 0)
+        reparse_flag = getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        return bool(reparse_flag and attributes & reparse_flag)
+
     def _delete_after_acceptance(
         self,
         reservation_key: str,
@@ -617,32 +1627,53 @@ class OwnedWavRegistry:
             current = self._required_reservation(reservation_key)
         if not current.cleanup_intent_durable:
             return self._make_ack(current)
+        delete_handle: int | None = None
         try:
-            current.path.unlink(missing_ok=True)
-        except OSError:
-            self._schedule_cleanup_retry(reservation_key)
-            return self._make_ack(current)
-        # Successful unlink (including confirmed absence) is a physical fact.
-        # Preserve it in memory even when the following manifest update fails.
-        deleted = replace(
-            current,
-            delete_confirmed=True,
-            manifest_dirty=True,
-        )
-        self._replace_record(current, deleted)
-        try:
-            self._persist()
-        except (OSError, OwnershipBoundaryError):
-            self._schedule_cleanup_retry(reservation_key)
-            return self._ack_for_reservation(
-                reservation_key,
-                fallback=deleted,
+            try:
+                if os.name == "nt" and current.original_file_identity is not None:
+                    delete_handle = self._open_verified_windows_delete_handle(
+                        self.session_root,
+                        self._session_identity,
+                        current.path,
+                        current.original_file_identity,
+                    )
+                    self._set_windows_delete_disposition(delete_handle)
+                else:
+                    current.path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                # Absence is the same physical fact as missing_ok=True unlink.
+                pass
+            except (OSError, OwnershipBoundaryError):
+                self._schedule_cleanup_retry(reservation_key)
+                return self._make_ack(current)
+
+            # Successful unlink, exact-handle delete disposition, or confirmed
+            # absence is a physical fact. Preserve it in memory even when the
+            # following manifest update fails. On Windows the verified handle
+            # remains open through the manifest commit, so pathname replacement
+            # cannot redirect this deletion to an unowned object.
+            deleted = replace(
+                current,
+                delete_confirmed=True,
+                manifest_dirty=True,
             )
-        persisted = self._required_reservation(reservation_key)
-        ack = self._make_ack(persisted)
-        self._clear_cleanup_retry(reservation_key)
-        self._compact_deleted_records()
-        return ack
+            self._replace_record(current, deleted)
+            try:
+                self._persist()
+            except (OSError, OwnershipBoundaryError):
+                self._schedule_cleanup_retry(reservation_key)
+                return self._ack_for_reservation(
+                    reservation_key,
+                    fallback=deleted,
+                )
+            persisted = self._required_reservation(reservation_key)
+            ack = self._make_ack(persisted)
+            self._clear_cleanup_retry(reservation_key)
+            self._compact_deleted_records()
+            return ack
+        finally:
+            if delete_handle is not None:
+                self._close_windows_handle(delete_handle)
 
     def _retry_reservation(self, reservation_key: str) -> OwnedWavHandoffAck:
         record = self._required_reservation(reservation_key)
@@ -858,6 +1889,7 @@ class OwnedWavRegistry:
         self._ensure_open()
         self._validate_session_identity()
         payload = {
+            "schema_version": OWNED_WAV_MANIFEST_SCHEMA_VERSION,
             "session_id": self.session_id,
             "files": [
                 {
@@ -876,6 +1908,17 @@ class OwnedWavRegistry:
                     "referenced": record.referenced,
                     "released": record.released,
                     "cleanup_requested": record.cleanup_requested,
+                    **(
+                        {
+                            RECOVERY_FILE_IDENTITY_FIELD: (
+                                self._serialized_recovery_identity(
+                                    record.original_file_identity
+                                )
+                            )
+                        }
+                        if record.original_file_identity is not None
+                        else {}
+                    ),
                 }
                 for record in self._records.values()
                 if not record.delete_confirmed

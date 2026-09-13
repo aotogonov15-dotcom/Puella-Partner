@@ -143,6 +143,7 @@ class _SpeechChunkRecord:
     reservation_key: str | None = None
     playback_item_id: str | None = None
     output_released: bool = False
+    outstanding_accounted: bool = False
 
     def snapshot(self) -> SpeechChunkSnapshot:
         return SpeechChunkSnapshot(
@@ -166,7 +167,8 @@ class _Interaction:
     status: SpeechInteractionStatus = SpeechInteractionStatus.ACTIVE
     chunks: list[_SpeechChunkRecord] = field(default_factory=list)
     backlog: deque[_SpeechChunkRecord] = field(default_factory=deque)
-    backlog_chars: int = 0
+    outstanding_speech_chunks: int = 0
+    outstanding_speech_chars: int = 0
     raw_parts: list[str] = field(default_factory=list)
     raw_chars: int = 0
     stream_finished: bool = False
@@ -566,8 +568,28 @@ class AssistantSpeechPipeline(QObject):
     def _accept_chunks(
         self, interaction: _Interaction, chunks: list[TextChunk]
     ) -> None:
+        if interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
+        if self._speech_backlog_limit_exceeded(interaction):
+            self._fail_limit(
+                interaction,
+                "speech_backlog_limit",
+                "音声生成backlogの上限を超えました。",
+            )
+            return
+
         for chunk in chunks:
             if interaction.status is not SpeechInteractionStatus.ACTIVE:
+                return
+            if chunk.is_speakable and self._speech_backlog_limit_exceeded(
+                interaction,
+                extra_chunk_chars=len(chunk.raw_text),
+            ):
+                self._fail_limit(
+                    interaction,
+                    "speech_backlog_limit",
+                    "音声生成backlogの上限を超えました。",
+                )
                 return
             if len(interaction.chunks) >= self._interaction_chunks:
                 self._fail_limit(
@@ -589,20 +611,54 @@ class AssistantSpeechPipeline(QObject):
             )
             interaction.chunks.append(record)
             if chunk.is_speakable:
+                self._register_outstanding(interaction, record)
                 interaction.backlog.append(record)
-                interaction.backlog_chars += len(chunk.raw_text)
                 self._refill(interaction)
-                if (
-                    len(interaction.backlog) > self._backlog_chunks
-                    or interaction.backlog_chars > self._backlog_chars
-                ):
-                    self._fail_limit(
-                        interaction,
-                        "speech_backlog_limit",
-                        "音声生成backlogの上限を超えました。",
-                    )
-                    return
             self._enqueue_ready_in_order(interaction)
+
+    def _speech_backlog_limit_exceeded(
+        self,
+        interaction: _Interaction,
+        *,
+        extra_chunk_chars: int | None = None,
+    ) -> bool:
+        extra_chunks = 1 if extra_chunk_chars is not None else 0
+        return (
+            interaction.outstanding_speech_chunks + extra_chunks
+            > self._backlog_chunks
+            or interaction.outstanding_speech_chars
+            + (extra_chunk_chars or 0)
+            + len(interaction.chunker.remainder)
+            > self._backlog_chars
+        )
+
+    @staticmethod
+    def _register_outstanding(
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+    ) -> None:
+        if record.outstanding_accounted:
+            return
+        record.outstanding_accounted = True
+        interaction.outstanding_speech_chunks += 1
+        interaction.outstanding_speech_chars += len(record.raw_text)
+
+    @staticmethod
+    def _settle_outstanding(
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+    ) -> bool:
+        if not record.outstanding_accounted:
+            return False
+        record.outstanding_accounted = False
+        interaction.outstanding_speech_chunks -= 1
+        interaction.outstanding_speech_chars -= len(record.raw_text)
+        if (
+            interaction.outstanding_speech_chunks < 0
+            or interaction.outstanding_speech_chars < 0
+        ):
+            raise RuntimeError("speech backlog accounting became negative")
+        return True
 
     def _ahead_count(self, interaction: _Interaction) -> int:
         count = len(self._physical_tts_requests)
@@ -632,7 +688,6 @@ class AssistantSpeechPipeline(QObject):
             and self._ahead_count(interaction) < self._ahead_chunks
         ):
             record = interaction.backlog.popleft()
-            interaction.backlog_chars -= len(record.raw_text)
             request_id = uuid4().hex
             submission_token = TtsSubmissionToken()
             record.submission_token = submission_token
@@ -990,6 +1045,7 @@ class AssistantSpeechPipeline(QObject):
                 return
             playback_started = record.status is SpeechChunkStatus.PLAYING
             record.status = SpeechChunkStatus.CONSUMED
+            self._settle_outstanding(interaction, record)
             if playback_started and event.completed_at is not None:
                 interaction.last_playback_completed_at = event.completed_at
             self._refill(interaction)
@@ -1078,7 +1134,6 @@ class AssistantSpeechPipeline(QObject):
             self._current_interaction_id = None
         interaction.chunker.abort()
         interaction.backlog.clear()
-        interaction.backlog_chars = 0
 
         for chunk in interaction.chunks:
             if chunk.status is SpeechChunkStatus.GENERATING:
@@ -1092,6 +1147,7 @@ class AssistantSpeechPipeline(QObject):
                 SpeechChunkStatus.PLAYING,
             }:
                 chunk.status = SpeechChunkStatus.CANCELLED
+            self._settle_outstanding(interaction, chunk)
 
         if operation.request_ids:
             self._tts_service.cancel_pending(operation.request_ids)
