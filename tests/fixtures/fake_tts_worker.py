@@ -121,8 +121,21 @@ for raw_line in sys.stdin:
                     "protocol_version": 3,
                     "capabilities": ["no_ref", "prepared_voice_handles"],
                     "runtime_generation": runtime_generation,
+                    "future_metadata": {"additive": True},
                 }
             )
+        malformed_preload_fields = {
+            "v3-bad-protocol-version": ("protocol_version", "3"),
+            "v3-bad-capabilities-type": ("capabilities", "prepared_voice_handles"),
+            "v3-bad-capabilities-member": (
+                "capabilities",
+                ["prepared_voice_handles", 3],
+            ),
+            "v3-bad-runtime-generation": ("runtime_generation", 3),
+        }
+        malformed_preload = malformed_preload_fields.get(request_id)
+        if malformed_preload is not None:
+            response[malformed_preload[0]] = malformed_preload[1]
         write_response(response)
         if reference_name == "__exit_after_preload__.wav":
             time.sleep(0.05)
@@ -146,6 +159,20 @@ for raw_line in sys.stdin:
                 }
             )
             continue
+        if request_id == "prepare-runtime-unavailable":
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {
+                        "code": "runtime_unavailable",
+                        "message": "fake runtime generation mismatch",
+                        "stage": "runtime",
+                        "reason": "runtime_generation_mismatch",
+                    },
+                }
+            )
+            continue
         try:
             handle, revision, cache_hit = acquire_reference(reference)
         except (OSError, ValueError):
@@ -157,16 +184,24 @@ for raw_line in sys.stdin:
                 }
             )
             continue
-        write_response(
-            {
-                "id": request_id,
-                "ok": True,
-                "prepared_voice_id": handle,
-                "runtime_generation": runtime_generation,
-                "reference_revision": revision,
-                "cache_hit": cache_hit,
-            }
-        )
+        response = {
+            "id": request_id,
+            "ok": True,
+            "prepared_voice_id": handle,
+            "runtime_generation": runtime_generation,
+            "reference_revision": revision,
+            "cache_hit": cache_hit,
+        }
+        malformed_prepare_fields = {
+            "prepare-bad-id": ("prepared_voice_id", 3),
+            "prepare-bad-runtime": ("runtime_generation", 3),
+            "prepare-bad-revision": ("reference_revision", 3),
+            "prepare-bad-cache-hit": ("cache_hit", "yes"),
+        }
+        malformed_prepare = malformed_prepare_fields.get(request_id)
+        if malformed_prepare is not None:
+            response[malformed_prepare[0]] = malformed_prepare[1]
+        write_response(response)
         continue
 
     text = request.get("text")
@@ -192,6 +227,32 @@ for raw_line in sys.stdin:
                 "id": request_id,
                 "ok": False,
                 "error": {"code": "stale_handle", "message": "fake stale handle"},
+            }
+        )
+        continue
+    if text == "__runtime_unavailable__":
+        write_response(
+            {
+                "id": request_id,
+                "ok": False,
+                "error": {
+                    "code": "runtime_unavailable",
+                    "message": "fake runtime generation mismatch",
+                    "stage": "runtime",
+                    "reason": "runtime_generation_mismatch",
+                },
+            }
+        )
+        continue
+    if text == "__output_save_failed__":
+        write_response(
+            {
+                "id": request_id,
+                "ok": False,
+                "error": {
+                    "code": "output_save_failed",
+                    "message": "fake output save failure",
+                },
             }
         )
         continue
@@ -244,6 +305,7 @@ for raw_line in sys.stdin:
     if text == "__hang_after_shutdown_ack__":
         hang_after_shutdown_ack = True
 
+    runtime_loaded = True
     output_path = Path(request["output_path"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(b"RIFF-fake-wave")
@@ -301,6 +363,16 @@ for raw_line in sys.stdin:
                 "cache_hit": cache_hit,
             }
         )
+    malformed_generation_fields = {
+        "__bad_prepared_voice_id__": ("prepared_voice_id", 3),
+        "__bad_runtime_generation__": ("runtime_generation", 3),
+        "__bad_reference_revision__": ("reference_revision", 3),
+        "__bad_cached__": ("cached", "yes"),
+        "__bad_cache_hit__": ("cache_hit", "yes"),
+    }
+    malformed_generation = malformed_generation_fields.get(text)
+    if malformed_generation is not None:
+        response[malformed_generation[0]] = malformed_generation[1]
     write_response(response)
     if text == "__success_then_exit__":
         raise SystemExit(0)

@@ -331,6 +331,7 @@ class _QueuedGenerationRequest:
     is_first_request: bool
     worker_startup_required: bool
     submission_token: TtsSubmissionToken | None
+    runtime_generation: str | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -421,6 +422,7 @@ class _WorkerGenerationRecord:
     protocol_version: int | None = None
     capabilities: frozenset[str] = frozenset()
     runtime_generation: str | None = None
+    capability_negotiation_complete: bool = False
     start_timer: QTimer | None = None
     request_timer: QTimer | None = None
     shutdown_timer: QTimer | None = None
@@ -594,17 +596,33 @@ class TtsService(QObject):
     @property
     def protocol_version(self) -> int | None:
         worker = self._current_worker
-        return worker.protocol_version if self._owns_current_runtime(worker) else None
+        return (
+            worker.protocol_version
+            if self._current_capability_negotiation_complete(worker)
+            else None
+        )
 
     @property
     def capabilities(self) -> frozenset[str]:
         worker = self._current_worker
-        return worker.capabilities if self._owns_current_runtime(worker) else frozenset()
+        return (
+            worker.capabilities
+            if self._current_capability_negotiation_complete(worker)
+            else frozenset()
+        )
 
     @property
     def runtime_generation(self) -> str | None:
         worker = self._current_worker
-        return worker.runtime_generation if self._owns_current_runtime(worker) else None
+        return (
+            worker.runtime_generation
+            if self._current_capability_negotiation_complete(worker)
+            else None
+        )
+
+    @property
+    def capability_negotiation_complete(self) -> bool:
+        return self._current_capability_negotiation_complete(self._current_worker)
 
     @property
     def supports_prepared_voice_handles(self) -> bool:
@@ -622,6 +640,7 @@ class TtsService(QObject):
         if (
             not self._owns_current_runtime(worker)
             or worker is None
+            or not worker.capability_negotiation_complete
             or PREPARED_VOICE_CAPABILITY not in worker.capabilities
             or binding.worker_generation != worker.generation
             or binding.runtime_generation != worker.runtime_generation
@@ -772,6 +791,7 @@ class TtsService(QObject):
             self._preload_state == TtsPreloadState.READY
             and self.is_running
             and not self._forced_stopping
+            and self.capability_negotiation_complete
         ):
             return self._preload_request_id or request_id
 
@@ -1540,7 +1560,13 @@ class TtsService(QObject):
             )
             return
 
-        self._invalidate_prepared_voice_binding("worker generation changed")
+        if self._current_worker is not None:
+            self._clear_worker_capability_negotiation(
+                self._current_worker,
+                "worker generation changed",
+            )
+        else:
+            self._invalidate_prepared_voice_binding("worker generation changed")
         if self._current_worker is not None and not self._external_process:
             retired_process = self._process
             self._process = QProcess(self)
@@ -1614,6 +1640,16 @@ class TtsService(QObject):
             and self._generation_transition is None
         )
 
+    def _current_capability_negotiation_complete(
+        self,
+        worker: _WorkerGenerationRecord | None,
+    ) -> bool:
+        return bool(
+            self._owns_current_runtime(worker)
+            and worker is not None
+            and worker.capability_negotiation_complete
+        )
+
     def _activate_reference(
         self,
         reference: VoiceReferenceSnapshot | None,
@@ -1646,6 +1682,33 @@ class TtsService(QObject):
         )
         self._prepared_voice_binding = None
 
+    def _clear_worker_capability_negotiation(
+        self,
+        worker: _WorkerGenerationRecord,
+        reason: str,
+    ) -> None:
+        """Detach generation-scoped B2 state without retiring the worker."""
+
+        self._invalidate_prepared_voice_binding(reason)
+        worker.protocol_version = None
+        worker.capabilities = frozenset()
+        worker.runtime_generation = None
+        worker.capability_negotiation_complete = False
+
+    def _invalidate_current_runtime_state(
+        self,
+        worker: _WorkerGenerationRecord,
+        reason: str,
+    ) -> None:
+        """Forget B2 state proven unusable by the current worker generation."""
+
+        if not self._owns_current_runtime(worker):
+            return
+        self._clear_worker_capability_negotiation(worker, reason)
+        worker.readiness_state = TtsPreloadState.NOT_STARTED
+        worker.readiness_request_id = None
+        self._set_preload_state(TtsPreloadState.NOT_STARTED)
+
     def _observe_runtime_generation(
         self,
         worker: _WorkerGenerationRecord,
@@ -1674,6 +1737,7 @@ class TtsService(QObject):
         if (
             self._closing
             or not self._owns_current_runtime(worker)
+            or not worker.capability_negotiation_complete
             or PREPARED_VOICE_CAPABILITY not in worker.capabilities
             or worker.runtime_generation != runtime_generation
             or reference_epoch != self._reference_epoch
@@ -1755,6 +1819,11 @@ class TtsService(QObject):
             }
             timeout_ms = self._generation_timeout_ms
         else:
+            request.runtime_generation = (
+                worker.runtime_generation
+                if worker.capability_negotiation_complete
+                else None
+            )
             payload = {
                 "id": request.request_id,
                 "type": "generate",
@@ -1928,6 +1997,15 @@ class TtsService(QObject):
             if not isinstance(code, str) or not isinstance(message, str):
                 self._protocol_failure("TTS workerのerror responseが正しくありません。")
                 return False
+            if code == "runtime_unavailable":
+                self._invalidate_current_runtime_state(
+                    worker,
+                    "worker reported runtime unavailable",
+                )
+            elif code == "stale_handle":
+                self._invalidate_prepared_voice_binding(
+                    "worker rejected prepared voice handle"
+                )
             self._complete_active_failure(code, message)
             return True
 
@@ -1968,27 +2046,36 @@ class TtsService(QObject):
             if worker.request_timer is not None:
                 worker.request_timer.stop()
             self._active = None
-            worker.readiness_state = TtsPreloadState.READY
-            worker.readiness_request_id = request.request_id
-            worker.protocol_version = protocol_version_value
-            worker.capabilities = capabilities
-            if runtime_generation is not None:
-                self._observe_runtime_generation(worker, runtime_generation)
+            adopt_negotiation = (
+                not self._closing and self._owns_current_runtime(worker)
+            )
+            if adopt_negotiation:
+                worker.readiness_state = TtsPreloadState.READY
+                worker.readiness_request_id = request.request_id
+                worker.protocol_version = protocol_version_value
+                worker.capabilities = capabilities
+                if runtime_generation is not None:
+                    self._observe_runtime_generation(worker, runtime_generation)
+                else:
+                    worker.runtime_generation = None
+                    self._invalidate_prepared_voice_binding(
+                        "legacy preload has no runtime generation"
+                    )
+                worker.capability_negotiation_complete = True
+                if PREPARED_VOICE_CAPABILITY in capabilities:
+                    logger.info(
+                        "TTS Prepared voice capability detected (protocol=%s, worker_generation=%s)",
+                        protocol_version_value,
+                        worker.generation,
+                    )
             else:
-                worker.runtime_generation = None
-                self._invalidate_prepared_voice_binding(
-                    "legacy preload has no runtime generation"
-                )
-            if PREPARED_VOICE_CAPABILITY in capabilities:
-                logger.info(
-                    "TTS Prepared voice capability detected (protocol=%s, worker_generation=%s)",
-                    protocol_version_value,
-                    worker.generation,
-                )
+                worker.readiness_state = TtsPreloadState.NOT_STARTED
+                worker.readiness_request_id = None
             self._last_preload_failure = None
             request.notification_state = _NotificationState.EMITTING
             try:
-                self._set_preload_state(TtsPreloadState.READY)
+                if adopt_negotiation:
+                    self._set_preload_state(TtsPreloadState.READY)
                 self.preload_succeeded.emit(
                     TtsPreloadResult(
                         request_id=request.request_id,
@@ -2050,9 +2137,11 @@ class TtsService(QObject):
             if worker.request_timer is not None:
                 worker.request_timer.stop()
             self._active = None
-            self._observe_runtime_generation(worker, runtime_generation)
             binding = None
-            if runtime_generation == request.runtime_generation:
+            if (
+                runtime_generation == request.runtime_generation
+                and worker.runtime_generation == request.runtime_generation
+            ):
                 binding = self._install_prepared_voice_binding(
                     worker=worker,
                     reference=request.reference,
@@ -2138,24 +2227,35 @@ class TtsService(QObject):
         if not self._claim_terminal(request, "succeeded"):
             return True
         self._active = None
-        if runtime_generation is not None:
-            self._observe_runtime_generation(worker, runtime_generation)
-        if (
-            not request.no_ref
+        metadata_is_current = (
+            not self._closing
+            and self._owns_current_runtime(worker)
+            and worker.capability_negotiation_complete
+            and not request.no_ref
             and request.reference_snapshot is not None
-            and prepared_voice_id is not None
-            and runtime_generation is not None
-            and reference_revision is not None
-        ):
-            self._install_prepared_voice_binding(
-                worker=worker,
-                reference=request.reference_snapshot,
-                reference_epoch=request.reference_epoch,
-                prepared_voice_id=prepared_voice_id,
-                runtime_generation=runtime_generation,
-                reference_revision=reference_revision,
-                source="generation fallback" if cache_hit is False else "generation",
-            )
+            and request.reference_epoch == self._reference_epoch
+            and request.reference_snapshot == self._intended_reference
+            and request.runtime_generation is not None
+            and worker.runtime_generation == request.runtime_generation
+        )
+        if metadata_is_current and runtime_generation is not None:
+            if runtime_generation != request.runtime_generation:
+                self._invalidate_current_runtime_state(
+                    worker,
+                    "generation reported a replaced runtime",
+                )
+            elif prepared_voice_id is not None and reference_revision is not None:
+                self._install_prepared_voice_binding(
+                    worker=worker,
+                    reference=request.reference_snapshot,
+                    reference_epoch=request.reference_epoch,
+                    prepared_voice_id=prepared_voice_id,
+                    runtime_generation=runtime_generation,
+                    reference_revision=reference_revision,
+                    source=(
+                        "generation fallback" if cache_hit is False else "generation"
+                    ),
+                )
         worker.readiness_state = TtsPreloadState.READY
         self._last_preload_failure = None
         obligation.awaiting_output_decision = True
@@ -2651,10 +2751,7 @@ class TtsService(QObject):
         finally:
             transition.residual_processing_complete = True
             transition.process_finalized = True
-            worker.protocol_version = None
-            worker.capabilities = frozenset()
-            worker.runtime_generation = None
-            self._invalidate_prepared_voice_binding("worker exited")
+            self._clear_worker_capability_negotiation(worker, "worker exited")
             worker.lifecycle = _WorkerLifecycle.RETIRED
             for obligation in tuple(self._output_obligations.values()):
                 if obligation.worker_generation == worker.generation:
