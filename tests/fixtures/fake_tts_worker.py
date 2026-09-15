@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,38 @@ def write_response(response: object) -> None:
 
 hang_after_shutdown_ack = False
 runtime_loaded = False
+prepared_protocol = False
+runtime_generation = "1" * 32
+prepared_by_revision: dict[str, str] = {}
+revision_by_handle: dict[str, str] = {}
+
+
+def reference_revision(reference: object) -> str:
+    if not isinstance(reference, dict):
+        raise ValueError("missing reference")
+    files = reference.get("files")
+    if not isinstance(files, list) or len(files) != 1:
+        raise ValueError("invalid reference")
+    path = Path(files[0])
+    data = path.read_bytes()
+    preprocessing = json.dumps(
+        reference.get("preprocessing", {}),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(data + b"\0" + preprocessing).hexdigest()
+
+
+def acquire_reference(reference: object) -> tuple[str, str, bool]:
+    revision = reference_revision(reference)
+    existing = prepared_by_revision.get(revision)
+    if existing is not None:
+        return existing, revision, True
+    handle = f"{len(prepared_by_revision) + 10:032x}"
+    prepared_by_revision[revision] = handle
+    revision_by_handle[handle] = revision
+    return handle, revision, False
 
 
 for raw_line in sys.stdin:
@@ -75,17 +108,65 @@ for raw_line in sys.stdin:
 
         already_loaded = runtime_loaded
         runtime_loaded = True
+        response = {
+            "id": request_id,
+            "ok": True,
+            "ready": True,
+            "already_loaded": already_loaded,
+        }
+        if isinstance(request_id, str) and request_id.startswith("v3-"):
+            prepared_protocol = True
+            response.update(
+                {
+                    "protocol_version": 3,
+                    "capabilities": ["no_ref", "prepared_voice_handles"],
+                    "runtime_generation": runtime_generation,
+                }
+            )
+        write_response(response)
+        if reference_name == "__exit_after_preload__.wav":
+            time.sleep(0.05)
+            raise SystemExit(7)
+        continue
+
+    if request.get("type") == "prepare_voice":
+        reference = request.get("reference")
+        files = reference.get("files") if isinstance(reference, dict) else None
+        reference_name = (
+            Path(files[0]).name
+            if isinstance(files, list) and len(files) == 1
+            else ""
+        )
+        if reference_name == "__prepare_error__.wav":
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {"code": "prepare_failed", "message": "fake prepare failure"},
+                }
+            )
+            continue
+        try:
+            handle, revision, cache_hit = acquire_reference(reference)
+        except (OSError, ValueError):
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {"code": "invalid_reference", "message": "fake invalid reference"},
+                }
+            )
+            continue
         write_response(
             {
                 "id": request_id,
                 "ok": True,
-                "ready": True,
-                "already_loaded": already_loaded,
+                "prepared_voice_id": handle,
+                "runtime_generation": runtime_generation,
+                "reference_revision": revision,
+                "cache_hit": cache_hit,
             }
         )
-        if reference_name == "__exit_after_preload__.wav":
-            time.sleep(0.05)
-            raise SystemExit(7)
         continue
 
     text = request.get("text")
@@ -102,6 +183,15 @@ for raw_line in sys.stdin:
                 "id": request_id,
                 "ok": False,
                 "error": {"code": "generation_failed", "message": "fake failure"},
+            }
+        )
+        continue
+    if text == "__stale_handle__":
+        write_response(
+            {
+                "id": request_id,
+                "ok": False,
+                "error": {"code": "stale_handle", "message": "fake stale handle"},
             }
         )
         continue
@@ -157,14 +247,60 @@ for raw_line in sys.stdin:
     output_path = Path(request["output_path"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(b"RIFF-fake-wave")
-    write_response(
-        {
-            "id": request_id,
-            "ok": True,
-            "output_path": str(output_path.resolve()),
-            "used_seed": os.getpid(),
-            "generation_seconds": 0.01,
-        }
-    )
+    response = {
+        "id": request_id,
+        "ok": True,
+        "output_path": str(output_path.resolve()),
+        "used_seed": os.getpid(),
+        "generation_seconds": 0.01,
+    }
+    if prepared_protocol:
+        handle = request.get("prepared_voice_id")
+        revision = revision_by_handle.get(handle) if isinstance(handle, str) else None
+        cache_hit = revision is not None
+        if revision is None and request.get("reference") is not None:
+            try:
+                handle, revision, cache_hit = acquire_reference(request["reference"])
+            except (OSError, ValueError):
+                output_path.unlink(missing_ok=True)
+                write_response(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_reference",
+                            "message": "fake invalid reference",
+                        },
+                    }
+                )
+                continue
+            expected_revision = request.get("reference_revision")
+            if expected_revision is not None and expected_revision != revision:
+                output_path.unlink(missing_ok=True)
+                write_response(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_reference",
+                            "message": "fake revision mismatch",
+                        },
+                    }
+                )
+                continue
+        if request.get("no_ref") is True:
+            handle = None
+            revision = None
+            cache_hit = False
+        response.update(
+            {
+                "prepared_voice_id": handle,
+                "runtime_generation": runtime_generation,
+                "reference_revision": revision,
+                "cached": handle is not None,
+                "cache_hit": cache_hit,
+            }
+        )
+    write_response(response)
     if text == "__success_then_exit__":
         raise SystemExit(0)

@@ -36,6 +36,7 @@ from app.services.owned_wav_registry import (
 )
 from app.services.tts_service import (
     CancelPendingResult,
+    PreparedVoiceBinding,
     TtsAcceptedRequestIdentity,
     TtsCancellation,
     TtsFailure,
@@ -44,7 +45,11 @@ from app.services.tts_service import (
     TtsPreloadCancellation,
     TtsPreloadResult,
     TtsPreloadState,
+    TtsPrepareCancellation,
+    TtsPrepareFailure,
+    TtsPrepareResult,
     TtsService,
+    VoiceReferenceSnapshot,
 )
 
 
@@ -3361,3 +3366,494 @@ def test_fixed_seed_tts_sequences_emit_one_terminal_per_request(
             for request_id in request_ids
         ),
     )
+
+
+def dispatched_payloads(stderr_chunks: list[str]) -> list[dict[str, object]]:
+    payloads: list[dict[str, object]] = []
+    for line in "".join(stderr_chunks).splitlines():
+        if line.startswith("REQUEST:"):
+            payload = json.loads(line.removeprefix("REQUEST:"))
+            if isinstance(payload, dict):
+                payloads.append(payload)
+    return payloads
+
+
+def test_v3_preload_captures_capabilities_and_prepare_has_no_wav_ownership(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preload_results: list[TtsPreloadResult] = []
+    prepare_results: list[TtsPrepareResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+
+    service.preload(request_id="v3-capability")
+    wait_until(qapp, lambda: len(preload_results) == 1)
+
+    preload = preload_results[0]
+    assert preload.protocol_version == 3
+    assert preload.capabilities == frozenset(
+        {"no_ref", "prepared_voice_handles"}
+    )
+    assert preload.runtime_generation == "1" * 32
+    assert preload.worker_generation == service.worker_generation == 1
+    assert service.protocol_version == 3
+    assert service.supports_prepared_voice_handles
+    assert not service.has_owned_wav_registry
+
+    service.prepare_voice(reference_audio, request_id="prepare-first")
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+
+    first = prepare_results[0]
+    assert first.binding == service.prepared_voice_binding
+    assert first.binding is not None
+    assert first.binding.worker_generation == service.worker_generation
+    assert first.binding.runtime_generation == service.runtime_generation
+    assert not first.cache_hit
+    assert not service.has_owned_wav_registry
+    prepare_payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "prepare-first"
+    )
+    assert prepare_payload["type"] == "prepare_voice"
+    assert prepare_payload["runtime_generation"] == service.runtime_generation
+    assert prepare_payload["reference"] == first.binding.reference.protocol_payload()
+    assert "output_path" not in prepare_payload
+
+    service.prepare_voice(reference_audio, request_id="prepare-cache-hit")
+    wait_until(qapp, lambda: len(prepare_results) == 2)
+    assert prepare_results[1].cache_hit
+    assert prepare_results[1].binding == service.prepared_voice_binding
+    assert not service.has_owned_wav_registry
+
+
+def test_legacy_preload_keeps_reference_audio_generation_payload(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preload_results: list[TtsPreloadResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+
+    service.preload(request_id="legacy-preload")
+    wait_until(qapp, lambda: len(preload_results) == 1)
+    assert preload_results == [
+        TtsPreloadResult(request_id="legacy-preload", already_loaded=False)
+    ]
+    assert service.capabilities == frozenset()
+    assert not service.supports_prepared_voice_handles
+
+    service.generate("legacy", reference_audio, request_id="legacy-generate")
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    payload = next(
+        item for item in dispatched_payloads(stderr) if item.get("id") == "legacy-generate"
+    )
+    assert payload["reference_audio"] == str(reference_audio.resolve())
+    assert "reference" not in payload
+    assert "prepared_voice_id" not in payload
+    assert service.prepared_voice_binding is None
+
+
+def test_prepare_failure_is_once_worker_local_and_allocates_no_wav(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    service = service_factory()
+    failures: list[TtsPrepareFailure] = []
+    results: list[TtsPrepareResult] = []
+    service.prepare_failed.connect(failures.append)
+    service.prepare_succeeded.connect(results.append)
+    service.preload(request_id="v3-prepare-failure")
+    wait_until(qapp, lambda: service.preload_state is TtsPreloadState.READY)
+
+    failing_reference = tmp_path / "__prepare_error__.wav"
+    failing_reference.write_bytes(b"prepare failure")
+    service.prepare_voice(failing_reference, request_id="prepare-error")
+    wait_until(qapp, lambda: len(failures) == 1)
+    assert failures == [
+        TtsPrepareFailure("prepare-error", "prepare_failed", "fake prepare failure")
+    ]
+    assert not service.has_owned_wav_registry
+
+    good_reference = tmp_path / "prepare-retry.wav"
+    good_reference.write_bytes(b"prepare retry")
+    service.prepare_voice(good_reference, request_id="prepare-retry")
+    wait_until(qapp, lambda: len(results) == 1)
+    assert results[0].binding is not None
+    assert len(failures) == 1
+    assert service.worker_generation == 1
+    assert not service.has_owned_wav_registry
+
+
+def test_valid_binding_generates_once_with_handle_runtime_and_same_request_fallback(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    prepare_results: list[TtsPrepareResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.preload(request_id="v3-handle-generate")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="prepare-handle")
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+    binding = prepare_results[0].binding
+    assert binding is not None
+
+    reference_audio.unlink()
+    service.generate("resident handle", reference_audio, request_id="handle-generate")
+    wait_until(qapp, lambda: len(generation_results) == 1)
+
+    request_payloads = [
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "handle-generate"
+    ]
+    assert len(request_payloads) == 1
+    payload = request_payloads[0]
+    assert payload["prepared_voice_id"] == binding.prepared_voice_id
+    assert payload["runtime_generation"] == binding.runtime_generation
+    assert payload["reference_revision"] == binding.reference_revision
+    assert payload["reference"] == binding.reference.protocol_payload()
+    assert "reference_audio" not in payload
+    assert generation_results[0].prepared_voice_id == binding.prepared_voice_id
+    assert service.prepared_voice_binding == binding
+
+
+def test_reference_first_and_stale_fallback_generation_adopt_returned_handles_once(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    results: list[TtsGenerationResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(results.append)
+    service.preload(request_id="v3-reference-first")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+
+    service.generate("reference first", reference_audio, request_id="reference-first")
+    wait_until(qapp, lambda: len(results) == 1)
+    first_binding = service.prepared_voice_binding
+    assert first_binding is not None
+    first_payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "reference-first"
+    )
+    assert "reference" in first_payload
+    assert "prepared_voice_id" not in first_payload
+    assert results[0].prepared_voice_id == first_binding.prepared_voice_id
+
+    service._prepared_voice_binding = PreparedVoiceBinding(
+        worker_generation=first_binding.worker_generation,
+        runtime_generation=first_binding.runtime_generation,
+        prepared_voice_id="f" * 32,
+        reference_revision=first_binding.reference_revision,
+        reference=first_binding.reference,
+    )
+    service.generate("fallback", reference_audio, request_id="stale-fallback")
+    wait_until(qapp, lambda: len(results) == 2)
+    replacement = service.prepared_voice_binding
+    assert replacement is not None
+    assert replacement.prepared_voice_id == first_binding.prepared_voice_id
+    assert replacement.prepared_voice_id != "f" * 32
+    fallback_payloads = [
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "stale-fallback"
+    ]
+    assert len(fallback_payloads) == 1
+    assert fallback_payloads[0]["prepared_voice_id"] == "f" * 32
+    assert fallback_payloads[0]["reference_revision"] == first_binding.reference_revision
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_code"),
+    [("__stale_handle__", "stale_handle"), ("__error__", "generation_failed")],
+)
+def test_generation_errors_never_retry_an_accepted_interaction(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    text: str,
+    expected_code: str,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    failures: list[TtsFailure] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_failed.connect(failures.append)
+    service.preload(request_id=f"v3-no-retry-{expected_code}")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.generate(text, reference_audio, request_id="one-interaction")
+    wait_until(qapp, lambda: len(failures) == 1)
+
+    assert failures[0].code == expected_code
+    assert dispatched_request_counts(stderr)["one-interaction"] == 1
+    assert len(failures) == 1
+
+
+def test_reference_and_preprocessing_changes_reject_delayed_binding_install(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    service = service_factory()
+    first_reference = tmp_path / "first.wav"
+    second_reference = tmp_path / "second.wav"
+    first_reference.write_bytes(b"first")
+    second_reference.write_bytes(b"second")
+    service.preload(request_id="v3-reference-change")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    worker = service._current_worker
+    assert worker is not None
+
+    first = VoiceReferenceSnapshot.create(first_reference)
+    service._activate_reference(first)
+    first_epoch = service._reference_epoch
+    installed = service._install_prepared_voice_binding(
+        worker=worker,
+        reference=first,
+        reference_epoch=first_epoch,
+        prepared_voice_id="a" * 32,
+        runtime_generation=service.runtime_generation or "",
+        reference_revision="b" * 64,
+        source="test",
+    )
+    assert installed is not None
+
+    changed_preprocessing = VoiceReferenceSnapshot.create(
+        first_reference,
+        {"ref_normalize_db": -12.0},
+    )
+    assert VoiceReferenceSnapshot.create(
+        first_reference,
+        {"ref_ensure_max": True},
+    ) != VoiceReferenceSnapshot.create(
+        first_reference,
+        {"ref_ensure_max": 1},
+    )
+    service._activate_reference(changed_preprocessing)
+    assert service.prepared_voice_binding is None
+    assert (
+        service._install_prepared_voice_binding(
+            worker=worker,
+            reference=first,
+            reference_epoch=first_epoch,
+            prepared_voice_id="c" * 32,
+            runtime_generation=service.runtime_generation or "",
+            reference_revision="d" * 64,
+            source="delayed prepare",
+        )
+        is None
+    )
+
+    service._prepared_voice_binding = PreparedVoiceBinding(
+        worker_generation=worker.generation,
+        runtime_generation=service.runtime_generation or "",
+        prepared_voice_id="e" * 32,
+        reference_revision="f" * 64,
+        reference=changed_preprocessing,
+    )
+    service._activate_reference(VoiceReferenceSnapshot.create(second_reference))
+    assert service.prepared_voice_binding is None
+
+
+def test_runtime_change_and_worker_retirement_invalidate_binding_and_ignore_old_response(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsPrepareResult] = []
+    failures: list[TtsFailure] = []
+    generation_results: list[TtsGenerationResult] = []
+    service.prepare_succeeded.connect(results.append)
+    service.generation_failed.connect(failures.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.preload(request_id="v3-runtime-change")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="prepare-runtime")
+    wait_until(qapp, lambda: len(results) == 1)
+    worker = service._current_worker
+    assert worker is not None
+    assert service.prepared_voice_binding is not None
+
+    service._observe_runtime_generation(worker, "2" * 32)
+    assert service.runtime_generation == "2" * 32
+    assert service.prepared_voice_binding is None
+
+    service._observe_runtime_generation(worker, "1" * 32)
+    service.prepare_voice(reference_audio, request_id="prepare-before-crash")
+    wait_until(qapp, lambda: len(results) == 2)
+    assert service.prepared_voice_binding is not None
+    old_worker = service._current_worker
+    service.generate("__crash__", reference_audio, request_id="retire-worker")
+    wait_until(qapp, lambda: len(failures) == 1)
+    assert service.prepared_voice_binding is None
+    assert old_worker is not None
+    wait_until(qapp, lambda: service._generation_transition is None)
+    service.generate("new worker", reference_audio, request_id="new-worker")
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    assert service.worker_generation == 2
+    assert not service._handle_response(
+        {
+            "id": "old-preload",
+            "ok": True,
+            "ready": True,
+            "already_loaded": False,
+            "protocol_version": 99,
+            "capabilities": ["prepared_voice_handles"],
+            "runtime_generation": "9" * 32,
+        },
+        old_worker,
+    )
+    assert service.protocol_version is None
+    assert service.capabilities == frozenset()
+
+
+def test_prepare_cancellation_and_shutdown_are_wav_free_and_cannot_adopt_late_result(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    cancellations: list[TtsPrepareCancellation] = []
+    successes: list[TtsPrepareResult] = []
+    service.prepare_cancelled.connect(cancellations.append)
+    service.prepare_succeeded.connect(successes.append)
+    service.preload(request_id="v3-prepare-cancel")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+
+    service.prepare_voice(
+        reference_audio,
+        request_id="cancel-active-prepare",
+    )
+    service._run_dispatch()
+    assert service.cancel_prepare("cancel-active-prepare")
+    wait_until(qapp, lambda: service._active is None)
+    assert cancellations == [
+        TtsPrepareCancellation("cancel-active-prepare", "prepare_cancelled")
+    ]
+    assert successes == []
+    assert service.prepared_voice_binding is None
+    assert not service.has_owned_wav_registry
+
+    service.prepare_voice(
+        reference_audio,
+        request_id="shutdown-unsent-prepare",
+        speculative=True,
+    )
+    service.shutdown()
+    wait_until(qapp, service.is_quiescent)
+    assert cancellations[-1] == TtsPrepareCancellation(
+        "shutdown-unsent-prepare",
+        "service_shutting_down",
+    )
+    assert service.prepared_voice_binding is None
+    assert not service.has_owned_wav_registry
+
+
+def test_accepted_prepare_completion_during_shutdown_cannot_mutate_binding(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    results: list[TtsPrepareResult] = []
+    service.prepare_succeeded.connect(results.append)
+    service.preload(request_id="v3-prepare-close")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="active-prepare-close")
+    service._run_dispatch()
+    assert service._active is not None
+
+    service.shutdown()
+    wait_until(qapp, lambda: len(results) == 1)
+    assert results[0].binding is None
+    assert service.prepared_voice_binding is None
+    wait_until(qapp, service.is_quiescent)
+
+
+def test_user_generation_precedes_unsent_speculative_prepare(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    service.preload(request_id="v3-priority")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(
+        reference_audio,
+        request_id="speculative-prepare",
+        speculative=True,
+    )
+    service.generate("user speech", reference_audio, request_id="priority-generate")
+
+    assert [request.request_id for request in service._queue][:2] == [
+        "priority-generate",
+        "speculative-prepare",
+    ]
+
+
+def test_no_ref_is_non_contradictory_and_never_creates_binding(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    prepare_results: list[TtsPrepareResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    failures: list[TtsFailure] = []
+    service.stderr_received.connect(stderr.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.generation_failed.connect(failures.append)
+    service.preload(request_id="v3-no-ref")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="prepare-before-no-ref")
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+    assert service.prepared_voice_binding is not None
+
+    service.generate(
+        "contradictory",
+        reference_audio,
+        request_id="contradictory-no-ref",
+        no_ref=True,
+    )
+    assert [failure.code for failure in failures] == ["invalid_request"]
+    assert dispatched_request_counts(stderr)["contradictory-no-ref"] == 0
+    assert service.prepared_voice_binding is not None
+
+    service.generate("unconditioned", request_id="no-ref-generate", no_ref=True)
+    assert service.prepared_voice_binding is None
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "no-ref-generate"
+    )
+    assert payload["no_ref"] is True
+    assert "reference" not in payload
+    assert "reference_audio" not in payload
+    assert "prepared_voice_id" not in payload
+    assert generation_results[0].prepared_voice_id is None
+    assert service.prepared_voice_binding is None

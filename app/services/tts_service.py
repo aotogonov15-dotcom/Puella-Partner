@@ -35,9 +35,65 @@ DEFAULT_START_TIMEOUT_MS = 10_000
 DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000
 MAX_STDOUT_BUFFER_BYTES = 1_048_576
 MAX_STDERR_TAIL_CHARS = 16_384
+PREPARED_VOICE_CAPABILITY = "prepared_voice_handles"
+_REFERENCE_PREPROCESSING_DEFAULTS: dict[str, object] = {
+    "ref_normalize_db": -16.0,
+    "ref_ensure_max": True,
+    "max_ref_seconds": 30.0,
+}
 
 logger = logging.getLogger(__name__)
 _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+
+
+@dataclass(frozen=True)
+class _FrozenSnapshotValue:
+    kind: str
+    value: object
+
+
+def _freeze_snapshot_value(value: object) -> _FrozenSnapshotValue:
+    """Keep supported scalar configuration immutable without validating it."""
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return _FrozenSnapshotValue(type(value).__qualname__, value)
+    return _FrozenSnapshotValue("unsupported", repr(value))
+
+
+def _thaw_snapshot_value(value: object) -> object:
+    # Unsupported mutable values are deliberately sent back as an invalid scalar;
+    # the worker remains authoritative for reference preprocessing validation.
+    if isinstance(value, _FrozenSnapshotValue):
+        return value.value
+    return value
+
+
+def _optional_response_string(
+    response: Mapping[str, Any],
+    name: str,
+    *,
+    allow_none: bool = True,
+) -> str | None:
+    if name not in response:
+        return None
+    value = response[name]
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _optional_response_bool(
+    response: Mapping[str, Any],
+    name: str,
+) -> bool | None:
+    if name not in response:
+        return None
+    value = response[name]
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
 
 
 @dataclass(frozen=True)
@@ -92,6 +148,11 @@ class TtsGenerationResult:
     reservation_key: str
     timing: TtsTimingMetrics | None = None
     submission_token: TtsSubmissionToken | None = None
+    prepared_voice_id: str | None = None
+    runtime_generation: str | None = None
+    reference_revision: str | None = None
+    cached: bool | None = None
+    cache_hit: bool | None = None
 
     @property
     def accepted_request(self) -> TtsAcceptedRequestIdentity:
@@ -145,6 +206,10 @@ class TtsPreloadResult:
 
     request_id: str
     already_loaded: bool
+    protocol_version: int | None = None
+    capabilities: frozenset[str] = frozenset()
+    runtime_generation: str | None = None
+    worker_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +225,73 @@ class TtsPreloadFailure:
 class TtsPreloadCancellation:
     """A preload request cancelled by shutdown before a worker response."""
 
+    request_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class VoiceReferenceSnapshot:
+    """Immutable application-side identity for prepared reference conditioning."""
+
+    reference_audio: Path
+    preprocessing: tuple[tuple[str, object], ...]
+
+    @classmethod
+    def create(
+        cls,
+        reference_audio: Path | str,
+        settings: Mapping[str, Any] | None = None,
+    ) -> VoiceReferenceSnapshot:
+        configured = dict(settings or {})
+        preprocessing = tuple(
+            (name, _freeze_snapshot_value(configured.get(name, default)))
+            for name, default in _REFERENCE_PREPROCESSING_DEFAULTS.items()
+        )
+        return cls(
+            Path(reference_audio).expanduser().resolve(strict=False),
+            preprocessing,
+        )
+
+    def protocol_payload(self) -> dict[str, object]:
+        return {
+            "files": [str(self.reference_audio)],
+            "preprocessing": {
+                name: _thaw_snapshot_value(value)
+                for name, value in self.preprocessing
+            },
+        }
+
+
+@dataclass(frozen=True)
+class PreparedVoiceBinding:
+    """Runtime-only opaque realization of one application voice configuration."""
+
+    worker_generation: int
+    runtime_generation: str
+    prepared_voice_id: str
+    reference_revision: str
+    reference: VoiceReferenceSnapshot
+
+
+@dataclass(frozen=True)
+class TtsPrepareResult:
+    request_id: str
+    prepared_voice_id: str
+    runtime_generation: str
+    reference_revision: str
+    cache_hit: bool
+    binding: PreparedVoiceBinding | None
+
+
+@dataclass(frozen=True)
+class TtsPrepareFailure:
+    request_id: str
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class TtsPrepareCancellation:
     request_id: str
     reason: str
 
@@ -187,7 +319,10 @@ class _WorkerLifecycle(Enum):
 class _QueuedGenerationRequest:
     request_id: str
     text: str
-    reference_audio: Path
+    reference_audio: Path | None
+    reference_snapshot: VoiceReferenceSnapshot | None
+    reference_epoch: int
+    no_ref: bool
     output_path: Path
     reservation_key: str | None
     settings: dict[str, Any]
@@ -226,7 +361,29 @@ class _QueuedPreloadRequest:
         return "preload"
 
 
-_QueuedRequest = _QueuedGenerationRequest | _QueuedPreloadRequest
+@dataclass
+class _QueuedPrepareVoiceRequest:
+    request_id: str
+    reference: VoiceReferenceSnapshot
+    reference_epoch: int
+    speculative: bool
+    acceptance_order: int = 0
+    lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
+    dispatched_generation: int | None = None
+    runtime_generation: str | None = None
+    terminal_kind: str | None = None
+    notification_state: _NotificationState = _NotificationState.PENDING
+    cleanup_handed_off: bool = True
+    retired: bool = False
+
+    @property
+    def kind(self) -> str:
+        return "prepare_voice"
+
+
+_QueuedRequest = (
+    _QueuedGenerationRequest | _QueuedPreloadRequest | _QueuedPrepareVoiceRequest
+)
 
 
 @dataclass
@@ -261,6 +418,9 @@ class _WorkerGenerationRecord:
     active_request: _QueuedRequest | None = None
     readiness_state: TtsPreloadState = TtsPreloadState.NOT_STARTED
     readiness_request_id: str | None = None
+    protocol_version: int | None = None
+    capabilities: frozenset[str] = frozenset()
+    runtime_generation: str | None = None
     start_timer: QTimer | None = None
     request_timer: QTimer | None = None
     shutdown_timer: QTimer | None = None
@@ -323,6 +483,9 @@ class TtsService(QObject):
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
     preload_cancelled = Signal(object)
+    prepare_succeeded = Signal(object)
+    prepare_failed = Signal(object)
+    prepare_cancelled = Signal(object)
     process_started = Signal()
     stderr_received = Signal(str)
     shutdown_finished = Signal()
@@ -398,6 +561,9 @@ class TtsService(QObject):
         self._preload_state = TtsPreloadState.NOT_STARTED
         self._preload_request_id: str | None = None
         self._last_preload_failure: TtsPreloadFailure | None = None
+        self._prepared_voice_binding: PreparedVoiceBinding | None = None
+        self._intended_reference: VoiceReferenceSnapshot | None = None
+        self._reference_epoch = 0
 
     @property
     def is_running(self) -> bool:
@@ -424,6 +590,46 @@ class TtsService(QObject):
     @property
     def worker_generation(self) -> int:
         return self._worker_generation
+
+    @property
+    def protocol_version(self) -> int | None:
+        worker = self._current_worker
+        return worker.protocol_version if self._owns_current_runtime(worker) else None
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        worker = self._current_worker
+        return worker.capabilities if self._owns_current_runtime(worker) else frozenset()
+
+    @property
+    def runtime_generation(self) -> str | None:
+        worker = self._current_worker
+        return worker.runtime_generation if self._owns_current_runtime(worker) else None
+
+    @property
+    def supports_prepared_voice_handles(self) -> bool:
+        return (
+            PREPARED_VOICE_CAPABILITY in self.capabilities
+            and self.runtime_generation is not None
+        )
+
+    @property
+    def prepared_voice_binding(self) -> PreparedVoiceBinding | None:
+        binding = self._prepared_voice_binding
+        if binding is None:
+            return None
+        worker = self._current_worker
+        if (
+            not self._owns_current_runtime(worker)
+            or worker is None
+            or PREPARED_VOICE_CAPABILITY not in worker.capabilities
+            or binding.worker_generation != worker.generation
+            or binding.runtime_generation != worker.runtime_generation
+            or binding.reference != self._intended_reference
+        ):
+            self._invalidate_prepared_voice_binding("runtime correlation changed")
+            return None
+        return binding
 
     @property
     def worker_startup_required(self) -> bool:
@@ -624,14 +830,103 @@ class TtsService(QObject):
         self._dispatch_next()
         return request_id
 
-    def generate(
+    def prepare_voice(
         self,
-        text: str,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
         *,
         request_id: str | None = None,
+        speculative: bool = False,
+    ) -> str:
+        """Queue reference preparation without allocating a WAV.
+
+        Future background callers should pass ``speculative=True`` so an unsent
+        prepare remains behind newly accepted user speech.
+        """
+
+        request_id = request_id or uuid4().hex
+        reference = VoiceReferenceSnapshot.create(reference_audio, settings)
+        request = _QueuedPrepareVoiceRequest(
+            request_id=request_id,
+            reference=reference,
+            reference_epoch=self._reference_epoch,
+            speculative=speculative,
+        )
+        if self._closing or not self._accepts_new_requests:
+            self._emit_failure(
+                request,
+                "service_shutting_down",
+                "音声生成serviceは終了処理中です。",
+            )
+            return request_id
+        if _REQUEST_ID_RE.fullmatch(request_id) is None:
+            self._emit_failure(
+                request,
+                "invalid_request_id",
+                "TTS prepare request IDの形式が正しくありません。",
+            )
+            return request_id
+
+        self._activate_reference(reference)
+        request.reference_epoch = self._reference_epoch
+        if not reference.reference_audio.is_file():
+            self._emit_failure(
+                request,
+                "missing_reference",
+                "参照音声ファイルが見つかりません。",
+            )
+            return request_id
+        if not self._tts_root.is_dir():
+            self._emit_failure(
+                request,
+                "tts_root_not_found",
+                "Irodori-TTS repositoryが見つかりません。",
+            )
+            return request_id
+        if not self._python_executable.is_file():
+            self._emit_failure(
+                request,
+                "executable_not_found",
+                "Irodori-TTS用Python executableが見つかりません。",
+            )
+            return request_id
+        if not self.supports_prepared_voice_handles:
+            self._emit_failure(
+                request,
+                "prepared_voice_unsupported",
+                "現在のTTS workerはPrepared voice handleに対応していません。",
+            )
+            return request_id
+        if any(
+            accepted.request_id == request_id
+            for accepted in self._accepted_requests.values()
+        ):
+            self._emit_failure(
+                request,
+                "duplicate_request_id",
+                "TTS request IDが重複しています。",
+            )
+            return request_id
+
+        self._register_request(request)
+        self._queue.append(request)
+        logger.info(
+            "Prepared voice requested (worker_generation=%s, request_id=%s)",
+            self.worker_generation,
+            request_id,
+        )
+        self._dispatch_next()
+        return request_id
+
+    def generate(
+        self,
+        text: str,
+        reference_audio: Path | str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
         submission_token: TtsSubmissionToken | None = None,
+        no_ref: bool = False,
     ) -> str:
         """Queue one generation request and return its unique request ID."""
 
@@ -640,10 +935,23 @@ class TtsService(QObject):
         request_sequence = self._request_sequence
         request_id = request_id or uuid4().hex
         output_path = self._output_dir / f"unreserved-{uuid4().hex}.wav"
+        resolved_reference = (
+            Path(reference_audio).expanduser().resolve(strict=False)
+            if reference_audio is not None
+            else None
+        )
+        reference_snapshot = (
+            VoiceReferenceSnapshot.create(resolved_reference, settings)
+            if resolved_reference is not None
+            else None
+        )
         request = _QueuedGenerationRequest(
             request_id=request_id,
             text=text.strip(),
-            reference_audio=Path(reference_audio).expanduser().resolve(strict=False),
+            reference_audio=resolved_reference,
+            reference_snapshot=reference_snapshot,
+            reference_epoch=self._reference_epoch,
+            no_ref=no_ref,
             output_path=output_path,
             reservation_key=None,
             settings=dict(settings or {}),
@@ -671,7 +979,34 @@ class TtsService(QObject):
         if not request.text:
             self._emit_failure(request, "empty_text", "音声化する文章がありません。")
             return request_id
-        if not request.reference_audio.is_file():
+        if no_ref and reference_snapshot is not None:
+            self._emit_failure(
+                request,
+                "invalid_request",
+                "no_refと参照音声を同時に指定できません。",
+            )
+            return request_id
+        if not no_ref and reference_snapshot is None:
+            self._emit_failure(
+                request,
+                "missing_reference",
+                "参照音声を指定してください。",
+            )
+            return request_id
+
+        self._activate_reference(reference_snapshot)
+        request.reference_epoch = self._reference_epoch
+        binding = (
+            self._valid_prepared_voice_binding(reference_snapshot)
+            if reference_snapshot is not None
+            else None
+        )
+        if (
+            not no_ref
+            and reference_snapshot is not None
+            and not reference_snapshot.reference_audio.is_file()
+            and binding is None
+        ):
             self._emit_failure(
                 request,
                 "missing_reference",
@@ -737,6 +1072,9 @@ class TtsService(QObject):
             request_id=request.request_id,
             text=request.text,
             reference_audio=request.reference_audio,
+            reference_snapshot=request.reference_snapshot,
+            reference_epoch=request.reference_epoch,
+            no_ref=request.no_ref,
             output_path=output_path,
             reservation_key=record.reservation_key,
             settings=request.settings,
@@ -753,7 +1091,7 @@ class TtsService(QObject):
         )
 
         self._register_request(request)
-        self._queue.append(request)
+        self._enqueue_generation_request(request)
         self._emit_generation_request_accepted(request)
         self._dispatch_next()
         return request_id
@@ -826,6 +1164,40 @@ class TtsService(QObject):
         finally:
             self._finish_terminal_batch(batch)
         return result
+
+    def cancel_prepare(self, request_id: str) -> bool:
+        """Retire one prepare request without attempting GPU cancellation."""
+
+        request = next(
+            (
+                item
+                for item in self._queue
+                if isinstance(item, _QueuedPrepareVoiceRequest)
+                and item.request_id == request_id
+            ),
+            None,
+        )
+        if request is not None:
+            self._queue = deque(item for item in self._queue if item is not request)
+        else:
+            active = self._active
+            if (
+                not isinstance(active, _QueuedPrepareVoiceRequest)
+                or active.request_id != request_id
+            ):
+                return False
+            request = active
+            request.retired = True
+
+        if not self._claim_terminal(request, "cancelled"):
+            return False
+        self._emit_claimed_prepare_cancelled(
+            request,
+            TtsPrepareCancellation(request_id, "prepare_cancelled"),
+        )
+        if request is not self._active:
+            self._dispatch_next()
+        return True
 
     def reference_generated_output(
         self,
@@ -963,6 +1335,18 @@ class TtsService(QObject):
                                 ),
                             )
                         )
+                elif isinstance(request, _QueuedPrepareVoiceRequest) and self._claim_terminal(
+                    request, "cancelled"
+                ):
+                    notifications.append(
+                        (
+                            request,
+                            TtsPrepareCancellation(
+                                request_id=request.request_id,
+                                reason="service_shutting_down",
+                            ),
+                        )
+                    )
                 elif self._claim_terminal(request, "cancelled"):
                     notifications.append(
                         (
@@ -978,6 +1362,10 @@ class TtsService(QObject):
                     if not isinstance(notification, TtsCancellation):
                         raise TypeError("generation cancellation type mismatch")
                     self._emit_claimed_generation_cancelled(request, notification)
+                elif isinstance(request, _QueuedPrepareVoiceRequest):
+                    if not isinstance(notification, TtsPrepareCancellation):
+                        raise TypeError("prepare cancellation type mismatch")
+                    self._emit_claimed_prepare_cancelled(request, notification)
                 else:
                     if not isinstance(notification, TtsPreloadCancellation):
                         raise TypeError("preload cancellation type mismatch")
@@ -1044,6 +1432,17 @@ class TtsService(QObject):
             )
             return False
         return True
+
+    def _enqueue_generation_request(self, request: _QueuedGenerationRequest) -> None:
+        """Put user speech ahead of only unsent speculative preparation."""
+
+        queued = list(self._queue)
+        for index, item in enumerate(queued):
+            if isinstance(item, _QueuedPrepareVoiceRequest) and item.speculative:
+                queued.insert(index, request)
+                self._queue = deque(queued)
+                return
+        self._queue.append(request)
 
     def _dispatch_next(self) -> None:
         if not self._accepts_new_requests and not self._closing:
@@ -1141,6 +1540,7 @@ class TtsService(QObject):
             )
             return
 
+        self._invalidate_prepared_voice_binding("worker generation changed")
         if self._current_worker is not None and not self._external_process:
             retired_process = self._process
             self._process = QProcess(self)
@@ -1202,6 +1602,107 @@ class TtsService(QObject):
             and worker.generation == self._worker_generation
         )
 
+    def _owns_current_runtime(
+        self,
+        worker: _WorkerGenerationRecord | None,
+    ) -> bool:
+        return (
+            worker is not None
+            and self._owns_worker(worker)
+            and worker.lifecycle is _WorkerLifecycle.RUNNING
+            and worker.process.state() == QProcess.ProcessState.Running
+            and self._generation_transition is None
+        )
+
+    def _activate_reference(
+        self,
+        reference: VoiceReferenceSnapshot | None,
+    ) -> None:
+        if reference == self._intended_reference:
+            return
+        self._intended_reference = reference
+        self._reference_epoch += 1
+        self._invalidate_prepared_voice_binding("voice configuration changed")
+
+    def _valid_prepared_voice_binding(
+        self,
+        reference: VoiceReferenceSnapshot | None,
+    ) -> PreparedVoiceBinding | None:
+        if reference is None or reference != self._intended_reference:
+            return None
+        binding = self.prepared_voice_binding
+        if binding is None or binding.reference != reference:
+            return None
+        return binding
+
+    def _invalidate_prepared_voice_binding(self, reason: str) -> None:
+        binding = self._prepared_voice_binding
+        if binding is None:
+            return
+        logger.info(
+            "Prepared voice binding invalidated (%s, worker_generation=%s)",
+            reason,
+            binding.worker_generation,
+        )
+        self._prepared_voice_binding = None
+
+    def _observe_runtime_generation(
+        self,
+        worker: _WorkerGenerationRecord,
+        runtime_generation: str,
+    ) -> None:
+        previous = worker.runtime_generation
+        if previous is not None and previous != runtime_generation:
+            logger.info(
+                "TTS runtime generation changed (worker_generation=%s)",
+                worker.generation,
+            )
+            self._invalidate_prepared_voice_binding("runtime generation changed")
+        worker.runtime_generation = runtime_generation
+
+    def _install_prepared_voice_binding(
+        self,
+        *,
+        worker: _WorkerGenerationRecord,
+        reference: VoiceReferenceSnapshot,
+        reference_epoch: int,
+        prepared_voice_id: str,
+        runtime_generation: str,
+        reference_revision: str,
+        source: str,
+    ) -> PreparedVoiceBinding | None:
+        if (
+            self._closing
+            or not self._owns_current_runtime(worker)
+            or PREPARED_VOICE_CAPABILITY not in worker.capabilities
+            or worker.runtime_generation != runtime_generation
+            or reference_epoch != self._reference_epoch
+            or reference != self._intended_reference
+        ):
+            logger.info(
+                "Ignored stale Prepared voice result (%s, worker_generation=%s)",
+                source,
+                worker.generation,
+            )
+            return None
+        previous = self._prepared_voice_binding
+        binding = PreparedVoiceBinding(
+            worker_generation=worker.generation,
+            runtime_generation=runtime_generation,
+            prepared_voice_id=prepared_voice_id,
+            reference_revision=reference_revision,
+            reference=reference,
+        )
+        self._prepared_voice_binding = binding
+        logger.info(
+            "Prepared voice binding %s (%s, worker_generation=%s, handle=%s...)",
+            "replaced" if previous is not None else "installed",
+            source,
+            worker.generation,
+            prepared_voice_id[:8],
+        )
+        return binding
+
     def _on_process_started(self, worker: _WorkerGenerationRecord) -> None:
         if not self._owns_worker(worker):
             return
@@ -1234,15 +1735,57 @@ class TtsService(QObject):
             if request.reference_audio is not None:
                 payload["reference_audio"] = str(request.reference_audio)
             timeout_ms = self._preload_timeout_ms
+        elif isinstance(request, _QueuedPrepareVoiceRequest):
+            if (
+                not self._owns_current_runtime(worker)
+                or PREPARED_VOICE_CAPABILITY not in worker.capabilities
+                or worker.runtime_generation is None
+            ):
+                self._complete_active_failure(
+                    "runtime_unavailable",
+                    "Prepared voiceを作成できるTTS runtimeがありません。",
+                )
+                return
+            request.runtime_generation = worker.runtime_generation
+            payload = {
+                "id": request.request_id,
+                "type": "prepare_voice",
+                "runtime_generation": request.runtime_generation,
+                "reference": request.reference.protocol_payload(),
+            }
+            timeout_ms = self._generation_timeout_ms
         else:
             payload = {
                 "id": request.request_id,
                 "type": "generate",
                 "text": request.text,
-                "reference_audio": str(request.reference_audio),
                 "output_path": str(request.output_path),
                 "settings": request.settings,
             }
+            if request.no_ref:
+                payload["no_ref"] = True
+            else:
+                reference = request.reference_snapshot
+                if reference is None:
+                    self._complete_active_failure(
+                        "missing_reference",
+                        "参照音声を指定してください。",
+                    )
+                    return
+                binding = self._valid_prepared_voice_binding(reference)
+                if binding is not None:
+                    payload.update(
+                        {
+                            "prepared_voice_id": binding.prepared_voice_id,
+                            "runtime_generation": binding.runtime_generation,
+                            "reference": reference.protocol_payload(),
+                            "reference_revision": binding.reference_revision,
+                        }
+                    )
+                elif self.supports_prepared_voice_handles:
+                    payload["reference"] = reference.protocol_payload()
+                else:
+                    payload["reference_audio"] = str(reference.reference_audio)
             timeout_ms = self._generation_timeout_ms
         try:
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -1278,6 +1821,10 @@ class TtsService(QObject):
 
     def _read_stdout(self, worker: _WorkerGenerationRecord) -> None:
         if not self._owns_worker(worker):
+            logger.info(
+                "Ignored response bytes from stale TTS worker generation %s",
+                worker.generation,
+            )
             return
         process = worker.process
         generation = worker.generation
@@ -1332,6 +1879,10 @@ class TtsService(QObject):
         worker: _WorkerGenerationRecord,
     ) -> bool:
         if not self._owns_worker(worker):
+            logger.info(
+                "Ignored parsed response from stale TTS worker generation %s",
+                worker.generation,
+            )
             return False
         response_id = response.get("id")
         if self._shutdown_request_id is not None and self._active is None:
@@ -1350,6 +1901,18 @@ class TtsService(QObject):
         if response_id != request.request_id:
             self._protocol_failure("TTS workerのresponse IDが一致しません。")
             return False
+
+        if isinstance(request, _QueuedPrepareVoiceRequest) and request.retired:
+            if worker.request_timer is not None:
+                worker.request_timer.stop()
+            self._active = None
+            logger.info(
+                "Ignored retired prepare response (worker_generation=%s, request_id=%s)",
+                worker.generation,
+                request.request_id,
+            )
+            self._dispatch_next()
+            return True
 
         ok = response.get("ok")
         if not isinstance(ok, bool):
@@ -1375,6 +1938,31 @@ class TtsService(QObject):
                 self._protocol_failure("TTS workerのpreload responseが正しくありません。")
                 return False
 
+            try:
+                protocol_version_value = response.get("protocol_version")
+                if protocol_version_value is not None and (
+                    not isinstance(protocol_version_value, int)
+                    or isinstance(protocol_version_value, bool)
+                ):
+                    raise ValueError("protocol_version must be an integer")
+                capabilities_value = response.get("capabilities")
+                if capabilities_value is None:
+                    capabilities = frozenset()
+                elif not isinstance(capabilities_value, list) or not all(
+                    isinstance(item, str) and item for item in capabilities_value
+                ):
+                    raise ValueError("capabilities must be a string list")
+                else:
+                    capabilities = frozenset(capabilities_value)
+                runtime_generation = _optional_response_string(
+                    response,
+                    "runtime_generation",
+                    allow_none=False,
+                )
+            except ValueError:
+                self._protocol_failure("TTS workerのpreload metadataが正しくありません。")
+                return False
+
             if not self._claim_terminal(request, "succeeded"):
                 return True
             if worker.request_timer is not None:
@@ -1382,6 +1970,21 @@ class TtsService(QObject):
             self._active = None
             worker.readiness_state = TtsPreloadState.READY
             worker.readiness_request_id = request.request_id
+            worker.protocol_version = protocol_version_value
+            worker.capabilities = capabilities
+            if runtime_generation is not None:
+                self._observe_runtime_generation(worker, runtime_generation)
+            else:
+                worker.runtime_generation = None
+                self._invalidate_prepared_voice_binding(
+                    "legacy preload has no runtime generation"
+                )
+            if PREPARED_VOICE_CAPABILITY in capabilities:
+                logger.info(
+                    "TTS Prepared voice capability detected (protocol=%s, worker_generation=%s)",
+                    protocol_version_value,
+                    worker.generation,
+                )
             self._last_preload_failure = None
             request.notification_state = _NotificationState.EMITTING
             try:
@@ -1390,6 +1993,21 @@ class TtsService(QObject):
                     TtsPreloadResult(
                         request_id=request.request_id,
                         already_loaded=already_loaded,
+                        protocol_version=protocol_version_value,
+                        capabilities=capabilities,
+                        runtime_generation=runtime_generation,
+                        worker_generation=(
+                            worker.generation
+                            if any(
+                                name in response
+                                for name in (
+                                    "protocol_version",
+                                    "capabilities",
+                                    "runtime_generation",
+                                )
+                            )
+                            else None
+                        ),
                     )
                 )
             finally:
@@ -1397,6 +2015,85 @@ class TtsService(QObject):
                 self._settle_request(request)
             self._dispatch_next()
             return True
+
+        if isinstance(request, _QueuedPrepareVoiceRequest):
+            try:
+                prepared_voice_id = _optional_response_string(
+                    response,
+                    "prepared_voice_id",
+                    allow_none=False,
+                )
+                runtime_generation = _optional_response_string(
+                    response,
+                    "runtime_generation",
+                    allow_none=False,
+                )
+                reference_revision = _optional_response_string(
+                    response,
+                    "reference_revision",
+                    allow_none=False,
+                )
+                cache_hit = _optional_response_bool(response, "cache_hit")
+                if (
+                    prepared_voice_id is None
+                    or runtime_generation is None
+                    or reference_revision is None
+                    or cache_hit is None
+                ):
+                    raise ValueError("prepare response metadata is incomplete")
+            except ValueError:
+                self._protocol_failure("TTS workerのprepare responseが正しくありません。")
+                return False
+
+            if not self._claim_terminal(request, "succeeded"):
+                return True
+            if worker.request_timer is not None:
+                worker.request_timer.stop()
+            self._active = None
+            self._observe_runtime_generation(worker, runtime_generation)
+            binding = None
+            if runtime_generation == request.runtime_generation:
+                binding = self._install_prepared_voice_binding(
+                    worker=worker,
+                    reference=request.reference,
+                    reference_epoch=request.reference_epoch,
+                    prepared_voice_id=prepared_voice_id,
+                    runtime_generation=runtime_generation,
+                    reference_revision=reference_revision,
+                    source="prepare cache hit" if cache_hit else "prepare",
+                )
+            self._emit_claimed_prepare_succeeded(
+                request,
+                TtsPrepareResult(
+                    request_id=request.request_id,
+                    prepared_voice_id=prepared_voice_id,
+                    runtime_generation=runtime_generation,
+                    reference_revision=reference_revision,
+                    cache_hit=cache_hit,
+                    binding=binding,
+                ),
+            )
+            self._dispatch_next()
+            return True
+
+        try:
+            prepared_voice_id = _optional_response_string(
+                response,
+                "prepared_voice_id",
+            )
+            runtime_generation = _optional_response_string(
+                response,
+                "runtime_generation",
+            )
+            reference_revision = _optional_response_string(
+                response,
+                "reference_revision",
+            )
+            cached = _optional_response_bool(response, "cached")
+            cache_hit = _optional_response_bool(response, "cache_hit")
+        except ValueError:
+            self._protocol_failure("TTS workerのgeneration metadataが正しくありません。")
+            return False
 
         output_path_value = response.get("output_path")
         used_seed = response.get("used_seed")
@@ -1441,6 +2138,24 @@ class TtsService(QObject):
         if not self._claim_terminal(request, "succeeded"):
             return True
         self._active = None
+        if runtime_generation is not None:
+            self._observe_runtime_generation(worker, runtime_generation)
+        if (
+            not request.no_ref
+            and request.reference_snapshot is not None
+            and prepared_voice_id is not None
+            and runtime_generation is not None
+            and reference_revision is not None
+        ):
+            self._install_prepared_voice_binding(
+                worker=worker,
+                reference=request.reference_snapshot,
+                reference_epoch=request.reference_epoch,
+                prepared_voice_id=prepared_voice_id,
+                runtime_generation=runtime_generation,
+                reference_revision=reference_revision,
+                source="generation fallback" if cache_hit is False else "generation",
+            )
         worker.readiness_state = TtsPreloadState.READY
         self._last_preload_failure = None
         obligation.awaiting_output_decision = True
@@ -1456,6 +2171,11 @@ class TtsService(QObject):
                 reservation_key=obligation.reservation_key,
                 timing=timing,
                 submission_token=request.submission_token,
+                prepared_voice_id=prepared_voice_id,
+                runtime_generation=runtime_generation,
+                reference_revision=reference_revision,
+                cached=cached,
+                cache_hit=cache_hit,
             ),
         )
         self._dispatch_next()
@@ -1701,6 +2421,18 @@ class TtsService(QObject):
                             ),
                         )
                     )
+            elif isinstance(request, _QueuedPrepareVoiceRequest) and self._claim_terminal(
+                request, "cancelled"
+            ):
+                notifications.append(
+                    (
+                        request,
+                        TtsPrepareCancellation(
+                            request_id=request.request_id,
+                            reason=reason,
+                        ),
+                    )
+                )
             elif self._claim_terminal(request, "cancelled"):
                 notifications.append(
                     (
@@ -1716,6 +2448,10 @@ class TtsService(QObject):
                 if not isinstance(notification, TtsCancellation):
                     raise TypeError("generation cancellation type mismatch")
                 self._emit_claimed_generation_cancelled(request, notification)
+            elif isinstance(request, _QueuedPrepareVoiceRequest):
+                if not isinstance(notification, TtsPrepareCancellation):
+                    raise TypeError("prepare cancellation type mismatch")
+                self._emit_claimed_prepare_cancelled(request, notification)
             else:
                 if not isinstance(notification, TtsPreloadCancellation):
                     raise TypeError("preload cancellation type mismatch")
@@ -1765,6 +2501,12 @@ class TtsService(QObject):
             self._fail_and_force_stop(
                 "preload_timeout",
                 "TTS runtimeの事前読み込みがtimeoutしました。",
+            )
+            return
+        if isinstance(self._active, _QueuedPrepareVoiceRequest):
+            self._fail_and_force_stop(
+                "prepare_timeout",
+                "Prepared voiceの作成がtimeoutしました。",
             )
             return
         self._fail_and_force_stop(
@@ -1856,6 +2598,11 @@ class TtsService(QObject):
                 and worker.readiness_state == TtsPreloadState.READY
                 else None
             )
+            if (
+                worker.active_request is not None
+                and worker.active_request.terminal_kind is not None
+            ):
+                worker.active_request = None
             unresolved = tuple(
                 request
                 for request in transition.retirement_cohort
@@ -1904,6 +2651,10 @@ class TtsService(QObject):
         finally:
             transition.residual_processing_complete = True
             transition.process_finalized = True
+            worker.protocol_version = None
+            worker.capabilities = frozenset()
+            worker.runtime_generation = None
+            self._invalidate_prepared_voice_binding("worker exited")
             worker.lifecycle = _WorkerLifecycle.RETIRED
             for obligation in tuple(self._output_obligations.values()):
                 if obligation.worker_generation == worker.generation:
@@ -2340,6 +3091,24 @@ class TtsService(QObject):
             request.notification_state = _NotificationState.EMITTED
             self._settle_request(request)
 
+    def _emit_claimed_prepare_succeeded(
+        self,
+        request: _QueuedPrepareVoiceRequest,
+        result: TtsPrepareResult,
+    ) -> None:
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            logger.info(
+                "Prepared voice succeeded (request_id=%s, cache_hit=%s, adopted=%s)",
+                request.request_id,
+                result.cache_hit,
+                result.binding is not None,
+            )
+            self.prepare_succeeded.emit(result)
+        finally:
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
+
     def _emit_failure(self, request: _QueuedRequest, code: str, message: str) -> None:
         notification = self._prepare_failure(request, code, message)
         if notification is None:
@@ -2351,7 +3120,7 @@ class TtsService(QObject):
         request: _QueuedRequest,
         code: str,
         message: str,
-    ) -> TtsFailure | TtsPreloadFailure | None:
+    ) -> TtsFailure | TtsPreloadFailure | TtsPrepareFailure | None:
         if not self._claim_terminal(request, "failed"):
             return None
         if isinstance(request, _QueuedPreloadRequest):
@@ -2363,6 +3132,17 @@ class TtsService(QObject):
                 worker.readiness_state = TtsPreloadState.FAILED
                 worker.readiness_request_id = request.request_id
             return TtsPreloadFailure(
+                request_id=request.request_id,
+                code=code,
+                message=message,
+            )
+        if isinstance(request, _QueuedPrepareVoiceRequest):
+            logger.info(
+                "Prepared voice failed (request_id=%s, code=%s)",
+                request.request_id,
+                code,
+            )
+            return TtsPrepareFailure(
                 request_id=request.request_id,
                 code=code,
                 message=message,
@@ -2403,6 +3183,10 @@ class TtsService(QObject):
                     raise TypeError("preload failure notification type mismatch")
                 self._record_preload_failure(failure)
                 self.preload_failed.emit(failure)
+            elif isinstance(request, _QueuedPrepareVoiceRequest):
+                if not isinstance(failure, TtsPrepareFailure):
+                    raise TypeError("prepare failure notification type mismatch")
+                self.prepare_failed.emit(failure)
             else:
                 if not isinstance(failure, TtsFailure):
                     raise TypeError("generation failure notification type mismatch")
@@ -2472,6 +3256,18 @@ class TtsService(QObject):
             request.notification_state = _NotificationState.EMITTED
             self._settle_request(request)
 
+    def _emit_claimed_prepare_cancelled(
+        self,
+        request: _QueuedPrepareVoiceRequest,
+        cancellation: TtsPrepareCancellation,
+    ) -> None:
+        request.notification_state = _NotificationState.EMITTING
+        try:
+            self.prepare_cancelled.emit(cancellation)
+        finally:
+            request.notification_state = _NotificationState.EMITTED
+            self._settle_request(request)
+
     def _complete_timing(self, request: _QueuedRequest) -> TtsTimingMetrics:
         if not isinstance(request, _QueuedGenerationRequest):
             raise TypeError("Timing metrics are only available for generation requests")
@@ -2493,6 +3289,7 @@ class TtsService(QObject):
     ) -> _WorkerGenerationTransition | None:
         transition = self._generation_transition
         if transition is None:
+            self._invalidate_prepared_voice_binding("worker became unusable")
             worker.lifecycle = _WorkerLifecycle.RETIRING
             transition = _WorkerGenerationTransition(
                 worker=worker,
