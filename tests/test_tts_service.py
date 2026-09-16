@@ -5485,6 +5485,261 @@ def test_binding_invalidation_nested_exit_cannot_recreate_transition(
     assert service.is_quiescent()
 
 
+@pytest.mark.parametrize(
+    ("generation_mode", "expected_invalidations"),
+    [
+        ("no_ref", 1),
+        ("reference", 1),
+        ("prepared_handle", 0),
+    ],
+)
+def test_generate_binding_callback_continues_only_with_same_live_identity(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    tmp_path: Path,
+    generation_mode: str,
+    expected_invalidations: int,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    _, claim = explicit_preload_and_claim(qapp, service, stderr=stderr)
+    prepared: list[TtsPrepareResult] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id=f"fix-11-prepare-{generation_mode}",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.prepare_succeeded, lambda: len(prepared) == 1)
+    assert prepared[0].binding is not None
+
+    invalidations: list[TtsPreparedVoiceBindingInvalidated] = []
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    failures: list[TtsFailure] = []
+    results: list[TtsGenerationResult] = []
+    service.prepared_voice_binding_invalidated.connect(invalidations.append)
+    service.generation_request_accepted.connect(accepted.append)
+    service.generation_failed.connect(failures.append)
+    service.generation_succeeded.connect(results.append)
+
+    changed_reference = tmp_path / f"fix-11-{generation_mode}.wav"
+    changed_reference.write_bytes(b"changed")
+    request_id = f"fix-11-valid-{generation_mode}"
+    service.generate(
+        "same lifecycle remains valid",
+        (
+            None
+            if generation_mode == "no_ref"
+            else changed_reference
+            if generation_mode == "reference"
+            else reference_audio
+        ),
+        request_id=request_id,
+        no_ref=generation_mode == "no_ref",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.generation_succeeded, lambda: len(results) == 1)
+
+    payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == request_id
+    )
+    assert len(invalidations) == expected_invalidations
+    assert failures == []
+    assert len(accepted) == 1
+    assert dispatched_request_counts(stderr)[request_id] == 1
+    if generation_mode == "no_ref":
+        assert payload["no_ref"] is True
+        assert "reference" not in payload
+        assert "prepared_voice_id" not in payload
+    elif generation_mode == "reference":
+        assert "reference" in payload
+        assert "prepared_voice_id" not in payload
+    else:
+        assert payload["prepared_voice_id"] == prepared[0].prepared_voice_id
+    assert service.discard_generated_output(
+        request_id,
+        reservation_key=results[0].reservation_key,
+    )
+
+
+def test_prepare_voice_revalidates_after_binding_callback_shutdown(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    tmp_path: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    stderr: list[str] = []
+    _, claim = explicit_preload_and_claim(qapp, service, stderr=stderr)
+    prepared: list[TtsPrepareResult] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id="fix-11-initial-prepare",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.prepare_succeeded, lambda: len(prepared) == 1)
+    assert prepared[0].binding is not None
+
+    nested_snapshots: list[tuple[bool, bool]] = []
+
+    def shutdown_during_invalidation(
+        _event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        process = service._process
+        nested = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timed_out: list[bool] = []
+
+        def process_finished(*_args: object) -> None:
+            nested.quit()
+
+        def nested_timeout() -> None:
+            timed_out.append(True)
+            nested.quit()
+
+        process.finished.connect(process_finished)
+        timeout.timeout.connect(nested_timeout)
+        service.shutdown()
+        if process.state() != QProcess.ProcessState.NotRunning:
+            timeout.start(TEST_OPERATION_TIMEOUT_MS)
+            nested.exec()
+        timeout.stop()
+        process.finished.disconnect(process_finished)
+        assert not timed_out
+        nested_snapshots.append(
+            (
+                process.state() == QProcess.ProcessState.NotRunning,
+                service.is_quiescent(),
+            )
+        )
+
+    service.prepared_voice_binding_invalidated.connect(
+        shutdown_during_invalidation
+    )
+    failures: list[TtsPrepareFailure] = []
+    cancellations: list[TtsPrepareCancellation] = []
+    service.prepare_failed.connect(failures.append)
+    service.prepare_cancelled.connect(cancellations.append)
+    changed_reference = tmp_path / "fix-11-changed-prepare.wav"
+    changed_reference.write_bytes(b"changed")
+
+    service.prepare_voice(
+        changed_reference,
+        request_id="fix-11-rejected-prepare",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+
+    assert nested_snapshots == [(True, True)]
+    assert [failure.code for failure in failures] == ["service_shutting_down"]
+    assert cancellations == []
+    assert dispatched_request_counts(stderr)["fix-11-rejected-prepare"] == 0
+    assert service._accepted_requests == {}
+    assert service._queue == deque()
+    assert service._active is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service.is_quiescent()
+
+
+def test_generate_rejects_captured_identity_retired_by_binding_callback(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    stderr: list[str] = []
+    _, claim = explicit_preload_and_claim(qapp, service, stderr=stderr)
+    prepared: list[TtsPrepareResult] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id="fix-11-retirement-prepare",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.prepare_succeeded, lambda: len(prepared) == 1)
+    assert prepared[0].binding is not None
+
+    callback_exits: list[bool] = []
+
+    def retire_during_invalidation(
+        _event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        process = service._process
+        nested = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timed_out: list[bool] = []
+
+        def process_finished(*_args: object) -> None:
+            nested.quit()
+
+        def nested_timeout() -> None:
+            timed_out.append(True)
+            nested.quit()
+
+        process.finished.connect(process_finished)
+        timeout.timeout.connect(nested_timeout)
+        assert service.retire_runtime(
+            "worker_failure",
+            worker_generation=claim.worker_generation,
+            character_session_id=claim.character_session_id,
+        )
+        if process.state() != QProcess.ProcessState.NotRunning:
+            timeout.start(TEST_OPERATION_TIMEOUT_MS)
+            nested.exec()
+        timeout.stop()
+        process.finished.disconnect(process_finished)
+        assert not timed_out
+        callback_exits.append(
+            process.state() == QProcess.ProcessState.NotRunning
+        )
+
+    service.prepared_voice_binding_invalidated.connect(retire_during_invalidation)
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    failures: list[TtsFailure] = []
+    service.generation_request_accepted.connect(accepted.append)
+    service.generation_failed.connect(failures.append)
+
+    service.generate(
+        "must not retarget",
+        request_id="fix-11-retired-identity",
+        no_ref=True,
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+
+    assert callback_exits == [True]
+    assert [failure.code for failure in failures] == [
+        "character_session_mismatch"
+    ]
+    assert failures[0].accepted_request is None
+    assert accepted == []
+    assert dispatched_request_counts(stderr)["fix-11-retired-identity"] == 0
+    assert service.accepts_new_requests
+    assert not service.is_closing
+    assert service._accepted_requests == {}
+    assert service._output_obligations == {}
+    assert service._queue == deque()
+    assert service._active is None
+    assert not service.has_owned_wav_registry
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+
 @pytest.mark.parametrize("reenter_shutdown", [False, True])
 def test_binding_invalidation_without_nested_exit_continues_forced_stop(
     qapp: QApplication,

@@ -1393,6 +1393,13 @@ class TtsService(QObject):
 
         self._activate_reference(reference)
         request.reference_epoch = self._reference_epoch
+        if not self._validate_request_admission_after_callbacks(
+            request,
+            session_mismatch_message=(
+                "Prepared voiceのcharacter sessionが現在のRuntimeと一致しません。"
+            ),
+        ):
+            return request_id
         if not reference.reference_audio.is_file():
             self._emit_failure(
                 request,
@@ -1553,6 +1560,13 @@ class TtsService(QObject):
 
         self._activate_reference(reference_snapshot)
         request.reference_epoch = self._reference_epoch
+        if not self._validate_request_admission_after_callbacks(
+            request,
+            session_mismatch_message=(
+                "generationのcharacter sessionが現在のRuntimeと一致しません。"
+            ),
+        ):
+            return request_id
         binding = (
             self._valid_prepared_voice_binding(reference_snapshot)
             if reference_snapshot is not None
@@ -2319,6 +2333,42 @@ class TtsService(QObject):
             and worker.character_session_id == character_session_id
             and self.supports_character_sessions
         )
+
+    def _validate_request_admission_after_callbacks(
+        self,
+        request: _QueuedGenerationRequest | _QueuedPrepareVoiceRequest,
+        *,
+        session_mismatch_message: str,
+    ) -> bool:
+        """Revalidate request ownership after synchronous lifecycle callbacks."""
+
+        if (
+            request.acceptance_order != 0
+            or request.terminal_kind is not None
+            or request.notification_state is not _NotificationState.PENDING
+        ):
+            return False
+        if self._closing or not self._accepts_new_requests:
+            self._emit_failure(
+                request,
+                "service_shutting_down",
+                "音声生成serviceは終了処理中です。",
+            )
+            return False
+        if not self._explicit_session_is_current(
+            character_session_id=request.character_session_id,
+            runtime_generation=request.runtime_generation,
+            worker_generation=request.required_worker_generation,
+        ):
+            self._emit_failure(
+                request,
+                "character_session_mismatch",
+                session_mismatch_message,
+                stage="character_session",
+                reason="character_session_mismatch",
+            )
+            return False
+        return True
 
     def _current_capability_negotiation_complete(
         self,
