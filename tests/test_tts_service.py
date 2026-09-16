@@ -3984,6 +3984,107 @@ def test_restart_generation_before_negotiation_recovers_prepared_voice(
     assert service.capability_negotiation_complete
 
 
+def test_pending_preload_negotiation_survives_public_ready_transition(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preload_results: list[TtsPreloadResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    failures: list[TtsFailure] = []
+    duplicate_returns: list[str] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.generation_failed.connect(failures.append)
+
+    def request_duplicate_preload(_result: TtsGenerationResult) -> None:
+        duplicate_returns.append(
+            service.preload(request_id="v3-duplicate-pending-negotiation")
+        )
+
+    service.generation_succeeded.connect(request_duplicate_preload)
+    service.generate(
+        "readiness before negotiation",
+        reference_audio,
+        request_id="generation-before-negotiation",
+    )
+    pending_id = service.preload(request_id="v3-pending-negotiation")
+
+    wait_until(qapp, lambda: len(preload_results) == 1)
+    assert len(generation_results) == 1
+    assert duplicate_returns == [pending_id]
+    assert [result.request_id for result in preload_results] == [pending_id]
+    counts = dispatched_request_counts(stderr)
+    assert counts[pending_id] == 1
+    assert counts["v3-duplicate-pending-negotiation"] == 0
+    assert service.capability_negotiation_complete
+
+    redundant = service.preload(request_id="v3-after-negotiation")
+    assert redundant == pending_id
+    qapp.processEvents()
+    assert dispatched_request_counts(stderr)["v3-after-negotiation"] == 0
+
+    service.generate(
+        "__runtime_unavailable__",
+        reference_audio,
+        request_id="invalidate-negotiation",
+    )
+    wait_until(qapp, lambda: len(failures) == 1)
+    assert not service.capability_negotiation_complete
+    refreshed = service.preload(request_id="v3-renegotiate-after-invalidation")
+    wait_until(qapp, lambda: len(preload_results) == 2)
+    assert refreshed == "v3-renegotiate-after-invalidation"
+    assert dispatched_request_counts(stderr)[refreshed] == 1
+    assert service.capability_negotiation_complete
+
+
+def test_old_pending_preload_does_not_block_new_worker_negotiation(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    generation_results: list[TtsGenerationResult] = []
+    generation_failures: list[TtsFailure] = []
+    preload_results: list[TtsPreloadResult] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.generation_failed.connect(generation_failures.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.preload_failed.connect(preload_failures.append)
+
+    service.generate("start old worker", reference_audio, request_id="old-worker-ready")
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    old_worker = service._current_worker
+    assert old_worker is not None
+
+    service.generate("__crash__", reference_audio, request_id="retire-old-worker")
+    service._run_dispatch()
+    assert service._active is not None
+    old_pending = service.preload(request_id="v3-old-pending-negotiation")
+    assert old_worker.capability_negotiation_request is not None
+    assert old_worker.capability_negotiation_request.request_id == old_pending
+
+    wait_until(qapp, lambda: len(generation_failures) == 1)
+    wait_until(qapp, lambda: len(preload_failures) == 1)
+    wait_until(qapp, lambda: service._generation_transition is None)
+    assert old_worker.capability_negotiation_request is None
+    assert dispatched_request_counts(stderr)[old_pending] == 0
+
+    fresh = service.preload(request_id="v3-new-worker-negotiation")
+    wait_until(qapp, lambda: len(preload_results) == 1)
+    assert fresh == "v3-new-worker-negotiation"
+    assert service.worker_generation == 2
+    assert preload_results[0].worker_generation == 2
+    assert dispatched_request_counts(stderr)[fresh] == 1
+    assert service.capability_negotiation_complete
+
+
 def test_runtime_unavailable_invalidates_binding_and_future_speech_uses_legacy(
     qapp: QApplication,
     service_factory,
@@ -4075,6 +4176,127 @@ def test_prepare_runtime_unavailable_invalidates_current_runtime_state(
     assert service.prepared_voice_binding is None
     assert service.runtime_generation is None
     assert not service.capability_negotiation_complete
+
+
+def test_retired_prepare_runtime_unavailable_invalidates_without_second_terminal(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    cancellations: list[TtsPrepareCancellation] = []
+    prepare_results: list[TtsPrepareResult] = []
+    prepare_failures: list[TtsPrepareFailure] = []
+    generation_results: list[TtsGenerationResult] = []
+    preload_results: list[TtsPreloadResult] = []
+    service.stderr_received.connect(stderr.append)
+    service.prepare_cancelled.connect(cancellations.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.prepare_failed.connect(prepare_failures.append)
+    service.generation_succeeded.connect(generation_results.append)
+    service.preload_succeeded.connect(preload_results.append)
+
+    service.preload(request_id="v3-retired-prepare-runtime")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="prepare-initial-binding")
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+    old_binding = service.prepared_voice_binding
+    old_runtime = service.runtime_generation
+    assert old_binding is not None and old_runtime is not None
+
+    retired_id = "prepare-runtime-unavailable"
+    service.prepare_voice(reference_audio, request_id=retired_id)
+    service._run_dispatch()
+    assert service._active is not None
+    assert service.cancel_prepare(retired_id)
+    assert cancellations == [
+        TtsPrepareCancellation(retired_id, "prepare_cancelled")
+    ]
+
+    wait_until(qapp, lambda: service._active is None)
+    assert cancellations == [
+        TtsPrepareCancellation(retired_id, "prepare_cancelled")
+    ]
+    assert len(prepare_results) == 1
+    assert prepare_failures == []
+    assert service.prepared_voice_binding is None
+    assert service.runtime_generation is None
+    assert not service.capability_negotiation_complete
+    assert dispatched_request_counts(stderr)[retired_id] == 1
+
+    service.generate(
+        "future speech after retired prepare",
+        reference_audio,
+        request_id="future-after-retired-prepare",
+    )
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    future_payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "future-after-retired-prepare"
+    )
+    assert future_payload["reference_audio"] == str(reference_audio.resolve())
+    assert future_payload.get("prepared_voice_id") != old_binding.prepared_voice_id
+    assert future_payload.get("runtime_generation") != old_runtime
+    assert dispatched_request_counts(stderr)[retired_id] == 1
+
+    refresh = service.preload(request_id="v3-after-retired-prepare")
+    wait_until(qapp, lambda: len(preload_results) == 2)
+    assert refresh == "v3-after-retired-prepare"
+    assert service.capability_negotiation_complete
+
+
+def test_retired_prepare_old_runtime_error_preserves_newer_binding(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    cancellations: list[TtsPrepareCancellation] = []
+    prepare_results: list[TtsPrepareResult] = []
+    service.prepare_cancelled.connect(cancellations.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+
+    service.preload(request_id="v3-retired-old-runtime")
+    wait_until(qapp, lambda: service.supports_prepared_voice_handles)
+    service.prepare_voice(reference_audio, request_id="prepare-before-runtime-change")
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+    worker = service._current_worker
+    assert worker is not None
+
+    retired_id = "prepare-runtime-unavailable"
+    service.prepare_voice(reference_audio, request_id=retired_id)
+    service._run_dispatch()
+    retired_request = service._active
+    assert retired_request is not None
+    assert service.cancel_prepare(retired_id)
+
+    new_runtime = "2" * 32
+    service._observe_runtime_generation(worker, new_runtime)
+    reference = VoiceReferenceSnapshot.create(reference_audio)
+    new_binding = service._install_prepared_voice_binding(
+        worker=worker,
+        reference=reference,
+        reference_epoch=service._reference_epoch,
+        prepared_voice_id="2" * 32,
+        runtime_generation=new_runtime,
+        reference_revision="2" * 64,
+        source="new runtime before retired error",
+    )
+    assert new_binding is not None
+
+    service._apply_runtime_unavailable_health_signal(retired_request, worker)
+    assert service.prepared_voice_binding == new_binding
+    assert service.runtime_generation == new_runtime
+    wait_until(qapp, lambda: service._active is None)
+    assert cancellations == [
+        TtsPrepareCancellation(retired_id, "prepare_cancelled")
+    ]
+    assert len(prepare_results) == 1
+    assert service.prepared_voice_binding == new_binding
+    assert service.runtime_generation == new_runtime
+    assert service.capability_negotiation_complete
 
 
 def test_runtime_unavailable_during_shutdown_terminalizes_once_without_resurrection(

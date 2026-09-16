@@ -423,6 +423,7 @@ class _WorkerGenerationRecord:
     capabilities: frozenset[str] = frozenset()
     runtime_generation: str | None = None
     capability_negotiation_complete: bool = False
+    capability_negotiation_request: _QueuedPreloadRequest | None = None
     start_timer: QTimer | None = None
     request_timer: QTimer | None = None
     shutdown_timer: QTimer | None = None
@@ -782,6 +783,11 @@ class TtsService(QObject):
                 "音声生成serviceは終了処理中です。",
             )
             return request_id
+        pending_negotiation = self._pending_capability_negotiation(
+            self._current_worker
+        )
+        if pending_negotiation is not None:
+            return pending_negotiation.request_id
         if (
             self._preload_state == TtsPreloadState.LOADING
             and self._preload_request_id is not None
@@ -844,6 +850,13 @@ class TtsService(QObject):
         # notification can reenter shutdown().
         self._register_request(request)
         self._queue.append(request)
+        worker = self._current_worker
+        if (
+            worker is not None
+            and self._owns_worker(worker)
+            and self._generation_transition is None
+        ):
+            worker.capability_negotiation_request = request
         self._set_preload_state(TtsPreloadState.LOADING)
         if self._closing or not self._accepts_new_requests:
             return request_id
@@ -1585,6 +1598,15 @@ class TtsService(QObject):
         worker.shutdown_timer = self._make_timer(
             lambda owned_worker=worker: self._on_shutdown_timeout(owned_worker)
         )
+        worker.capability_negotiation_request = next(
+            (
+                request
+                for request in self._queue
+                if isinstance(request, _QueuedPreloadRequest)
+                and request.terminal_kind is None
+            ),
+            None,
+        )
         self._current_worker = worker
         self._connect_process(worker)
 
@@ -1650,6 +1672,24 @@ class TtsService(QObject):
             and worker.capability_negotiation_complete
         )
 
+    def _pending_capability_negotiation(
+        self,
+        worker: _WorkerGenerationRecord | None,
+    ) -> _QueuedPreloadRequest | None:
+        if worker is None or not self._owns_worker(worker):
+            return None
+        request = worker.capability_negotiation_request
+        if request is None:
+            return None
+        if (
+            request.terminal_kind is not None
+            or self._accepted_requests.get(request.acceptance_order) is not request
+            or request.dispatched_generation not in (None, worker.generation)
+        ):
+            worker.capability_negotiation_request = None
+            return None
+        return request
+
     def _activate_reference(
         self,
         reference: VoiceReferenceSnapshot | None,
@@ -1708,6 +1748,34 @@ class TtsService(QObject):
         worker.readiness_state = TtsPreloadState.NOT_STARTED
         worker.readiness_request_id = None
         self._set_preload_state(TtsPreloadState.NOT_STARTED)
+
+    def _apply_runtime_unavailable_health_signal(
+        self,
+        request: _QueuedRequest,
+        worker: _WorkerGenerationRecord,
+    ) -> None:
+        """Apply a correlated worker health signal without adopting its result."""
+
+        if (
+            request.dispatched_generation != worker.generation
+            or not self._owns_current_runtime(worker)
+        ):
+            return
+        if isinstance(
+            request,
+            (_QueuedGenerationRequest, _QueuedPrepareVoiceRequest),
+        ) and request.runtime_generation != worker.runtime_generation:
+            logger.info(
+                "Ignored stale runtime-unavailable response "
+                "(worker_generation=%s, request_id=%s)",
+                worker.generation,
+                request.request_id,
+            )
+            return
+        self._invalidate_current_runtime_state(
+            worker,
+            "worker reported runtime unavailable",
+        )
 
     def _observe_runtime_generation(
         self,
@@ -1789,6 +1857,7 @@ class TtsService(QObject):
             return
 
         if isinstance(request, _QueuedPreloadRequest):
+            worker.capability_negotiation_request = request
             worker.readiness_state = TtsPreloadState.LOADING
             worker.readiness_request_id = request.request_id
             payload = {
@@ -1972,6 +2041,13 @@ class TtsService(QObject):
             return False
 
         if isinstance(request, _QueuedPrepareVoiceRequest) and request.retired:
+            error = response.get("error")
+            if (
+                response.get("ok") is False
+                and isinstance(error, dict)
+                and error.get("code") == "runtime_unavailable"
+            ):
+                self._apply_runtime_unavailable_health_signal(request, worker)
             if worker.request_timer is not None:
                 worker.request_timer.stop()
             self._active = None
@@ -1998,10 +2074,7 @@ class TtsService(QObject):
                 self._protocol_failure("TTS workerのerror responseが正しくありません。")
                 return False
             if code == "runtime_unavailable":
-                self._invalidate_current_runtime_state(
-                    worker,
-                    "worker reported runtime unavailable",
-                )
+                self._apply_runtime_unavailable_health_signal(request, worker)
             elif code == "stale_handle":
                 self._invalidate_prepared_voice_binding(
                     "worker rejected prepared voice handle"
@@ -2355,6 +2428,13 @@ class TtsService(QObject):
         current = self._accepted_requests.get(request.acceptance_order)
         if current is request:
             self._accepted_requests.pop(request.acceptance_order, None)
+        worker = self._current_worker
+        if (
+            isinstance(request, _QueuedPreloadRequest)
+            and worker is not None
+            and worker.capability_negotiation_request is request
+        ):
+            worker.capability_negotiation_request = None
         for batch in tuple(self._terminal_batches):
             if any(item is request for item in batch.requests):
                 self._finish_terminal_batch(batch)
