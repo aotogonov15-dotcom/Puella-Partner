@@ -38,6 +38,7 @@ from app.services.openai_chat_service import OpenAIChatServiceCancelled
 from app.services.owned_wav_registry import DEFAULT_CLEANUP_RETRY_DELAYS_MS
 from app.services.tts_service import (
     TtsAcceptedRequestIdentity,
+    TtsPreparedVoiceBindingInvalidated,
     TtsRuntimeLost,
     TtsService,
 )
@@ -1458,6 +1459,154 @@ def test_app_close_converges_after_reentrant_nonphysical_runtime_loss_exit(
         "runtime_lost_physical",
         "session_terminal",
         "tts_quiescent",
+        "quit_requested",
+    ]
+    assert tts._process.state() == QProcess.ProcessState.NotRunning
+    assert tts._generation_transition is None
+    assert not tts._forced_stopping
+    assert tts._accepted_requests == {}
+    assert tts._output_obligations == {}
+    assert tts._lifecycle_notification_depth == 0
+    assert tts._protocol_processing_depth == 0
+    assert tts.is_quiescent()
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert session.runtime_generation is None
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+
+
+def test_app_close_converges_after_binding_invalidation_nested_exit(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "fix-10-binding-invalidation-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=200,
+    )
+    events: list[str] = []
+    runtime_losses: list[TtsRuntimeLost] = []
+    nested_snapshots: list[
+        tuple[bool, bool, int, int, int, bool, CharacterSessionState]
+    ] = []
+    coordinator_holder: list[AppCloseCoordinator] = []
+
+    def observe_invalidation(_event: TtsPreparedVoiceBindingInvalidated) -> None:
+        events.append("binding_invalidated_begin")
+        transition = tts._generation_transition
+        assert transition is not None
+        process = transition.process
+        nested = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timed_out: list[bool] = []
+
+        def process_finished(*_args: object) -> None:
+            events.append("worker_exited")
+            nested.quit()
+
+        def nested_timeout() -> None:
+            timed_out.append(True)
+            nested.quit()
+
+        process.finished.connect(process_finished)
+        timeout.timeout.connect(nested_timeout)
+        coordinator_holder[0].request_close()
+        events.append("nested_shutdown")
+        if process.state() != QProcess.ProcessState.NotRunning:
+            timeout.start(5_000)
+            nested.exec()
+        timeout.stop()
+        process.finished.disconnect(process_finished)
+
+        assert not timed_out
+        assert process.state() == QProcess.ProcessState.NotRunning
+        nested_snapshots.append(
+            (
+                tts._generation_transition is None,
+                transition.process_finalized,
+                transition.initiator_depth,
+                tts._lifecycle_notification_depth,
+                tts._protocol_processing_depth,
+                tts._forced_stopping,
+                session.state,
+            )
+        )
+        events.append("binding_invalidated_return")
+
+    # This adversarial observer must precede CharacterSessionManager.
+    tts.prepared_voice_binding_invalidated.connect(observe_invalidation)
+    tts.runtime_lost.connect(
+        lambda event: (
+            runtime_losses.append(event),
+            events.append("runtime_lost_physical"),
+        )
+        if event.physical_retirement_complete
+        else None
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    session = manager.start_session(profile)
+    wait_for_signal_condition(
+        manager.session_event,
+        lambda: session.state is CharacterSessionState.ACTIVE,
+    )
+    manager.session_event.connect(
+        lambda event: events.append("session_terminal")
+        if event.stage in {"session_closed", "session_failed"}
+        else None
+    )
+
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    shutdown_order: list[str] = []
+    window = FakeWindow(shutdown_order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", shutdown_order)
+    queue = FakeOwner("queue", "accepts_new_items", shutdown_order)
+    player = FakeOwner("player", "accepts_new_playback", shutdown_order)
+
+    def observe_quiescence() -> None:
+        if tts.is_quiescent() and "tts_quiescent" not in events:
+            events.append("tts_quiescent")
+
+    tts.quiescence_changed.connect(observe_quiescence)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    coordinator_holder.append(coordinator)
+    coordinator.state_changed.connect(
+        lambda state: events.append("quit_requested")
+        if state is AppCloseState.QUIT_REQUESTED
+        else None
+    )
+
+    tts._protocol_failure("forced FIX-10 coordinator regression")
+    scheduler.run_all()
+
+    assert [event.physical_retirement_complete for event in runtime_losses] == [True]
+    assert nested_snapshots == [
+        (True, True, 0, 0, 0, False, CharacterSessionState.FAILED)
+    ]
+    assert events == [
+        "binding_invalidated_begin",
+        "nested_shutdown",
+        "runtime_lost_physical",
+        "session_terminal",
+        "tts_quiescent",
+        "worker_exited",
+        "binding_invalidated_return",
         "quit_requested",
     ]
     assert tts._process.state() == QProcess.ProcessState.NotRunning

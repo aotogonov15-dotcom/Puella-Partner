@@ -5379,6 +5379,169 @@ def test_shutdown_during_runtime_retirement_never_starts_another_worker(
     assert service._queue == deque()
 
 
+def test_binding_invalidation_nested_exit_cannot_recreate_transition(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    events: list[str] = []
+    invalidations: list[TtsPreparedVoiceBindingInvalidated] = []
+    losses: list[TtsRuntimeLost] = []
+    nested_snapshots: list[tuple[bool, bool, int, bool, CharacterSessionState]] = []
+
+    def observe_invalidation(event: TtsPreparedVoiceBindingInvalidated) -> None:
+        invalidations.append(event)
+        events.append("binding_invalidated_begin")
+        transition = service._generation_transition
+        assert transition is not None
+        process = transition.process
+        nested = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timed_out: list[bool] = []
+
+        def process_finished(*_args: object) -> None:
+            events.append("worker_exited")
+            nested.quit()
+
+        def nested_timeout() -> None:
+            timed_out.append(True)
+            nested.quit()
+
+        process.finished.connect(process_finished)
+        timeout.timeout.connect(nested_timeout)
+        service.shutdown()
+        events.append("nested_shutdown")
+        if process.state() != QProcess.ProcessState.NotRunning:
+            timeout.start(TEST_OPERATION_TIMEOUT_MS)
+            nested.exec()
+        timeout.stop()
+        process.finished.disconnect(process_finished)
+
+        assert not timed_out
+        assert process.state() == QProcess.ProcessState.NotRunning
+        nested_snapshots.append(
+            (
+                service._generation_transition is None,
+                transition.process_finalized,
+                transition.initiator_depth,
+                service._forced_stopping,
+                session.state,
+            )
+        )
+        events.append("binding_invalidated_return")
+
+    # This adversarial observer must precede CharacterSessionManager.
+    service.prepared_voice_binding_invalidated.connect(observe_invalidation)
+    service.runtime_lost.connect(
+        lambda event: (
+            losses.append(event),
+            events.append("runtime_lost_physical"),
+        )
+        if event.physical_retirement_complete
+        else None
+    )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    manager.session_event.connect(
+        lambda event: events.append("session_terminal")
+        if event.stage in {"session_closed", "session_failed"}
+        else None
+    )
+
+    def observe_quiescence() -> None:
+        if service.is_quiescent() and "tts_quiescent" not in events:
+            events.append("tts_quiescent")
+
+    service.quiescence_changed.connect(observe_quiescence)
+    service._protocol_failure("forced FIX-10 regression")
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: session.state is CharacterSessionState.FAILED
+        and service.is_quiescent(),
+    )
+
+    assert len(invalidations) == 1
+    assert [event.physical_retirement_complete for event in losses] == [True]
+    assert nested_snapshots == [(True, True, 0, False, CharacterSessionState.FAILED)]
+    assert events == [
+        "binding_invalidated_begin",
+        "nested_shutdown",
+        "runtime_lost_physical",
+        "session_terminal",
+        "tts_quiescent",
+        "worker_exited",
+        "binding_invalidated_return",
+    ]
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert service._accepted_requests == {}
+    assert service._output_obligations == {}
+    assert service._lifecycle_notification_depth == 0
+    assert service._protocol_processing_depth == 0
+    assert service.is_quiescent()
+
+
+@pytest.mark.parametrize("reenter_shutdown", [False, True])
+def test_binding_invalidation_without_nested_exit_continues_forced_stop(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    reenter_shutdown: bool,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    _, claim = explicit_preload_and_claim(qapp, service)
+    prepared: list[TtsPrepareResult] = []
+    initiation_snapshots: list[tuple[bool, bool, bool]] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id=f"fix-10-prepare-{reenter_shutdown}",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.prepare_succeeded, lambda: len(prepared) == 1)
+
+    def observe_invalidation(_event: TtsPreparedVoiceBindingInvalidated) -> None:
+        transition = service._generation_transition
+        assert transition is not None
+        if reenter_shutdown:
+            service.shutdown()
+        initiation_snapshots.append(
+            (
+                service._generation_transition is transition,
+                transition.process_finalized,
+                transition.process.state() == QProcess.ProcessState.Running,
+            )
+        )
+
+    service.prepared_voice_binding_invalidated.connect(observe_invalidation)
+    service._protocol_failure("forced FIX-10 control")
+
+    transition = service._generation_transition
+    assert transition is not None
+    assert transition.forced_stop_requested
+    assert service._forced_stopping
+    assert initiation_snapshots == [(True, False, True)]
+
+    if not reenter_shutdown:
+        service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert service._accepted_requests == {}
+    assert service._output_obligations == {}
+    assert service._lifecycle_notification_depth == 0
+    assert service._protocol_processing_depth == 0
+    assert service.is_quiescent()
+
+
 def test_nonphysical_runtime_loss_nested_exit_cannot_resurrect_forced_stop(
     qapp: QApplication,
     service_factory,

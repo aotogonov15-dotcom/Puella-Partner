@@ -4620,13 +4620,34 @@ class TtsService(QObject):
     ) -> _WorkerGenerationTransition | None:
         transition = self._generation_transition
         if transition is None:
-            self._invalidate_prepared_voice_binding("worker became unusable")
+            process_was_running = (
+                worker.process.state() != QProcess.ProcessState.NotRunning
+            )
             worker.lifecycle = _WorkerLifecycle.RETIRING
             transition = _WorkerGenerationTransition(
                 worker=worker,
                 reason="worker_retirement",
             )
             self._generation_transition = transition
+
+            # Register generation ownership before publishing product-health
+            # loss. A listener may synchronously shut down the service and run
+            # a nested event loop through physical process completion.
+            self._invalidate_prepared_voice_binding("worker became unusable")
+
+            # Absence now means the registered transition may already have
+            # completed; never replace or return that stale outer-frame owner.
+            if (
+                self._generation_transition is not transition
+                or transition.finalizer_active
+                or transition.process_finalized
+                or (
+                    process_was_running
+                    and transition.process.state()
+                    == QProcess.ProcessState.NotRunning
+                )
+            ):
+                return None
             return transition
         if transition.worker is worker:
             return transition
