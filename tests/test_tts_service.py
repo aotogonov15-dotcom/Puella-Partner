@@ -4610,6 +4610,239 @@ def wait_for_session_state(
     )
 
 
+def test_manager_real_tts_submitted_preload_adopts_late_worker_through_shutdown(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "late-materialization")
+    service = service_factory(
+        output_dir=tmp_path / "__preload_slow__.wav",
+        shutdown_timeout_ms=200,
+    )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    materialized: list[object] = []
+    preload_states: list[CharacterSessionState] = []
+    runtime_losses: list[TtsRuntimeLost] = []
+    submitted: list[tuple[CharacterPreloadAttemptPhase | None, int | None]] = []
+    sessions = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_worker_materialized.connect(materialized.append)
+    service.runtime_lost.connect(runtime_losses.append)
+    original_pump = service._pump_queue
+
+    def start_session_before_outer_pump() -> None:
+        if not sessions:
+            session = manager.start_session(profiles["a"])
+            sessions.append(session)
+            submitted.append(
+                (session.preload_attempt_phase, session.worker_generation)
+            )
+        original_pump()
+
+    monkeypatch.setattr(service, "_pump_queue", start_session_before_outer_pump)
+    service._run_dispatch()
+    session = sessions[0]
+    request_id = "preload-late-materialization"
+    service.preload_succeeded.connect(
+        lambda _result: preload_states.append(session.state)
+    )
+
+    assert submitted == [(CharacterPreloadAttemptPhase.SUBMITTED, None)]
+    assert len(materialized) == 1
+    assert session.preload_attempt_id == request_id
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == service.worker_generation == 1
+    assert tracked_request(service, request_id).dispatched_generation is None
+    assert service._active is None
+
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: dispatched_request_counts(stderr)[request_id] == 1,
+    )
+    service.shutdown()
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation == 1
+    assert not manager.can_accept_speech
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: session.state is CharacterSessionState.FAILED
+        and service.is_quiescent(),
+    )
+
+    assert preload_states == [CharacterSessionState.CLOSING]
+    assert [event.worker_generation for event in runtime_losses] == [1]
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert service._accepted_requests == {}
+    assert service._queue == deque()
+    assert service._active is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+
+def test_manager_real_tts_cancel_callback_start_tracks_late_worker(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "cancel-callback")
+    service = service_factory(
+        output_dir=tmp_path / "__preload_slow__.wav",
+        shutdown_timeout_ms=200,
+    )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    reference = tmp_path / "cancel-reference.wav"
+    reference.write_bytes(b"cancel")
+    stderr: list[str] = []
+    sessions = []
+    callback_snapshots: list[
+        tuple[CharacterPreloadAttemptPhase | None, int | None, int]
+    ] = []
+    service.stderr_received.connect(stderr.append)
+    service.generate(
+        "undispatched cancellation",
+        reference,
+        request_id="cancel-before-character-session",
+    )
+
+    def start_from_cancel(_event: TtsCancellation) -> None:
+        session = manager.start_session(profiles["a"])
+        sessions.append(session)
+        callback_snapshots.append(
+            (
+                session.preload_attempt_phase,
+                session.worker_generation,
+                service.worker_generation,
+            )
+        )
+
+    service.generation_cancelled.connect(start_from_cancel)
+    original_pump = service._pump_queue
+    cancelled = False
+
+    def cancel_inside_dispatch() -> None:
+        nonlocal cancelled
+        if not cancelled:
+            cancelled = True
+            outcome = service.cancel_pending(
+                ("cancel-before-character-session",)
+            )
+            assert outcome.removed_pending_ids == (
+                "cancel-before-character-session",
+            )
+        original_pump()
+
+    monkeypatch.setattr(service, "_pump_queue", cancel_inside_dispatch)
+    service._run_dispatch()
+    session = sessions[0]
+    request_id = "preload-cancel-callback"
+
+    assert callback_snapshots == [
+        (CharacterPreloadAttemptPhase.SUBMITTED, None, 0)
+    ]
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == service.worker_generation == 1
+    assert tracked_request(service, request_id).dispatched_generation is None
+
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: dispatched_request_counts(stderr)[request_id] == 1,
+    )
+    service.shutdown()
+    assert session.state is CharacterSessionState.CLOSING
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: session.state is CharacterSessionState.FAILED
+        and service.is_quiescent(),
+    )
+
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service._accepted_requests == {}
+
+
+def test_manager_real_tts_worker_materialized_before_preload_send_closes_on_exit(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "before-send")
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.stderr_received.connect(stderr.append)
+    service.runtime_retired.connect(retired.append)
+
+    session = manager.start_session(profiles["a"])
+    request_id = "preload-before-send"
+
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == service.worker_generation == 1
+    assert tracked_request(service, request_id).dispatched_generation is None
+    assert service._active is None
+    assert dispatched_request_counts(stderr)[request_id] == 0
+
+    assert manager.close_current()
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation == 1
+    assert not session.can_accept_speech
+    wait_for_signal_condition(
+        service.runtime_retired,
+        lambda: len(retired) == 1,
+    )
+
+    assert retired[0].worker_generation == 1
+    assert session.state is CharacterSessionState.CLOSED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert dispatched_request_counts(stderr)[request_id] == 0
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+
+def test_manager_real_tts_shutdown_between_allocation_and_adoption_tracks_exit(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "shutdown-in-signal")
+    service = service_factory(shutdown_timeout_ms=200)
+    service.preload_worker_materialized.connect(lambda _event: service.shutdown())
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    runtime_losses: list[TtsRuntimeLost] = []
+    service.runtime_lost.connect(runtime_losses.append)
+
+    session = manager.start_session(profiles["a"])
+
+    assert service.is_closing
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == service.worker_generation == 1
+    assert not session.can_accept_speech
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: session.state is CharacterSessionState.FAILED
+        and service.is_quiescent(),
+    )
+
+    assert [event.worker_generation for event in runtime_losses] == [1]
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert service._accepted_requests == {}
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+
 def explicit_preload_and_claim(
     qapp: QApplication,
     service: TtsService,

@@ -8,7 +8,7 @@ import sys
 from typing import Callable
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QProcess, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -1374,6 +1374,105 @@ def test_app_close_from_reserved_preload_completes_without_submitting_tts_work(
         "player",
         "tts",
     ]
+
+
+def test_app_close_waits_for_late_materialized_character_worker(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.services.character_session_manager.uuid4",
+        lambda: type("RequestToken", (), {"hex": "coordinator-late"})(),
+    )
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "__preload_slow__.wav",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=200,
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    stderr: list[str] = []
+    submitted: list[tuple[CharacterPreloadAttemptPhase | None, int | None]] = []
+    sessions = []
+    preload_states: list[CharacterSessionState] = []
+    physical_exits = []
+    tts.stderr_received.connect(stderr.append)
+    tts.runtime_lost.connect(physical_exits.append)
+    original_pump = tts._pump_queue
+
+    def start_session_before_outer_pump() -> None:
+        if not sessions:
+            session = manager.start_session(profile)
+            sessions.append(session)
+            submitted.append(
+                (session.preload_attempt_phase, session.worker_generation)
+            )
+        original_pump()
+
+    monkeypatch.setattr(tts, "_pump_queue", start_session_before_outer_pump)
+    tts._run_dispatch()
+    session = sessions[0]
+    request_id = "preload-coordinator-late"
+    tts.preload_succeeded.connect(
+        lambda _result: preload_states.append(session.state)
+    )
+
+    assert submitted == [(CharacterPreloadAttemptPhase.SUBMITTED, None)]
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == tts.worker_generation == 1
+    assert tts._active is None
+    wait_until(lambda: f'"id": "{request_id}"' in "".join(stderr))
+
+    coordinator.request_close()
+
+    assert coordinator.state is AppCloseState.DRAINING
+    assert app.quit_calls == 0
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation == 1
+    wait_until(
+        lambda: session.state is CharacterSessionState.FAILED
+        and tts.is_quiescent()
+    )
+    assert app.quit_calls == 0
+    scheduler.run_all()
+
+    assert preload_states == [CharacterSessionState.CLOSING]
+    assert len(physical_exits) == 1
+    assert physical_exits[0].worker_generation == 1
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert session.state is CharacterSessionState.FAILED
+    assert not manager.can_accept_speech
+    assert tts._accepted_requests == {}
+    assert tts._queue == deque()
+    assert tts._active is None
+    assert tts._process.state() == QProcess.ProcessState.NotRunning
+    assert tts.is_quiescent()
 
 
 @pytest.mark.parametrize("_iteration", range(10))

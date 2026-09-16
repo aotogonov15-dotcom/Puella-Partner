@@ -28,6 +28,7 @@ from app.services.tts_service import (
     TtsPreloadCancellation,
     TtsPreloadFailure,
     TtsPreloadResult,
+    TtsPreloadWorkerMaterialized,
     TtsPrepareResult,
     TtsRuntimeLost,
     TtsRuntimeRetired,
@@ -105,6 +106,7 @@ class FakeTtsService(QObject):
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
     preload_cancelled = Signal(object)
+    preload_worker_materialized = Signal(object)
     character_claim_succeeded = Signal(object)
     character_claim_failed = Signal(object)
     character_claim_cancelled = Signal(object)
@@ -412,6 +414,202 @@ def test_submitted_preload_waits_for_service_cancellation_before_closing(
     assert session.state is CharacterSessionState.CLOSED
     assert session.preload_attempt_id is None
     assert session.preload_attempt_phase is None
+
+
+def test_submitted_preload_adopts_materialized_worker_idempotently(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+    event = TtsPreloadWorkerMaterialized(
+        request_id=request_id,
+        worker_generation=2,
+        character_session_id=session.character_session_id,
+    )
+
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTED
+    assert session.worker_generation is None
+
+    tts.worker_generation = 2
+    tts.preload_worker_materialized.emit(event)
+    tts.preload_worker_materialized.emit(event)
+
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == 2
+    assert tts.retire_calls == []
+
+
+def test_stale_materialization_cannot_mutate_superseding_preload_attempt(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    first = manager.start_session(make_profile("a", "voice-a"))
+    first_request = str(tts.preload_calls[-1]["request_id"])
+    first_session_id = first.character_session_id
+    assert manager.close_current()
+    tts.preload_cancelled.emit(
+        TtsPreloadCancellation(
+            first_request,
+            "runtime_retired:character_switch",
+        )
+    )
+    assert first.state is CharacterSessionState.CLOSED
+
+    second = manager.start_session(make_profile("b", "voice-b"))
+    second_request = str(tts.preload_calls[-1]["request_id"])
+    tts.worker_generation = 2
+    tts.preload_worker_materialized.emit(
+        TtsPreloadWorkerMaterialized(
+            request_id=first_request,
+            worker_generation=2,
+            character_session_id=first_session_id,
+        )
+    )
+
+    assert second.preload_attempt_id == second_request
+    assert second.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTED
+    assert second.worker_generation is None
+    assert tts.retire_calls == []
+
+
+def test_materialization_after_admission_close_is_cleanup_owned_until_exit(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+    event = TtsPreloadWorkerMaterialized(
+        request_id=request_id,
+        worker_generation=1,
+        character_session_id=session.character_session_id,
+    )
+
+    tts.close_admission()
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation is None
+
+    tts.worker_generation = 1
+    tts.preload_worker_materialized.emit(event)
+    tts.preload_worker_materialized.emit(event)
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == 1
+    assert len(tts.retire_calls) == 1
+    assert not manager.can_accept_speech
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=1,
+            character_session_id=session.character_session_id,
+            reason="session_initialization_failed",
+        )
+    )
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+
+
+def test_initializing_cancellation_with_worker_waits_for_physical_exit(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+
+    tts.worker_generation = 1
+    tts.preload_cancelled.emit(
+        TtsPreloadCancellation(
+            request_id,
+            "runtime_retired:session_initialization_failed",
+            worker_generation=1,
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == 1
+    assert len(tts.retire_calls) == 1
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=1,
+            character_session_id=session.character_session_id,
+            reason="session_initialization_failed",
+        )
+    )
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.worker_generation is None
+
+
+def test_close_between_materialization_signal_slots_still_adopts_cleanup(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    profile_root = tmp_path / "voices"
+    asset_root = tmp_path / "private"
+    reference = asset_root / "a" / "reference.wav"
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(b"a")
+    profile_root.mkdir()
+    (profile_root / "voice-a.json").write_text(
+        json.dumps(
+            {
+                "voice_profile_id": "voice-a",
+                "revision": 1,
+                "neutral": {
+                    "reference_audio": "a/reference.wav",
+                    "preprocessing": {},
+                    "backend_options": {},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tts = FakeTtsService()
+    tts.next_worker_generation = None
+    owner: dict[str, CharacterSessionManager] = {}
+    tts.preload_worker_materialized.connect(
+        lambda _event: owner["manager"].close_current()
+    )
+    manager = CharacterSessionManager(
+        tts,
+        voice_profile_loader=VoiceProfileLoader(
+            profile_root,
+            asset_root=asset_root,
+        ),
+    )
+    owner["manager"] = manager
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+
+    tts.worker_generation = 1
+    tts.preload_worker_materialized.emit(
+        TtsPreloadWorkerMaterialized(
+            request_id=request_id,
+            worker_generation=1,
+            character_session_id=session.character_session_id,
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == 1
+    assert len(tts.retire_preload_calls) == 1
+    assert len(tts.retire_calls) == 1
 
 
 def test_admission_close_closes_active_gate_without_retiring_runtime(

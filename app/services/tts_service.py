@@ -257,6 +257,7 @@ class TtsPreloadCancellation:
 
     request_id: str
     reason: str
+    worker_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -458,6 +459,15 @@ class TtsPreloadAcceptance:
     request_id: str
     worker_generation: int | None
     accepted: bool
+
+
+@dataclass(frozen=True)
+class TtsPreloadWorkerMaterialized:
+    """A concrete worker generation allocated for one accepted preload."""
+
+    request_id: str
+    worker_generation: int
+    character_session_id: str
 
 
 class _RequestLifecycle(Enum):
@@ -691,6 +701,7 @@ class TtsService(QObject):
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
     preload_cancelled = Signal(object)
+    preload_worker_materialized = Signal(object)
     prepare_succeeded = Signal(object)
     prepare_failed = Signal(object)
     prepare_cancelled = Signal(object)
@@ -1988,16 +1999,21 @@ class TtsService(QObject):
                             ),
                         )
                     )
-                elif self._claim_terminal(request, "cancelled"):
-                    notifications.append(
-                        (
-                            request,
-                            TtsPreloadCancellation(
-                                request_id=request.request_id,
-                                reason="service_shutting_down",
-                            ),
-                        )
+                elif isinstance(request, _QueuedPreloadRequest):
+                    worker_generation = self._owned_preload_worker_generation(
+                        request
                     )
+                    if self._claim_terminal(request, "cancelled"):
+                        notifications.append(
+                            (
+                                request,
+                                TtsPreloadCancellation(
+                                    request_id=request.request_id,
+                                    reason="service_shutting_down",
+                                    worker_generation=worker_generation,
+                                ),
+                            )
+                        )
             for request, notification in notifications:
                 if isinstance(request, _QueuedGenerationRequest):
                     if not isinstance(notification, TtsCancellation):
@@ -2236,6 +2252,7 @@ class TtsService(QObject):
         process.setWorkingDirectory(str(self._tts_root))
         worker.start_timer.start(self._start_timeout_ms)
         process.start()
+        self._emit_preload_worker_materialized(worker)
 
     def _connect_process(self, worker: _WorkerGenerationRecord) -> None:
         process = worker.process
@@ -2362,6 +2379,53 @@ class TtsService(QObject):
         if worker.capability_negotiation_request is not request:
             return None
         return worker.generation
+
+    def _owned_preload_worker_generation(
+        self,
+        request: _QueuedPreloadRequest,
+    ) -> int | None:
+        """Return the allocated generation even while it is retiring."""
+
+        worker = self._current_worker
+        if (
+            worker is None
+            or not self._owns_worker(worker)
+            or worker.lifecycle
+            not in {
+                _WorkerLifecycle.STARTING,
+                _WorkerLifecycle.RUNNING,
+                _WorkerLifecycle.RETIRING,
+            }
+            or (
+                worker.capability_negotiation_request is not request
+                and request.dispatched_generation != worker.generation
+            )
+        ):
+            return None
+        return worker.generation
+
+    def _emit_preload_worker_materialized(
+        self,
+        worker: _WorkerGenerationRecord,
+    ) -> None:
+        """Publish explicit-session ownership before preload wire dispatch."""
+
+        request = self._pending_capability_negotiation(worker)
+        if (
+            request is None
+            or request.lifecycle_owner_id is None
+            or not self._owns_worker(worker)
+            or worker.lifecycle
+            not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
+        ):
+            return
+        self.preload_worker_materialized.emit(
+            TtsPreloadWorkerMaterialized(
+                request_id=request.request_id,
+                worker_generation=worker.generation,
+                character_session_id=request.lifecycle_owner_id,
+            )
+        )
 
     def _activate_reference(
         self,
@@ -3554,13 +3618,17 @@ class TtsService(QObject):
                         ),
                     )
                 )
-            elif self._claim_terminal(request, "cancelled"):
+            elif isinstance(request, _QueuedPreloadRequest):
+                worker_generation = self._owned_preload_worker_generation(request)
+                if not self._claim_terminal(request, "cancelled"):
+                    continue
                 notifications.append(
                     (
                         request,
                         TtsPreloadCancellation(
                             request_id=request.request_id,
                             reason=reason,
+                            worker_generation=worker_generation,
                         ),
                     )
                 )
