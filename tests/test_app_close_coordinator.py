@@ -15,7 +15,10 @@ from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile
-from app.models.character_session import CharacterSessionState
+from app.models.character_session import (
+    CharacterPreloadAttemptPhase,
+    CharacterSessionState,
+)
 from app.services.app_close_coordinator import (
     AppCloseCoordinator,
     AppCloseState,
@@ -1285,6 +1288,92 @@ def test_draining_observes_character_session_admission_gate_closed(
     assert app.quit_calls == 1
     assert not manager.can_accept_speech
     assert not tts.is_running
+
+
+def test_app_close_from_reserved_preload_completes_without_submitting_tts_work(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "reserved-close-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    tts.shutdown_started.connect(lambda: order.append("tts"))
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    submissions: list[dict[str, str]] = []
+    original_preload = tts.preload_character_session
+
+    def record_preload(**kwargs: str):
+        submissions.append(dict(kwargs))
+        return original_preload(**kwargs)
+
+    monkeypatch.setattr(tts, "preload_character_session", record_preload)
+
+    def request_close_from_reservation(event) -> None:
+        if event.stage != "base_preload_started":
+            return
+        current = manager.current_session
+        assert current is not None
+        assert (
+            current.preload_attempt_phase
+            is CharacterPreloadAttemptPhase.RESERVED
+        )
+        coordinator.request_close()
+
+    manager.session_event.connect(request_close_from_reservation)
+    session = manager.start_session(profile)
+
+    assert submissions == []
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.pending_preload_request_id is None
+    assert session.worker_generation is None
+    assert not manager.can_accept_speech
+    assert tts.worker_generation == 0
+    assert tts._current_worker is None
+    assert tts._queue == deque()
+    assert tts._accepted_requests == {}
+    assert not tts.is_running
+    assert tts.is_quiescent()
+
+    scheduler.run_all()
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert coordinator.blocking_owners == ()
+    assert app.quit_calls == 1
+    assert order == [
+        "chat_admission",
+        "pipeline",
+        "chat_stop",
+        "queue",
+        "player",
+        "tts",
+    ]
 
 
 @pytest.mark.parametrize("_iteration", range(10))

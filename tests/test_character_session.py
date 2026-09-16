@@ -12,6 +12,7 @@ from app.models.character_profile import (
     CharacterProfile,
 )
 from app.models.character_session import (
+    CharacterPreloadAttemptPhase,
     CharacterSession,
     CharacterSessionFailure,
     CharacterSessionSpec,
@@ -24,6 +25,7 @@ from app.services.tts_service import (
     TtsCharacterClaimFailure,
     TtsCharacterClaimResult,
     TtsPreloadAcceptance,
+    TtsPreloadCancellation,
     TtsPreloadFailure,
     TtsPreloadResult,
     TtsPrepareResult,
@@ -118,12 +120,13 @@ class FakeTtsService(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.preload_calls: list[dict[str, object]] = []
+        self.retire_preload_calls: list[dict[str, object]] = []
         self.claim_calls: list[dict[str, object]] = []
         self.prepare_calls: list[dict[str, object]] = []
         self.retire_calls: list[dict[str, object]] = []
         self.sync_claim_failure = False
         self.sync_retirement = False
-        self.next_worker_generation = 1
+        self.next_worker_generation: int | None = 1
         self.is_closing = False
         self.accepts_new_requests = True
         self.worker_generation = 0
@@ -141,9 +144,18 @@ class FakeTtsService(QObject):
         self.preload_calls.append(dict(kwargs))
         request_id = str(kwargs["request_id"])
         generation = self.next_worker_generation
-        self.next_worker_generation += 1
-        self.worker_generation = generation
+        if generation is not None:
+            self.next_worker_generation += 1
+            self.worker_generation = generation
         return TtsPreloadAcceptance(request_id, generation, True)
+
+    def retire_character_session_preload(
+        self,
+        reason: str,
+        **kwargs: object,
+    ) -> TtsPreloadAcceptance:
+        self.retire_preload_calls.append({"reason": reason, **kwargs})
+        return TtsPreloadAcceptance(str(kwargs["request_id"]), None, True)
 
     def claim_character(
         self,
@@ -312,6 +324,10 @@ def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
     tts, manager = make_manager_environment(tmp_path)
     session = manager.start_session(make_profile("a", "voice-a"))
     assert session.state is CharacterSessionState.INITIALIZING
+    assert (
+        session.preload_attempt_phase
+        is CharacterPreloadAttemptPhase.MATERIALIZED
+    )
     assert not manager.can_accept_speech
 
     activate_session(tts, session)
@@ -320,6 +336,82 @@ def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
     assert session.state is CharacterSessionState.ACTIVE
     assert manager.can_accept_speech
     assert session.neutral_binding is not None
+    assert session.preload_attempt_phase is None
+
+
+def test_reserved_preload_closes_locally_and_duplicate_close_is_idempotent(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    snapshots: list[CharacterPreloadAttemptPhase | None] = []
+
+    def close_reserved(event) -> None:
+        if event.stage != "base_preload_started":
+            return
+        session = manager.current_session
+        assert session is not None
+        snapshots.append(session.preload_attempt_phase)
+        assert manager.close_current()
+        assert manager.close_current()
+
+    manager.session_event.connect(close_reserved)
+    session = manager.start_session(make_profile("a", "voice-a"))
+
+    assert snapshots == [CharacterPreloadAttemptPhase.RESERVED]
+    assert session.state is CharacterSessionState.CLOSED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert tts.preload_calls == []
+    assert tts.retire_preload_calls == []
+    assert not manager.can_accept_speech
+
+
+def test_admission_close_terminalizes_reserved_preload_without_shutdown(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+
+    def close_admission(event) -> None:
+        if event.stage == "base_preload_started":
+            tts.close_admission()
+
+    manager.session_event.connect(close_admission)
+    session = manager.start_session(make_profile("a", "voice-a"))
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert tts.preload_calls == []
+    assert not manager.can_accept_speech
+
+
+def test_submitted_preload_waits_for_service_cancellation_before_closing(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTED
+    assert manager.close_current()
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.preload_attempt_id == request_id
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTED
+    assert len(tts.retire_preload_calls) == 1
+
+    tts.preload_cancelled.emit(
+        TtsPreloadCancellation(request_id, "runtime_retired:character_switch")
+    )
+
+    assert session.state is CharacterSessionState.CLOSED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
 
 
 def test_admission_close_closes_active_gate_without_retiring_runtime(

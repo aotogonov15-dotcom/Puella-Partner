@@ -22,6 +22,15 @@ class CharacterSessionState(str, Enum):
     FAILED = "failed"
 
 
+class CharacterPreloadAttemptPhase(str, Enum):
+    """Ownership phase for the one preload attempt that initializes a session."""
+
+    RESERVED = "reserved"
+    SUBMITTING = "submitting"
+    SUBMITTED = "submitted"
+    MATERIALIZED = "materialized"
+
+
 @dataclass(frozen=True)
 class ResolvedCharacterLora:
     path: Path
@@ -77,6 +86,7 @@ class CharacterSession:
         "neutral_binding",
         "pending_claim_request_id",
         "preload_attempt_id",
+        "preload_attempt_phase",
         "pending_preload_request_id",
         "pending_prepare_request_id",
         "progress_stage",
@@ -93,6 +103,7 @@ class CharacterSession:
         self.runtime_generation: str | None = None
         self.neutral_binding: PreparedVoiceBinding | None = None
         self.preload_attempt_id: str | None = None
+        self.preload_attempt_phase: CharacterPreloadAttemptPhase | None = None
         self.pending_preload_request_id: str | None = None
         self.pending_claim_request_id: str | None = None
         self.pending_prepare_request_id: str | None = None
@@ -156,6 +167,7 @@ class CharacterSession:
         self.runtime_generation = None
         self.neutral_binding = None
         self.preload_attempt_id = None
+        self.preload_attempt_phase = None
         self.state = terminal
         self.progress_stage = "session_failed" if terminal is CharacterSessionState.FAILED else "session_closed"
         self._terminal_after_retirement = None
@@ -168,6 +180,7 @@ class CharacterSession:
         self.progress_stage = "session_failed"
         self.neutral_binding = None
         self.preload_attempt_id = None
+        self.preload_attempt_phase = None
         self.pending_preload_request_id = None
         self.pending_claim_request_id = None
         self.pending_prepare_request_id = None

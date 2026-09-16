@@ -22,7 +22,10 @@ from PySide6.QtCore import (
 from PySide6.QtWidgets import QApplication
 
 from app.models.character_profile import CharacterProfile
-from app.models.character_session import CharacterSessionState
+from app.models.character_session import (
+    CharacterPreloadAttemptPhase,
+    CharacterSessionState,
+)
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
@@ -5333,7 +5336,15 @@ def test_manager_real_tts_sync_loading_close_cancels_owned_start_before_spawn(
     )
     service = service_factory()
     manager, profiles = make_real_character_manager(service, tmp_path)
-    snapshots: list[tuple[CharacterSessionState, str | None, int | None, bool]] = []
+    snapshots: list[
+        tuple[
+            CharacterSessionState,
+            str | None,
+            CharacterPreloadAttemptPhase | None,
+            int | None,
+            bool,
+        ]
+    ] = []
     closed_loading = False
 
     def close_during_loading(state: TtsPreloadState) -> None:
@@ -5348,6 +5359,7 @@ def test_manager_real_tts_sync_loading_close_cancels_owned_start_before_spawn(
             (
                 session.state,
                 session.preload_attempt_id,
+                session.preload_attempt_phase,
                 session.worker_generation,
                 service.is_running,
             )
@@ -5360,16 +5372,19 @@ def test_manager_real_tts_sync_loading_close_cancels_owned_start_before_spawn(
         (
             CharacterSessionState.CLOSING,
             "preload-sync-close",
+            CharacterPreloadAttemptPhase.SUBMITTING,
             None,
             False,
         )
     ]
     assert first.state is CharacterSessionState.CLOSING
     assert first.preload_attempt_id == "preload-sync-close"
+    assert first.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTING
     assert service.worker_generation == 0
     wait_for_session_state(manager, first, CharacterSessionState.CLOSED)
     assert first.worker_generation is None
     assert first.preload_attempt_id is None
+    assert first.preload_attempt_phase is None
     assert service._current_worker is None
     assert not service.is_running
 
@@ -5410,6 +5425,56 @@ def test_manager_real_tts_sync_loading_shutdown_never_spawns_worker(
         process.state() == QProcess.ProcessState.NotRunning
         for process in service.findChildren(QProcess)
     )
+
+
+def test_manager_real_tts_shutdown_from_reserved_preload_never_submits_work(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "reserved-shutdown")
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    submissions: list[dict[str, str]] = []
+    original_preload = service.preload_character_session
+
+    def record_preload(**kwargs: str):
+        submissions.append(dict(kwargs))
+        return original_preload(**kwargs)
+
+    monkeypatch.setattr(service, "preload_character_session", record_preload)
+
+    def shutdown_from_reservation(event) -> None:
+        if event.stage != "base_preload_started":
+            return
+        session = manager.current_session
+        assert session is not None
+        assert (
+            session.preload_attempt_phase
+            is CharacterPreloadAttemptPhase.RESERVED
+        )
+        service.close_admission()
+        service.shutdown()
+
+    manager.session_event.connect(shutdown_from_reservation)
+    session = manager.start_session(profiles["a"])
+
+    assert submissions == []
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.pending_preload_request_id is None
+    assert session.worker_generation is None
+    assert not session.can_accept_speech
+    assert not manager.can_accept_speech
+    assert service.worker_generation == 0
+    assert service._current_worker is None
+    assert service._queue == deque()
+    assert service._accepted_requests == {}
+    assert service._active is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service.is_quiescent()
 
 
 def test_manager_real_tts_shutdown_during_preload_never_starts_fresh_worker(
