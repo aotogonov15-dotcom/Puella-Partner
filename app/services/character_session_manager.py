@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from app.models.character_profile import CharacterProfile
 from app.models.character_session import (
@@ -17,9 +17,10 @@ from app.models.character_session import (
     ResolvedCharacterLora,
 )
 from app.services.tts_service import (
-    CHARACTER_SESSIONS_CAPABILITY,
     EXPLICIT_CHARACTER_SESSION_MODE,
     EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION,
+    PreparedVoiceBinding,
+    REQUIRED_CHARACTER_SESSION_CAPABILITIES,
     TtsCharacterClaimCancellation,
     TtsCharacterClaimFailure,
     TtsCharacterClaimResult,
@@ -30,6 +31,7 @@ from app.services.tts_service import (
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
+    TtsPreparedVoiceBindingInvalidated,
     TtsRuntimeLost,
     TtsRuntimeRetired,
     TtsService,
@@ -86,6 +88,10 @@ class CharacterSessionManager(QObject):
         tts_service.prepare_cancelled.connect(self._on_prepare_cancelled)
         tts_service.runtime_lost.connect(self._on_runtime_lost)
         tts_service.runtime_retired.connect(self._on_runtime_retired)
+        tts_service.prepared_voice_binding_invalidated.connect(
+            self._on_prepared_voice_binding_invalidated
+        )
+        tts_service.shutdown_started.connect(self._on_service_shutdown_started)
 
     @property
     def current_session(self) -> CharacterSession | None:
@@ -256,7 +262,7 @@ class CharacterSessionManager(QObject):
             or result.runtime_generation is None
             or result.protocol_version is None
             or result.protocol_version < EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION
-            or CHARACTER_SESSIONS_CAPABILITY not in result.capabilities
+            or not REQUIRED_CHARACTER_SESSION_CAPABILITIES <= result.capabilities
             or result.character_session_mode != EXPLICIT_CHARACTER_SESSION_MODE
             or result.character_state != "unclaimed"
         ):
@@ -287,6 +293,9 @@ class CharacterSessionManager(QObject):
         session.progress_stage = "base_preload_completed"
         self._publish(session, session.progress_stage)
         if not self._is_current_initializing(session):
+            return
+        if not self._service_accepts_session_work():
+            self._begin_service_unavailable_close(session)
             return
 
         request_id = f"claim-{uuid4().hex}"
@@ -396,6 +405,9 @@ class CharacterSessionManager(QObject):
         self._publish(session, session.progress_stage)
         if not self._is_current_initializing(session):
             return
+        if not self._service_accepts_session_work():
+            self._begin_service_unavailable_close(session)
+            return
 
         request_id = f"prepare-{uuid4().hex}"
         session.pending_prepare_request_id = request_id
@@ -497,8 +509,28 @@ class CharacterSessionManager(QObject):
         self._publish(session, session.progress_stage)
         if not self._is_current_initializing(session):
             return
+        if not self._activation_gate_open(session, binding):
+            if not self._service_accepts_session_work():
+                self._begin_service_unavailable_close(session)
+            else:
+                self._fail_after_runtime(
+                    session,
+                    CharacterSessionFailure(
+                        code="invalid_prepare_completion",
+                        stage="neutral_prepare_failed",
+                        reason="activation_gate_changed",
+                        message="neutral voice realizationがactivation前に失われました。",
+                    ),
+                )
+            return
         session.activate(binding)
         self._publish(session, "session_active")
+        if (
+            session is self._current
+            and session.state is CharacterSessionState.ACTIVE
+            and not self._activation_gate_open(session, binding)
+        ):
+            self._begin_service_unavailable_close(session)
 
     def _on_prepare_failed(self, failure: TtsPrepareFailure) -> None:
         session = self._matching_initializing(
@@ -570,6 +602,18 @@ class CharacterSessionManager(QObject):
             CharacterSessionState.FAILED,
         }:
             return
+        session.runtime_generation = None
+        if (
+            session.state is CharacterSessionState.CLOSING
+            and event.reason == "runtime_unavailable"
+        ):
+            session.failure = CharacterSessionFailure(
+                code="runtime_unavailable",
+                stage="runtime_unavailable",
+                reason=event.reason,
+                message="current character sessionのTTS Runtimeが利用不能になりました。",
+            )
+            self._publish(session, "runtime_unavailable")
         if session.state is not CharacterSessionState.CLOSING:
             failure_stage = (
                 "runtime_unavailable"
@@ -582,7 +626,6 @@ class CharacterSessionManager(QObject):
                 reason=event.reason,
                 message="current character sessionのTTS workerが失われました。",
             )
-            session.runtime_generation = None
             session.begin_closing(terminal_state=CharacterSessionState.FAILED)
             self._publish(session, failure_stage)
             self._publish(session, "session_closing")
@@ -596,6 +639,48 @@ class CharacterSessionManager(QObject):
         session.finish_retirement()
         self._publish(session, "worker_retired")
         self._publish(session, session.progress_stage)
+
+    def _on_prepared_voice_binding_invalidated(
+        self,
+        event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        session = self._current
+        binding = session.neutral_binding if session is not None else None
+        if (
+            session is None
+            or session.state is not CharacterSessionState.ACTIVE
+            or binding is None
+            or event.worker_generation != session.worker_generation
+            or event.runtime_generation != session.runtime_generation
+            or event.character_session_id != session.character_session_id
+            or binding.worker_generation != event.worker_generation
+            or binding.runtime_generation != event.runtime_generation
+            or binding.character_session_id != event.character_session_id
+        ):
+            return
+        session.failure = CharacterSessionFailure(
+            code="binding_unavailable",
+            stage="binding_invalidated",
+            reason=event.reason,
+            message="current character sessionのneutral voice realizationが失われました。",
+        )
+        session.begin_closing(terminal_state=CharacterSessionState.FAILED)
+        self._publish(session, "binding_invalidated")
+        self._publish(session, "session_closing")
+        QTimer.singleShot(
+            0,
+            lambda owned_session=session, invalidation=event: (
+                self._retire_after_binding_invalidation(
+                    owned_session,
+                    invalidation,
+                )
+            ),
+        )
+
+    def _on_service_shutdown_started(self) -> None:
+        session = self._current
+        if session is not None:
+            self._begin_service_unavailable_close(session)
 
     def _matching_initializing(
         self,
@@ -627,6 +712,73 @@ class CharacterSessionManager(QObject):
         return self._is_current_initializing(session) and getattr(
             session, pending_name
         ) == request_id
+
+    def _service_accepts_session_work(self) -> bool:
+        return (
+            not self._tts_service.is_closing
+            and self._tts_service.accepts_new_requests
+        )
+
+    def _activation_gate_open(
+        self,
+        session: CharacterSession,
+        binding: PreparedVoiceBinding,
+    ) -> bool:
+        return (
+            self._service_accepts_session_work()
+            and self._tts_service.worker_generation == session.worker_generation
+            and self._tts_service.runtime_generation == session.runtime_generation
+            and self._tts_service.character_session_id == session.character_session_id
+            and self._tts_service.prepared_voice_binding == binding
+        )
+
+    def _begin_service_unavailable_close(self, session: CharacterSession) -> None:
+        if session is not self._current or session.state not in {
+            CharacterSessionState.INITIALIZING,
+            CharacterSessionState.ACTIVE,
+        }:
+            return
+        was_initializing = session.state is CharacterSessionState.INITIALIZING
+        session.failure = CharacterSessionFailure(
+            code="service_shutting_down",
+            stage="service_shutting_down",
+            reason="activation_barrier_closed",
+            message="TTS serviceの終了開始後はcharacter sessionを有効化できません。",
+        )
+        session.begin_closing(terminal_state=CharacterSessionState.FAILED)
+        self._publish(session, "service_shutting_down")
+        self._publish(session, "session_closing")
+        if session.worker_generation is None:
+            if session.preload_attempt_id is None:
+                session.finish_retirement()
+                self._publish(session, "session_failed")
+            return
+        if self._tts_service.is_closing:
+            return
+        self._tts_service.retire_runtime(
+            "session_initialization_failed" if was_initializing else "worker_failure",
+            worker_generation=session.worker_generation,
+            character_session_id=session.character_session_id,
+        )
+
+    def _retire_after_binding_invalidation(
+        self,
+        session: CharacterSession,
+        event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        if (
+            session is not self._current
+            or session.state is not CharacterSessionState.CLOSING
+            or session.worker_generation != event.worker_generation
+            or session.character_session_id != event.character_session_id
+            or self._tts_service.is_closing
+        ):
+            return
+        self._tts_service.retire_runtime(
+            "worker_failure",
+            worker_generation=event.worker_generation,
+            character_session_id=event.character_session_id,
+        )
 
     def _fail_without_runtime(
         self,

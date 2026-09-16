@@ -111,6 +111,8 @@ class FakeTtsService(QObject):
     prepare_cancelled = Signal(object)
     runtime_lost = Signal(object)
     runtime_retired = Signal(object)
+    prepared_voice_binding_invalidated = Signal(object)
+    shutdown_started = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -121,12 +123,19 @@ class FakeTtsService(QObject):
         self.sync_claim_failure = False
         self.sync_retirement = False
         self.next_worker_generation = 1
+        self.is_closing = False
+        self.accepts_new_requests = True
+        self.worker_generation = 0
+        self.runtime_generation: str | None = None
+        self.character_session_id: str | None = None
+        self.prepared_voice_binding: PreparedVoiceBinding | None = None
 
     def preload_character_session(self, **kwargs: object) -> TtsPreloadAcceptance:
         self.preload_calls.append(dict(kwargs))
         request_id = str(kwargs["request_id"])
         generation = self.next_worker_generation
         self.next_worker_generation += 1
+        self.worker_generation = generation
         return TtsPreloadAcceptance(request_id, generation, True)
 
     def claim_character(
@@ -223,6 +232,7 @@ def make_manager_environment(tmp_path: Path):
 
 def emit_preload_success(tts: FakeTtsService, session: CharacterSession) -> None:
     request_id = str(tts.preload_calls[-1]["request_id"])
+    tts.runtime_generation = RUNTIME
     tts.preload_succeeded.emit(
         TtsPreloadResult(
             request_id=request_id,
@@ -242,6 +252,7 @@ def emit_preload_success(tts: FakeTtsService, session: CharacterSession) -> None
 def activate_session(tts: FakeTtsService, session: CharacterSession) -> None:
     emit_preload_success(tts, session)
     claim_id = str(tts.claim_calls[-1]["request_id"])
+    tts.character_session_id = session.character_session_id
     tts.character_claim_succeeded.emit(
         TtsCharacterClaimResult(
             request_id=claim_id,
@@ -255,6 +266,7 @@ def activate_session(tts: FakeTtsService, session: CharacterSession) -> None:
     )
     prepare_id = str(tts.prepare_calls[-1]["request_id"])
     binding = make_binding(session)
+    tts.prepared_voice_binding = binding
     tts.prepare_succeeded.emit(
         TtsPrepareResult(
             request_id=prepare_id,
@@ -272,6 +284,7 @@ def activate_session(tts: FakeTtsService, session: CharacterSession) -> None:
 def advance_to_prepare(tts: FakeTtsService, session: CharacterSession) -> str:
     emit_preload_success(tts, session)
     claim_id = str(tts.claim_calls[-1]["request_id"])
+    tts.character_session_id = session.character_session_id
     tts.character_claim_succeeded.emit(
         TtsCharacterClaimResult(
             request_id=claim_id,
@@ -617,6 +630,7 @@ def test_stale_prepare_completion_is_ignored_without_failing_new_session(
     assert second.state is CharacterSessionState.INITIALIZING
     assert second.pending_prepare_request_id == current_prepare_id
     current_binding = make_binding(second)
+    tts.prepared_voice_binding = current_binding
     tts.prepare_succeeded.emit(
         TtsPrepareResult(
             request_id=current_prepare_id,

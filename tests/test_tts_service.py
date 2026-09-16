@@ -39,6 +39,7 @@ from app.services.owned_wav_registry import (
 )
 from app.services.tts_service import (
     CHARACTER_SESSIONS_CAPABILITY,
+    REQUIRED_CHARACTER_SESSION_CAPABILITIES,
     CancelPendingResult,
     PreparedVoiceBinding,
     TtsAcceptedRequestIdentity,
@@ -56,6 +57,7 @@ from app.services.tts_service import (
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
+    TtsPreparedVoiceBindingInvalidated,
     TtsRuntimeLost,
     TtsRuntimeRetired,
     TtsService,
@@ -4669,9 +4671,19 @@ def test_v4_explicit_preload_negotiates_pristine_character_runtime(
     assert service.character_session_id == "character-session-a"
 
 
-def test_explicit_preload_without_character_sessions_capability_fails_closed(
+@pytest.mark.parametrize(
+    ("missing_marker", "missing_capability"),
+    [
+        ("missing-character-sessions", "character_sessions"),
+        ("missing-prepared-voice-handles", "prepared_voice_handles"),
+        ("missing-no-ref", "no_ref"),
+    ],
+)
+def test_explicit_preload_without_required_capability_fails_closed(
     qapp: QApplication,
     service_factory,
+    missing_marker: str,
+    missing_capability: str,
 ) -> None:
     service = service_factory()
     failures: list[TtsPreloadFailure] = []
@@ -4680,14 +4692,14 @@ def test_explicit_preload_without_character_sessions_capability_fails_closed(
     service.runtime_retired.connect(retired.append)
 
     service.preload(
-        request_id="v4-missing-character-sessions",
+        request_id=f"v4-{missing_marker}",
         character_session_mode="explicit",
     )
     wait_until(qapp, lambda: len(failures) == 1)
 
     failure = failures[0]
     assert failure.code == "character_sessions_unsupported"
-    assert failure.reason == "missing_character_sessions_capability"
+    assert failure.reason == f"missing_{missing_capability}_capability"
     assert failure.retirement_required
     assert failure.worker_generation == 1
     assert failure.runtime_generation == "1" * 32
@@ -5433,6 +5445,345 @@ def test_manager_real_tts_shutdown_during_preload_never_starts_fresh_worker(
     assert starts == [1]
     assert service.worker_generation == 1
     assert not service.accepts_new_requests
+
+
+@pytest.mark.parametrize(
+    "trigger_stage",
+    [
+        "base_preload_completed",
+        "character_claim_locked",
+        "neutral_prepare_completed",
+        "session_active",
+    ],
+)
+def test_manager_real_tts_shutdown_is_a_final_activation_barrier(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger_stage: str,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "shutdown-barrier",
+        "shutdown-barrier-claim",
+        "shutdown-barrier-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    starts: list[int] = []
+    shutdown_snapshots: list[tuple[CharacterSessionState, bool, bool]] = []
+    stages: list[str] = []
+    binding_before_shutdown: list[PreparedVoiceBinding] = []
+    service.stderr_received.connect(stderr.append)
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+
+    def shutdown_during_manager_notification(event) -> None:
+        stages.append(event.stage)
+        if event.stage != trigger_stage or shutdown_snapshots:
+            return
+        session = manager.current_session
+        assert session is not None
+        if event.stage == "neutral_prepare_completed":
+            binding = service.prepared_voice_binding
+            assert binding is not None
+            binding_before_shutdown.append(binding)
+        service.shutdown()
+        shutdown_snapshots.append(
+            (session.state, service.is_closing, service.accepts_new_requests)
+        )
+
+    manager.session_event.connect(shutdown_during_manager_notification)
+    session = manager.start_session(profiles["a"])
+
+    wait_for_signal_condition(manager.session_event, lambda: bool(shutdown_snapshots))
+    assert shutdown_snapshots[0][1:] == (True, False)
+    assert session.state is not CharacterSessionState.ACTIVE
+    assert not manager.can_accept_speech
+    if trigger_stage != "session_active":
+        assert "session_active" not in stages
+    if binding_before_shutdown:
+        stale_binding = binding_before_shutdown[0]
+        service.prepare_succeeded.emit(
+            TtsPrepareResult(
+                request_id="prepare-shutdown-barrier-prepare",
+                prepared_voice_id=stale_binding.prepared_voice_id,
+                runtime_generation=stale_binding.runtime_generation,
+                reference_revision=stale_binding.reference_revision,
+                cache_hit=False,
+                binding=stale_binding,
+                worker_generation=stale_binding.worker_generation,
+                character_session_id=stale_binding.character_session_id,
+            )
+        )
+        assert session.state is not CharacterSessionState.ACTIVE
+        assert not manager.can_accept_speech
+
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+    wait_until(qapp, service.is_quiescent)
+    payloads = dispatched_payloads(stderr)
+    assert starts == [1]
+    assert service.worker_generation == 1
+    assert not service.accepts_new_requests
+    assert not manager.can_accept_speech
+    if trigger_stage == "base_preload_completed":
+        assert not any(item.get("type") == "claim_character" for item in payloads)
+    if trigger_stage in {"base_preload_completed", "character_claim_locked"}:
+        assert not any(item.get("type") == "prepare_voice" for item in payloads)
+
+
+def test_manager_real_tts_active_session_closes_gate_when_shutdown_starts(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "active-shutdown",
+        "active-shutdown-claim",
+        "active-shutdown-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+
+    service.shutdown()
+
+    assert service.is_closing
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.neutral_binding is None
+    assert not manager.can_accept_speech
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+    wait_until(qapp, service.is_quiescent)
+
+
+@pytest.mark.parametrize(
+    ("missing_marker", "missing_capability"),
+    [
+        ("missing-character-sessions", "character_sessions"),
+        ("missing-prepared-voice-handles", "prepared_voice_handles"),
+        ("missing-no-ref", "no_ref"),
+    ],
+)
+def test_manager_real_tts_rejects_incomplete_explicit_capabilities_and_retries_fresh(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_marker: str,
+    missing_capability: str,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        missing_marker,
+        "capability-retry",
+        "capability-retry-claim",
+        "capability-retry-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    retired: list[TtsRuntimeRetired] = []
+    starts: list[int] = []
+    service.stderr_received.connect(stderr.append)
+    service.runtime_retired.connect(retired.append)
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+
+    incompatible = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, incompatible, CharacterSessionState.FAILED)
+
+    first_payloads = dispatched_payloads(stderr)
+    assert incompatible.failure is not None
+    assert incompatible.failure.code == "character_sessions_unsupported"
+    assert incompatible.failure.reason == f"missing_{missing_capability}_capability"
+    assert incompatible.neutral_binding is None
+    assert not incompatible.can_accept_speech
+    assert not manager.can_accept_speech
+    assert len(retired) == 1
+    assert retired[0].worker_generation == 1
+    assert not any(item.get("type") == "claim_character" for item in first_payloads)
+    assert not any(item.get("type") == "prepare_voice" for item in first_payloads)
+    assert not service.is_running
+
+    retry = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, retry, CharacterSessionState.ACTIVE)
+
+    assert retry.character_session_id != incompatible.character_session_id
+    assert retry.worker_generation == 2
+    assert starts == [1, 2]
+    assert REQUIRED_CHARACTER_SESSION_CAPABILITIES <= service.capabilities
+    assert service.prepared_voice_binding == retry.neutral_binding
+    assert manager.can_accept_speech
+
+
+def test_manager_real_tts_stale_handle_binding_loss_closes_gate_and_retires(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "stale-handle",
+        "stale-handle-claim",
+        "stale-handle-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    failures: list[TtsFailure] = []
+    retired: list[TtsRuntimeRetired] = []
+    invalidations: list[TtsPreparedVoiceBindingInvalidated] = []
+    health_snapshots: list[tuple[CharacterSessionState, bool, bool, bool]] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_failed.connect(failures.append)
+    service.runtime_retired.connect(retired.append)
+
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    generation = session.worker_generation
+    runtime = session.runtime_generation
+    session_id = session.character_session_id
+    assert generation is not None
+    assert runtime is not None
+
+    def observe_invalidation(event: TtsPreparedVoiceBindingInvalidated) -> None:
+        invalidations.append(event)
+        health_snapshots.append(
+            (
+                session.state,
+                manager.can_accept_speech,
+                session.neutral_binding is None,
+                service.prepared_voice_binding is None,
+            )
+        )
+        assert manager.close_current()
+
+    service.prepared_voice_binding_invalidated.connect(observe_invalidation)
+    service.generate(
+        "__stale_handle__",
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id="active-stale-handle",
+        character_session_id=session_id,
+        runtime_generation=runtime,
+        worker_generation=generation,
+    )
+    wait_for_signal_condition(service.generation_failed, lambda: len(failures) == 1)
+
+    assert failures[0].code == "stale_handle"
+    assert dispatched_request_counts(stderr)["active-stale-handle"] == 1
+    assert invalidations == [
+        TtsPreparedVoiceBindingInvalidated(
+            worker_generation=generation,
+            runtime_generation=runtime,
+            character_session_id=session_id,
+            reason="worker rejected prepared voice handle",
+        )
+    ]
+    assert health_snapshots == [
+        (CharacterSessionState.CLOSING, False, True, True)
+    ]
+    assert session.failure is not None
+    assert session.failure.code == "binding_unavailable"
+    assert not manager.can_accept_speech
+
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert service.prepared_voice_binding is None
+    assert not service.is_running
+
+
+def test_manager_real_tts_no_ref_binding_loss_matches_session_health(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "no-ref-health",
+        "no-ref-health-claim",
+        "no-ref-health-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    invalidations: list[TtsPreparedVoiceBindingInvalidated] = []
+    service.prepared_voice_binding_invalidated.connect(invalidations.append)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    generation = session.worker_generation
+    runtime = session.runtime_generation
+    assert generation is not None
+    assert runtime is not None
+
+    service.generate(
+        "unconditioned",
+        request_id="active-no-ref",
+        no_ref=True,
+        character_session_id=session.character_session_id,
+        runtime_generation=runtime,
+        worker_generation=generation,
+    )
+
+    assert len(invalidations) == 1
+    assert invalidations[0].reason == "voice configuration changed"
+    assert service.prepared_voice_binding is None
+    assert session.neutral_binding is None
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.can_accept_speech
+    service.shutdown()
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.can_accept_speech
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+    wait_until(qapp, service.is_quiescent)
+    assert session.state is CharacterSessionState.FAILED
+    assert not service.is_running
+
+
+def test_manager_real_tts_old_binding_invalidation_cannot_affect_new_session(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "old-binding",
+        "old-binding-claim",
+        "old-binding-prepare",
+        "new-binding",
+        "new-binding-claim",
+        "new-binding-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    retired: list[TtsRuntimeRetired] = []
+    service.runtime_retired.connect(retired.append)
+    first = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, first, CharacterSessionState.ACTIVE)
+    old_event = TtsPreparedVoiceBindingInvalidated(
+        worker_generation=first.worker_generation or 1,
+        runtime_generation=first.runtime_generation or "",
+        character_session_id=first.character_session_id,
+        reason="delayed old invalidation",
+    )
+    assert manager.close_current()
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+
+    second = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+    current_binding = second.neutral_binding
+    service.prepared_voice_binding_invalidated.emit(old_event)
+
+    assert second.state is CharacterSessionState.ACTIVE
+    assert second.neutral_binding is current_binding
+    assert service.prepared_voice_binding is current_binding
+    assert manager.can_accept_speech
 
 
 def test_manager_real_tts_current_worker_loss_closes_gate_and_retry_is_fresh(

@@ -154,8 +154,19 @@ for raw_line in sys.stdin:
                     ),
                 }
             )
-            if request_id == "v4-missing-character-sessions":
-                response["capabilities"] = ["no_ref", "prepared_voice_handles"]
+            missing_capability_markers = {
+                "missing-character-sessions": "character_sessions",
+                "missing-prepared-voice-handles": "prepared_voice_handles",
+                "missing-no-ref": "no_ref",
+            }
+            for marker, capability in missing_capability_markers.items():
+                if isinstance(request_id, str) and marker in request_id:
+                    response["capabilities"] = [
+                        item
+                        for item in response["capabilities"]
+                        if item != capability
+                    ]
+                    break
         malformed_preload_fields = {
             "v3-bad-protocol-version": ("protocol_version", "3"),
             "v3-bad-capabilities-type": ("capabilities", "prepared_voice_handles"),

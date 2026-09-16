@@ -38,6 +38,14 @@ MAX_STDOUT_BUFFER_BYTES = 1_048_576
 MAX_STDERR_TAIL_CHARS = 16_384
 PREPARED_VOICE_CAPABILITY = "prepared_voice_handles"
 CHARACTER_SESSIONS_CAPABILITY = "character_sessions"
+NO_REF_CAPABILITY = "no_ref"
+REQUIRED_CHARACTER_SESSION_CAPABILITIES = frozenset(
+    {
+        CHARACTER_SESSIONS_CAPABILITY,
+        PREPARED_VOICE_CAPABILITY,
+        NO_REF_CAPABILITY,
+    }
+)
 EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION = 4
 EXPLICIT_CHARACTER_SESSION_MODE = "explicit"
 _REFERENCE_PREPROCESSING_DEFAULTS: dict[str, object] = {
@@ -438,6 +446,14 @@ class TtsRuntimeLost:
 
 
 @dataclass(frozen=True)
+class TtsPreparedVoiceBindingInvalidated:
+    worker_generation: int
+    runtime_generation: str
+    character_session_id: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
 class TtsPreloadAcceptance:
     request_id: str
     worker_generation: int | None
@@ -683,6 +699,8 @@ class TtsService(QObject):
     character_claim_cancelled = Signal(object)
     runtime_retired = Signal(object)
     runtime_lost = Signal(object)
+    prepared_voice_binding_invalidated = Signal(object)
+    shutdown_started = Signal()
     process_started = Signal()
     stderr_received = Signal(str)
     shutdown_finished = Signal()
@@ -832,7 +850,7 @@ class TtsService(QObject):
         return (
             self.protocol_version is not None
             and self.protocol_version >= EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION
-            and CHARACTER_SESSIONS_CAPABILITY in self.capabilities
+            and REQUIRED_CHARACTER_SESSION_CAPABILITIES <= self.capabilities
             and self.runtime_generation is not None
         )
 
@@ -1913,6 +1931,7 @@ class TtsService(QObject):
             return
         self.close_admission()
         self._closing = True
+        self.shutdown_started.emit()
         self._claim_unowned_outputs_for_shutdown()
 
         requests = tuple(self._queue)
@@ -2371,6 +2390,14 @@ class TtsService(QObject):
             binding.worker_generation,
         )
         self._prepared_voice_binding = None
+        self.prepared_voice_binding_invalidated.emit(
+            TtsPreparedVoiceBindingInvalidated(
+                worker_generation=binding.worker_generation,
+                runtime_generation=binding.runtime_generation,
+                character_session_id=binding.character_session_id,
+                reason=reason,
+            )
+        )
 
     def _clear_worker_capability_negotiation(
         self,
@@ -2870,17 +2897,25 @@ class TtsService(QObject):
 
             if request.character_session_mode == EXPLICIT_CHARACTER_SESSION_MODE:
                 explicit_failure: tuple[str, str, str] | None = None
+                missing_capabilities = (
+                    REQUIRED_CHARACTER_SESSION_CAPABILITIES - capabilities
+                )
                 if (
                     protocol_version_value is None
                     or protocol_version_value
                     < EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION
-                    or CHARACTER_SESSIONS_CAPABILITY not in capabilities
+                    or missing_capabilities
                     or runtime_generation is None
                 ):
+                    missing_reason = (
+                        f"missing_{next(iter(missing_capabilities))}_capability"
+                        if len(missing_capabilities) == 1
+                        else "missing_required_capabilities"
+                    )
                     explicit_failure = (
                         "character_sessions_unsupported",
                         "TTS workerはexplicit character sessionに対応していません。",
-                        "missing_character_sessions_capability",
+                        missing_reason,
                     )
                 elif character_session_mode != EXPLICIT_CHARACTER_SESSION_MODE:
                     explicit_failure = (
