@@ -3893,27 +3893,40 @@ class TtsService(QObject):
         if transition.reason == "worker_retirement":
             transition.reason = code
         retirement = self._runtime_retirement
-        if (
-            retirement is None
-            or retirement.worker_generation != worker.generation
-        ):
-            with self._lifecycle_notification_barrier():
-                self.runtime_lost.emit(
-                    TtsRuntimeLost(
-                        worker_generation=worker.generation,
-                        runtime_generation=worker.runtime_generation,
-                        character_session_id=worker.character_session_id,
-                        reason=code,
-                        physical_retirement_complete=False,
-                    )
-                )
+        runtime_loss = (
+            TtsRuntimeLost(
+                worker_generation=worker.generation,
+                runtime_generation=worker.runtime_generation,
+                character_session_id=worker.character_session_id,
+                reason=code,
+                physical_retirement_complete=False,
+            )
+            if (
+                retirement is None
+                or retirement.worker_generation != worker.generation
+            )
+            else None
+        )
 
-        # Keep this boundary active across every external failure callback.
-        # A nested event loop may deliver this exact process's finished signal,
-        # but a callback-queued request must not replace it until the initiator
-        # has also completed the forced-stop sequence.
+        # Own the initiation before publishing the logical loss. Signal
+        # receivers may synchronously shut down the service and run a nested
+        # event loop that finalizes this exact process.
         transition.initiator_depth += 1
         try:
+            if runtime_loss is not None:
+                with self._lifecycle_notification_barrier():
+                    self.runtime_lost.emit(runtime_loss)
+
+            # Re-read identity and physical state after the callback boundary.
+            # A nested finalizer may already have made forced-stop initiation
+            # obsolete; the outer frame must not restore _forced_stopping.
+            if (
+                self._generation_transition is not transition
+                or transition.finalizer_active
+                or transition.process_finalized
+            ):
+                return
+
             self._forced_stopping = True
             preload_request_id = (
                 worker.readiness_request_id
