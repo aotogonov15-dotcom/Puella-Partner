@@ -91,6 +91,7 @@ class CharacterSessionManager(QObject):
         tts_service.prepared_voice_binding_invalidated.connect(
             self._on_prepared_voice_binding_invalidated
         )
+        tts_service.admission_closed.connect(self._on_service_admission_closed)
         tts_service.shutdown_started.connect(self._on_service_shutdown_started)
 
     @property
@@ -677,6 +678,14 @@ class CharacterSessionManager(QObject):
             ),
         )
 
+    def _on_service_admission_closed(self) -> None:
+        session = self._current
+        if session is not None:
+            self._begin_service_unavailable_close(
+                session,
+                retire_if_service_open=False,
+            )
+
     def _on_service_shutdown_started(self) -> None:
         session = self._current
         if session is not None:
@@ -732,7 +741,12 @@ class CharacterSessionManager(QObject):
             and self._tts_service.prepared_voice_binding == binding
         )
 
-    def _begin_service_unavailable_close(self, session: CharacterSession) -> None:
+    def _begin_service_unavailable_close(
+        self,
+        session: CharacterSession,
+        *,
+        retire_if_service_open: bool = True,
+    ) -> None:
         if session is not self._current or session.state not in {
             CharacterSessionState.INITIALIZING,
             CharacterSessionState.ACTIVE,
@@ -753,7 +767,7 @@ class CharacterSessionManager(QObject):
                 session.finish_retirement()
                 self._publish(session, "session_failed")
             return
-        if self._tts_service.is_closing:
+        if self._tts_service.is_closing or not retire_if_service_open:
             return
         self._tts_service.retire_runtime(
             "session_initialization_failed" if was_initializing else "worker_failure",

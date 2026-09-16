@@ -700,6 +700,7 @@ class TtsService(QObject):
     runtime_retired = Signal(object)
     runtime_lost = Signal(object)
     prepared_voice_binding_invalidated = Signal(object)
+    admission_closed = Signal()
     shutdown_started = Signal()
     process_started = Signal()
     stderr_received = Signal(str)
@@ -915,9 +916,12 @@ class TtsService(QObject):
         return self._accepts_new_requests
 
     def close_admission(self) -> None:
-        """Close normal generate/preload admission without emitting signals."""
+        """Close normal admission and publish the one-way logical barrier."""
 
+        if not self._accepts_new_requests:
+            return
         self._accepts_new_requests = False
+        self.admission_closed.emit()
 
     @property
     def owned_wavs(self) -> OwnedWavRegistry:

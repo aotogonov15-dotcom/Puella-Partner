@@ -285,6 +285,8 @@ for raw_line in sys.stdin:
                 }
             )
             continue
+        if request_id == "prepare-admission-barrier":
+            time.sleep(0.15)
         response = {
             "id": request_id,
             "ok": True,

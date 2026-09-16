@@ -112,6 +112,7 @@ class FakeTtsService(QObject):
     runtime_lost = Signal(object)
     runtime_retired = Signal(object)
     prepared_voice_binding_invalidated = Signal(object)
+    admission_closed = Signal()
     shutdown_started = Signal()
 
     def __init__(self) -> None:
@@ -129,6 +130,12 @@ class FakeTtsService(QObject):
         self.runtime_generation: str | None = None
         self.character_session_id: str | None = None
         self.prepared_voice_binding: PreparedVoiceBinding | None = None
+
+    def close_admission(self) -> None:
+        if not self.accepts_new_requests:
+            return
+        self.accepts_new_requests = False
+        self.admission_closed.emit()
 
     def preload_character_session(self, **kwargs: object) -> TtsPreloadAcceptance:
         self.preload_calls.append(dict(kwargs))
@@ -313,6 +320,81 @@ def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
     assert session.state is CharacterSessionState.ACTIVE
     assert manager.can_accept_speech
     assert session.neutral_binding is not None
+
+
+def test_admission_close_closes_active_gate_without_retiring_runtime(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    stages: list[str] = []
+    manager.session_event.connect(lambda event: stages.append(event.stage))
+
+    tts.close_admission()
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.neutral_binding is None
+    assert not manager.can_accept_speech
+    assert tts.retire_calls == []
+    assert stages == ["service_shutting_down", "session_closing"]
+
+    tts.close_admission()
+
+    assert tts.retire_calls == []
+    assert stages == ["service_shutting_down", "session_closing"]
+
+
+def test_admission_close_does_not_retire_an_already_closing_session_twice(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+
+    assert manager.close_current()
+    retirement = list(tts.retire_calls)
+    assert session.state is CharacterSessionState.CLOSING
+    assert len(retirement) == 1
+
+    tts.close_admission()
+    tts.close_admission()
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.can_accept_speech
+    assert tts.retire_calls == retirement
+
+
+def test_admission_close_blocks_late_prepare_activation_without_retirement(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    prepare_id = advance_to_prepare(tts, session)
+    binding = make_binding(session)
+
+    tts.close_admission()
+    tts.prepared_voice_binding = binding
+    tts.prepare_succeeded.emit(
+        TtsPrepareResult(
+            request_id=prepare_id,
+            prepared_voice_id=binding.prepared_voice_id,
+            runtime_generation=RUNTIME,
+            reference_revision=binding.reference_revision,
+            cache_hit=False,
+            binding=binding,
+            worker_generation=session.worker_generation or 1,
+            character_session_id=session.character_session_id,
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.neutral_binding is None
+    assert not manager.can_accept_speech
+    assert tts.retire_calls == []
 
 
 def test_stale_callback_cannot_transition_superseding_current_session(

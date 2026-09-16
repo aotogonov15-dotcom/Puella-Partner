@@ -5560,6 +5560,154 @@ def test_manager_real_tts_active_session_closes_gate_when_shutdown_starts(
     wait_until(qapp, service.is_quiescent)
 
 
+def test_manager_real_tts_close_admission_is_immediate_idempotent_logical_barrier(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "admission-active",
+        "admission-active-claim",
+        "admission-active-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    failures: list[TtsFailure] = []
+    retired: list[TtsRuntimeRetired] = []
+    shutdowns: list[bool] = []
+    admission_snapshots: list[tuple[bool, CharacterSessionState, bool]] = []
+    stages: list[str] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_failed.connect(failures.append)
+    service.runtime_retired.connect(retired.append)
+    service.shutdown_started.connect(lambda: shutdowns.append(True))
+    manager.session_event.connect(lambda event: stages.append(event.stage))
+
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    generation = session.worker_generation
+    runtime = session.runtime_generation
+    binding = session.neutral_binding
+    assert generation is not None
+    assert runtime is not None
+    assert binding is not None
+    assert manager.can_accept_speech
+    assert service.is_running
+
+    service.admission_closed.connect(
+        lambda: admission_snapshots.append(
+            (
+                service.accepts_new_requests,
+                session.state,
+                manager.can_accept_speech,
+            )
+        )
+    )
+    service.close_admission()
+
+    assert admission_snapshots == [
+        (False, CharacterSessionState.CLOSING, False)
+    ]
+    assert session.neutral_binding is None
+    assert session.worker_generation == generation
+    assert session.runtime_generation == runtime
+    assert service.worker_generation == generation
+    assert service.prepared_voice_binding == binding
+    assert service.is_running
+    assert not service.is_closing
+    assert not service.runtime_retirement_in_progress
+    assert retired == []
+
+    service.generate(
+        "must not dispatch",
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id="after-admission-close",
+        character_session_id=session.character_session_id,
+        runtime_generation=runtime,
+        worker_generation=generation,
+    )
+
+    assert failures[-1].request_id == "after-admission-close"
+    assert failures[-1].code == "service_shutting_down"
+    assert dispatched_request_counts(stderr)["after-admission-close"] == 0
+
+    service.close_admission()
+
+    assert len(admission_snapshots) == 1
+    assert stages.count("service_shutting_down") == 1
+    assert stages.count("session_closing") == 1
+    assert retired == []
+    assert not service.runtime_retirement_in_progress
+
+    service.shutdown()
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+    wait_until(qapp, service.is_quiescent)
+
+    assert shutdowns == [True]
+    assert retired == []
+    assert not service.is_running
+    assert not manager.can_accept_speech
+
+
+def test_manager_real_tts_initializing_cannot_activate_after_admission_close(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "admission-initializing",
+        "admission-initializing-claim",
+        "admission-barrier",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    prepare_results: list[TtsPrepareResult] = []
+    retired: list[TtsRuntimeRetired] = []
+    shutdowns: list[bool] = []
+    service.stderr_received.connect(stderr.append)
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.runtime_retired.connect(retired.append)
+    service.shutdown_started.connect(lambda: shutdowns.append(True))
+
+    session = manager.start_session(profiles["a"])
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: '"id": "prepare-admission-barrier"' in "".join(stderr),
+    )
+    assert session.state is CharacterSessionState.INITIALIZING
+
+    service.close_admission()
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.can_accept_speech
+    assert service.is_running
+    assert retired == []
+    wait_for_signal_condition(
+        service.prepare_succeeded,
+        lambda: len(prepare_results) == 1,
+    )
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.neutral_binding is None
+    assert not manager.can_accept_speech
+    assert retired == []
+
+    service.shutdown()
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+    wait_until(qapp, service.is_quiescent)
+
+    assert shutdowns == [True]
+    assert retired == []
+    assert not service.is_running
+
+
 @pytest.mark.parametrize(
     ("missing_marker", "missing_capability"),
     [

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import sys
 from typing import Callable
@@ -13,14 +14,18 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.models.character_profile import CharacterProfile
+from app.models.character_session import CharacterSessionState
 from app.services.app_close_coordinator import (
     AppCloseCoordinator,
     AppCloseState,
 )
 from app.services.audio_player import AudioPlayer
+from app.services.character_session_manager import CharacterSessionManager
 from app.services.openai_chat_service import OpenAIChatServiceCancelled
 from app.services.owned_wav_registry import DEFAULT_CLEANUP_RETRY_DELAYS_MS
 from app.services.tts_service import TtsAcceptedRequestIdentity, TtsService
+from app.services.voice_profile_loader import VoiceProfileLoader
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +111,50 @@ def wait_until(
         QTest.qWait(5)
         elapsed += 5
     assert predicate()
+
+
+def make_character_manager(
+    service: TtsService,
+    tmp_path: Path,
+) -> tuple[CharacterSessionManager, CharacterProfile]:
+    profile_root = tmp_path / "manager-voices"
+    asset_root = tmp_path / "manager-private"
+    reference = asset_root / "a" / "reference.wav"
+    reference.parent.mkdir(parents=True)
+    reference.write_bytes(b"a")
+    profile_root.mkdir()
+    (profile_root / "voice-a.json").write_text(
+        json.dumps(
+            {
+                "voice_profile_id": "voice-a",
+                "revision": 1,
+                "neutral": {
+                    "reference_audio": "a/reference.wav",
+                    "preprocessing": {},
+                    "backend_options": {},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    profile = CharacterProfile(
+        character_id="a",
+        display_name="a",
+        first_person="私",
+        personality=[],
+        speaking_style=[],
+        relationship="partner",
+        response_rules=[],
+        voice_profile_id="voice-a",
+    )
+    manager = CharacterSessionManager(
+        service,
+        voice_profile_loader=VoiceProfileLoader(
+            profile_root,
+            asset_root=asset_root,
+        ),
+    )
+    return manager, profile
 
 
 class FakeWindow(QObject):
@@ -1138,6 +1187,104 @@ def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
     assert tts.owned_wav_registry_closed
     coordinator.on_about_to_quit()
     assert not coordinator.unexpected_about_to_quit
+
+
+def test_draining_observes_character_session_admission_gate_closed(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "manager-tts-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    session = manager.start_session(profile)
+    wait_until(lambda: session.state is CharacterSessionState.ACTIVE)
+    assert manager.can_accept_speech
+
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    tts.shutdown_started.connect(lambda: order.append("tts"))
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    draining_snapshots: list[
+        tuple[bool, bool, bool, bool, CharacterSessionState, bool]
+    ] = []
+    reentrant_states: list[AppCloseState] = []
+
+    def observe_state(state: AppCloseState) -> None:
+        if state is AppCloseState.DRAINING:
+            draining_snapshots.append(
+                (
+                    coordinator.is_closing,
+                    window.is_closing,
+                    tts.accepts_new_requests,
+                    manager.can_accept_speech,
+                    session.state,
+                    tts.is_closing,
+                )
+            )
+
+    def retry_close_from_admission(event) -> None:
+        if event.stage == "service_shutting_down":
+            reentrant_states.append(coordinator.state)
+            coordinator.request_close()
+
+    coordinator.state_changed.connect(observe_state)
+    manager.session_event.connect(retry_close_from_admission)
+    coordinator.request_close()
+
+    assert reentrant_states == [AppCloseState.RUNNING]
+    assert draining_snapshots == [
+        (
+            True,
+            True,
+            False,
+            False,
+            CharacterSessionState.CLOSING,
+            False,
+        )
+    ]
+    assert order == [
+        "chat_admission",
+        "pipeline",
+        "chat_stop",
+        "queue",
+        "player",
+        "tts",
+    ]
+
+    wait_until(
+        lambda: (
+            session.state is CharacterSessionState.FAILED
+            and tts.is_quiescent()
+        )
+    )
+    scheduler.run_all()
+
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+    assert not manager.can_accept_speech
+    assert not tts.is_running
 
 
 @pytest.mark.parametrize("_iteration", range(10))

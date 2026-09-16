@@ -175,6 +175,8 @@ class AppCloseCoordinator(QObject):
     def request_close(self) -> None:
         """Begin shutdown once, or use a later request to retry failed steps."""
 
+        if self._initializing_shutdown:
+            return
         if self._state is AppCloseState.QUIT_REQUESTED:
             return
         if self._state is not AppCloseState.RUNNING:
@@ -185,9 +187,9 @@ class AppCloseCoordinator(QObject):
 
         self._initializing_shutdown = True
         try:
-            # Commit the global closing gate before the first external callback.
-            # These owner methods only mutate monotonic admission state: they
-            # must not emit completion or UI notifications.
+            # Commit every global admission gate before DRAINING is observable.
+            # An owner may synchronously publish its one-way admission barrier;
+            # reentrant close requests are ignored until initialization ends.
             for close_admission in self._admission_steps:
                 close_admission()
             self._transition(AppCloseState.DRAINING)
