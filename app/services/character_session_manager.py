@@ -30,6 +30,7 @@ from app.services.tts_service import (
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
+    TtsRuntimeLost,
     TtsRuntimeRetired,
     TtsService,
     VoiceReferenceSnapshot,
@@ -83,6 +84,7 @@ class CharacterSessionManager(QObject):
         tts_service.prepare_succeeded.connect(self._on_prepare_succeeded)
         tts_service.prepare_failed.connect(self._on_prepare_failed)
         tts_service.prepare_cancelled.connect(self._on_prepare_cancelled)
+        tts_service.runtime_lost.connect(self._on_runtime_lost)
         tts_service.runtime_retired.connect(self._on_runtime_retired)
 
     @property
@@ -153,10 +155,17 @@ class CharacterSessionManager(QObject):
             session, "pending_preload_request_id", request_id
         ):
             return session
-        self._tts_service.preload(
+        acceptance = self._tts_service.preload_character_session(
             request_id=request_id,
-            character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
+            character_session_id=session.character_session_id,
         )
+        if not self._owns_pending(
+            session, "pending_preload_request_id", request_id
+        ):
+            return session
+        session.pending_preload_request_id = acceptance.request_id
+        if acceptance.accepted and acceptance.worker_generation is not None:
+            session.worker_generation = acceptance.worker_generation
         return session
 
     def close_current(self, reason: str = "character_switch") -> bool:
@@ -296,12 +305,10 @@ class CharacterSessionManager(QObject):
             reason=failure.reason,
             message=failure.message,
         )
-        if (
-            failure.retirement_required
-            and failure.worker_generation is not None
-        ):
+        if failure.worker_generation is not None:
             session.worker_generation = failure.worker_generation
             session.runtime_generation = failure.runtime_generation
+        if session.worker_generation is not None:
             self._fail_after_runtime(session, recorded)
         else:
             session.fail_without_runtime(recorded)
@@ -313,13 +320,22 @@ class CharacterSessionManager(QObject):
             request_id=event.request_id,
         )
         if session is not None:
-            self._fail_without_runtime(
-                session,
+            failure = CharacterSessionFailure(
                 code="preload_cancelled",
                 stage="base_preload_failed",
                 reason=event.reason,
                 message="character session preloadがcancelされました。",
             )
+            if session.worker_generation is not None:
+                self._fail_after_runtime(session, failure)
+            else:
+                self._fail_without_runtime(
+                    session,
+                    code=failure.code,
+                    stage=failure.stage,
+                    reason=failure.reason,
+                    message=failure.message,
+                )
 
     def _on_claim_succeeded(self, result: TtsCharacterClaimResult) -> None:
         session = self._matching_initializing(
@@ -411,10 +427,12 @@ class CharacterSessionManager(QObject):
             pending_name="pending_prepare_request_id",
             request_id=result.request_id,
         )
+        if session is None:
+            return
+        session.pending_prepare_request_id = None
         binding = result.binding
         if (
-            session is None
-            or binding is None
+            binding is None
             or result.worker_generation != session.worker_generation
             or result.runtime_generation != session.runtime_generation
             or result.character_session_id != session.character_session_id
@@ -424,8 +442,16 @@ class CharacterSessionManager(QObject):
                 session.spec.neutral.effective_settings(),
             )
         ):
+            self._fail_after_runtime(
+                session,
+                CharacterSessionFailure(
+                    code="invalid_prepare_completion",
+                    stage="neutral_prepare_failed",
+                    reason="prepare_result_mismatch",
+                    message="neutral voice prepareの完了結果が現在のsessionと一致しません。",
+                ),
+            )
             return
-        session.pending_prepare_request_id = None
         session.progress_stage = "neutral_prepare_completed"
         self._publish(session, session.progress_stage)
         if not self._is_current_initializing(session):
@@ -478,6 +504,42 @@ class CharacterSessionManager(QObject):
                 session.character_session_id,
             )
         ):
+            return
+        session.finish_retirement()
+        self._publish(session, "worker_retired")
+        self._publish(session, session.progress_stage)
+
+    def _on_runtime_lost(self, event: TtsRuntimeLost) -> None:
+        session = self._current
+        if (
+            session is None
+            or event.worker_generation != session.worker_generation
+            or (
+                session.runtime_generation is not None
+                and event.runtime_generation != session.runtime_generation
+            )
+            or event.character_session_id not in (
+                None,
+                session.character_session_id,
+            )
+        ):
+            return
+        if session.state in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        }:
+            return
+        if session.state is not CharacterSessionState.CLOSING:
+            session.failure = CharacterSessionFailure(
+                code="worker_lost",
+                stage="worker_lost",
+                reason=event.reason,
+                message="current character sessionのTTS workerが失われました。",
+            )
+            session.begin_closing(terminal_state=CharacterSessionState.FAILED)
+            self._publish(session, "worker_lost")
+            self._publish(session, "session_closing")
+        if not event.physical_retirement_complete:
             return
         session.finish_retirement()
         self._publish(session, "worker_retired")

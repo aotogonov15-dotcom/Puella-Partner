@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -110,6 +111,8 @@ for raw_line in sys.stdin:
             time.sleep(5)
         if reference_name == "__preload_slow__.wav":
             time.sleep(0.15)
+        if request_id == "preload-blocked":
+            threading.Event().wait()
         if reference_name == "__preload_crash__.wav":
             raise SystemExit(7)
 
@@ -279,6 +282,8 @@ for raw_line in sys.stdin:
             "reference_revision": revision,
             "cache_hit": cache_hit,
         }
+        if request_id == "prepare-wrong-runtime":
+            response["runtime_generation"] = "2" * 32
         malformed_prepare_fields = {
             "prepare-bad-id": ("prepared_voice_id", 3),
             "prepare-bad-runtime": ("runtime_generation", 3),

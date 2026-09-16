@@ -21,12 +21,15 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import QApplication
 
+from app.models.character_profile import CharacterProfile
+from app.models.character_session import CharacterSessionState
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
     SpeechInteractionStatus,
 )
 from app.services.audio_playback_queue import PlaybackQueueItem, PlaybackQueueTerminal
+from app.services.character_session_manager import CharacterSessionManager
 from app.services.owned_wav_registry import (
     OwnedWavFact,
     OwnedWavLimitExceeded,
@@ -53,10 +56,12 @@ from app.services.tts_service import (
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
+    TtsRuntimeLost,
     TtsRuntimeRetired,
     TtsService,
     VoiceReferenceSnapshot,
 )
+from app.services.voice_profile_loader import VoiceProfileLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
@@ -105,6 +110,36 @@ def wait_until(
         time.sleep(0.005)
     qapp.processEvents()
     assert predicate(), "condition was not reached before timeout"
+
+
+def wait_for_signal_condition(
+    signal,
+    predicate: Callable[[], bool],
+    *,
+    timeout_ms: int = TEST_OPERATION_TIMEOUT_MS,
+) -> None:
+    """Wait on Qt notifications without polling or sleeping."""
+
+    if predicate():
+        return
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setSingleShot(True)
+
+    def check_condition(*_args: object) -> None:
+        if predicate():
+            loop.quit()
+
+    signal.connect(check_condition)
+    timer.timeout.connect(loop.quit)
+    timer.start(timeout_ms)
+    QTimer.singleShot(0, check_condition)
+    try:
+        loop.exec()
+    finally:
+        timer.stop()
+        signal.disconnect(check_condition)
+    assert predicate(), "condition was not reached before signal timeout"
 
 
 def service_is_quiescent(service: TtsService) -> bool:
@@ -4501,6 +4536,75 @@ def test_malformed_generation_b2_metadata_is_protocol_fatal(
     assert not service.capability_negotiation_complete
 
 
+def make_real_character_manager(
+    service: TtsService,
+    tmp_path: Path,
+) -> tuple[CharacterSessionManager, dict[str, CharacterProfile]]:
+    profile_root = tmp_path / "manager-voices"
+    asset_root = tmp_path / "manager-private"
+    profile_root.mkdir()
+    profiles: dict[str, CharacterProfile] = {}
+    for character_id in ("a", "b"):
+        reference = asset_root / character_id / "reference.wav"
+        reference.parent.mkdir(parents=True)
+        reference.write_bytes(character_id.encode())
+        voice_profile_id = f"voice-{character_id}"
+        (profile_root / f"{voice_profile_id}.json").write_text(
+            json.dumps(
+                {
+                    "voice_profile_id": voice_profile_id,
+                    "revision": 1,
+                    "neutral": {
+                        "reference_audio": f"{character_id}/reference.wav",
+                        "preprocessing": {},
+                        "backend_options": {},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        profiles[character_id] = CharacterProfile(
+            character_id=character_id,
+            display_name=character_id,
+            first_person="私",
+            personality=[],
+            speaking_style=[],
+            relationship="partner",
+            response_rules=[],
+            voice_profile_id=voice_profile_id,
+        )
+    manager = CharacterSessionManager(
+        service,
+        voice_profile_loader=VoiceProfileLoader(
+            profile_root,
+            asset_root=asset_root,
+        ),
+    )
+    return manager, profiles
+
+
+def install_character_session_request_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    *tokens: str,
+) -> None:
+    values = iter(tokens)
+    monkeypatch.setattr(
+        "app.services.character_session_manager.uuid4",
+        lambda: SimpleNamespace(hex=next(values)),
+    )
+
+
+def wait_for_session_state(
+    manager: CharacterSessionManager,
+    session,
+    state: CharacterSessionState,
+) -> None:
+    wait_for_signal_condition(
+        manager.session_event,
+        lambda: session.state is state,
+    )
+
+
 def explicit_preload_and_claim(
     qapp: QApplication,
     service: TtsService,
@@ -4519,7 +4623,10 @@ def explicit_preload_and_claim(
         request_id=f"v4-preload-{session_id}",
         character_session_mode="explicit",
     )
-    wait_until(qapp, lambda: len(preload_results) == 1)
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 1,
+    )
     preload = preload_results[0]
     assert preload.worker_generation is not None
     assert preload.runtime_generation is not None
@@ -4530,7 +4637,10 @@ def explicit_preload_and_claim(
         worker_generation=preload.worker_generation,
         request_id=f"claim-{session_id}",
     )
-    wait_until(qapp, lambda: len(claim_results) == 1)
+    wait_for_signal_condition(
+        service.character_claim_succeeded,
+        lambda: len(claim_results) == 1,
+    )
     return preload, claim_results[0]
 
 
@@ -4839,6 +4949,91 @@ def test_wrong_explicit_session_never_adopts_prepared_binding(
     assert service.prepared_voice_binding is None
 
 
+@pytest.mark.parametrize(
+    "mismatch",
+    ["session", "runtime", "worker"],
+)
+def test_rejected_explicit_prepare_is_side_effect_free_for_current_binding(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    tmp_path: Path,
+    mismatch: str,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    service.stderr_received.connect(stderr.append)
+    _, claim = explicit_preload_and_claim(qapp, service)
+    prepared: list[TtsPrepareResult] = []
+    failures: list[TtsPrepareFailure] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_failed.connect(failures.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id="prepare-current-binding",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(
+        service.prepare_succeeded,
+        lambda: len(prepared) == 1,
+    )
+    current_binding = service.prepared_voice_binding
+    assert current_binding is not None
+    current_reference = service._intended_reference
+    current_epoch = service._reference_epoch
+    current_runtime = service.runtime_generation
+
+    stale_reference = tmp_path / f"stale-{mismatch}.wav"
+    stale_reference.write_bytes(b"stale")
+    identity = {
+        "character_session_id": claim.character_session_id,
+        "runtime_generation": claim.runtime_generation,
+        "worker_generation": claim.worker_generation,
+    }
+    if mismatch == "session":
+        identity["character_session_id"] = "stale-session"
+    elif mismatch == "runtime":
+        identity["runtime_generation"] = "2" * 32
+    else:
+        identity["worker_generation"] = claim.worker_generation + 1
+    request_id = f"stale-{mismatch}-prepare"
+
+    service.prepare_voice(
+        stale_reference,
+        request_id=request_id,
+        **identity,
+    )
+
+    assert failures[-1].request_id == request_id
+    assert failures[-1].code == "character_session_mismatch"
+    assert service.prepared_voice_binding is current_binding
+    assert service._intended_reference == current_reference
+    assert service._reference_epoch == current_epoch
+    assert service.runtime_generation == current_runtime
+    assert dispatched_request_counts(stderr)[request_id] == 0
+
+    generated: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(generated.append)
+    service.generate(
+        "binding remains usable",
+        reference_audio,
+        request_id=f"generate-after-{mismatch}",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(
+        service.generation_succeeded,
+        lambda: len(generated) == 1,
+    )
+    assert service.discard_generated_output(
+        generated[0].request_id,
+        reservation_key=generated[0].reservation_key,
+    )
+
+
 def test_runtime_retirement_is_correlated_reusable_and_distinct_from_shutdown(
     qapp: QApplication,
     service_factory,
@@ -4995,3 +5190,235 @@ def test_active_generation_retirement_waits_for_physical_writer_exit(
     wait_until(qapp, lambda: len(physical) == 1)
     assert not obligation.writer_active
     assert physical[0] == cancellations[0].accepted_request
+
+
+def test_manager_real_tts_preload_close_retires_before_fresh_next_session(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "blocked",
+        "next",
+        "next-claim",
+        "next-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    starts: list[int] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.stderr_received.connect(stderr.append)
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.runtime_retired.connect(retired.append)
+
+    first = manager.start_session(profiles["a"])
+    assert first.worker_generation == 1
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: '"id": "preload-blocked"' in "".join(stderr),
+    )
+
+    assert manager.close_current()
+    assert first.state is CharacterSessionState.CLOSING
+    assert not first.can_accept_speech
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+
+    assert first.state is CharacterSessionState.CLOSED
+    assert not service.is_running
+    second = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+
+    assert second.worker_generation == 2
+    assert second.character_session_id != first.character_session_id
+    assert starts == [1, 2]
+    assert '"id": "preload-next"' in "".join(stderr)
+    assert manager.can_accept_speech
+
+
+def test_manager_real_tts_shutdown_during_preload_never_starts_fresh_worker(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "blocked", "after-shutdown")
+    service = service_factory(shutdown_timeout_ms=100)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    starts: list[int] = []
+    shutdowns: list[bool] = []
+    service.stderr_received.connect(stderr.append)
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+
+    first = manager.start_session(profiles["a"])
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: '"id": "preload-blocked"' in "".join(stderr),
+    )
+    service.shutdown()
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: shutdowns == [True] and service.is_quiescent(),
+    )
+
+    assert first.state is CharacterSessionState.FAILED
+    second = manager.start_session(profiles["b"])
+    assert second.state is CharacterSessionState.FAILED
+    assert starts == [1]
+    assert service.worker_generation == 1
+    assert not service.accepts_new_requests
+
+
+def test_manager_real_tts_current_worker_loss_closes_gate_and_retry_is_fresh(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "first",
+        "first-claim",
+        "first-prepare",
+        "retry",
+        "retry-claim",
+        "retry-prepare",
+    )
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    starts: list[int] = []
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    first = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, first, CharacterSessionState.ACTIVE)
+    first_generation = first.worker_generation
+    first_runtime = first.runtime_generation
+    first_session_id = first.character_session_id
+    assert first_generation == 1
+
+    service._process.kill()
+    wait_for_session_state(manager, first, CharacterSessionState.FAILED)
+
+    assert not manager.can_accept_speech
+    assert first.neutral_binding is None
+    second = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+    assert second.character_session_id != first_session_id
+    assert second.worker_generation == 2
+    assert starts == [1, 2]
+
+    service.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=first_runtime,
+            character_session_id=first_session_id,
+            reason="late_old_worker_exit",
+        )
+    )
+    assert second.state is CharacterSessionState.ACTIVE
+    assert manager.can_accept_speech
+
+
+def test_manager_real_tts_stale_prepare_cannot_mutate_new_session_binding(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "first",
+        "first-claim",
+        "first-prepare",
+        "second",
+        "second-claim",
+        "second-prepare",
+    )
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    service.stderr_received.connect(stderr.append)
+    first = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, first, CharacterSessionState.ACTIVE)
+    old_generation = first.worker_generation
+    old_runtime = first.runtime_generation
+    old_session_id = first.character_session_id
+    retired: list[TtsRuntimeRetired] = []
+    service.runtime_retired.connect(retired.append)
+    assert manager.close_current()
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+
+    second = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+    current_binding = second.neutral_binding
+    current_runtime = second.runtime_generation
+    current_reference = service._intended_reference
+    current_epoch = service._reference_epoch
+    failures: list[TtsPrepareFailure] = []
+    service.prepare_failed.connect(failures.append)
+    stale_request_id = "stale-first-session-prepare"
+    service.prepare_voice(
+        first.spec.neutral.reference_audio,
+        first.spec.neutral.effective_settings(),
+        request_id=stale_request_id,
+        character_session_id=old_session_id,
+        runtime_generation=old_runtime,
+        worker_generation=old_generation,
+    )
+
+    assert failures[-1].code == "character_session_mismatch"
+    assert second.state is CharacterSessionState.ACTIVE
+    assert second.neutral_binding is current_binding
+    assert service.prepared_voice_binding is current_binding
+    assert service.runtime_generation == current_runtime
+    assert service._intended_reference == current_reference
+    assert service._reference_epoch == current_epoch
+    assert dispatched_request_counts(stderr)[stale_request_id] == 0
+
+    generated: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(generated.append)
+    service.generate(
+        "new session binding remains usable",
+        second.spec.neutral.reference_audio,
+        second.spec.neutral.effective_settings(),
+        request_id="generate-with-second-binding",
+        character_session_id=second.character_session_id,
+        runtime_generation=second.runtime_generation,
+        worker_generation=second.worker_generation,
+    )
+    wait_for_signal_condition(
+        service.generation_succeeded,
+        lambda: len(generated) == 1,
+    )
+    assert service.discard_generated_output(
+        generated[0].request_id,
+        reservation_key=generated[0].reservation_key,
+    )
+
+
+def test_manager_real_tts_current_invalid_prepare_completion_fails_session(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "current",
+        "current-claim",
+        "wrong-runtime",
+    )
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.FAILED)
+
+    assert session.failure is not None
+    assert session.failure.code == "invalid_prepare_completion"
+    assert session.pending_prepare_request_id is None
+    assert session.neutral_binding is None
+    assert not manager.can_accept_speech
+    assert not service.is_running

@@ -104,7 +104,12 @@ class CharacterSession:
 
     @property
     def can_accept_speech(self) -> bool:
-        return self.state is CharacterSessionState.ACTIVE
+        return (
+            self.state is CharacterSessionState.ACTIVE
+            and self.worker_generation is not None
+            and self.runtime_generation is not None
+            and self.neutral_binding is not None
+        )
 
     def activate(self, binding: PreparedVoiceBinding) -> None:
         if self.state is not CharacterSessionState.INITIALIZING:
@@ -136,6 +141,10 @@ class CharacterSession:
         self.state = CharacterSessionState.CLOSING
         self.progress_stage = "session_closing"
         self._terminal_after_retirement = terminal_state
+        self.neutral_binding = None
+        self.pending_preload_request_id = None
+        self.pending_claim_request_id = None
+        self.pending_prepare_request_id = None
 
     def finish_retirement(self) -> None:
         if self.state is not CharacterSessionState.CLOSING:
@@ -154,4 +163,7 @@ class CharacterSession:
         self.failure = failure
         self.state = CharacterSessionState.FAILED
         self.progress_stage = "session_failed"
-
+        self.neutral_binding = None
+        self.pending_preload_request_id = None
+        self.pending_claim_request_id = None
+        self.pending_prepare_request_id = None

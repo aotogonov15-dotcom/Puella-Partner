@@ -118,4 +118,3 @@ class ResolvedVoiceProfile:
     voice_profile_id: str
     revision: int
     neutral: ResolvedNeutralVoiceProfile
-

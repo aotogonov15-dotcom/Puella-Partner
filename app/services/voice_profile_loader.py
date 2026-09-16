@@ -192,4 +192,3 @@ class VoiceProfileLoader:
         except TypeError as exc:
             raise VoiceProfileError("音声profile設定はJSON互換にしてください。") from exc
         return VoiceProfile(profile_id, revision, neutral_model)
-

@@ -147,4 +147,3 @@ def test_legacy_inline_voice_translates_to_ephemeral_resolved_profile(
         "seed": 7,
         "max_ref_seconds": 12.0,
     }
-

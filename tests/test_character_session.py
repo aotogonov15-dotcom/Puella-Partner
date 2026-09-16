@@ -23,9 +23,11 @@ from app.services.tts_service import (
     PreparedVoiceBinding,
     TtsCharacterClaimFailure,
     TtsCharacterClaimResult,
+    TtsPreloadAcceptance,
     TtsPreloadFailure,
     TtsPreloadResult,
     TtsPrepareResult,
+    TtsRuntimeLost,
     TtsRuntimeRetired,
     VoiceReferenceSnapshot,
 )
@@ -57,8 +59,8 @@ def make_binding(session: CharacterSession) -> PreparedVoiceBinding:
         session.spec.neutral.effective_settings(),
     )
     return PreparedVoiceBinding(
-        worker_generation=1,
-        runtime_generation=RUNTIME,
+        worker_generation=session.worker_generation or 1,
+        runtime_generation=session.runtime_generation or RUNTIME,
         prepared_voice_id="a" * 32,
         reference_revision="b" * 64,
         reference=reference,
@@ -107,6 +109,7 @@ class FakeTtsService(QObject):
     prepare_succeeded = Signal(object)
     prepare_failed = Signal(object)
     prepare_cancelled = Signal(object)
+    runtime_lost = Signal(object)
     runtime_retired = Signal(object)
 
     def __init__(self) -> None:
@@ -117,10 +120,14 @@ class FakeTtsService(QObject):
         self.retire_calls: list[dict[str, object]] = []
         self.sync_claim_failure = False
         self.sync_retirement = False
+        self.next_worker_generation = 1
 
-    def preload(self, **kwargs: object) -> str:
+    def preload_character_session(self, **kwargs: object) -> TtsPreloadAcceptance:
         self.preload_calls.append(dict(kwargs))
-        return str(kwargs["request_id"])
+        request_id = str(kwargs["request_id"])
+        generation = self.next_worker_generation
+        self.next_worker_generation += 1
+        return TtsPreloadAcceptance(request_id, generation, True)
 
     def claim_character(
         self,
@@ -225,7 +232,7 @@ def emit_preload_success(tts: FakeTtsService, session: CharacterSession) -> None
                 {"no_ref", "prepared_voice_handles", "character_sessions"}
             ),
             runtime_generation=RUNTIME,
-            worker_generation=1,
+            worker_generation=session.worker_generation,
             character_session_mode="explicit",
             character_state="unclaimed",
         )
@@ -238,7 +245,7 @@ def activate_session(tts: FakeTtsService, session: CharacterSession) -> None:
     tts.character_claim_succeeded.emit(
         TtsCharacterClaimResult(
             request_id=claim_id,
-            worker_generation=1,
+            worker_generation=session.worker_generation or 1,
             runtime_generation=RUNTIME,
             character_session_id=session.character_session_id,
             character_state="character_locked",
@@ -256,10 +263,27 @@ def activate_session(tts: FakeTtsService, session: CharacterSession) -> None:
             reference_revision=binding.reference_revision,
             cache_hit=False,
             binding=binding,
-            worker_generation=1,
+            worker_generation=session.worker_generation or 1,
             character_session_id=session.character_session_id,
         )
     )
+
+
+def advance_to_prepare(tts: FakeTtsService, session: CharacterSession) -> str:
+    emit_preload_success(tts, session)
+    claim_id = str(tts.claim_calls[-1]["request_id"])
+    tts.character_claim_succeeded.emit(
+        TtsCharacterClaimResult(
+            request_id=claim_id,
+            worker_generation=session.worker_generation or 1,
+            runtime_generation=RUNTIME,
+            character_session_id=session.character_session_id,
+            character_state="character_locked",
+            voice_kind="base",
+            already_claimed=False,
+        )
+    )
+    return str(tts.prepare_calls[-1]["request_id"])
 
 
 def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
@@ -282,6 +306,7 @@ def test_stale_callback_cannot_transition_superseding_current_session(
     qapp, tmp_path: Path
 ) -> None:
     tts, manager = make_manager_environment(tmp_path)
+    tts.sync_retirement = True
     first = manager.start_session(make_profile("a", "voice-a"))
     old_request = str(tts.preload_calls[-1]["request_id"])
     tts.preload_failed.emit(
@@ -311,6 +336,7 @@ def test_stale_callback_cannot_transition_superseding_current_session(
 
 def test_retry_and_a_to_b_to_a_always_use_new_session_ids(qapp, tmp_path: Path) -> None:
     tts, manager = make_manager_environment(tmp_path)
+    tts.sync_retirement = True
     ids: list[str] = []
     for character_id in ("a", "a", "b", "a"):
         session = manager.start_session(
@@ -419,3 +445,176 @@ def test_active_session_close_waits_for_correlated_runtime_retirement(
     assert session.state is CharacterSessionState.CLOSED
     assert session.worker_generation is None
     assert session.neutral_binding is None
+
+
+def test_preload_owner_is_recorded_before_success_and_close_waits_for_retirement(
+    qapp, tmp_path: Path
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    first_preload_id = first.pending_preload_request_id
+
+    assert first.worker_generation == 1
+    assert manager.close_current()
+    assert first.state is CharacterSessionState.CLOSING
+    assert not first.can_accept_speech
+    assert len(tts.retire_calls) == 1
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(1, first.character_session_id, "character_switch")
+    )
+
+    assert first.state is CharacterSessionState.CLOSED
+    second = manager.start_session(make_profile("b", "voice-b"))
+    assert second.worker_generation == 2
+    assert second.pending_preload_request_id != first_preload_id
+    activate_session(tts, second)
+    assert second.state is CharacterSessionState.ACTIVE
+
+
+def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
+    qapp, tmp_path: Path
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, first)
+    first_generation = first.worker_generation
+    assert first_generation == 1
+
+    tts.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=RUNTIME,
+            character_session_id=first.character_session_id,
+            reason="worker_crashed",
+            physical_retirement_complete=False,
+        )
+    )
+
+    assert first.state is CharacterSessionState.CLOSING
+    assert not manager.can_accept_speech
+    assert first.neutral_binding is None
+    tts.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=RUNTIME,
+            character_session_id=first.character_session_id,
+            reason="worker_crashed",
+        )
+    )
+    assert first.state is CharacterSessionState.FAILED
+
+    second = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, second)
+    assert second.character_session_id != first.character_session_id
+    assert second.worker_generation == 2
+    assert second.state is CharacterSessionState.ACTIVE
+
+    tts.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=RUNTIME,
+            character_session_id=first.character_session_id,
+            reason="late_old_worker_exit",
+        )
+    )
+    assert second.state is CharacterSessionState.ACTIVE
+    assert manager.can_accept_speech
+
+
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ["binding_none", "wrong_runtime", "wrong_session"],
+)
+def test_current_invalid_prepare_completion_fails_instead_of_hanging(
+    qapp,
+    tmp_path: Path,
+    invalid_kind: str,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    prepare_id = advance_to_prepare(tts, session)
+    binding = make_binding(session)
+    result_runtime = RUNTIME
+    result_session = session.character_session_id
+    result_binding: PreparedVoiceBinding | None = binding
+    if invalid_kind == "binding_none":
+        result_binding = None
+    elif invalid_kind == "wrong_runtime":
+        result_runtime = "2" * 32
+    else:
+        result_session = "stale-session"
+
+    tts.prepare_succeeded.emit(
+        TtsPrepareResult(
+            request_id=prepare_id,
+            prepared_voice_id=binding.prepared_voice_id,
+            runtime_generation=result_runtime,
+            reference_revision=binding.reference_revision,
+            cache_hit=False,
+            binding=result_binding,
+            worker_generation=session.worker_generation,
+            character_session_id=result_session,
+        )
+    )
+
+    assert session.pending_prepare_request_id is None
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.failure is not None
+    assert session.failure.code == "invalid_prepare_completion"
+    assert len(tts.retire_calls) == 1
+    generation = session.worker_generation
+    assert generation is not None
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            generation,
+            session.character_session_id,
+            "session_initialization_failed",
+        )
+    )
+    assert session.state is CharacterSessionState.FAILED
+
+
+def test_stale_prepare_completion_is_ignored_without_failing_new_session(
+    qapp, tmp_path: Path
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    old_prepare_id = advance_to_prepare(tts, first)
+    old_binding = make_binding(first)
+    assert manager.close_current()
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(1, first.character_session_id, "character_switch")
+    )
+
+    second = manager.start_session(make_profile("b", "voice-b"))
+    current_prepare_id = advance_to_prepare(tts, second)
+    tts.prepare_succeeded.emit(
+        TtsPrepareResult(
+            request_id=old_prepare_id,
+            prepared_voice_id=old_binding.prepared_voice_id,
+            runtime_generation=RUNTIME,
+            reference_revision=old_binding.reference_revision,
+            cache_hit=False,
+            binding=old_binding,
+            worker_generation=1,
+            character_session_id=first.character_session_id,
+        )
+    )
+
+    assert second.state is CharacterSessionState.INITIALIZING
+    assert second.pending_prepare_request_id == current_prepare_id
+    current_binding = make_binding(second)
+    tts.prepare_succeeded.emit(
+        TtsPrepareResult(
+            request_id=current_prepare_id,
+            prepared_voice_id=current_binding.prepared_voice_id,
+            runtime_generation=RUNTIME,
+            reference_revision=current_binding.reference_revision,
+            cache_hit=False,
+            binding=current_binding,
+            worker_generation=2,
+            character_session_id=second.character_session_id,
+        )
+    )
+    assert second.state is CharacterSessionState.ACTIVE
