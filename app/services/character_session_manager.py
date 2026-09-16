@@ -232,6 +232,17 @@ class CharacterSessionManager(QObject):
             return True
         session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
         self._publish(session, "session_closing")
+        if (
+            session is not self._current
+            or session.state
+            in {
+                CharacterSessionState.CLOSED,
+                CharacterSessionState.FAILED,
+            }
+        ):
+            return True
+        if session.state is not CharacterSessionState.CLOSING:
+            return False
         if session.worker_generation is None:
             attempt_id = session.preload_attempt_id
             if (
@@ -247,6 +258,17 @@ class CharacterSessionManager(QObject):
                 request_id=attempt_id,
                 character_session_id=session.character_session_id,
             )
+            if (
+                session is not self._current
+                or session.state
+                in {
+                    CharacterSessionState.CLOSED,
+                    CharacterSessionState.FAILED,
+                }
+            ):
+                return True
+            if session.state is not CharacterSessionState.CLOSING:
+                return False
             if retirement.worker_generation is None:
                 if retirement.accepted:
                     return True

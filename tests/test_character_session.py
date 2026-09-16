@@ -832,6 +832,103 @@ def test_active_session_close_waits_for_correlated_runtime_retirement(
     assert session.neutral_binding is None
 
 
+def test_close_current_reentry_while_same_session_is_closing_retires_once(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    stages: list[str] = []
+    nested_snapshots: list[tuple[CharacterSessionState, int, bool]] = []
+
+    def reenter_close(event) -> None:
+        stages.append(event.stage)
+        if event.stage != "session_closing":
+            return
+        nested_snapshots.append(
+            (
+                session.state,
+                len(tts.retire_calls),
+                manager.close_current(),
+            )
+        )
+
+    manager.session_event.connect(reenter_close)
+
+    assert manager.close_current()
+
+    assert nested_snapshots == [(CharacterSessionState.CLOSING, 0, True)]
+    assert session.state is CharacterSessionState.CLOSING
+    assert len(tts.retire_calls) == 1
+    assert stages.count("session_closing") == 1
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=1,
+            character_session_id=session.character_session_id,
+            reason="character_switch",
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSED
+    assert manager.current_session is session
+    assert not manager.can_accept_speech
+    assert stages.count("session_closed") == 1
+    assert stages.count("session_failed") == 0
+    assert len(tts.retire_calls) == 1
+
+
+def test_close_current_stale_frame_does_not_mutate_replacement_session(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, first)
+    stages: list[tuple[str, str]] = []
+    replacements: list[CharacterSession] = []
+
+    def terminalize_and_replace(event) -> None:
+        stages.append((event.character_session_id, event.stage))
+        if (
+            event.character_session_id != first.character_session_id
+            or event.stage != "session_closing"
+        ):
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=first.character_session_id,
+                reason="character_switch",
+            )
+        )
+        replacements.append(
+            manager.start_session(make_profile("b", "voice-b"))
+        )
+
+    manager.session_event.connect(terminalize_and_replace)
+
+    assert manager.close_current()
+
+    second = replacements[0]
+    first_stages = [
+        stage
+        for session_id, stage in stages
+        if session_id == first.character_session_id
+    ]
+    assert first.state is CharacterSessionState.CLOSED
+    assert first_stages.count("session_closing") == 1
+    assert first_stages.count("session_closed") == 1
+    assert first_stages.count("session_failed") == 0
+    assert manager.current_session is second
+    assert second.state is CharacterSessionState.INITIALIZING
+    assert second.worker_generation == 2
+    assert second.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert tts.retire_calls == []
+    assert not manager.can_accept_speech
+
+
 def test_preload_owner_is_recorded_before_success_and_close_waits_for_retirement(
     qapp, tmp_path: Path
 ) -> None:
