@@ -782,6 +782,7 @@ class TtsService(QObject):
         self._post_acceptance_notifications: deque[Callable[[], None]] = deque()
         self._output_obligations: dict[str, _OutputObligation] = {}
         self._protocol_processing_depth = 0
+        self._runtime_retirement_notification_depth = 0
         self._shutdown_completion_active = False
         self._dispatch_scheduled = False
         self._dispatching = False
@@ -4664,9 +4665,16 @@ class TtsService(QObject):
             )
         if runtime_loss_event is not None:
             self.runtime_lost.emit(runtime_loss_event)
-        self._maybe_finish_shutdown()
         if retirement_event is not None:
-            self.runtime_retired.emit(retirement_event)
+            self._runtime_retirement_notification_depth += 1
+            try:
+                self.runtime_retired.emit(retirement_event)
+            finally:
+                self._runtime_retirement_notification_depth -= 1
+        # Signal delivery is synchronous, but callbacks may re-enter shutdown.
+        # Re-read the current lifecycle only after every retirement owner had
+        # the opportunity to consume the correlated physical completion.
+        self._maybe_finish_shutdown()
         # A dispatch scheduled from a synchronous callback may already have
         # observed the boundary. Re-arm after all old-generation work ends.
         if self._accepts_new_requests and not self._closing and self._queue:
@@ -4768,6 +4776,7 @@ class TtsService(QObject):
             not self._closing
             or self._process.state() != QProcess.ProcessState.NotRunning
             or self._protocol_processing_depth != 0
+            or self._runtime_retirement_notification_depth != 0
             or self._active is not None
             or self._queue
             or self._terminal_batches

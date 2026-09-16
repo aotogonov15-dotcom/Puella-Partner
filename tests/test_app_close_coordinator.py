@@ -1290,6 +1290,123 @@ def test_draining_observes_character_session_admission_gate_closed(
     assert not tts.is_running
 
 
+def test_app_close_during_active_retirement_notifies_session_before_readiness(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "active-retirement-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    events: list[str] = []
+    retired = []
+
+    def observe_retirement(event) -> None:
+        assert tts._process.state() == QProcess.ProcessState.NotRunning
+        events.extend(("worker_exited", "runtime_retired"))
+        retired.append(event)
+
+    tts.runtime_retired.connect(observe_retirement)
+    manager, profile = make_character_manager(tts, tmp_path)
+    session = manager.start_session(profile)
+    wait_until(lambda: session.state is CharacterSessionState.ACTIVE)
+
+    def observe_session(event) -> None:
+        if event.stage in {"session_closed", "session_failed"}:
+            events.append("session_terminal")
+
+    readiness_snapshots: list[
+        tuple[CharacterSessionState, int | None, object | None, bool]
+    ] = []
+
+    def observe_quiescence() -> None:
+        if not tts.is_quiescent() or "tts_quiescent" in events:
+            return
+        events.append("tts_quiescent")
+        QCoreApplication.processEvents()
+        readiness_snapshots.append(
+            (
+                session.state,
+                session.worker_generation,
+                session.preload_attempt_phase,
+                tts.is_running,
+            )
+        )
+
+    manager.session_event.connect(observe_session)
+    tts.quiescence_changed.connect(observe_quiescence)
+    shutdown_order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(shutdown_order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", shutdown_order)
+    queue = FakeOwner("queue", "accepts_new_items", shutdown_order)
+    player = FakeOwner("player", "accepts_new_playback", shutdown_order)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    quit_snapshots: list[
+        tuple[CharacterSessionState, int | None, object | None, bool]
+    ] = []
+
+    def observe_coordinator(state: AppCloseState) -> None:
+        if state is not AppCloseState.QUIT_REQUESTED:
+            return
+        events.append("quit_requested")
+        quit_snapshots.append(
+            (
+                session.state,
+                session.worker_generation,
+                session.preload_attempt_phase,
+                tts.is_quiescent(),
+            )
+        )
+
+    coordinator.state_changed.connect(observe_coordinator)
+
+    assert manager.close_current()
+    assert manager.close_current()
+    assert session.state is CharacterSessionState.CLOSING
+    coordinator.request_close()
+    coordinator.request_close()
+
+    assert coordinator.state is AppCloseState.DRAINING
+    assert app.quit_calls == 0
+    wait_until(tts.is_quiescent)
+    assert app.quit_calls == 0
+    scheduler.run_all()
+
+    assert len(retired) == 1
+    assert readiness_snapshots == [
+        (CharacterSessionState.CLOSED, None, None, False)
+    ]
+    assert quit_snapshots == [
+        (CharacterSessionState.CLOSED, None, None, True)
+    ]
+    assert events == [
+        "worker_exited",
+        "runtime_retired",
+        "session_terminal",
+        "tts_quiescent",
+        "quit_requested",
+    ]
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+
+
 def test_app_close_from_reserved_preload_completes_without_submitting_tts_work(
     qapp: QApplication,
     tmp_path: Path,
@@ -1473,6 +1590,152 @@ def test_app_close_waits_for_late_materialized_character_worker(
     assert tts._active is None
     assert tts._process.state() == QProcess.ProcessState.NotRunning
     assert tts.is_quiescent()
+
+
+def test_app_close_during_late_materialized_retirement_orders_owner_completion(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.services.character_session_manager.uuid4",
+        lambda: type("RequestToken", (), {"hex": "retirement-late"})(),
+    )
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "__preload_slow__.wav",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=200,
+    )
+    events: list[str] = []
+    retired = []
+
+    def observe_retirement(event) -> None:
+        assert tts._process.state() == QProcess.ProcessState.NotRunning
+        events.extend(("worker_exited", "runtime_retired"))
+        retired.append(event)
+
+    tts.runtime_retired.connect(observe_retirement)
+    manager, profile = make_character_manager(tts, tmp_path)
+    manager.session_event.connect(
+        lambda event: events.append("session_terminal")
+        if event.stage in {"session_closed", "session_failed"}
+        else None
+    )
+    shutdown_order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(shutdown_order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", shutdown_order)
+    queue = FakeOwner("queue", "accepts_new_items", shutdown_order)
+    player = FakeOwner("player", "accepts_new_playback", shutdown_order)
+    sessions = []
+    submitted: list[tuple[CharacterPreloadAttemptPhase | None, int | None]] = []
+    stderr: list[str] = []
+    tts.stderr_received.connect(stderr.append)
+    original_pump = tts._pump_queue
+
+    def start_session_before_outer_pump() -> None:
+        if not sessions:
+            session = manager.start_session(profile)
+            sessions.append(session)
+            submitted.append(
+                (session.preload_attempt_phase, session.worker_generation)
+            )
+        original_pump()
+
+    monkeypatch.setattr(tts, "_pump_queue", start_session_before_outer_pump)
+    tts._run_dispatch()
+    session = sessions[0]
+    request_id = "preload-retirement-late"
+
+    assert submitted == [(CharacterPreloadAttemptPhase.SUBMITTED, None)]
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == tts.worker_generation == 1
+    wait_until(lambda: f'"id": "{request_id}"' in "".join(stderr))
+
+    readiness_snapshots: list[
+        tuple[CharacterSessionState, int | None, object | None]
+    ] = []
+
+    def observe_quiescence() -> None:
+        if not tts.is_quiescent() or "tts_quiescent" in events:
+            return
+        events.append("tts_quiescent")
+        QCoreApplication.processEvents()
+        readiness_snapshots.append(
+            (
+                session.state,
+                session.worker_generation,
+                session.preload_attempt_phase,
+            )
+        )
+
+    tts.quiescence_changed.connect(observe_quiescence)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    quit_snapshots: list[
+        tuple[CharacterSessionState, int | None, object | None, bool]
+    ] = []
+
+    def observe_coordinator(state: AppCloseState) -> None:
+        if state is not AppCloseState.QUIT_REQUESTED:
+            return
+        events.append("quit_requested")
+        quit_snapshots.append(
+            (
+                session.state,
+                session.worker_generation,
+                session.preload_attempt_phase,
+                tts.is_quiescent(),
+            )
+        )
+
+    coordinator.state_changed.connect(observe_coordinator)
+
+    assert manager.close_current()
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation == 1
+    coordinator.request_close()
+
+    assert coordinator.state is AppCloseState.DRAINING
+    assert app.quit_calls == 0
+    wait_until(tts.is_quiescent)
+    assert app.quit_calls == 0
+    scheduler.run_all()
+
+    assert len(retired) == 1
+    assert readiness_snapshots == [
+        (CharacterSessionState.CLOSED, None, None)
+    ]
+    assert quit_snapshots == [
+        (CharacterSessionState.CLOSED, None, None, True)
+    ]
+    assert events == [
+        "worker_exited",
+        "runtime_retired",
+        "session_terminal",
+        "tts_quiescent",
+        "quit_requested",
+    ]
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+    assert tts.worker_generation == 1
+    assert tts._accepted_requests == {}
+    assert tts._queue == deque()
+    assert tts._active is None
 
 
 @pytest.mark.parametrize("_iteration", range(10))

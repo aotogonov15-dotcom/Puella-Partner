@@ -5318,6 +5318,11 @@ def test_runtime_retirement_is_correlated_reusable_and_distinct_from_shutdown(
         worker_generation=claim.worker_generation,
         character_session_id=claim.character_session_id,
     )
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation,
+        character_session_id=claim.character_session_id,
+    )
     wait_until(qapp, lambda: len(retired) == 1)
 
     assert service._process.state() == QProcess.ProcessState.NotRunning
@@ -5344,13 +5349,32 @@ def test_shutdown_during_runtime_retirement_never_starts_another_worker(
 ) -> None:
     service = service_factory()
     _, claim = explicit_preload_and_claim(qapp, service)
+    events: list[str] = []
+    retirement_snapshots: list[tuple[bool, int]] = []
+    shutdowns: list[bool] = []
+
+    def observe_retirement(_event: TtsRuntimeRetired) -> None:
+        events.append("runtime_retired")
+        service.shutdown()
+        QCoreApplication.processEvents()
+        retirement_snapshots.append((service.is_quiescent(), len(shutdowns)))
+
+    def observe_quiescence() -> None:
+        if service.is_quiescent() and "tts_quiescent" not in events:
+            events.append("tts_quiescent")
+
+    service.runtime_retired.connect(observe_retirement)
+    service.quiescence_changed.connect(observe_quiescence)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
     assert service.retire_runtime(
         "character_switch",
         worker_generation=claim.worker_generation,
         character_session_id=claim.character_session_id,
     )
-    service.shutdown()
     wait_until(qapp, service.is_quiescent)
+    assert events == ["runtime_retired", "tts_quiescent"]
+    assert retirement_snapshots == [(False, 0)]
+    assert shutdowns == [True]
     assert service.worker_generation == 1
     assert service._queue == deque()
 
