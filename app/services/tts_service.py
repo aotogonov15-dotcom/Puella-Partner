@@ -8,7 +8,8 @@ import ntpath
 import os
 import re
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -782,7 +783,7 @@ class TtsService(QObject):
         self._post_acceptance_notifications: deque[Callable[[], None]] = deque()
         self._output_obligations: dict[str, _OutputObligation] = {}
         self._protocol_processing_depth = 0
-        self._runtime_retirement_notification_depth = 0
+        self._lifecycle_notification_depth = 0
         self._shutdown_completion_active = False
         self._dispatch_scheduled = False
         self._dispatching = False
@@ -2506,7 +2507,8 @@ class TtsService(QObject):
         worker.readiness_state = TtsPreloadState.NOT_STARTED
         worker.readiness_request_id = None
         self._set_preload_state(TtsPreloadState.NOT_STARTED)
-        self.runtime_lost.emit(event)
+        with self._lifecycle_notification_barrier():
+            self.runtime_lost.emit(event)
 
     def _apply_runtime_unavailable_health_signal(
         self,
@@ -3895,15 +3897,16 @@ class TtsService(QObject):
             retirement is None
             or retirement.worker_generation != worker.generation
         ):
-            self.runtime_lost.emit(
-                TtsRuntimeLost(
-                    worker_generation=worker.generation,
-                    runtime_generation=worker.runtime_generation,
-                    character_session_id=worker.character_session_id,
-                    reason=code,
-                    physical_retirement_complete=False,
+            with self._lifecycle_notification_barrier():
+                self.runtime_lost.emit(
+                    TtsRuntimeLost(
+                        worker_generation=worker.generation,
+                        runtime_generation=worker.runtime_generation,
+                        character_session_id=worker.character_session_id,
+                        reason=code,
+                        physical_retirement_complete=False,
+                    )
                 )
-            )
 
         # Keep this boundary active across every external failure callback.
         # A nested event loop may deliver this exact process's finished signal,
@@ -4663,22 +4666,33 @@ class TtsService(QObject):
                 character_session_id=retirement.character_session_id,
                 reason=retirement.reason,
             )
-        if runtime_loss_event is not None:
-            self.runtime_lost.emit(runtime_loss_event)
-        if retirement_event is not None:
-            self._runtime_retirement_notification_depth += 1
-            try:
-                self.runtime_retired.emit(retirement_event)
-            finally:
-                self._runtime_retirement_notification_depth -= 1
+        if runtime_loss_event is not None or retirement_event is not None:
+            with self._lifecycle_notification_barrier():
+                if runtime_loss_event is not None:
+                    self.runtime_lost.emit(runtime_loss_event)
+                if retirement_event is not None:
+                    self.runtime_retired.emit(retirement_event)
+        else:
+            self._maybe_finish_shutdown()
         # Signal delivery is synchronous, but callbacks may re-enter shutdown.
-        # Re-read the current lifecycle only after every retirement owner had
-        # the opportunity to consume the correlated physical completion.
-        self._maybe_finish_shutdown()
-        # A dispatch scheduled from a synchronous callback may already have
-        # observed the boundary. Re-arm after all old-generation work ends.
+        # Dispatch only after every lifecycle owner had the opportunity to
+        # consume the correlated physical completion.
         if self._accepts_new_requests and not self._closing and self._queue:
             self._dispatch_next()
+
+    @contextmanager
+    def _lifecycle_notification_barrier(self) -> Iterator[None]:
+        """Defer shutdown readiness through nested lifecycle notifications."""
+
+        self._lifecycle_notification_depth += 1
+        try:
+            yield
+        finally:
+            self._lifecycle_notification_depth -= 1
+            if self._lifecycle_notification_depth == 0:
+                # Re-read every completion predicate after the outermost
+                # synchronous delivery, including state changed by listeners.
+                self._maybe_finish_shutdown()
 
     @staticmethod
     def _stop_worker_timers(worker: _WorkerGenerationRecord) -> None:
@@ -4776,7 +4790,7 @@ class TtsService(QObject):
             not self._closing
             or self._process.state() != QProcess.ProcessState.NotRunning
             or self._protocol_processing_depth != 0
-            or self._runtime_retirement_notification_depth != 0
+            or self._lifecycle_notification_depth != 0
             or self._active is not None
             or self._queue
             or self._terminal_batches

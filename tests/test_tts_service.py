@@ -5379,6 +5379,71 @@ def test_shutdown_during_runtime_retirement_never_starts_another_worker(
     assert service._queue == deque()
 
 
+def test_shutdown_runtime_loss_reentry_without_manager_finishes_after_delivery(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    preloads: list[TtsPreloadResult] = []
+    events: list[str] = []
+    losses: list[TtsRuntimeLost] = []
+    delivery_snapshots: list[tuple[bool, int]] = []
+    shutdowns: list[bool] = []
+    service.preload_succeeded.connect(preloads.append)
+    service.preload(request_id="legacy-runtime-loss")
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preloads) == 1,
+    )
+
+    def observe_runtime_loss(event: TtsRuntimeLost) -> None:
+        events.append("runtime_lost")
+        losses.append(event)
+        service.shutdown()
+        QCoreApplication.processEvents()
+        delivery_snapshots.append((service.is_quiescent(), len(shutdowns)))
+
+    def observe_quiescence() -> None:
+        if service.is_quiescent() and "tts_quiescent" not in events:
+            events.append("tts_quiescent")
+
+    service.runtime_lost.connect(observe_runtime_loss)
+    service.quiescence_changed.connect(observe_quiescence)
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+    service.shutdown()
+    wait_for_signal_condition(
+        service.shutdown_finished,
+        lambda: shutdowns == [True] and service.is_quiescent(),
+    )
+
+    assert len(losses) == 1
+    assert delivery_snapshots == [(False, 0)]
+    assert events == ["runtime_lost", "tts_quiescent"]
+    assert shutdowns == [True]
+
+
+def test_nested_lifecycle_notification_barriers_defer_shutdown_readiness(
+    service_factory,
+) -> None:
+    service = service_factory()
+    shutdowns: list[bool] = []
+    service.shutdown_finished.connect(lambda: shutdowns.append(True))
+
+    with service._lifecycle_notification_barrier():
+        service.shutdown()
+        assert not service.is_quiescent()
+        assert shutdowns == []
+        with service._lifecycle_notification_barrier():
+            service.shutdown()
+            assert not service.is_quiescent()
+            assert shutdowns == []
+        assert not service.is_quiescent()
+        assert shutdowns == []
+
+    assert service.is_quiescent()
+    assert shutdowns == [True]
+
+
 def test_retirement_terminalizes_an_inflight_claim_once_before_physical_exit(
     qapp: QApplication,
     service_factory,
