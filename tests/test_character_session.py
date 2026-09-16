@@ -494,6 +494,18 @@ def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
     assert first.state is CharacterSessionState.CLOSING
     assert not manager.can_accept_speech
     assert first.neutral_binding is None
+    assert first.runtime_generation is None
+    assert tts.retire_calls == [
+        {
+            "reason": "worker_failure",
+            "worker_generation": first_generation,
+            "character_session_id": first.character_session_id,
+        }
+    ]
+    assert manager.close_current()
+    assert first.state is CharacterSessionState.CLOSING
+    assert first.failure is not None
+    assert first.failure.code == "worker_lost"
     tts.runtime_lost.emit(
         TtsRuntimeLost(
             worker_generation=first_generation,

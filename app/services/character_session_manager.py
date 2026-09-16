@@ -148,6 +148,7 @@ class CharacterSessionManager(QObject):
             return session
 
         request_id = f"preload-{uuid4().hex}"
+        session.preload_attempt_id = request_id
         session.pending_preload_request_id = request_id
         session.progress_stage = "base_preload_started"
         self._publish(session, session.progress_stage)
@@ -164,7 +165,17 @@ class CharacterSessionManager(QObject):
         ):
             return session
         session.pending_preload_request_id = acceptance.request_id
-        if acceptance.accepted and acceptance.worker_generation is not None:
+        session.preload_attempt_id = acceptance.request_id
+        if not acceptance.accepted:
+            self._fail_without_runtime(
+                session,
+                code="preload_not_accepted",
+                stage="base_preload_failed",
+                reason="preload_start_not_owned",
+                message="character session preloadを開始できませんでした。",
+            )
+            return session
+        if acceptance.worker_generation is not None:
             session.worker_generation = acceptance.worker_generation
         return session
 
@@ -176,14 +187,28 @@ class CharacterSessionManager(QObject):
             return True
         if session.state is CharacterSessionState.FAILED:
             return session.worker_generation is None
-        if session.worker_generation is None:
-            session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
-            self._publish(session, "session_closing")
-            session.finish_retirement()
-            self._publish(session, "session_closed")
+        if session.state is CharacterSessionState.CLOSING:
             return True
         session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
         self._publish(session, "session_closing")
+        if session.worker_generation is None:
+            attempt_id = session.preload_attempt_id
+            if attempt_id is None:
+                session.finish_retirement()
+                self._publish(session, "session_closed")
+                return True
+            retirement = self._tts_service.retire_character_session_preload(
+                reason,
+                request_id=attempt_id,
+                character_session_id=session.character_session_id,
+            )
+            if retirement.worker_generation is None:
+                if retirement.accepted:
+                    return True
+                session.finish_retirement()
+                self._publish(session, "session_closed")
+                return True
+            session.worker_generation = retirement.worker_generation
         return self._tts_service.retire_runtime(
             reason,
             worker_generation=session.worker_generation,
@@ -225,6 +250,7 @@ class CharacterSessionManager(QObject):
         if session is None:
             return
         session.pending_preload_request_id = None
+        session.preload_attempt_id = None
         if (
             result.worker_generation is None
             or result.runtime_generation is None
@@ -299,6 +325,7 @@ class CharacterSessionManager(QObject):
         if session is None:
             return
         session.pending_preload_request_id = None
+        session.preload_attempt_id = None
         recorded = CharacterSessionFailure(
             code=failure.code,
             stage=failure.stage or "base_preload_failed",
@@ -315,11 +342,25 @@ class CharacterSessionManager(QObject):
             self._publish(session, "base_preload_failed")
 
     def _on_preload_cancelled(self, event: TtsPreloadCancellation) -> None:
+        current = self._current
+        if (
+            current is not None
+            and current.state is CharacterSessionState.CLOSING
+            and current.preload_attempt_id == event.request_id
+        ):
+            current.pending_preload_request_id = None
+            current.preload_attempt_id = None
+            if current.worker_generation is None:
+                current.finish_retirement()
+                self._publish(current, "preload_start_retired")
+                self._publish(current, current.progress_stage)
+            return
         session = self._matching_initializing(
             pending_name="pending_preload_request_id",
             request_id=event.request_id,
         )
         if session is not None:
+            session.preload_attempt_id = None
             failure = CharacterSessionFailure(
                 code="preload_cancelled",
                 stage="base_preload_failed",
@@ -530,16 +571,27 @@ class CharacterSessionManager(QObject):
         }:
             return
         if session.state is not CharacterSessionState.CLOSING:
+            failure_stage = (
+                "runtime_unavailable"
+                if event.reason == "runtime_unavailable"
+                else "worker_lost"
+            )
             session.failure = CharacterSessionFailure(
-                code="worker_lost",
-                stage="worker_lost",
+                code=failure_stage,
+                stage=failure_stage,
                 reason=event.reason,
                 message="current character sessionのTTS workerが失われました。",
             )
+            session.runtime_generation = None
             session.begin_closing(terminal_state=CharacterSessionState.FAILED)
-            self._publish(session, "worker_lost")
+            self._publish(session, failure_stage)
             self._publish(session, "session_closing")
         if not event.physical_retirement_complete:
+            self._tts_service.retire_runtime(
+                "worker_failure",
+                worker_generation=event.worker_generation,
+                character_session_id=session.character_session_id,
+            )
             return
         session.finish_retirement()
         self._publish(session, "worker_retired")

@@ -5238,6 +5238,168 @@ def test_manager_real_tts_preload_close_retires_before_fresh_next_session(
     assert manager.can_accept_speech
 
 
+def test_manager_real_tts_retired_generation_never_owns_next_preload(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "first",
+        "first-claim",
+        "first-prepare",
+        "blocked",
+        "third",
+        "third-claim",
+        "third-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    stderr: list[str] = []
+    starts: list[int] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.stderr_received.connect(stderr.append)
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.runtime_retired.connect(retired.append)
+
+    first = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, first, CharacterSessionState.ACTIVE)
+    first_generation = first.worker_generation
+    assert first_generation == 1
+    assert manager.close_current()
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+    assert first.state is CharacterSessionState.CLOSED
+    assert not service.is_running
+    assert service._current_worker is not None
+    assert service._current_worker.lifecycle.value == "retired"
+
+    second = manager.start_session(profiles["b"])
+    assert second.state is CharacterSessionState.INITIALIZING
+    assert second.worker_generation == 2
+    assert second.worker_generation != first_generation
+    assert second.preload_attempt_id == "preload-blocked"
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: '"id": "preload-blocked"' in "".join(stderr),
+    )
+
+    assert manager.close_current()
+    assert second.state is CharacterSessionState.CLOSING
+    assert second.worker_generation == 2
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 2)
+    assert retired[-1].worker_generation == 2
+    assert second.state is CharacterSessionState.CLOSED
+    assert not service.is_running
+    assert all(
+        process.state() == QProcess.ProcessState.NotRunning
+        for process in service.findChildren(QProcess)
+    )
+
+    third = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, third, CharacterSessionState.ACTIVE)
+    assert third.worker_generation == 3
+    assert third.character_session_id not in {
+        first.character_session_id,
+        second.character_session_id,
+    }
+    assert starts == [1, 2, 3]
+
+
+def test_manager_real_tts_sync_loading_close_cancels_owned_start_before_spawn(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "sync-close",
+        "after-close",
+        "after-close-claim",
+        "after-close-prepare",
+    )
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    snapshots: list[tuple[CharacterSessionState, str | None, int | None, bool]] = []
+    closed_loading = False
+
+    def close_during_loading(state: TtsPreloadState) -> None:
+        nonlocal closed_loading
+        if state is not TtsPreloadState.LOADING or closed_loading:
+            return
+        closed_loading = True
+        session = manager.current_session
+        assert session is not None
+        assert manager.close_current()
+        snapshots.append(
+            (
+                session.state,
+                session.preload_attempt_id,
+                session.worker_generation,
+                service.is_running,
+            )
+        )
+
+    service.preload_state_changed.connect(close_during_loading)
+    first = manager.start_session(profiles["a"])
+
+    assert snapshots == [
+        (
+            CharacterSessionState.CLOSING,
+            "preload-sync-close",
+            None,
+            False,
+        )
+    ]
+    assert first.state is CharacterSessionState.CLOSING
+    assert first.preload_attempt_id == "preload-sync-close"
+    assert service.worker_generation == 0
+    wait_for_session_state(manager, first, CharacterSessionState.CLOSED)
+    assert first.worker_generation is None
+    assert first.preload_attempt_id is None
+    assert service._current_worker is None
+    assert not service.is_running
+
+    second = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+    assert second.worker_generation == 1
+    assert manager.can_accept_speech
+
+
+def test_manager_real_tts_sync_loading_shutdown_never_spawns_worker(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "sync-shutdown")
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    shutdown_states: list[tuple[bool, int, bool]] = []
+
+    def shutdown_during_loading(state: TtsPreloadState) -> None:
+        if state is not TtsPreloadState.LOADING or shutdown_states:
+            return
+        service.shutdown()
+        shutdown_states.append(
+            (service.is_closing, service.worker_generation, service.is_running)
+        )
+
+    service.preload_state_changed.connect(shutdown_during_loading)
+    session = manager.start_session(profiles["a"])
+
+    assert shutdown_states == [(True, 0, False)]
+    assert session.state is CharacterSessionState.FAILED
+    assert not manager.can_accept_speech
+    assert service._current_worker is None
+    assert service.is_quiescent()
+    assert all(
+        process.state() == QProcess.ProcessState.NotRunning
+        for process in service.findChildren(QProcess)
+    )
+
+
 def test_manager_real_tts_shutdown_during_preload_never_starts_fresh_worker(
     qapp: QApplication,
     service_factory,
@@ -5320,6 +5482,131 @@ def test_manager_real_tts_current_worker_loss_closes_gate_and_retry_is_fresh(
     )
     assert second.state is CharacterSessionState.ACTIVE
     assert manager.can_accept_speech
+
+
+def test_manager_real_tts_runtime_unavailable_retires_owned_worker_and_isolates_retry(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "runtime-loss",
+        "runtime-loss-claim",
+        "runtime-loss-prepare",
+        "retry",
+        "retry-claim",
+        "retry-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    losses: list[TtsRuntimeLost] = []
+    retired: list[TtsRuntimeRetired] = []
+    health_snapshots: list[
+        tuple[CharacterSessionState, bool, bool, str | None, str | None, bool]
+    ] = []
+    service.runtime_retired.connect(retired.append)
+
+    first = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, first, CharacterSessionState.ACTIVE)
+    first_generation = first.worker_generation
+    first_runtime = first.runtime_generation
+    first_session_id = first.character_session_id
+    assert first_generation == 1
+    assert first_runtime is not None
+    assert service.prepared_voice_binding is not None
+
+    def observe_runtime_loss(event: TtsRuntimeLost) -> None:
+        losses.append(event)
+        health_snapshots.append(
+            (
+                first.state,
+                manager.can_accept_speech,
+                first.neutral_binding is None,
+                first.runtime_generation,
+                service.runtime_generation,
+                service.runtime_retirement_in_progress,
+            )
+        )
+
+    service.runtime_lost.connect(observe_runtime_loss)
+    service.generate(
+        "__runtime_unavailable__",
+        first.spec.neutral.reference_audio,
+        first.spec.neutral.effective_settings(),
+        request_id="active-runtime-unavailable",
+        character_session_id=first_session_id,
+        runtime_generation=first_runtime,
+        worker_generation=first_generation,
+    )
+    wait_for_signal_condition(service.runtime_lost, lambda: len(losses) == 1)
+
+    assert losses == [
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=first_runtime,
+            character_session_id=first_session_id,
+            reason="runtime_unavailable",
+            physical_retirement_complete=False,
+        )
+    ]
+    assert health_snapshots == [
+        (
+            CharacterSessionState.CLOSING,
+            False,
+            True,
+            None,
+            None,
+            True,
+        )
+    ]
+    assert first.worker_generation == first_generation
+    assert first.failure is not None
+    assert first.failure.code == "runtime_unavailable"
+    assert service.prepared_voice_binding is None
+    assert manager.close_current()
+    service.runtime_lost.emit(losses[0])
+    assert first.state is CharacterSessionState.CLOSING
+
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+    assert retired[0].worker_generation == first_generation
+    assert first.state is CharacterSessionState.FAILED
+    assert first.worker_generation is None
+    assert first.runtime_generation is None
+    assert first.neutral_binding is None
+    assert not service.is_running
+    assert service.runtime_generation is None
+    assert service.prepared_voice_binding is None
+
+    second = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, second, CharacterSessionState.ACTIVE)
+    second_binding = second.neutral_binding
+    assert second.character_session_id != first_session_id
+    assert second.worker_generation == 2
+    assert second.runtime_generation is not None
+    assert manager.can_accept_speech
+
+    service.runtime_lost.emit(losses[0])
+    service.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=first_generation,
+            runtime_generation=None,
+            character_session_id=first_session_id,
+            reason="late_old_worker_exit",
+        )
+    )
+    service.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=first_generation,
+            character_session_id=first_session_id,
+            reason="worker_failure",
+        )
+    )
+    assert second.state is CharacterSessionState.ACTIVE
+    assert second.neutral_binding is second_binding
+    assert manager.can_accept_speech
+    assert len(retired) == 2
 
 
 def test_manager_real_tts_stale_prepare_cannot_mutate_new_session_binding(

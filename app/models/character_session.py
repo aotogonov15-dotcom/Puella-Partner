@@ -76,6 +76,7 @@ class CharacterSession:
         "failure",
         "neutral_binding",
         "pending_claim_request_id",
+        "preload_attempt_id",
         "pending_preload_request_id",
         "pending_prepare_request_id",
         "progress_stage",
@@ -91,6 +92,7 @@ class CharacterSession:
         self.worker_generation: int | None = None
         self.runtime_generation: str | None = None
         self.neutral_binding: PreparedVoiceBinding | None = None
+        self.preload_attempt_id: str | None = None
         self.pending_preload_request_id: str | None = None
         self.pending_claim_request_id: str | None = None
         self.pending_prepare_request_id: str | None = None
@@ -153,6 +155,7 @@ class CharacterSession:
         self.worker_generation = None
         self.runtime_generation = None
         self.neutral_binding = None
+        self.preload_attempt_id = None
         self.state = terminal
         self.progress_stage = "session_failed" if terminal is CharacterSessionState.FAILED else "session_closed"
         self._terminal_after_retirement = None
@@ -164,6 +167,7 @@ class CharacterSession:
         self.state = CharacterSessionState.FAILED
         self.progress_stage = "session_failed"
         self.neutral_binding = None
+        self.preload_attempt_id = None
         self.pending_preload_request_id = None
         self.pending_claim_request_id = None
         self.pending_prepare_request_id = None

@@ -1104,6 +1104,10 @@ class TtsService(QObject):
         if (
             worker is not None
             and self._owns_worker(worker)
+            and worker.lifecycle in {
+                _WorkerLifecycle.STARTING,
+                _WorkerLifecycle.RUNNING,
+            }
             and self._generation_transition is None
         ):
             worker.capability_negotiation_request = request
@@ -1150,6 +1154,63 @@ class TtsService(QObject):
             worker_generation=worker_generation,
             accepted=accepted,
         )
+
+    def retire_character_session_preload(
+        self,
+        reason: str,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> TtsPreloadAcceptance:
+        """Resolve or cancel one owned preload before Runtime realization."""
+
+        if reason not in {"character_switch", "session_initialization_failed"}:
+            raise ValueError("unsupported preload retirement reason")
+        request = next(
+            (
+                item
+                for item in self._accepted_requests.values()
+                if isinstance(item, _QueuedPreloadRequest)
+                and item.request_id == request_id
+                and item.lifecycle_owner_id == character_session_id
+                and item.terminal_kind is None
+            ),
+            None,
+        )
+        if request is None:
+            return TtsPreloadAcceptance(request_id, None, False)
+
+        worker_generation = self._preload_worker_generation(
+            request_id,
+            lifecycle_owner_id=character_session_id,
+        )
+        if worker_generation is not None:
+            return TtsPreloadAcceptance(request_id, worker_generation, True)
+
+        self._queue = deque(item for item in self._queue if item is not request)
+        worker = self._current_worker
+        if worker is not None and worker.capability_negotiation_request is request:
+            worker.capability_negotiation_request = None
+        if self._preload_request_id == request_id:
+            self._preload_request_id = None
+        self._set_preload_state(TtsPreloadState.NOT_STARTED)
+        if not self._claim_terminal(request, "cancelled"):
+            return TtsPreloadAcceptance(request_id, None, False)
+        cancellation = TtsPreloadCancellation(
+            request_id=request_id,
+            reason=f"runtime_retired:{reason}",
+        )
+        # Let the accepting preload call unwind before its owner can become
+        # CLOSED; the terminal request remains owned until this notification.
+        QTimer.singleShot(
+            0,
+            partial(
+                self._emit_claimed_preload_cancelled,
+                request,
+                cancellation,
+            ),
+        )
+        return TtsPreloadAcceptance(request_id, None, True)
 
     def claim_character(
         self,
@@ -2252,7 +2313,13 @@ class TtsService(QObject):
         lifecycle_owner_id: str,
     ) -> int | None:
         worker = self._current_worker
-        if worker is None or not self._owns_worker(worker):
+        if (
+            worker is None
+            or not self._owns_worker(worker)
+            or worker.lifecycle
+            not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
+            or self._generation_transition is not None
+        ):
             return None
         request = next(
             (
@@ -2268,6 +2335,8 @@ class TtsService(QObject):
         if request is None:
             return None
         if request.dispatched_generation not in (None, worker.generation):
+            return None
+        if worker.capability_negotiation_request is not request:
             return None
         return worker.generation
 
@@ -2330,10 +2399,18 @@ class TtsService(QObject):
 
         if not self._owns_current_runtime(worker):
             return
+        event = TtsRuntimeLost(
+            worker_generation=worker.generation,
+            runtime_generation=worker.runtime_generation,
+            character_session_id=worker.character_session_id,
+            reason="runtime_unavailable",
+            physical_retirement_complete=False,
+        )
         self._clear_worker_capability_negotiation(worker, reason)
         worker.readiness_state = TtsPreloadState.NOT_STARTED
         worker.readiness_request_id = None
         self._set_preload_state(TtsPreloadState.NOT_STARTED)
+        self.runtime_lost.emit(event)
 
     def _apply_runtime_unavailable_health_signal(
         self,
@@ -2357,6 +2434,8 @@ class TtsService(QObject):
                 worker.generation,
                 request.request_id,
             )
+            return
+        if worker.runtime_generation is None:
             return
         self._invalidate_current_runtime_state(
             worker,
