@@ -1,0 +1,563 @@
+"""Partner-side owner of the current character session lifecycle."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, Signal
+
+from app.models.character_profile import CharacterProfile
+from app.models.character_session import (
+    CharacterSession,
+    CharacterSessionFailure,
+    CharacterSessionSpec,
+    CharacterSessionState,
+    ResolvedCharacterLora,
+)
+from app.services.tts_service import (
+    CHARACTER_SESSIONS_CAPABILITY,
+    EXPLICIT_CHARACTER_SESSION_MODE,
+    EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION,
+    TtsCharacterClaimCancellation,
+    TtsCharacterClaimFailure,
+    TtsCharacterClaimResult,
+    TtsCharacterVoice,
+    TtsPreloadCancellation,
+    TtsPreloadFailure,
+    TtsPreloadResult,
+    TtsPrepareCancellation,
+    TtsPrepareFailure,
+    TtsPrepareResult,
+    TtsRuntimeRetired,
+    TtsService,
+    VoiceReferenceSnapshot,
+)
+from app.services.voice_profile_loader import (
+    AssetPathError,
+    VoiceProfileError,
+    VoiceProfileLoader,
+)
+
+
+@dataclass(frozen=True)
+class CharacterSessionEvent:
+    character_session_id: str
+    character_id: str
+    stage: str
+
+
+class CharacterSessionInitializationError(Exception):
+    """Raised when product configuration cannot produce a session spec."""
+
+
+class CharacterSessionManager(QObject):
+    """Correlate profile resolution and one explicit TTS Runtime session."""
+
+    session_event = Signal(object)
+    current_session_changed = Signal(object)
+
+    def __init__(
+        self,
+        tts_service: TtsService,
+        *,
+        voice_profile_loader: VoiceProfileLoader | None = None,
+        legacy_project_root: Path | str | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tts_service = tts_service
+        self._voice_profiles = voice_profile_loader or VoiceProfileLoader()
+        self._legacy_project_root = Path(
+            legacy_project_root or Path(__file__).resolve().parents[2]
+        ).resolve(strict=False)
+        self._current: CharacterSession | None = None
+
+        tts_service.preload_succeeded.connect(self._on_preload_succeeded)
+        tts_service.preload_failed.connect(self._on_preload_failed)
+        tts_service.preload_cancelled.connect(self._on_preload_cancelled)
+        tts_service.character_claim_succeeded.connect(self._on_claim_succeeded)
+        tts_service.character_claim_failed.connect(self._on_claim_failed)
+        tts_service.character_claim_cancelled.connect(self._on_claim_cancelled)
+        tts_service.prepare_succeeded.connect(self._on_prepare_succeeded)
+        tts_service.prepare_failed.connect(self._on_prepare_failed)
+        tts_service.prepare_cancelled.connect(self._on_prepare_cancelled)
+        tts_service.runtime_retired.connect(self._on_runtime_retired)
+
+    @property
+    def current_session(self) -> CharacterSession | None:
+        return self._current
+
+    @property
+    def can_accept_speech(self) -> bool:
+        session = self._current
+        return session is not None and session.can_accept_speech
+
+    def start_session(self, profile: CharacterProfile) -> CharacterSession:
+        """Begin one fresh initialization attempt without performing a switch."""
+
+        current = self._current
+        if current is not None and current.state not in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        }:
+            raise RuntimeError("the current character session must be closed first")
+
+        try:
+            resolved_voice = self._resolve_voice(profile)
+            resolved_lora = self._resolve_lora(profile)
+        except (VoiceProfileError, AssetPathError, ValueError) as exc:
+            raise CharacterSessionInitializationError(str(exc)) from exc
+
+        spec = CharacterSessionSpec.create(
+            character_id=profile.character_id,
+            voice_profile_id=resolved_voice.voice_profile_id,
+            voice_profile_revision=resolved_voice.revision,
+            neutral=resolved_voice.neutral,
+            character_lora=resolved_lora,
+        )
+        session = CharacterSession(spec)
+        self._current = session
+        self.current_session_changed.emit(session)
+        if not self._is_current_initializing(session):
+            return session
+        self._publish(session, "session_created")
+        if not self._is_current_initializing(session):
+            return session
+
+        if not spec.neutral.reference_audio.is_file():
+            self._fail_without_runtime(
+                session,
+                code="missing_reference",
+                stage="profile_validation",
+                reason="neutral_reference_not_file",
+                message="neutral reference audioが見つかりません。",
+            )
+            return session
+        if spec.character_lora is not None and not spec.character_lora.path.is_dir():
+            self._fail_without_runtime(
+                session,
+                code="invalid_character_voice",
+                stage="profile_validation",
+                reason="lora_path_not_directory",
+                message="Character LoRA assetが見つかりません。",
+            )
+            return session
+
+        request_id = f"preload-{uuid4().hex}"
+        session.pending_preload_request_id = request_id
+        session.progress_stage = "base_preload_started"
+        self._publish(session, session.progress_stage)
+        if not self._owns_pending(
+            session, "pending_preload_request_id", request_id
+        ):
+            return session
+        self._tts_service.preload(
+            request_id=request_id,
+            character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
+        )
+        return session
+
+    def close_current(self, reason: str = "character_switch") -> bool:
+        session = self._current
+        if session is None:
+            return True
+        if session.state is CharacterSessionState.CLOSED:
+            return True
+        if session.state is CharacterSessionState.FAILED:
+            return session.worker_generation is None
+        if session.worker_generation is None:
+            session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
+            self._publish(session, "session_closing")
+            session.finish_retirement()
+            self._publish(session, "session_closed")
+            return True
+        session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
+        self._publish(session, "session_closing")
+        return self._tts_service.retire_runtime(
+            reason,
+            worker_generation=session.worker_generation,
+            character_session_id=session.character_session_id,
+        )
+
+    def _resolve_voice(self, profile: CharacterProfile):
+        if profile.voice_profile_id is not None:
+            return self._voice_profiles.load_resolved(profile.voice_profile_id)
+        if profile.voice is not None and profile.voice.enabled:
+            return self._voice_profiles.resolve_legacy(
+                profile.character_id,
+                profile.voice,
+                project_root=self._legacy_project_root,
+            )
+        raise VoiceProfileError("characterに有効なVoiceProfileがありません。")
+
+    def _resolve_lora(
+        self,
+        profile: CharacterProfile,
+    ) -> ResolvedCharacterLora | None:
+        configured = profile.character_lora
+        if configured is None:
+            return None
+        return ResolvedCharacterLora(
+            path=self._voice_profiles.asset_resolver.resolve(
+                configured.asset,
+                field_name="character_lora.asset",
+            ),
+            backend=configured.compatibility.backend,
+            base_model_id=configured.compatibility.base_model_id,
+        )
+
+    def _on_preload_succeeded(self, result: TtsPreloadResult) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_preload_request_id",
+            request_id=result.request_id,
+        )
+        if session is None:
+            return
+        session.pending_preload_request_id = None
+        if (
+            result.worker_generation is None
+            or result.runtime_generation is None
+            or result.protocol_version is None
+            or result.protocol_version < EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION
+            or CHARACTER_SESSIONS_CAPABILITY not in result.capabilities
+            or result.character_session_mode != EXPLICIT_CHARACTER_SESSION_MODE
+            or result.character_state != "unclaimed"
+        ):
+            if result.worker_generation is not None:
+                session.worker_generation = result.worker_generation
+                session.runtime_generation = result.runtime_generation
+                self._fail_after_runtime(
+                    session,
+                    CharacterSessionFailure(
+                        code="invalid_preload_contract",
+                        stage="base_preload_failed",
+                        reason="explicit_contract_mismatch",
+                        message="explicit character session preload responseが不正です。",
+                    ),
+                )
+            else:
+                self._fail_without_runtime(
+                    session,
+                    code="invalid_preload_contract",
+                    stage="base_preload_failed",
+                    reason="explicit_contract_mismatch",
+                    message="explicit character session preload responseが不正です。",
+                )
+            return
+
+        session.worker_generation = result.worker_generation
+        session.runtime_generation = result.runtime_generation
+        session.progress_stage = "base_preload_completed"
+        self._publish(session, session.progress_stage)
+        if not self._is_current_initializing(session):
+            return
+
+        request_id = f"claim-{uuid4().hex}"
+        session.pending_claim_request_id = request_id
+        session.progress_stage = "character_claim_started"
+        self._publish(session, session.progress_stage)
+        if not self._owns_pending(
+            session, "pending_claim_request_id", request_id
+        ):
+            return
+        lora = session.spec.character_lora
+        character_voice = (
+            TtsCharacterVoice.base()
+            if lora is None
+            else TtsCharacterVoice.lora(
+                lora.path,
+                compatibility_backend=lora.backend,
+                compatibility_base_model_id=lora.base_model_id,
+            )
+        )
+        self._tts_service.claim_character(
+            session.character_session_id,
+            result.runtime_generation,
+            character_voice,
+            worker_generation=result.worker_generation,
+            request_id=request_id,
+        )
+
+    def _on_preload_failed(self, failure: TtsPreloadFailure) -> None:
+        if failure.request_id is None:
+            return
+        session = self._matching_initializing(
+            pending_name="pending_preload_request_id",
+            request_id=failure.request_id,
+        )
+        if session is None:
+            return
+        session.pending_preload_request_id = None
+        recorded = CharacterSessionFailure(
+            code=failure.code,
+            stage=failure.stage or "base_preload_failed",
+            reason=failure.reason,
+            message=failure.message,
+        )
+        if (
+            failure.retirement_required
+            and failure.worker_generation is not None
+        ):
+            session.worker_generation = failure.worker_generation
+            session.runtime_generation = failure.runtime_generation
+            self._fail_after_runtime(session, recorded)
+        else:
+            session.fail_without_runtime(recorded)
+            self._publish(session, "base_preload_failed")
+
+    def _on_preload_cancelled(self, event: TtsPreloadCancellation) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_preload_request_id",
+            request_id=event.request_id,
+        )
+        if session is not None:
+            self._fail_without_runtime(
+                session,
+                code="preload_cancelled",
+                stage="base_preload_failed",
+                reason=event.reason,
+                message="character session preloadがcancelされました。",
+            )
+
+    def _on_claim_succeeded(self, result: TtsCharacterClaimResult) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_claim_request_id",
+            request_id=result.request_id,
+        )
+        if (
+            session is None
+            or result.character_session_id != session.character_session_id
+            or result.worker_generation != session.worker_generation
+            or result.runtime_generation != session.runtime_generation
+            or result.character_state != "character_locked"
+        ):
+            return
+        session.pending_claim_request_id = None
+        session.progress_stage = "character_claim_locked"
+        self._publish(session, session.progress_stage)
+        if not self._is_current_initializing(session):
+            return
+
+        request_id = f"prepare-{uuid4().hex}"
+        session.pending_prepare_request_id = request_id
+        session.progress_stage = "neutral_prepare_started"
+        self._publish(session, session.progress_stage)
+        if not self._owns_pending(
+            session, "pending_prepare_request_id", request_id
+        ):
+            return
+        self._tts_service.prepare_voice(
+            session.spec.neutral.reference_audio,
+            session.spec.neutral.effective_settings(),
+            request_id=request_id,
+            character_session_id=session.character_session_id,
+            runtime_generation=session.runtime_generation,
+            worker_generation=session.worker_generation,
+        )
+
+    def _on_claim_failed(self, failure: TtsCharacterClaimFailure) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_claim_request_id",
+            request_id=failure.request_id,
+        )
+        if (
+            session is None
+            or failure.character_session_id != session.character_session_id
+            or failure.runtime_generation != session.runtime_generation
+            or (
+                failure.worker_generation is not None
+                and failure.worker_generation != session.worker_generation
+            )
+        ):
+            return
+        session.pending_claim_request_id = None
+        recorded = CharacterSessionFailure(
+            code=failure.code,
+            stage=failure.stage or "character_claim_failed",
+            reason=failure.reason,
+            message=failure.message,
+        )
+        if failure.retirement_required or session.worker_generation is not None:
+            self._fail_after_runtime(session, recorded)
+        else:
+            self._fail_without_runtime(
+                session,
+                code=recorded.code,
+                stage=recorded.stage,
+                reason=recorded.reason,
+                message=recorded.message,
+            )
+
+    def _on_claim_cancelled(self, event: TtsCharacterClaimCancellation) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_claim_request_id",
+            request_id=event.request_id,
+        )
+        if session is not None and event.character_session_id == session.character_session_id:
+            self._fail_after_runtime(
+                session,
+                CharacterSessionFailure(
+                    code="claim_cancelled",
+                    stage="character_claim_failed",
+                    reason=event.reason,
+                    message="character claimがcancelされました。",
+                ),
+            )
+
+    def _on_prepare_succeeded(self, result: TtsPrepareResult) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_prepare_request_id",
+            request_id=result.request_id,
+        )
+        binding = result.binding
+        if (
+            session is None
+            or binding is None
+            or result.worker_generation != session.worker_generation
+            or result.runtime_generation != session.runtime_generation
+            or result.character_session_id != session.character_session_id
+            or binding.reference
+            != VoiceReferenceSnapshot.create(
+                session.spec.neutral.reference_audio,
+                session.spec.neutral.effective_settings(),
+            )
+        ):
+            return
+        session.pending_prepare_request_id = None
+        session.progress_stage = "neutral_prepare_completed"
+        self._publish(session, session.progress_stage)
+        if not self._is_current_initializing(session):
+            return
+        session.activate(binding)
+        self._publish(session, "session_active")
+
+    def _on_prepare_failed(self, failure: TtsPrepareFailure) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_prepare_request_id",
+            request_id=failure.request_id,
+        )
+        if session is None:
+            return
+        session.pending_prepare_request_id = None
+        self._fail_after_runtime(
+            session,
+            CharacterSessionFailure(
+                code=failure.code,
+                stage=failure.stage or "neutral_prepare_failed",
+                reason=failure.reason,
+                message=failure.message,
+            ),
+        )
+
+    def _on_prepare_cancelled(self, event: TtsPrepareCancellation) -> None:
+        session = self._matching_initializing(
+            pending_name="pending_prepare_request_id",
+            request_id=event.request_id,
+        )
+        if session is not None:
+            self._fail_after_runtime(
+                session,
+                CharacterSessionFailure(
+                    code="prepare_cancelled",
+                    stage="neutral_prepare_failed",
+                    reason=event.reason,
+                    message="neutral voice prepareがcancelされました。",
+                ),
+            )
+
+    def _on_runtime_retired(self, event: TtsRuntimeRetired) -> None:
+        session = self._current
+        if (
+            session is None
+            or session.state is not CharacterSessionState.CLOSING
+            or event.worker_generation != session.worker_generation
+            or event.character_session_id not in (
+                None,
+                session.character_session_id,
+            )
+        ):
+            return
+        session.finish_retirement()
+        self._publish(session, "worker_retired")
+        self._publish(session, session.progress_stage)
+
+    def _matching_initializing(
+        self,
+        *,
+        pending_name: str,
+        request_id: str,
+    ) -> CharacterSession | None:
+        session = self._current
+        if (
+            session is None
+            or session.state is not CharacterSessionState.INITIALIZING
+            or getattr(session, pending_name) != request_id
+        ):
+            return None
+        return session
+
+    def _is_current_initializing(self, session: CharacterSession) -> bool:
+        return (
+            session is self._current
+            and session.state is CharacterSessionState.INITIALIZING
+        )
+
+    def _owns_pending(
+        self,
+        session: CharacterSession,
+        pending_name: str,
+        request_id: str,
+    ) -> bool:
+        return self._is_current_initializing(session) and getattr(
+            session, pending_name
+        ) == request_id
+
+    def _fail_without_runtime(
+        self,
+        session: CharacterSession,
+        *,
+        code: str,
+        stage: str,
+        reason: str | None,
+        message: str,
+    ) -> None:
+        if session is not self._current or session.state is not CharacterSessionState.INITIALIZING:
+            return
+        session.fail_without_runtime(
+            CharacterSessionFailure(code, stage, reason, message)
+        )
+        self._publish(session, stage)
+        self._publish(session, "session_failed")
+
+    def _fail_after_runtime(
+        self,
+        session: CharacterSession,
+        failure: CharacterSessionFailure,
+    ) -> None:
+        if session is not self._current or session.state is not CharacterSessionState.INITIALIZING:
+            return
+        session.failure = failure
+        session.begin_closing(terminal_state=CharacterSessionState.FAILED)
+        self._publish(session, failure.stage)
+        self._publish(session, "session_closing")
+        worker_generation = session.worker_generation
+        if worker_generation is None:
+            session.finish_retirement()
+            self._publish(session, "session_failed")
+            return
+        self._tts_service.retire_runtime(
+            "session_initialization_failed",
+            worker_generation=worker_generation,
+            character_session_id=session.character_session_id,
+        )
+
+    def _publish(self, session: CharacterSession, stage: str) -> None:
+        self.session_event.emit(
+            CharacterSessionEvent(
+                character_session_id=session.character_session_id,
+                character_id=session.spec.character_id,
+                stage=stage,
+            )
+        )

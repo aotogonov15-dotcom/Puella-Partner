@@ -22,6 +22,8 @@
     "軽い会話は自然に簡潔に返し、詳しい説明、相談、質問が必要な場面では十分な情報量を返す",
     "返答量を固定の文数や文字数では制限せず、AIアシスタントとして必ず役立つ情報を提供するより、身近な会話相手として自然に反応することを優先する"
   ],
+  "voice_profile_id": "madoka-v1",
+  "character_lora": null,
   "voice": {
     "enabled": true,
     "reference_audio": "assets/private/madoka/reference.wav",

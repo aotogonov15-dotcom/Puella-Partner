@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,43 @@ class VoiceConfig:
             raise ValueError("参照音声はproject root配下に配置してください。")
         return resolved_reference
 
+    def to_persistent_dict(self) -> dict[str, Any]:
+        """Serialize only the legacy product configuration."""
+
+        return {
+            "enabled": self.enabled,
+            "reference_audio": self.reference_audio,
+            "settings": deepcopy(self.settings),
+        }
+
+
+@dataclass(frozen=True)
+class CharacterLoraCompatibility:
+    """Public compatibility constraints for one character LoRA asset."""
+
+    backend: str
+    base_model_id: str
+
+    def to_persistent_dict(self) -> dict[str, str]:
+        return {
+            "backend": self.backend,
+            "base_model_id": self.base_model_id,
+        }
+
+
+@dataclass(frozen=True)
+class CharacterLoraConfig:
+    """Persistent character LoRA intent, without backend implementation details."""
+
+    asset: str
+    compatibility: CharacterLoraCompatibility
+
+    def to_persistent_dict(self) -> dict[str, object]:
+        return {
+            "asset": self.asset,
+            "compatibility": self.compatibility.to_persistent_dict(),
+        }
+
 
 @dataclass(frozen=True)
 class CharacterProfile:
@@ -37,6 +75,8 @@ class CharacterProfile:
     relationship: str
     response_rules: list[str]
     voice: VoiceConfig | None = None
+    voice_profile_id: str | None = None
+    character_lora: CharacterLoraConfig | None = None
 
     def build_instructions(self) -> str:
         """Build OpenAI instructions from this character profile."""
@@ -50,6 +90,30 @@ class CharacterProfile:
             self._format_list("返答ルール", self.response_rules),
         ]
         return "\n\n".join(section for section in sections if section)
+
+    def to_persistent_dict(self) -> dict[str, object]:
+        """Serialize product data while excluding every runtime/session identity."""
+
+        data: dict[str, object] = {
+            "character_id": self.character_id,
+            "display_name": self.display_name,
+            "first_person": self.first_person,
+            "personality": list(self.personality),
+            "speaking_style": list(self.speaking_style),
+            "relationship": self.relationship,
+            "response_rules": list(self.response_rules),
+        }
+        if self.voice_profile_id is not None:
+            data["voice_profile_id"] = self.voice_profile_id
+        if self.character_lora is not None:
+            data["character_lora"] = self.character_lora.to_persistent_dict()
+        else:
+            data["character_lora"] = None
+        if self.voice is not None:
+            # Transitional read/write support. New profiles should use
+            # voice_profile_id and config/voices instead.
+            data["voice"] = self.voice.to_persistent_dict()
+        return data
 
     @staticmethod
     def _format_list(title: str, values: list[str]) -> str:

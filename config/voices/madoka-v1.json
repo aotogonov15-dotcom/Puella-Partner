@@ -1,0 +1,9 @@
+{
+  "voice_profile_id": "madoka-v1",
+  "revision": 1,
+  "neutral": {
+    "reference_audio": "madoka/reference.wav",
+    "preprocessing": {},
+    "backend_options": {}
+  }
+}

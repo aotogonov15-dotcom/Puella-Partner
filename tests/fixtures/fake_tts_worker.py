@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
 import time
-
+from pathlib import Path
 
 sys.stdin.reconfigure(encoding="utf-8", errors="strict")
 sys.stdout.reconfigure(encoding="utf-8", errors="strict")
@@ -31,11 +30,15 @@ prepared_protocol = False
 runtime_generation = "1" * 32
 prepared_by_revision: dict[str, str] = {}
 revision_by_handle: dict[str, str] = {}
+character_session_mode = "legacy"
+character_session_id: str | None = None
+character_voice_kind: str | None = None
+claim_failed = False
 
 
 def reference_revision(reference: object) -> str:
     if not isinstance(reference, dict):
-        raise ValueError("missing reference")
+        raise TypeError("missing reference")
     files = reference.get("files")
     if not isinstance(files, list) or len(files) != 1:
         raise ValueError("invalid reference")
@@ -75,6 +78,10 @@ for raw_line in sys.stdin:
         break
 
     if request.get("type") == "preload":
+        requested_character_mode = request.get("character_session_mode")
+        if requested_character_mode == "explicit":
+            character_session_mode = "explicit"
+            prepared_protocol = True
         reference_value = request.get("reference_audio")
         reference_name = (
             Path(reference_value).name
@@ -124,6 +131,28 @@ for raw_line in sys.stdin:
                     "future_metadata": {"additive": True},
                 }
             )
+        if requested_character_mode == "explicit":
+            response.update(
+                {
+                    "protocol_version": 4,
+                    "capabilities": [
+                        "no_ref",
+                        "prepared_voice_handles",
+                        "character_sessions",
+                    ],
+                    "runtime_generation": runtime_generation,
+                    "character_session_mode": "explicit",
+                    "character_state": (
+                        "failed"
+                        if claim_failed
+                        else "character_locked"
+                        if character_session_id is not None
+                        else "unclaimed"
+                    ),
+                }
+            )
+            if request_id == "v4-missing-character-sessions":
+                response["capabilities"] = ["no_ref", "prepared_voice_handles"]
         malformed_preload_fields = {
             "v3-bad-protocol-version": ("protocol_version", "3"),
             "v3-bad-capabilities-type": ("capabilities", "prepared_voice_handles"),
@@ -140,6 +169,64 @@ for raw_line in sys.stdin:
         if reference_name == "__exit_after_preload__.wav":
             time.sleep(0.05)
             raise SystemExit(7)
+        continue
+
+    if request.get("type") == "claim_character":
+        requested_session = request.get("character_session_id")
+        voice = request.get("character_voice")
+        requested_kind = voice.get("kind") if isinstance(voice, dict) else None
+        if request_id == "claim-failure":
+            claim_failed = True
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {
+                        "code": "invalid_character_voice",
+                        "message": "fake character claim failure",
+                        "stage": "claim",
+                        "reason": "character_finalize_failed",
+                    },
+                }
+            )
+            continue
+        if character_session_id is not None and (
+            character_session_id != requested_session
+            or character_voice_kind != requested_kind
+        ):
+            write_response(
+                {
+                    "id": request_id,
+                    "ok": False,
+                    "error": {
+                        "code": "character_claim_conflict",
+                        "message": "fake character claim conflict",
+                        "stage": "claim",
+                        "reason": "different_character_session",
+                    },
+                }
+            )
+            continue
+        already_claimed = character_session_id is not None
+        character_session_id = requested_session
+        character_voice_kind = requested_kind
+        response_session = (
+            "wrong-session" if request_id == "claim-session-mismatch" else requested_session
+        )
+        response_runtime = (
+            "2" * 32 if request_id == "claim-runtime-mismatch" else runtime_generation
+        )
+        write_response(
+            {
+                "id": request_id,
+                "ok": True,
+                "runtime_generation": response_runtime,
+                "character_session_id": response_session,
+                "character_state": "character_locked",
+                "voice_kind": requested_kind,
+                "already_claimed": already_claimed,
+            }
+        )
         continue
 
     if request.get("type") == "prepare_voice":
@@ -175,7 +262,7 @@ for raw_line in sys.stdin:
             continue
         try:
             handle, revision, cache_hit = acquire_reference(reference)
-        except (OSError, ValueError):
+        except (OSError, TypeError, ValueError):
             write_response(
                 {
                     "id": request_id,
@@ -323,7 +410,7 @@ for raw_line in sys.stdin:
         if revision is None and request.get("reference") is not None:
             try:
                 handle, revision, cache_hit = acquire_reference(request["reference"])
-            except (OSError, ValueError):
+            except (OSError, TypeError, ValueError):
                 output_path.unlink(missing_ok=True)
                 write_response(
                     {

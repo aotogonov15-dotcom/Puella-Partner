@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from app.models.character_profile import CharacterProfile, VoiceConfig
+from app.models.character_profile import (
+    CharacterLoraCompatibility,
+    CharacterLoraConfig,
+    CharacterProfile,
+    VoiceConfig,
+)
 from app.services.character_profile_loader import (
     CharacterProfileError,
     CharacterProfileLoader,
@@ -281,4 +286,62 @@ def test_invalid_voice_config_is_rejected(
     write_profile(path, data)
 
     with pytest.raises(CharacterProfileError, match=message):
+        CharacterProfileLoader.load(path)
+
+
+def test_character_profile_loads_voice_profile_and_lora_compatibility(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "character.json"
+    data = valid_profile_data()
+    data.update(
+        {
+            "voice_profile_id": "voice-a",
+            "character_lora": {
+                "asset": "character-a/lora",
+                "compatibility": {
+                    "backend": "irodori",
+                    "base_model_id": "Aratako/Irodori-TTS-500M-v3",
+                },
+            },
+        }
+    )
+    write_profile(path, data)
+
+    profile = CharacterProfileLoader.load(path)
+
+    assert profile.voice_profile_id == "voice-a"
+    assert profile.character_lora == CharacterLoraConfig(
+        asset="character-a/lora",
+        compatibility=CharacterLoraCompatibility(
+            backend="irodori",
+            base_model_id="Aratako/Irodori-TTS-500M-v3",
+        ),
+    )
+    assert "character_session_id" not in profile.to_persistent_dict()
+    assert "runtime_generation" not in profile.to_persistent_dict()
+    assert "prepared_voice_id" not in profile.to_persistent_dict()
+
+
+@pytest.mark.parametrize(
+    "character_lora",
+    [
+        {},
+        {"asset": "a"},
+        {"asset": "a", "compatibility": {}},
+        {
+            "asset": "a",
+            "compatibility": {"backend": "irodori", "base_model_id": ""},
+        },
+    ],
+)
+def test_invalid_character_lora_schema_is_rejected(
+    tmp_path: Path, character_lora: object
+) -> None:
+    path = tmp_path / "character.json"
+    data = valid_profile_data()
+    data["character_lora"] = character_lora
+    write_profile(path, data)
+
+    with pytest.raises(CharacterProfileError, match="character_lora"):
         CharacterProfileLoader.load(path)

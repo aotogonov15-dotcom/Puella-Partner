@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from collections import Counter, deque
-from collections.abc import Callable, Iterator
 import json
-from pathlib import Path
 import random
 import sys
 import time
+from collections import Counter, deque
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,30 +28,35 @@ from app.services.assistant_speech_pipeline import (
 )
 from app.services.audio_playback_queue import PlaybackQueueItem, PlaybackQueueTerminal
 from app.services.owned_wav_registry import (
-    OwnedWavLimitExceeded,
     OwnedWavFact,
+    OwnedWavLimitExceeded,
     OwnedWavRegistry,
     OwnedWavState,
     OwnershipBoundaryError,
 )
 from app.services.tts_service import (
+    CHARACTER_SESSIONS_CAPABILITY,
     CancelPendingResult,
     PreparedVoiceBinding,
     TtsAcceptedRequestIdentity,
     TtsCancellation,
+    TtsCharacterClaimCancellation,
+    TtsCharacterClaimFailure,
+    TtsCharacterClaimResult,
+    TtsCharacterVoice,
     TtsFailure,
     TtsGenerationResult,
-    TtsPreloadFailure,
     TtsPreloadCancellation,
+    TtsPreloadFailure,
     TtsPreloadResult,
     TtsPreloadState,
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
+    TtsRuntimeRetired,
     TtsService,
     VoiceReferenceSnapshot,
 )
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
@@ -4171,6 +4176,8 @@ def test_prepare_runtime_unavailable_invalidates_current_runtime_state(
             "prepare-runtime-unavailable",
             "runtime_unavailable",
             "fake runtime generation mismatch",
+            "runtime",
+            "runtime_generation_mismatch",
         )
     ]
     assert service.prepared_voice_binding is None
@@ -4492,3 +4499,499 @@ def test_malformed_generation_b2_metadata_is_protocol_fatal(
     assert failures[0].code == "protocol_error"
     wait_until(qapp, lambda: service._generation_transition is None)
     assert not service.capability_negotiation_complete
+
+
+def explicit_preload_and_claim(
+    qapp: QApplication,
+    service: TtsService,
+    *,
+    session_id: str = "character-session-a",
+    voice: TtsCharacterVoice | None = None,
+    stderr: list[str] | None = None,
+) -> tuple[TtsPreloadResult, TtsCharacterClaimResult]:
+    preload_results: list[TtsPreloadResult] = []
+    claim_results: list[TtsCharacterClaimResult] = []
+    service.preload_succeeded.connect(preload_results.append)
+    service.character_claim_succeeded.connect(claim_results.append)
+    if stderr is not None:
+        service.stderr_received.connect(stderr.append)
+    service.preload(
+        request_id=f"v4-preload-{session_id}",
+        character_session_mode="explicit",
+    )
+    wait_until(qapp, lambda: len(preload_results) == 1)
+    preload = preload_results[0]
+    assert preload.worker_generation is not None
+    assert preload.runtime_generation is not None
+    service.claim_character(
+        session_id,
+        preload.runtime_generation,
+        voice or TtsCharacterVoice.base(),
+        worker_generation=preload.worker_generation,
+        request_id=f"claim-{session_id}",
+    )
+    wait_until(qapp, lambda: len(claim_results) == 1)
+    return preload, claim_results[0]
+
+
+def test_v4_explicit_preload_negotiates_pristine_character_runtime(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preload, claim = explicit_preload_and_claim(qapp, service, stderr=stderr)
+
+    preload_payload = next(
+        item
+        for item in dispatched_payloads(stderr)
+        if item.get("id") == "v4-preload-character-session-a"
+    )
+    assert preload_payload["character_session_mode"] == "explicit"
+    assert preload.protocol_version == 4
+    assert CHARACTER_SESSIONS_CAPABILITY in preload.capabilities
+    assert preload.character_session_mode == "explicit"
+    assert preload.character_state == "unclaimed"
+    assert service.supports_character_sessions
+    assert claim.character_state == "character_locked"
+    assert claim.worker_generation == preload.worker_generation
+    assert claim.runtime_generation == preload.runtime_generation
+    assert service.character_session_id == "character-session-a"
+
+
+def test_explicit_preload_without_character_sessions_capability_fails_closed(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    failures: list[TtsPreloadFailure] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.preload_failed.connect(failures.append)
+    service.runtime_retired.connect(retired.append)
+
+    service.preload(
+        request_id="v4-missing-character-sessions",
+        character_session_mode="explicit",
+    )
+    wait_until(qapp, lambda: len(failures) == 1)
+
+    failure = failures[0]
+    assert failure.code == "character_sessions_unsupported"
+    assert failure.reason == "missing_character_sessions_capability"
+    assert failure.retirement_required
+    assert failure.worker_generation == 1
+    assert failure.runtime_generation == "1" * 32
+    assert service.retire_runtime(
+        "session_initialization_failed",
+        worker_generation=1,
+    )
+    wait_until(qapp, lambda: len(retired) == 1)
+
+
+def test_base_and_lora_claim_payloads_are_narrow_and_absolute(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    base_service = service_factory()
+    base_stderr: list[str] = []
+    explicit_preload_and_claim(qapp, base_service, stderr=base_stderr)
+    base_payload = next(
+        item
+        for item in dispatched_payloads(base_stderr)
+        if item.get("type") == "claim_character"
+    )
+    assert base_payload["character_voice"] == {"kind": "base"}
+
+    lora_dir = tmp_path / "private" / "character-b" / "lora"
+    lora_dir.mkdir(parents=True)
+    lora_voice = TtsCharacterVoice.lora(
+        lora_dir,
+        compatibility_backend="irodori",
+        compatibility_base_model_id="Aratako/Irodori-TTS-500M-v3",
+    )
+    lora_service = service_factory()
+    lora_stderr: list[str] = []
+    explicit_preload_and_claim(
+        qapp,
+        lora_service,
+        session_id="character-session-b",
+        voice=lora_voice,
+        stderr=lora_stderr,
+    )
+    lora_payload = next(
+        item
+        for item in dispatched_payloads(lora_stderr)
+        if item.get("type") == "claim_character"
+    )
+    assert lora_payload["character_voice"] == {
+        "kind": "lora",
+        "path": str(lora_dir.resolve()),
+        "compatibility": {
+            "backend": "irodori",
+            "base_model_id": "Aratako/Irodori-TTS-500M-v3",
+        },
+    }
+    assert Path(lora_payload["character_voice"]["path"]).is_absolute()
+    with pytest.raises(ValueError, match="drive-relative"):
+        TtsCharacterVoice.lora(
+            r"D:adapter",
+            compatibility_backend="irodori",
+            compatibility_base_model_id="model",
+        )
+
+
+@pytest.mark.parametrize(
+    ("request_id", "expected_message"),
+    [
+        ("claim-runtime-mismatch", "correlation"),
+        ("claim-session-mismatch", "correlation"),
+    ],
+)
+def test_claim_response_identity_mismatch_is_protocol_fatal(
+    qapp: QApplication,
+    service_factory,
+    request_id: str,
+    expected_message: str,
+) -> None:
+    service = service_factory()
+    preloads: list[TtsPreloadResult] = []
+    failures: list[TtsCharacterClaimFailure] = []
+    service.preload_succeeded.connect(preloads.append)
+    service.character_claim_failed.connect(failures.append)
+    service.preload(request_id="v4-mismatch", character_session_mode="explicit")
+    wait_until(qapp, lambda: len(preloads) == 1)
+    preload = preloads[0]
+    assert preload.runtime_generation is not None
+    assert preload.worker_generation is not None
+
+    service.claim_character(
+        "character-session",
+        preload.runtime_generation,
+        TtsCharacterVoice.base(),
+        worker_generation=preload.worker_generation,
+        request_id=request_id,
+    )
+    wait_until(qapp, lambda: len(failures) == 1)
+
+    assert failures[0].code == "protocol_error"
+    assert failures[0].retirement_required
+    wait_until(qapp, lambda: service._generation_transition is None)
+    assert expected_message == "correlation"
+
+
+def test_structured_claim_failure_requires_retirement_and_never_falls_back(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preloads: list[TtsPreloadResult] = []
+    failures: list[TtsCharacterClaimFailure] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preloads.append)
+    service.character_claim_failed.connect(failures.append)
+    service.preload(request_id="v4-claim-failure", character_session_mode="explicit")
+    wait_until(qapp, lambda: len(preloads) == 1)
+    preload = preloads[0]
+    assert preload.runtime_generation is not None
+    assert preload.worker_generation is not None
+
+    service.claim_character(
+        "failed-session",
+        preload.runtime_generation,
+        TtsCharacterVoice.base(),
+        worker_generation=preload.worker_generation,
+        request_id="claim-failure",
+    )
+    wait_until(qapp, lambda: len(failures) == 1)
+
+    failure = failures[0]
+    assert failure.code == "invalid_character_voice"
+    assert failure.stage == "claim"
+    assert failure.reason == "character_finalize_failed"
+    assert failure.retirement_required
+    assert dispatched_request_counts(stderr)["claim-failure"] == 1
+    claim_payloads = [
+        item for item in dispatched_payloads(stderr) if item.get("type") == "claim_character"
+    ]
+    assert len(claim_payloads) == 1
+    assert claim_payloads[0]["character_voice"] == {"kind": "base"}
+
+
+def test_same_claim_replay_is_idempotently_correlated(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    preload, first = explicit_preload_and_claim(qapp, service)
+    results: list[TtsCharacterClaimResult] = []
+    service.character_claim_succeeded.connect(results.append)
+    assert preload.worker_generation is not None
+    assert preload.runtime_generation is not None
+
+    service.claim_character(
+        first.character_session_id,
+        preload.runtime_generation,
+        TtsCharacterVoice.base(),
+        worker_generation=preload.worker_generation,
+        request_id="claim-replay",
+    )
+    wait_until(qapp, lambda: len(results) == 1)
+
+    assert results[0].already_claimed
+    assert results[0].character_session_id == first.character_session_id
+
+
+def test_explicit_prepare_and_all_generation_forms_carry_session_identity(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    stderr: list[str] = []
+    preload, claim = explicit_preload_and_claim(qapp, service, stderr=stderr)
+    prepare_results: list[TtsPrepareResult] = []
+    generation_results: list[TtsGenerationResult] = []
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.generation_succeeded.connect(generation_results.append)
+    explicit = {
+        "character_session_id": claim.character_session_id,
+        "runtime_generation": claim.runtime_generation,
+        "worker_generation": claim.worker_generation,
+    }
+
+    service.prepare_voice(
+        reference_audio,
+        request_id="explicit-prepare",
+        **explicit,
+    )
+    wait_until(qapp, lambda: len(prepare_results) == 1)
+    binding = prepare_results[0].binding
+    assert binding is not None
+    assert binding.character_session_id == claim.character_session_id
+
+    service.generate(
+        "handle generation",
+        reference_audio,
+        request_id="explicit-handle",
+        **explicit,
+    )
+    wait_until(qapp, lambda: len(generation_results) == 1)
+    service._prepared_voice_binding = None
+    service.generate(
+        "reference generation",
+        reference_audio,
+        request_id="explicit-reference",
+        **explicit,
+    )
+    wait_until(qapp, lambda: len(generation_results) == 2)
+    service.generate(
+        "no ref generation",
+        None,
+        request_id="explicit-no-ref",
+        no_ref=True,
+        **explicit,
+    )
+    wait_until(qapp, lambda: len(generation_results) == 3)
+
+    payload_by_id = {
+        item["id"]: item
+        for item in dispatched_payloads(stderr)
+        if item.get("id")
+        in {
+            "explicit-prepare",
+            "explicit-handle",
+            "explicit-reference",
+            "explicit-no-ref",
+        }
+    }
+    for payload in payload_by_id.values():
+        assert payload["runtime_generation"] == claim.runtime_generation
+        assert payload["character_session_id"] == claim.character_session_id
+    assert "prepared_voice_id" in payload_by_id["explicit-handle"]
+    assert "reference" in payload_by_id["explicit-reference"]
+    assert "prepared_voice_id" not in payload_by_id["explicit-reference"]
+    assert payload_by_id["explicit-no-ref"]["no_ref"] is True
+    assert "reference" not in payload_by_id["explicit-no-ref"]
+    assert preload.worker_generation == claim.worker_generation
+
+
+def test_wrong_explicit_session_never_adopts_prepared_binding(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    _, claim = explicit_preload_and_claim(qapp, service)
+    failures: list[TtsPrepareFailure] = []
+    service.prepare_failed.connect(failures.append)
+
+    service.prepare_voice(
+        reference_audio,
+        request_id="wrong-session-prepare",
+        character_session_id="wrong-session",
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+
+    assert failures[0].code == "character_session_mismatch"
+    assert service.prepared_voice_binding is None
+
+
+def test_runtime_retirement_is_correlated_reusable_and_distinct_from_shutdown(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    preload, claim = explicit_preload_and_claim(qapp, service)
+    prepared: list[TtsPrepareResult] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.runtime_retired.connect(retired.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id="prepare-before-retire",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_until(qapp, lambda: len(prepared) == 1)
+    assert service.prepared_voice_binding is not None
+
+    assert not service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation + 1,
+        character_session_id=claim.character_session_id,
+    )
+    assert not service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation,
+        character_session_id="wrong-session",
+    )
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation,
+        character_session_id=claim.character_session_id,
+    )
+    wait_until(qapp, lambda: len(retired) == 1)
+
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service.prepared_voice_binding is None
+    assert service.runtime_generation is None
+    assert not service.is_closing
+    assert service.accepts_new_requests
+    assert not service.runtime_retirement_in_progress
+
+    next_results: list[TtsPreloadResult] = []
+    service.preload_succeeded.connect(next_results.append)
+    service.preload(request_id="v3-after-runtime-retire")
+    wait_until(qapp, lambda: len(next_results) == 1)
+    assert service.worker_generation == preload.worker_generation + 1
+
+    service.shutdown()
+    wait_until(qapp, service.is_quiescent)
+    assert service.is_closing
+
+
+def test_shutdown_during_runtime_retirement_never_starts_another_worker(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    _, claim = explicit_preload_and_claim(qapp, service)
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation,
+        character_session_id=claim.character_session_id,
+    )
+    service.shutdown()
+    wait_until(qapp, service.is_quiescent)
+    assert service.worker_generation == 1
+    assert service._queue == deque()
+
+
+def test_retirement_terminalizes_an_inflight_claim_once_before_physical_exit(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    preloads: list[TtsPreloadResult] = []
+    cancellations: list[TtsCharacterClaimCancellation] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.preload_succeeded.connect(preloads.append)
+    service.character_claim_cancelled.connect(cancellations.append)
+    service.runtime_retired.connect(retired.append)
+    service.preload(request_id="v4-inflight-claim", character_session_mode="explicit")
+    wait_until(qapp, lambda: len(preloads) == 1)
+    preload = preloads[0]
+    assert preload.worker_generation is not None
+    assert preload.runtime_generation is not None
+    service.claim_character(
+        "inflight-session",
+        preload.runtime_generation,
+        TtsCharacterVoice.base(),
+        worker_generation=preload.worker_generation,
+        request_id="inflight-claim",
+    )
+    service._run_dispatch()
+    assert service._active is not None
+
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=preload.worker_generation,
+        character_session_id="inflight-session",
+    )
+
+    assert cancellations == [
+        TtsCharacterClaimCancellation(
+            "inflight-claim",
+            "runtime_retired:character_switch",
+            "inflight-session",
+        )
+    ]
+    wait_until(qapp, lambda: len(retired) == 1)
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+
+def test_active_generation_retirement_waits_for_physical_writer_exit(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory()
+    _, claim = explicit_preload_and_claim(qapp, service)
+    cancellations: list[TtsCancellation] = []
+    physical: list[TtsAcceptedRequestIdentity] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.generation_cancelled.connect(cancellations.append)
+    service.request_physically_completed.connect(physical.append)
+    service.runtime_retired.connect(retired.append)
+    service.generate(
+        "__slow__",
+        reference_audio,
+        request_id="retire-active-generation",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    service._run_dispatch()
+    assert service._active is not None
+    obligation = next(iter(service._output_obligations.values()))
+    assert obligation.writer_active
+
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=claim.worker_generation,
+        character_session_id=claim.character_session_id,
+    )
+
+    assert len(cancellations) == 1
+    assert cancellations[0].reason == "runtime_retired:character_switch"
+    assert obligation.writer_active
+    assert physical == []
+    wait_until(qapp, lambda: len(retired) == 1)
+    wait_until(qapp, lambda: len(physical) == 1)
+    assert not obligation.writer_active
+    assert physical[0] == cancellations[0].accepted_request

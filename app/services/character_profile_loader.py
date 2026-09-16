@@ -7,8 +7,12 @@ from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
 
-from app.models.character_profile import CharacterProfile, VoiceConfig
-
+from app.models.character_profile import (
+    CharacterLoraCompatibility,
+    CharacterLoraConfig,
+    CharacterProfile,
+    VoiceConfig,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHARACTER_PROFILE_PATH = PROJECT_ROOT / "config" / "characters" / "madoka.json"
@@ -47,6 +51,12 @@ class CharacterProfileLoader:
             relationship=data["relationship"],
             response_rules=list(data["response_rules"]),
             voice=cls._build_voice_config(data.get("voice"), profile_path),
+            voice_profile_id=cls._build_voice_profile_id(
+                data.get("voice_profile_id"), profile_path
+            ),
+            character_lora=cls._build_character_lora(
+                data.get("character_lora"), profile_path
+            ),
         )
 
     @staticmethod
@@ -105,6 +115,49 @@ class CharacterProfileLoader:
                 )
 
         cls._validate_voice(data.get("voice"), path)
+        cls._validate_voice_profile_id(data.get("voice_profile_id"), path)
+        cls._validate_character_lora(data.get("character_lora"), path)
+
+    @staticmethod
+    def _validate_voice_profile_id(value: Any, path: Path) -> None:
+        if value is None:
+            return
+        if not isinstance(value, str) or not value.strip():
+            raise CharacterProfileError(
+                f"voice_profile_idは空でない文字列にしてください: {path}"
+            )
+
+    @staticmethod
+    def _validate_character_lora(value: Any, path: Path) -> None:
+        if value is None:
+            return
+        if not isinstance(value, dict) or set(value) != {"asset", "compatibility"}:
+            raise CharacterProfileError(
+                f"character_loraはassetとcompatibilityを持つobjectにしてください: {path}"
+            )
+        asset = value.get("asset")
+        if not isinstance(asset, str) or not asset.strip():
+            raise CharacterProfileError(
+                f"character_lora.assetは空でない文字列にしてください: {path}"
+            )
+        compatibility = value.get("compatibility")
+        if not isinstance(compatibility, dict) or set(compatibility) != {
+            "backend",
+            "base_model_id",
+        }:
+            raise CharacterProfileError(
+                "character_lora.compatibilityはbackendとbase_model_idを持つ"
+                f"objectにしてください: {path}"
+            )
+        if not all(
+            isinstance(compatibility.get(key), str)
+            and bool(compatibility.get(key).strip())
+            for key in ("backend", "base_model_id")
+        ):
+            raise CharacterProfileError(
+                "character_lora compatibility値は空でない文字列にしてください: "
+                f"{path}"
+            )
 
     @staticmethod
     def _validate_voice(value: Any, path: Path) -> None:
@@ -167,6 +220,33 @@ class CharacterProfileLoader:
             enabled=value["enabled"],
             reference_audio=value.get("reference_audio", "").strip(),
             settings=dict(value.get("settings", {})),
+        )
+
+    @staticmethod
+    def _build_voice_profile_id(value: Any, path: Path) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):  # validated above
+            raise CharacterProfileError(f"voice_profile_idが不正です: {path}")
+        return value.strip()
+
+    @staticmethod
+    def _build_character_lora(value: Any, path: Path) -> CharacterLoraConfig | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):  # validated above
+            raise CharacterProfileError(f"character_loraが不正です: {path}")
+        compatibility = value.get("compatibility")
+        if not isinstance(compatibility, dict):  # validated above
+            raise CharacterProfileError(
+                f"character_lora.compatibilityが不正です: {path}"
+            )
+        return CharacterLoraConfig(
+            asset=value["asset"].strip(),
+            compatibility=CharacterLoraCompatibility(
+                backend=compatibility["backend"].strip(),
+                base_model_id=compatibility["base_model_id"].strip(),
+            ),
         )
 
 
