@@ -6852,6 +6852,213 @@ def test_active_generation_retirement_waits_for_physical_writer_exit(
     assert physical[0] == cancellations[0].accepted_request
 
 
+def test_manager_close_freezes_retirement_cohort_before_binding_callback(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "f5-close-a",
+        "f5-close-a-claim",
+        "f5-close-a-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    generation = session.worker_generation
+    runtime = session.runtime_generation
+    assert generation is not None
+    assert runtime is not None
+    assert service.prepared_voice_binding is not None
+
+    cancellations: list[TtsCancellation] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_results: list[TtsPreloadResult] = []
+    accepted_b = []
+    cohort_snapshots: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    service.generation_cancelled.connect(cancellations.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_succeeded.connect(preload_results.append)
+
+    def accept_b_during_invalidation(
+        _event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.retirement_frozen
+        before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        accepted_b.append(
+            service.preload_character_session(
+                request_id="next-preload-b",
+                character_session_id="session-b",
+            )
+        )
+        after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        cohort_snapshots.append((before, after))
+
+    service.prepared_voice_binding_invalidated.connect(
+        accept_b_during_invalidation
+    )
+    service.generate(
+        "__slow__",
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id="old-a-generation",
+        character_session_id=session.character_session_id,
+        runtime_generation=runtime,
+        worker_generation=generation,
+    )
+    service._run_dispatch()
+    assert service._active is not None
+
+    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [
+        (("old-a-generation",), ("old-a-generation",))
+    ]
+    assert [event.request_id for event in cancellations] == ["old-a-generation"]
+    assert cancellations[0].reason == "runtime_retired:character_switch"
+    assert not any(
+        event.request_id == "next-preload-b"
+        and event.reason == "runtime_retired:character_switch"
+        for event in preload_cancellations
+    )
+    assert not any(
+        event.request_id == "next-preload-b" for event in preload_failures
+    )
+    assert any(
+        request.request_id == "next-preload-b" for request in service._queue
+    )
+    assert service._preload_request_id == "next-preload-b"
+    assert service.preload_state is TtsPreloadState.LOADING
+
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == "next-preload-b" for result in preload_results
+        ),
+    )
+    assert session.state is CharacterSessionState.CLOSED
+    assert [event.request_id for event in cancellations] == ["old-a-generation"]
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+
+def test_protocol_failure_freezes_failure_cohort_before_binding_callback(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    _, claim = explicit_preload_and_claim(qapp, service)
+    prepared: list[TtsPrepareResult] = []
+    service.prepare_succeeded.connect(prepared.append)
+    service.prepare_voice(
+        reference_audio,
+        request_id="f5-failure-prepare",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    wait_for_signal_condition(service.prepare_succeeded, lambda: len(prepared) == 1)
+    assert service.prepared_voice_binding is not None
+
+    generation_failures: list[TtsFailure] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    preload_results: list[TtsPreloadResult] = []
+    accepted_b = []
+    cohort_snapshots: list[
+        tuple[str | None, tuple[str, ...], tuple[str, ...]]
+    ] = []
+    service.generation_failed.connect(generation_failures.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+    service.preload_succeeded.connect(preload_results.append)
+
+    def accept_b_during_invalidation(
+        _event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        transition = service._generation_transition
+        assert transition is not None
+        before = tuple(request.request_id for request in transition.failure_cohort)
+        accepted_b.append(
+            service.preload_character_session(
+                request_id="failure-next-preload-b",
+                character_session_id="failure-session-b",
+            )
+        )
+        after = tuple(request.request_id for request in transition.failure_cohort)
+        cohort_snapshots.append((transition.failure_code, before, after))
+
+    service.prepared_voice_binding_invalidated.connect(
+        accept_b_during_invalidation
+    )
+    service.generate(
+        "__slow__",
+        reference_audio,
+        request_id="failure-old-a-generation",
+        character_session_id=claim.character_session_id,
+        runtime_generation=claim.runtime_generation,
+        worker_generation=claim.worker_generation,
+    )
+    service._run_dispatch()
+    assert service._active is not None
+
+    service._protocol_failure("forced F5 cohort regression")
+
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [
+        (
+            "protocol_error",
+            ("failure-old-a-generation",),
+            ("failure-old-a-generation",),
+        )
+    ]
+    assert [event.request_id for event in generation_failures] == [
+        "failure-old-a-generation"
+    ]
+    assert generation_failures[0].code == "protocol_error"
+    assert not any(
+        event.request_id == "failure-next-preload-b" for event in preload_failures
+    )
+    assert not any(
+        event.request_id == "failure-next-preload-b"
+        for event in preload_cancellations
+    )
+    assert any(
+        request.request_id == "failure-next-preload-b"
+        for request in service._queue
+    )
+
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == "failure-next-preload-b"
+            for result in preload_results
+        ),
+    )
+    assert [event.request_id for event in generation_failures] == [
+        "failure-old-a-generation"
+    ]
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+
 def test_manager_real_tts_preload_close_retires_before_fresh_next_session(
     qapp: QApplication,
     service_factory,

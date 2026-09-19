@@ -680,6 +680,7 @@ class _WorkerGenerationTransition:
     process_finalized: bool = False
     residual_processing_complete: bool = False
     forced_stop_requested: bool = False
+    failure_frozen: bool = False
     failure_code: str | None = None
     failure_message: str | None = None
     failure_cohort: tuple[_QueuedRequest, ...] = ()
@@ -2124,16 +2125,24 @@ class TtsService(QObject):
         transition.initiator_depth += 1
         try:
             active_was_dispatched = worker.active_request is not None
-            batch = self._freeze_retirement_cohort(transition)
+            batch = self._retirement_terminal_batch(transition)
             self._terminalize_frozen_cancellations(
                 transition.retirement_cohort,
                 reason=f"runtime_retired:{reason}",
                 process_exit_confirmed=False,
             )
             self._finish_terminal_batch(batch)
-            self._preload_request_id = None
-            self._last_preload_failure = None
-            self._set_preload_state(TtsPreloadState.NOT_STARTED)
+            retired_preload_ids = {
+                request.request_id
+                for request in transition.retirement_cohort
+                if isinstance(request, _QueuedPreloadRequest)
+            }
+            if worker.readiness_request_id is not None:
+                retired_preload_ids.add(worker.readiness_request_id)
+            if self._preload_request_id in retired_preload_ids:
+                self._preload_request_id = None
+                self._last_preload_failure = None
+                self._set_preload_state(TtsPreloadState.NOT_STARTED)
 
             state = worker.process.state()
             if state == QProcess.ProcessState.NotRunning:
@@ -3879,30 +3888,75 @@ class TtsService(QObject):
     def _freeze_retirement_cohort(
         self,
         transition: _WorkerGenerationTransition,
-    ) -> _TerminalizationBatch:
-        """Detach the old generation's fixed cohort before any callback."""
+    ) -> tuple[_QueuedRequest, ...]:
+        """Detach the old generation's immutable cohort without callbacks."""
 
         if transition.retirement_frozen:
-            batch = transition.retirement_batch
-            if batch is None:
-                raise RuntimeError("a frozen retirement cohort must own a batch")
-            return batch
+            return transition.retirement_cohort
 
-        if transition.failure_code is not None:
+        if transition.failure_frozen:
             cohort = transition.failure_cohort
         else:
             requests: list[_QueuedRequest] = []
             active = transition.worker.active_request
-            if active is not None:
+            if active is not None and self._request_owned_by_transition(
+                active,
+                transition,
+            ):
                 requests.append(active)
-            requests.extend(self._queue)
-            self._queue.clear()
+            owned_queue = tuple(
+                request
+                for request in self._queue
+                if self._request_owned_by_transition(request, transition)
+            )
+            requests.extend(owned_queue)
+            owned_ids = {id(request) for request in owned_queue}
+            self._queue = deque(
+                request
+                for request in self._queue
+                if id(request) not in owned_ids
+            )
             cohort = tuple(requests)
 
         transition.retirement_frozen = True
         transition.retirement_cohort = cohort
-        batch = self._begin_terminal_batch("worker_retirement", cohort)
-        transition.retirement_batch = batch
+        return cohort
+
+    def _request_owned_by_transition(
+        self,
+        request: _QueuedRequest,
+        transition: _WorkerGenerationTransition,
+    ) -> bool:
+        """Return whether existing correlation assigns request to this worker."""
+
+        if request.dispatched_generation is not None:
+            return request.dispatched_generation == transition.generation
+        if isinstance(request, _QueuedPreloadRequest):
+            return bool(
+                transition.worker.capability_negotiation_request is request
+                or self._owned_preload_worker_generation(request)
+                == transition.generation
+            )
+        required_generation = request.required_worker_generation
+        return bool(
+            required_generation is None
+            or required_generation == transition.generation
+        )
+
+    def _retirement_terminal_batch(
+        self,
+        transition: _WorkerGenerationTransition,
+    ) -> _TerminalizationBatch:
+        """Return the one terminalization batch for an already-frozen cohort."""
+
+        self._freeze_retirement_cohort(transition)
+        batch = transition.retirement_batch
+        if batch is None:
+            batch = self._begin_terminal_batch(
+                "worker_retirement",
+                transition.retirement_cohort,
+            )
+            transition.retirement_batch = batch
         return batch
 
     def _terminalize_frozen_failures(
@@ -4096,15 +4150,21 @@ class TtsService(QObject):
         if error == QProcess.ProcessError.FailedToStart:
             if worker.start_timer is not None:
                 worker.start_timer.stop()
-            transition = self._enter_generation_transition(worker)
+            code = "process_start_failed"
+            message = "TTS workerを起動できませんでした。"
+            transition = self._enter_generation_transition(
+                worker,
+                failure_code=code,
+                failure_message=message,
+            )
             if transition is None:
                 return
-            transition.reason = "process_start_failed"
+            transition.reason = code
             transition.initiator_depth += 1
             try:
                 self._fail_all(
-                    "process_start_failed",
-                    "TTS workerを起動できませんでした。",
+                    code,
+                    message,
                     transition=transition,
                 )
                 transition.residual_processing_complete = True
@@ -4126,12 +4186,21 @@ class TtsService(QObject):
         if not self._owns_worker(worker):
             return
         process = worker.process
-        transition = self._enter_generation_transition(worker)
+        failure_code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
+        failure_message = (
+            "TTS workerがresponseを返さず終了しました。"
+            if exit_code == 0
+            else "TTS workerが異常終了しました。"
+        )
+        transition = self._enter_generation_transition(
+            worker,
+            freeze_failure_membership=not self._closing,
+        )
         if transition is None or transition.finalizer_active or transition.process_finalized:
             return
         if transition.reason == "worker_retirement":
             transition.reason = "process_finished"
-        retirement_batch = self._freeze_retirement_cohort(transition)
+        retirement_batch = self._retirement_terminal_batch(transition)
         transition.finalizer_active = True
         try:
             self._stop_worker_timers(worker)
@@ -4182,25 +4251,20 @@ class TtsService(QObject):
                         reason="service_shutting_down",
                     )
                 else:
-                    code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
-                    message = (
-                        "TTS workerがresponseを返さず終了しました。"
-                        if exit_code == 0
-                        else "TTS workerが異常終了しました。"
-                    )
                     if transition.failure_code is None:
-                        transition.failure_code = code
-                        transition.failure_message = message
-                        transition.failure_cohort = unresolved
+                        self._freeze_failure_cohort(
+                            transition,
+                            failure_code,
+                            failure_message,
+                        )
                     self._terminalize_frozen_failures(
                         unresolved,
-                        transition.failure_code or code,
-                        transition.failure_message or message,
+                        transition.failure_code or failure_code,
+                        transition.failure_message or failure_message,
                     )
 
             if preload_request_id is not None:
-                code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
-                message = (
+                preload_message = (
                     "TTS workerが終了したため、事前読み込み状態が失われました。"
                     if exit_code == 0
                     else "TTS workerが異常終了したため、事前読み込み状態が失われました。"
@@ -4208,8 +4272,8 @@ class TtsService(QObject):
                 self._emit_worker_preload_failure(
                     worker,
                     preload_request_id,
-                    code,
-                    message,
+                    failure_code,
+                    preload_message,
                 )
             worker.stdout_buffer = b""
             self._shutdown_request_id = None
@@ -4255,7 +4319,17 @@ class TtsService(QObject):
         worker = self._current_worker
         if worker is None:
             return
-        transition = self._enter_generation_transition(worker)
+        previous_transition = self._generation_transition
+        failure_already_frozen = bool(
+            previous_transition is not None
+            and previous_transition.worker is worker
+            and previous_transition.failure_code is not None
+        )
+        transition = self._enter_generation_transition(
+            worker,
+            failure_code=code,
+            failure_message=message,
+        )
         if transition is None:
             return
         if transition.reason == "worker_retirement":
@@ -4288,7 +4362,7 @@ class TtsService(QObject):
                 if worker.readiness_state == TtsPreloadState.READY
                 else None
             )
-            if not self._freeze_failure_cohort(transition, code, message):
+            if failure_already_frozen:
                 self._begin_forced_stop(transition)
                 return
 
@@ -4312,7 +4386,6 @@ class TtsService(QObject):
                 message,
                 transition=transition,
                 before_notifications=lambda: self._begin_forced_stop(transition),
-                frozen_transition_failure=True,
             )
             if claimed and preload_request_id is not None:
                 self._emit_worker_preload_failure(
@@ -4340,25 +4413,23 @@ class TtsService(QObject):
         worker = transition.worker
         if worker.request_timer is not None:
             worker.request_timer.stop()
-        if transition.retirement_frozen:
-            requests = [
-                request
-                for request in transition.retirement_cohort
-                if request.terminal_kind is None
-            ]
-            if worker.active_request in requests:
-                worker.active_request = None
-        else:
-            requests = []
-            if worker.active_request is not None:
-                requests.append(worker.active_request)
-                worker.active_request = None
-            requests.extend(self._queue)
-            self._queue.clear()
+        self._freeze_failure_membership(transition)
         transition.failure_code = code
         transition.failure_message = message
-        transition.failure_cohort = tuple(requests)
         return True
+
+    def _freeze_failure_membership(
+        self,
+        transition: _WorkerGenerationTransition,
+    ) -> tuple[_QueuedRequest, ...]:
+        """Freeze failure membership while allowing buffered success to settle."""
+
+        if transition.failure_frozen:
+            return transition.failure_cohort
+        requests = list(self._freeze_retirement_cohort(transition))
+        transition.failure_frozen = True
+        transition.failure_cohort = tuple(requests)
+        return transition.failure_cohort
 
     def _fail_all(
         self,
@@ -4367,30 +4438,17 @@ class TtsService(QObject):
         *,
         transition: _WorkerGenerationTransition | None = None,
         before_notifications: Callable[[], None] | None = None,
-        frozen_transition_failure: bool = False,
     ) -> bool:
-        if (
-            transition is not None
-            and transition.failure_code is not None
-            and not frozen_transition_failure
-        ):
-            return False
         worker = self._current_worker
         if worker is not None and worker.request_timer is not None:
             worker.request_timer.stop()
         requests: list[_QueuedRequest]
-        if transition is not None and frozen_transition_failure:
+        if transition is not None:
+            if not transition.failure_frozen:
+                raise RuntimeError("transition failure cohort must be frozen")
             requests = [
                 request
                 for request in transition.failure_cohort
-                if request.terminal_kind is None
-            ]
-            if self._active in requests:
-                self._active = None
-        elif transition is not None and transition.retirement_frozen:
-            requests = [
-                request
-                for request in transition.retirement_cohort
                 if request.terminal_kind is None
             ]
             if self._active in requests:
@@ -4402,13 +4460,6 @@ class TtsService(QObject):
                 self._active = None
             requests.extend(self._queue)
             self._queue.clear()
-        if transition is not None and not frozen_transition_failure:
-            # Freeze the affected identities before the first external signal.
-            # Requests accepted by a reentrant callback belong to the next
-            # generation and can never be added to this tuple afterwards.
-            transition.failure_code = code
-            transition.failure_message = message
-            transition.failure_cohort = tuple(requests)
         batch = self._begin_terminal_batch("failure", tuple(requests))
         notifications: list[tuple[_QueuedRequest, object]] = []
         try:
@@ -5039,7 +5090,13 @@ class TtsService(QObject):
     def _enter_generation_transition(
         self,
         worker: _WorkerGenerationRecord,
+        *,
+        failure_code: str | None = None,
+        failure_message: str | None = None,
+        freeze_failure_membership: bool = False,
     ) -> _WorkerGenerationTransition | None:
+        if (failure_code is None) != (failure_message is None):
+            raise ValueError("failure code and message must be provided together")
         transition = self._generation_transition
         if transition is None:
             process_was_running = (
@@ -5051,6 +5108,19 @@ class TtsService(QObject):
                 reason="worker_retirement",
             )
             self._generation_transition = transition
+
+            # Membership is fixed from exact ownership facts at transition
+            # entry. External callbacks may accept replacement work, but they
+            # can never add it to this old-generation tuple.
+            self._freeze_retirement_cohort(transition)
+            if freeze_failure_membership:
+                self._freeze_failure_membership(transition)
+            if failure_code is not None and failure_message is not None:
+                self._freeze_failure_cohort(
+                    transition,
+                    failure_code,
+                    failure_message,
+                )
 
             # Register generation ownership before publishing product-health
             # loss. A listener may synchronously shut down the service and run
@@ -5072,6 +5142,18 @@ class TtsService(QObject):
                 return None
             return transition
         if transition.worker is worker:
+            if freeze_failure_membership:
+                self._freeze_failure_membership(transition)
+            if (
+                failure_code is not None
+                and failure_message is not None
+                and transition.failure_code is None
+            ):
+                self._freeze_failure_cohort(
+                    transition,
+                    failure_code,
+                    failure_message,
+                )
             return transition
         return None
 
