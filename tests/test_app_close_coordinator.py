@@ -2154,6 +2154,125 @@ def test_close_current_survives_session_closing_nested_app_shutdown(
     assert app.quit_calls == 1
 
 
+def test_admission_close_survives_session_closing_nested_app_shutdown(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "fix-13-admission-close-reentry-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+        generation_timeout_ms=5_000,
+        start_timeout_ms=5_000,
+        shutdown_timeout_ms=1_000,
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    session = manager.start_session(profile)
+    wait_for_signal_condition(
+        manager.session_event,
+        lambda: session.state is CharacterSessionState.ACTIVE,
+    )
+
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    shutdown_order: list[str] = []
+    window = FakeWindow(shutdown_order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", shutdown_order)
+    queue = FakeOwner("queue", "accepts_new_items", shutdown_order)
+    player = FakeOwner("player", "accepts_new_playback", shutdown_order)
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    stages: list[str] = []
+    runtime_losses: list[TtsRuntimeLost] = []
+    retirements: list[TtsRuntimeRetired] = []
+    uncaught: list[BaseException] = []
+    timed_out: list[bool] = []
+    nested_snapshots: list[
+        tuple[QProcess.ProcessState, CharacterSessionState, bool]
+    ] = []
+    monkeypatch.setattr(
+        sys,
+        "excepthook",
+        lambda _kind, error, _traceback: uncaught.append(error),
+    )
+    tts.runtime_lost.connect(runtime_losses.append)
+    tts.runtime_retired.connect(retirements.append)
+
+    def close_app_during_session_closing(event) -> None:
+        stages.append(event.stage)
+        if event.stage != "session_closing":
+            return
+
+        process = tts._process
+        nested = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+
+        def process_finished(*_args: object) -> None:
+            nested.quit()
+
+        def nested_timeout() -> None:
+            timed_out.append(True)
+            nested.quit()
+
+        process.finished.connect(process_finished)
+        timeout.timeout.connect(nested_timeout)
+        coordinator.request_close()
+        if process.state() != QProcess.ProcessState.NotRunning:
+            timeout.start(5_000)
+            nested.exec()
+        timeout.stop()
+        process.finished.disconnect(process_finished)
+        nested_snapshots.append(
+            (
+                process.state(),
+                session.state,
+                tts.is_quiescent(),
+            )
+        )
+
+    manager.session_event.connect(close_app_during_session_closing)
+
+    tts.close_admission()
+    scheduler.run_all()
+
+    assert timed_out == []
+    assert uncaught == []
+    assert nested_snapshots == [
+        (
+            QProcess.ProcessState.NotRunning,
+            CharacterSessionState.FAILED,
+            True,
+        )
+    ]
+    assert manager.current_session is session
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert session.runtime_generation is None
+    assert not manager.can_accept_speech
+    assert len(runtime_losses) + len(retirements) == 1
+    assert stages.count("session_closing") == 1
+    assert stages.count("session_failed") == 1
+    assert stages.count("session_closed") == 0
+    assert tts._accepted_requests == {}
+    assert tts._output_obligations == {}
+    assert tts._queue == deque()
+    assert tts.is_quiescent()
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+
+
 def test_app_close_from_reserved_preload_completes_without_submitting_tts_work(
     qapp: QApplication,
     tmp_path: Path,

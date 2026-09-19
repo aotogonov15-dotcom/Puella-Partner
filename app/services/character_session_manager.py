@@ -738,6 +738,8 @@ class CharacterSessionManager(QObject):
                 message="current character sessionのTTS Runtimeが利用不能になりました。",
             )
             self._publish(session, "runtime_unavailable")
+            if not self._is_current_closing(session):
+                return
         if session.state is not CharacterSessionState.CLOSING:
             failure_stage = (
                 "runtime_unavailable"
@@ -752,7 +754,11 @@ class CharacterSessionManager(QObject):
             )
             session.begin_closing(terminal_state=CharacterSessionState.FAILED)
             self._publish(session, failure_stage)
+            if not self._is_current_closing(session):
+                return
             self._publish(session, "session_closing")
+            if not self._is_current_closing(session):
+                return
         if not event.physical_retirement_complete:
             self._tts_service.retire_runtime(
                 "worker_failure",
@@ -790,7 +796,11 @@ class CharacterSessionManager(QObject):
         )
         session.begin_closing(terminal_state=CharacterSessionState.FAILED)
         self._publish(session, "binding_invalidated")
+        if not self._is_current_closing(session):
+            return
         self._publish(session, "session_closing")
+        if not self._is_current_closing(session):
+            return
         QTimer.singleShot(
             0,
             lambda owned_session=session, invalidation=event: (
@@ -833,6 +843,12 @@ class CharacterSessionManager(QObject):
         return (
             session is self._current
             and session.state is CharacterSessionState.INITIALIZING
+        )
+
+    def _is_current_closing(self, session: CharacterSession) -> bool:
+        return (
+            session is self._current
+            and session.state is CharacterSessionState.CLOSING
         )
 
     def _owns_pending(
@@ -884,7 +900,11 @@ class CharacterSessionManager(QObject):
         )
         session.begin_closing(terminal_state=CharacterSessionState.FAILED)
         self._publish(session, "service_shutting_down")
+        if not self._is_current_closing(session):
+            return
         self._publish(session, "session_closing")
+        if not self._is_current_closing(session):
+            return
         if session.worker_generation is None:
             if (
                 session.preload_attempt_id is None
@@ -927,12 +947,20 @@ class CharacterSessionManager(QObject):
                 character_session_id=session.character_session_id,
             )
             return
+        attempt_id = session.preload_attempt_id
         retirement = self._tts_service.retire_character_session_preload(
             reason,
-            request_id=session.preload_attempt_id,
+            request_id=attempt_id,
             character_session_id=session.character_session_id,
         )
+        if (
+            not self._is_current_closing(session)
+            or session.preload_attempt_id != attempt_id
+        ):
+            return
         if retirement.worker_generation is None:
+            return
+        if session.worker_generation not in {None, retirement.worker_generation}:
             return
         session.worker_generation = retirement.worker_generation
         session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
@@ -988,7 +1016,11 @@ class CharacterSessionManager(QObject):
         session.failure = failure
         session.begin_closing(terminal_state=CharacterSessionState.FAILED)
         self._publish(session, failure.stage)
+        if not self._is_current_closing(session):
+            return
         self._publish(session, "session_closing")
+        if not self._is_current_closing(session):
+            return
         worker_generation = session.worker_generation
         if worker_generation is None:
             session.finish_retirement()

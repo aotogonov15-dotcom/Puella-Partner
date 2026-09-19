@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,7 @@ from app.services.tts_service import (
     TtsPreloadResult,
     TtsPreloadWorkerMaterialized,
     TtsPrepareResult,
+    TtsPreparedVoiceBindingInvalidated,
     TtsRuntimeLost,
     TtsRuntimeRetired,
     VoiceReferenceSnapshot,
@@ -129,6 +132,9 @@ class FakeTtsService(QObject):
         self.sync_claim_failure = False
         self.sync_retirement = False
         self.next_worker_generation: int | None = 1
+        self.preload_hook: Callable[[str], None] | None = None
+        self.retire_preload_hook: Callable[[str], None] | None = None
+        self.retire_preload_worker_generation: int | None = None
         self.is_closing = False
         self.accepts_new_requests = True
         self.worker_generation = 0
@@ -149,6 +155,8 @@ class FakeTtsService(QObject):
         if generation is not None:
             self.next_worker_generation += 1
             self.worker_generation = generation
+        if self.preload_hook is not None:
+            self.preload_hook(request_id)
         return TtsPreloadAcceptance(request_id, generation, True)
 
     def retire_character_session_preload(
@@ -157,7 +165,14 @@ class FakeTtsService(QObject):
         **kwargs: object,
     ) -> TtsPreloadAcceptance:
         self.retire_preload_calls.append({"reason": reason, **kwargs})
-        return TtsPreloadAcceptance(str(kwargs["request_id"]), None, True)
+        request_id = str(kwargs["request_id"])
+        if self.retire_preload_hook is not None:
+            self.retire_preload_hook(request_id)
+        return TtsPreloadAcceptance(
+            request_id,
+            self.retire_preload_worker_generation,
+            True,
+        )
 
     def claim_character(
         self,
@@ -388,6 +403,32 @@ def test_admission_close_terminalizes_reserved_preload_without_shutdown(
     assert session.preload_attempt_phase is None
     assert session.worker_generation is None
     assert tts.preload_calls == []
+    assert not manager.can_accept_speech
+
+
+def test_reentrant_preload_retirement_does_not_restore_terminal_ownership(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    tts.preload_hook = lambda _request_id: tts.close_admission()
+    tts.retire_preload_worker_generation = 99
+    tts.retire_preload_hook = lambda request_id: tts.preload_cancelled.emit(
+        TtsPreloadCancellation(
+            request_id=request_id,
+            reason="runtime_retired:session_initialization_failed",
+        )
+    )
+
+    session = manager.start_session(make_profile("a", "voice-a"))
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert session.worker_generation is None
+    assert tts.retire_preload_calls != []
+    assert tts.retire_calls == []
     assert not manager.can_accept_speech
 
 
@@ -634,6 +675,108 @@ def test_admission_close_closes_active_gate_without_retiring_runtime(
 
     assert tts.retire_calls == []
     assert stages == ["service_shutting_down", "session_closing"]
+
+
+def test_admission_close_accepts_nested_terminal_completion(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    stages: list[str] = []
+    uncaught: list[BaseException] = []
+    monkeypatch.setattr(
+        sys,
+        "excepthook",
+        lambda _kind, error, _traceback: uncaught.append(error),
+    )
+
+    def complete_close_during_notification(event) -> None:
+        stages.append(event.stage)
+        if event.stage != "session_closing":
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=session.character_session_id,
+                reason="worker_failure",
+            )
+        )
+
+    manager.session_event.connect(complete_close_during_notification)
+
+    tts.close_admission()
+
+    assert uncaught == []
+    assert manager.current_session is session
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert session.runtime_generation is None
+    assert not manager.can_accept_speech
+    assert tts.retire_calls == []
+    assert stages.count("session_closing") == 1
+    assert stages.count("session_failed") == 1
+    assert stages.count("session_closed") == 0
+
+
+def test_service_close_still_closing_after_callback_continues_retirement_once(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    nested_results: list[bool] = []
+
+    def reenter_without_completing(event) -> None:
+        if event.stage == "session_closing":
+            nested_results.append(manager.close_current())
+
+    manager.session_event.connect(reenter_without_completing)
+
+    tts.shutdown_started.emit()
+
+    assert nested_results == [True]
+    assert manager.current_session is session
+    assert session.state is CharacterSessionState.CLOSING
+    assert len(tts.retire_calls) == 1
+    assert tts.retire_calls[0]["worker_generation"] == 1
+
+
+def test_service_close_stale_frame_does_not_mutate_replacement_session(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, first)
+    replacements: list[CharacterSession] = []
+
+    def terminalize_and_replace(event) -> None:
+        if event.stage != "session_closing":
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=first.character_session_id,
+                reason="worker_failure",
+            )
+        )
+        replacements.append(manager.start_session(make_profile("b", "voice-b")))
+
+    manager.session_event.connect(terminalize_and_replace)
+
+    tts.shutdown_started.emit()
+
+    second = replacements[0]
+    assert first.state is CharacterSessionState.FAILED
+    assert manager.current_session is second
+    assert second.state is CharacterSessionState.INITIALIZING
+    assert second.worker_generation == 2
+    assert second.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert tts.retire_calls == []
 
 
 def test_admission_close_does_not_retire_an_already_closing_session_twice(
@@ -1014,6 +1157,146 @@ def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
     )
     assert second.state is CharacterSessionState.ACTIVE
     assert manager.can_accept_speech
+
+
+def test_runtime_loss_stale_frame_does_not_finish_terminal_session_again(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, first)
+    replacements: list[CharacterSession] = []
+    uncaught: list[BaseException] = []
+    monkeypatch.setattr(
+        sys,
+        "excepthook",
+        lambda _kind, error, _traceback: uncaught.append(error),
+    )
+
+    def terminalize_and_replace(event) -> None:
+        if event.stage != "session_closing":
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=first.character_session_id,
+                reason="worker_crashed",
+            )
+        )
+        replacements.append(manager.start_session(make_profile("b", "voice-b")))
+
+    manager.session_event.connect(terminalize_and_replace)
+
+    tts.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=1,
+            runtime_generation=RUNTIME,
+            character_session_id=first.character_session_id,
+            reason="worker_crashed",
+            physical_retirement_complete=True,
+        )
+    )
+
+    second = replacements[0]
+    assert uncaught == []
+    assert first.state is CharacterSessionState.FAILED
+    assert manager.current_session is second
+    assert second.state is CharacterSessionState.INITIALIZING
+    assert second.worker_generation == 2
+    assert tts.retire_calls == []
+
+
+def test_initialization_failure_accepts_nested_terminal_completion(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = session.pending_preload_request_id
+    assert request_id is not None
+    uncaught: list[BaseException] = []
+    stages: list[str] = []
+    monkeypatch.setattr(
+        sys,
+        "excepthook",
+        lambda _kind, error, _traceback: uncaught.append(error),
+    )
+
+    def complete_failure_during_notification(event) -> None:
+        stages.append(event.stage)
+        if event.stage != "session_closing":
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=session.character_session_id,
+                reason="session_initialization_failed",
+            )
+        )
+
+    manager.session_event.connect(complete_failure_during_notification)
+
+    tts.preload_failed.emit(
+        TtsPreloadFailure(
+            request_id=request_id,
+            code="load_failed",
+            message="failed",
+            stage="base_preload_failed",
+            worker_generation=1,
+            runtime_generation=RUNTIME,
+            retirement_required=True,
+        )
+    )
+
+    assert uncaught == []
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert tts.retire_calls == []
+    assert stages.count("session_closing") == 1
+    assert stages.count("session_failed") == 1
+
+
+def test_binding_invalidation_stops_after_nested_terminal_completion(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    stages: list[str] = []
+
+    def complete_during_binding_notification(event) -> None:
+        stages.append(event.stage)
+        if event.stage != "binding_invalidated":
+            return
+        tts.runtime_retired.emit(
+            TtsRuntimeRetired(
+                worker_generation=1,
+                character_session_id=session.character_session_id,
+                reason="worker_failure",
+            )
+        )
+
+    manager.session_event.connect(complete_during_binding_notification)
+
+    tts.prepared_voice_binding_invalidated.emit(
+        TtsPreparedVoiceBindingInvalidated(
+            worker_generation=1,
+            runtime_generation=RUNTIME,
+            character_session_id=session.character_session_id,
+            reason="binding_lost",
+        )
+    )
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.worker_generation is None
+    assert stages.count("binding_invalidated") == 1
+    assert stages.count("session_closing") == 0
+    assert stages.count("session_failed") == 1
+    assert tts.retire_calls == []
 
 
 @pytest.mark.parametrize(
