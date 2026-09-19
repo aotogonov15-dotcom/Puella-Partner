@@ -252,9 +252,9 @@ class CharacterSessionManager(QObject):
             character_session_id=expected_session.character_session_id,
         )
         if (
-            acceptance.physical_state
+            acceptance.request_id == request_id
+            and acceptance.physical_state
             is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
-            and expected_session.state is not CharacterSessionState.CLOSING
         ):
             self._reconcile_conclusively_unallocated_submission(
                 expected_session,
@@ -623,6 +623,29 @@ class CharacterSessionManager(QObject):
             request_id=failure.request_id,
         )
         if session is None:
+            current = self._current
+            if (
+                current is None
+                or current.state is not CharacterSessionState.CLOSING
+                or current.runtime_retirement_complete
+                or current.preload_attempt_id != failure.request_id
+                or current.preload_attempt_phase
+                is not CharacterPreloadAttemptPhase.SUBMITTING
+            ):
+                return
+            session = current
+            recorded = CharacterSessionFailure(
+                code=failure.code,
+                stage=failure.stage or "base_preload_failed",
+                reason=failure.reason,
+                message=failure.message,
+            )
+            # A preload failure remains the terminal cause even when an earlier
+            # signal subscriber reenters close first. Physical completion still
+            # waits for the exact submission outcome returned to begin_session.
+            session.failure = recorded
+            session.begin_closing(terminal_state=CharacterSessionState.FAILED)
+            self._publish(session, recorded.stage)
             return
         session.pending_preload_request_id = None
         recorded = CharacterSessionFailure(
@@ -1352,7 +1375,16 @@ class CharacterSessionManager(QObject):
             not self._owns_session(session)
             or session is not self._current
             or session.preload_attempt_id != request_id
+            or session.preload_attempt_phase
+            is not CharacterPreloadAttemptPhase.SUBMITTING
             or session.worker_generation is not None
+            or session.state
+            not in {
+                CharacterSessionState.INITIALIZING,
+                CharacterSessionState.CLOSING,
+                CharacterSessionState.CLOSED,
+                CharacterSessionState.FAILED,
+            }
         ):
             return
         session.pending_preload_request_id = None

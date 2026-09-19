@@ -32,7 +32,11 @@ from app.services.assistant_speech_pipeline import (
     SpeechInteractionStatus,
 )
 from app.services.audio_playback_queue import PlaybackQueueItem, PlaybackQueueTerminal
-from app.services.character_session_manager import CharacterSessionManager
+from app.services.character_session_manager import (
+    CharacterSessionManager,
+    CloseRequestResult,
+    SessionBeginResult,
+)
 from app.services.owned_wav_registry import (
     OwnedWavFact,
     OwnedWavLimitExceeded,
@@ -4675,6 +4679,148 @@ def test_manager_pre_registration_rejection_settles_and_legacy_retry_recovers(
     assert manager.session_readiness(retry)
 
 
+@pytest.mark.parametrize(
+    ("missing_component", "expected_code", "close_entry_point"),
+    [
+        ("tts_root", "tts_root_not_found", "targeted"),
+        ("python_executable", "executable_not_found", "legacy"),
+    ],
+)
+@pytest.mark.parametrize("subscriber_order", ["before_manager", "after_manager"])
+def test_manager_pre_registration_rejection_reentrant_close_settles_and_retries(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_component: str,
+    expected_code: str,
+    close_entry_point: str,
+    subscriber_order: str,
+) -> None:
+    missing_path = tmp_path / f"missing-reentrant-{missing_component}"
+    service = service_factory(**{missing_component: missing_path})
+    owner: dict[str, CharacterSessionManager] = {}
+    close_results: list[CloseRequestResult | bool] = []
+    callback_snapshots: list[
+        tuple[
+            str,
+            CharacterSessionState,
+            CharacterPreloadAttemptPhase | None,
+            bool,
+        ]
+    ] = []
+
+    def close_before_manager_handles_failure(failure: TtsPreloadFailure) -> None:
+        manager = owner["manager"]
+        session = manager.current_session
+        assert session is not None
+        assert failure.code == expected_code
+        if close_entry_point == "targeted":
+            close_results.append(manager.close_session(session))
+        else:
+            close_results.append(manager.close_current())
+        callback_snapshots.append(
+            (
+                failure.request_id or "",
+                session.state,
+                session.preload_attempt_phase,
+                manager.runtime_retirement_complete(session),
+            )
+        )
+
+    if subscriber_order == "before_manager":
+        # Reproduce C2R4-01: close reenters before CharacterSessionManager's
+        # failure slot while the exact preload attempt is still SUBMITTING.
+        service.preload_failed.connect(close_before_manager_handles_failure)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    owner["manager"] = manager
+    if subscriber_order == "after_manager":
+        # The same failure must retain the same terminal precedence when the
+        # lifecycle owner observes it before the reentrant close subscriber.
+        service.preload_failed.connect(close_before_manager_handles_failure)
+    acceptances = []
+    original_preload = service.preload_character_session
+
+    def capture_preload(**kwargs: str):
+        acceptance = original_preload(**kwargs)
+        acceptances.append(acceptance)
+        return acceptance
+
+    monkeypatch.setattr(service, "preload_character_session", capture_preload)
+    stages: list[str] = []
+    manager.session_event.connect(lambda event: stages.append(event.stage))
+
+    rejected = manager.reserve_session(manager.resolve_activation(profiles["a"]))
+    begin_result = manager.begin_session(rejected)
+    request_id = callback_snapshots[0][0]
+
+    assert begin_result is SessionBeginResult.STARTED
+    assert len(acceptances) == 1
+    assert acceptances[0].accepted is False
+    assert acceptances[0].worker_generation is None
+    assert (
+        acceptances[0].physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
+    expected_callback_state = (
+        CharacterSessionState.CLOSING
+        if subscriber_order == "before_manager"
+        else CharacterSessionState.FAILED
+    )
+    assert callback_snapshots == [
+        (
+            request_id,
+            expected_callback_state,
+            CharacterPreloadAttemptPhase.SUBMITTING,
+            False,
+        )
+    ]
+    expected_close_result: CloseRequestResult | bool = True
+    if close_entry_point == "targeted":
+        expected_close_result = (
+            CloseRequestResult.ACCEPTED
+            if subscriber_order == "before_manager"
+            else CloseRequestResult.ALREADY_TERMINAL
+        )
+    assert close_results == [expected_close_result]
+
+    # The authoritative preload failure wins consistently over its reentrant
+    # close, while exact conclusive no-allocation evidence settles it once.
+    assert rejected.state is CharacterSessionState.FAILED
+    assert rejected.failure is not None
+    assert rejected.failure.code == expected_code
+    assert manager.is_session_terminal(rejected)
+    assert manager.runtime_retirement_complete(rejected)
+    assert rejected.pending_preload_request_id is None
+    assert rejected.preload_attempt_id is None
+    assert rejected.preload_attempt_phase is None
+    assert rejected.worker_generation is None
+    assert stages.count("session_closed") == 0
+    assert stages.count("session_failed") == 1
+    assert service._accepted_requests == {}
+    assert service._current_worker is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service.character_session_preload_retirement_complete(
+        request_id=request_id,
+        character_session_id=rejected.character_session_id,
+    )
+    assert manager.close_session(rejected) is CloseRequestResult.ALREADY_TERMINAL
+    assert manager.close_current()
+
+    if missing_component == "tts_root":
+        service._tts_root = PROJECT_ROOT
+    else:
+        service._python_executable = Path(sys.executable)
+
+    retry = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, retry, CharacterSessionState.ACTIVE)
+
+    assert retry is manager.current_session
+    assert retry.character_session_id != rejected.character_session_id
+    assert retry.worker_generation == service.worker_generation == 1
+    assert manager.session_readiness(retry)
+
+
 def test_terminal_preload_retains_physical_owner_after_request_registry_settles(
     qapp: QApplication,
     service_factory,
@@ -6876,9 +7022,9 @@ def test_manager_real_tts_sync_loading_close_cancels_owned_start_before_spawn(
             False,
         )
     ]
-    assert first.state is CharacterSessionState.CLOSING
-    assert first.preload_attempt_id == "preload-sync-close"
-    assert first.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTING
+    assert first.state is CharacterSessionState.CLOSED
+    assert first.preload_attempt_id is None
+    assert first.preload_attempt_phase is None
     assert service.worker_generation == 0
     wait_for_session_state(manager, first, CharacterSessionState.CLOSED)
     assert first.worker_generation is None
