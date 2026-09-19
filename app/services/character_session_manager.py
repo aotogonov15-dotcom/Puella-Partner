@@ -408,8 +408,12 @@ class CharacterSessionManager(QObject):
             if retirement.worker_generation is None:
                 if retirement.accepted:
                     return CloseRequestResult.ACCEPTED, True
-                session.finish_retirement()
-                self._publish(session, "session_closed")
+                if retirement.physical_state in {
+                    TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+                    TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+                }:
+                    session.finish_retirement()
+                    self._publish(session, "session_closed")
                 return CloseRequestResult.ACCEPTED, True
             session.worker_generation = retirement.worker_generation
             session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
@@ -1305,6 +1309,17 @@ class CharacterSessionManager(QObject):
         ):
             return
         if retirement.worker_generation is None:
+            if (
+                not retirement.accepted
+                and retirement.physical_state
+                in {
+                    TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+                    TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+                }
+                and not session.runtime_retirement_complete
+            ):
+                session.finish_retirement()
+                self._publish(session, session.progress_stage)
             return
         if session.worker_generation not in {None, retirement.worker_generation}:
             return

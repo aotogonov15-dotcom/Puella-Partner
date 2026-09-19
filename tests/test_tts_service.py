@@ -55,6 +55,7 @@ from app.services.tts_service import (
     TtsGenerationResult,
     TtsPreloadCancellation,
     TtsPreloadFailure,
+    TtsPreloadPhysicalState,
     TtsPreloadResult,
     TtsPreloadState,
     TtsPreloadWorkerMaterialized,
@@ -4622,15 +4623,32 @@ def test_manager_pre_registration_rejection_settles_and_legacy_retry_recovers(
     qapp: QApplication,
     service_factory,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     missing_component: str,
     expected_code: str,
 ) -> None:
     missing_path = tmp_path / f"missing-{missing_component}"
     service = service_factory(**{missing_component: missing_path})
     manager, profiles = make_real_character_manager(service, tmp_path)
+    acceptances = []
+    original_preload = service.preload_character_session
+
+    def capture_preload(**kwargs: str):
+        acceptance = original_preload(**kwargs)
+        acceptances.append(acceptance)
+        return acceptance
+
+    monkeypatch.setattr(service, "preload_character_session", capture_preload)
 
     rejected = manager.start_session(profiles["a"])
 
+    assert len(acceptances) == 1
+    assert acceptances[0].accepted is False
+    assert acceptances[0].worker_generation is None
+    assert (
+        acceptances[0].physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
     assert rejected.state is CharacterSessionState.FAILED
     assert rejected.failure is not None
     assert rejected.failure.code == expected_code
@@ -4655,6 +4673,307 @@ def test_manager_pre_registration_rejection_settles_and_legacy_retry_recovers(
     assert retry.character_session_id != rejected.character_session_id
     assert retry.worker_generation == service.worker_generation == 1
     assert manager.session_readiness(retry)
+
+
+def test_terminal_preload_retains_physical_owner_after_request_registry_settles(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    preload_results: list[TtsPreloadResult] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.preload_succeeded.connect(preload_results.append)
+    service.runtime_retired.connect(retired.append)
+
+    service.preload(
+        request_id="warm-terminal-owner",
+        character_session_mode="explicit",
+    )
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 1,
+    )
+    worker = service._current_worker
+    assert worker is not None
+    assert worker.lifecycle.value == "running"
+    assert worker.generation == 1
+
+    acceptance = service.preload_character_session(
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 2,
+    )
+
+    assert acceptance.accepted
+    assert acceptance.worker_generation == 1
+    assert acceptance.physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    assert service._accepted_requests == {}
+    assert service._process.state() == QProcess.ProcessState.Running
+    assert (
+        service.character_session_preload_worker_generation(
+            request_id="terminal-owner",
+            character_session_id="session-terminal-owner",
+        )
+        == 1
+    )
+    assert not service.character_session_preload_retirement_complete(
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+    stale = service.retire_character_session_preload(
+        "character_switch",
+        request_id="terminal-owner",
+        character_session_id="wrong-session",
+    )
+    assert stale.accepted is False
+    assert stale.worker_generation is None
+    assert stale.physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+
+    running = service.retire_character_session_preload(
+        "character_switch",
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+    assert running.accepted
+    assert running.worker_generation == 1
+    assert running.physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+
+    assert service.retire_runtime(
+        "character_switch",
+        worker_generation=1,
+        character_session_id="session-terminal-owner",
+    )
+    transition = service._generation_transition
+    assert transition is not None
+    assert transition.worker is worker
+    assert worker.lifecycle.value == "retiring"
+    assert service._accepted_requests == {}
+
+    retiring = service.retire_character_session_preload(
+        "character_switch",
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+    assert retiring.accepted
+    assert retiring.worker_generation == 1
+    assert retiring.physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    assert not service.character_session_preload_retirement_complete(
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+
+    settled = service.retire_character_session_preload(
+        "character_switch",
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+    assert settled.accepted is False
+    assert settled.worker_generation is None
+    assert settled.physical_state is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+    assert service.character_session_preload_retirement_complete(
+        request_id="terminal-owner",
+        character_session_id="session-terminal-owner",
+    )
+
+
+def test_manager_terminal_preload_on_reused_worker_blocks_replacement_until_exit(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "c2r3-a",
+        "c2r3-b",
+        "c2r3-b-claim",
+        "c2r3-b-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    starts: list[int] = []
+    preload_results: list[TtsPreloadResult] = []
+    retirements: list[TtsRuntimeRetired] = []
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.preload_succeeded.connect(preload_results.append)
+    service.runtime_retired.connect(retirements.append)
+
+    service.preload(
+        request_id="warm-c2r3",
+        character_session_mode="explicit",
+    )
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 1,
+    )
+    first_worker = service._current_worker
+    assert first_worker is not None
+    first_process = first_worker.process
+    assert first_worker.generation == 1
+    assert first_worker.lifecycle.value == "running"
+
+    owner: dict[str, object] = {}
+    snapshots: list[
+        tuple[
+            CharacterSessionState,
+            bool,
+            int | None,
+            bool,
+            bool,
+            bool,
+            bool,
+            str,
+            int,
+        ]
+    ] = []
+
+    def close_before_manager_adopts_success(result: TtsPreloadResult) -> None:
+        if result.request_id != "preload-c2r3-a":
+            return
+        manager = owner["manager"]
+        assert isinstance(manager, CharacterSessionManager)
+        session = manager.current_session
+        assert session is not None
+        request = tracked_request(service, result.request_id)
+        assert request.terminal_kind == "succeeded"
+        assert session.worker_generation is None
+
+        running = service.retire_character_session_preload(
+            "character_switch",
+            request_id=result.request_id,
+            character_session_id=session.character_session_id,
+        )
+        assert running.worker_generation == 1
+        assert running.physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+
+        nested = QEventLoop()
+
+        def close_inside_nested_delivery() -> None:
+            assert manager.close_session(session).value == "accepted"
+            transition = service._generation_transition
+            assert transition is not None
+            retiring = service.retire_character_session_preload(
+                "character_switch",
+                request_id=result.request_id,
+                character_session_id=session.character_session_id,
+            )
+            replacement_blocked = False
+            replacement_error = ""
+            try:
+                manager.reserve_session(owner["replacement"])
+            except RuntimeError as exc:
+                replacement_error = str(exc)
+                replacement_blocked = "physically retired" in replacement_error
+            snapshots.append(
+                (
+                    session.state,
+                    manager.runtime_retirement_complete(session),
+                    session.worker_generation,
+                    replacement_blocked,
+                    retiring.physical_state
+                    is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+                    transition.worker.preload_cleanup_request_id
+                    == "preload-c2r3-a",
+                    transition.worker.preload_cleanup_owner_id
+                    == session.character_session_id,
+                    transition.worker.lifecycle.value,
+                    len(retirements),
+                )
+            )
+            assert replacement_error == (
+                "the current character session must be terminal and its Runtime "
+                "physically retired first"
+            )
+            assert transition.process.state() == QProcess.ProcessState.Running
+            nested.quit()
+
+        QTimer.singleShot(0, close_inside_nested_delivery)
+        nested.exec()
+        delivery_loop = owner["delivery_loop"]
+        assert isinstance(delivery_loop, QEventLoop)
+        delivery_loop.quit()
+
+    # The adversarial subscriber precedes CharacterSessionManager, so its nested
+    # delivery closes A after the request is terminal but before CSM adopts it.
+    service.preload_succeeded.connect(close_before_manager_adopts_success)
+    original_dispatch_next = service._dispatch_next
+    reentrant_delivery_started = False
+
+    def dispatch_with_reentrant_delivery() -> None:
+        nonlocal reentrant_delivery_started
+        original_dispatch_next()
+        if (
+            reentrant_delivery_started
+            or service._preload_request_id != "preload-c2r3-a"
+        ):
+            return
+        reentrant_delivery_started = True
+        delivery_loop = QEventLoop()
+        owner["delivery_loop"] = delivery_loop
+        delivery_loop.exec()
+
+    monkeypatch.setattr(service, "_dispatch_next", dispatch_with_reentrant_delivery)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    owner["manager"] = manager
+    owner["replacement"] = manager.resolve_activation(profiles["b"])
+
+    first = manager.start_session(profiles["a"])
+    wait_for_signal_condition(service.preload_succeeded, lambda: bool(snapshots))
+
+    assert snapshots == [
+        (
+            CharacterSessionState.CLOSING,
+            False,
+            1,
+            True,
+            True,
+            True,
+            True,
+            "retiring",
+            0,
+        )
+    ]
+    assert first.preload_attempt_id == "preload-c2r3-a"
+    assert not manager.runtime_retirement_complete(first)
+    assert starts == [1]
+    assert service.worker_generation == 1
+
+    wait_for_signal_condition(
+        service.runtime_retired,
+        lambda: manager.runtime_retirement_complete(first),
+    )
+
+    assert len(retirements) == 1
+    assert retirements[0].worker_generation == 1
+    assert retirements[0].character_session_id == first.character_session_id
+    assert manager.is_session_terminal(first)
+    assert manager.runtime_retirement_complete(first)
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+    settled = service.retire_character_session_preload(
+        "character_switch",
+        request_id="preload-c2r3-a",
+        character_session_id=first.character_session_id,
+    )
+    assert settled.accepted is False
+    assert settled.worker_generation is None
+    assert settled.physical_state is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+
+    replacement = manager.reserve_session(owner["replacement"])
+    assert manager.begin_session(replacement).value == "started"
+    wait_for_session_state(manager, replacement, CharacterSessionState.ACTIVE)
+
+    assert replacement.worker_generation == service.worker_generation == 2
+    assert replacement.worker_generation != first_worker.generation
+    assert service._current_worker is not None
+    assert service._current_worker.process is not first_process
+    assert starts == [1, 2]
+    assert len(retirements) == 1
+    assert manager.session_readiness(replacement)
 
 
 def test_manager_real_tts_submitted_preload_adopts_late_worker_through_shutdown(

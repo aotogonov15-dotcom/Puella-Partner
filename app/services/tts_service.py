@@ -649,6 +649,18 @@ class _WorkerGenerationRecord:
     forced_stop_timer: QTimer | None = None
 
 
+@dataclass
+class _PreloadPhysicalOwnershipRecord:
+    """Retained physical provenance for one exact explicit preload."""
+
+    request_id: str
+    lifecycle_owner_id: str
+    worker_generation: int | None = None
+    physical_state: TtsPreloadPhysicalState = (
+        TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    )
+
+
 @dataclass(eq=False)
 class _TerminalizationBatch:
     batch_id: int
@@ -788,6 +800,9 @@ class TtsService(QObject):
         self._terminal_batches: list[_TerminalizationBatch] = []
         self._batch_sequence = 0
         self._accepted_requests: dict[int, _QueuedRequest] = {}
+        self._preload_physical_ownership: dict[
+            tuple[str, str], _PreloadPhysicalOwnershipRecord
+        ] = {}
         self._acceptance_sequence = 0
         self._acceptance_notification_depth = 0
         self._draining_post_acceptance_notifications = False
@@ -1183,9 +1198,7 @@ class TtsService(QObject):
             and self._generation_transition is None
         ):
             worker.capability_negotiation_request = request
-            worker.preload_lifecycle_owner_id = request.lifecycle_owner_id
-            worker.preload_cleanup_request_id = request.request_id
-            worker.preload_cleanup_owner_id = request.lifecycle_owner_id
+            self._assign_preload_physical_ownership(worker, request)
         self._set_preload_state(TtsPreloadState.LOADING)
         if self._closing or not self._accepts_new_requests:
             return request_id
@@ -1200,11 +1213,24 @@ class TtsService(QObject):
     ) -> TtsPreloadAcceptance:
         """Accept an explicit preload and expose its physical worker owner."""
 
+        ownership = self._ensure_preload_physical_ownership(
+            request_id=request_id,
+            lifecycle_owner_id=character_session_id,
+        )
         accepted_request_id = self.preload(
             request_id=request_id,
             character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
             lifecycle_owner_id=character_session_id,
         )
+        if accepted_request_id != request_id:
+            self._preload_physical_ownership.pop(
+                (request_id, character_session_id),
+                None,
+            )
+            ownership = self._ensure_preload_physical_ownership(
+                request_id=accepted_request_id,
+                lifecycle_owner_id=character_session_id,
+            )
         registered_request = self._character_session_preload_request(
             request_id=accepted_request_id,
             character_session_id=character_session_id,
@@ -1213,31 +1239,40 @@ class TtsService(QObject):
             registered_request is not None
             and registered_request.terminal_kind is None
         )
-        worker_generation = self._preload_worker_generation(
-            accepted_request_id,
-            lifecycle_owner_id=character_session_id,
+        physical_state, worker_generation, _matched = (
+            self._character_session_preload_physical_outcome(
+                request_id=accepted_request_id,
+                character_session_id=character_session_id,
+            )
         )
         if accepted and worker_generation is None:
             # CharacterSession ownership must be observable before this call
             # returns, including while QProcess is still Starting.
             self._run_dispatch()
-            worker_generation = self._preload_worker_generation(
-                accepted_request_id,
-                lifecycle_owner_id=character_session_id,
+            physical_state, worker_generation, _matched = (
+                self._character_session_preload_physical_outcome(
+                    request_id=accepted_request_id,
+                    character_session_id=character_session_id,
+                )
             )
+        if (
+            not accepted
+            and registered_request is None
+            and worker_generation is None
+            and physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+        ):
+            # A callback-capable pre-registration rejection returned without
+            # ever making this exact submission eligible for allocation.
+            ownership.worker_generation = None
+            ownership.physical_state = (
+                TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+            )
+            physical_state = ownership.physical_state
         return TtsPreloadAcceptance(
             request_id=accepted_request_id,
             worker_generation=worker_generation,
             accepted=accepted,
-            physical_state=(
-                TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                if accepted
-                else (
-                    TtsPreloadPhysicalState.PHYSICALLY_SETTLED
-                    if registered_request is not None
-                    else TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
-                )
-            ),
+            physical_state=physical_state,
         )
 
     def retire_character_session_preload(
@@ -1251,40 +1286,54 @@ class TtsService(QObject):
 
         if reason not in {"character_switch", "session_initialization_failed"}:
             raise ValueError("unsupported preload retirement reason")
-        request = next(
-            (
-                item
-                for item in self._accepted_requests.values()
-                if isinstance(item, _QueuedPreloadRequest)
-                and item.request_id == request_id
-                and item.lifecycle_owner_id == character_session_id
-                and item.terminal_kind is None
-            ),
-            None,
+        request = self._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=character_session_id,
         )
-        if request is None:
+        physical_state, physical_worker_generation, matched = (
+            self._character_session_preload_physical_outcome(
+                request_id=request_id,
+                character_session_id=character_session_id,
+            )
+        )
+        if physical_worker_generation is not None:
+            return TtsPreloadAcceptance(
+                request_id,
+                physical_worker_generation,
+                matched,
+                TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+            )
+        if physical_state in {
+            TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+            TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+        }:
             return TtsPreloadAcceptance(
                 request_id,
                 None,
                 False,
-                TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+                physical_state,
             )
-
-        worker_generation = self._preload_worker_generation(
-            request_id,
-            lifecycle_owner_id=character_session_id,
-        )
-        if worker_generation is not None:
+        if request is None:
+            # No exact provenance means stale/nonmatching, not physical proof.
+            # ``accepted=False`` plus pending/no-generation is the conservative
+            # existing-result representation of that outcome.
             return TtsPreloadAcceptance(
                 request_id,
-                worker_generation,
-                True,
+                None,
+                False,
                 TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
             )
-
-        # A transitioning/retiring worker is not a usable Runtime, but its
-        # exact cleanup provenance must survive logical preload cancellation.
-        physical_worker_generation = self._owned_preload_worker_generation(request)
+        if request.terminal_kind is not None:
+            self._mark_preload_without_physical_allocation(request)
+            settled_state = self._preload_physical_ownership[
+                (request_id, character_session_id)
+            ].physical_state
+            return TtsPreloadAcceptance(
+                request_id,
+                None,
+                False,
+                settled_state,
+            )
 
         self._queue = deque(item for item in self._queue if item is not request)
         worker = self._current_worker
@@ -1293,21 +1342,21 @@ class TtsService(QObject):
         if self._preload_request_id == request_id:
             self._preload_request_id = None
         self._set_preload_state(TtsPreloadState.NOT_STARTED)
+        self._mark_preload_without_physical_allocation(request)
+        settled_state = self._preload_physical_ownership[
+            (request_id, character_session_id)
+        ].physical_state
         if not self._claim_terminal(request, "cancelled"):
             return TtsPreloadAcceptance(
                 request_id,
-                physical_worker_generation,
+                None,
                 False,
-                (
-                    TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                    if physical_worker_generation is not None
-                    else TtsPreloadPhysicalState.PHYSICALLY_SETTLED
-                ),
+                settled_state,
             )
         cancellation = TtsPreloadCancellation(
             request_id=request_id,
             reason=f"runtime_retired:{reason}",
-            worker_generation=physical_worker_generation,
+            worker_generation=None,
         )
         # Let the accepting preload call unwind before its owner can become
         # CLOSED; the terminal request remains owned until this notification.
@@ -1321,13 +1370,9 @@ class TtsService(QObject):
         )
         return TtsPreloadAcceptance(
             request_id,
-            physical_worker_generation,
+            None,
             True,
-            (
-                TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                if physical_worker_generation is not None
-                else TtsPreloadPhysicalState.PHYSICALLY_SETTLED
-            ),
+            settled_state,
         )
 
     def character_session_preload_worker_generation(
@@ -1343,13 +1388,13 @@ class TtsService(QObject):
         signal is paused in another subscriber's nested event loop.
         """
 
-        request = self._character_session_preload_request(
-            request_id=request_id,
-            character_session_id=character_session_id,
+        _physical_state, worker_generation, _matched = (
+            self._character_session_preload_physical_outcome(
+                request_id=request_id,
+                character_session_id=character_session_id,
+            )
         )
-        if request is None:
-            return None
-        return self._owned_preload_worker_generation(request)
+        return worker_generation
 
     def character_session_preload_retirement_complete(
         self,
@@ -1357,17 +1402,155 @@ class TtsService(QObject):
         request_id: str,
         character_session_id: str,
     ) -> bool:
-        """Prove that one accepted preload can no longer acquire a worker."""
+        """Prove settled or conclusively absent physical preload ownership."""
 
+        physical_state, _worker_generation, matched = (
+            self._character_session_preload_physical_outcome(
+                request_id=request_id,
+                character_session_id=character_session_id,
+            )
+        )
+        return bool(
+            matched
+            and physical_state
+            in {
+                TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+                TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+            }
+        )
+
+    def _character_session_preload_physical_outcome(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> tuple[TtsPreloadPhysicalState, int | None, bool]:
+        """Return authoritative physical state independent of logical terminality."""
+
+        ownership = self._preload_physical_ownership.get(
+            (request_id, character_session_id)
+        )
+        worker = self._current_worker
+        if (
+            worker is not None
+            and self._owns_worker(worker)
+            and worker.preload_cleanup_request_id == request_id
+            and worker.preload_cleanup_owner_id == character_session_id
+        ):
+            if worker.lifecycle in {
+                _WorkerLifecycle.STARTING,
+                _WorkerLifecycle.RUNNING,
+                _WorkerLifecycle.RETIRING,
+            }:
+                if ownership is None:
+                    ownership = self._ensure_preload_physical_ownership(
+                        request_id=request_id,
+                        lifecycle_owner_id=character_session_id,
+                    )
+                ownership.worker_generation = worker.generation
+                ownership.physical_state = (
+                    TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                )
+                return ownership.physical_state, worker.generation, True
+            if worker.lifecycle is _WorkerLifecycle.RETIRED:
+                if ownership is None:
+                    ownership = self._ensure_preload_physical_ownership(
+                        request_id=request_id,
+                        lifecycle_owner_id=character_session_id,
+                    )
+                ownership.worker_generation = worker.generation
+                ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+                return ownership.physical_state, None, True
         request = self._character_session_preload_request(
             request_id=request_id,
             character_session_id=character_session_id,
         )
-        return bool(
+        if (
             request is not None
             and request.terminal_kind is not None
-            and self._owned_preload_worker_generation(request) is None
+            and request not in self._queue
+            and (worker is None or worker.active_request is not request)
+            and (
+                worker is None
+                or worker.capability_negotiation_request is not request
+            )
+        ):
+            self._mark_preload_without_physical_allocation(request)
+            ownership = self._preload_physical_ownership[
+                (request_id, character_session_id)
+            ]
+            return ownership.physical_state, None, True
+        if ownership is None:
+            return TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING, None, False
+        return (
+            ownership.physical_state,
+            (
+                ownership.worker_generation
+                if ownership.physical_state
+                is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                else None
+            ),
+            True,
         )
+
+    def _ensure_preload_physical_ownership(
+        self,
+        *,
+        request_id: str,
+        lifecycle_owner_id: str,
+    ) -> _PreloadPhysicalOwnershipRecord:
+        key = (request_id, lifecycle_owner_id)
+        ownership = self._preload_physical_ownership.get(key)
+        if ownership is None:
+            ownership = _PreloadPhysicalOwnershipRecord(
+                request_id=request_id,
+                lifecycle_owner_id=lifecycle_owner_id,
+            )
+            self._preload_physical_ownership[key] = ownership
+        return ownership
+
+    def _assign_preload_physical_ownership(
+        self,
+        worker: _WorkerGenerationRecord,
+        request: _QueuedPreloadRequest,
+    ) -> None:
+        worker.preload_lifecycle_owner_id = request.lifecycle_owner_id
+        worker.preload_cleanup_request_id = request.request_id
+        worker.preload_cleanup_owner_id = request.lifecycle_owner_id
+        if request.lifecycle_owner_id is None:
+            return
+        ownership = self._ensure_preload_physical_ownership(
+            request_id=request.request_id,
+            lifecycle_owner_id=request.lifecycle_owner_id,
+        )
+        ownership.worker_generation = worker.generation
+        ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+
+    def _mark_preload_without_physical_allocation(
+        self,
+        request: _QueuedPreloadRequest,
+    ) -> None:
+        if request.lifecycle_owner_id is None:
+            return
+        ownership = self._ensure_preload_physical_ownership(
+            request_id=request.request_id,
+            lifecycle_owner_id=request.lifecycle_owner_id,
+        )
+        ownership.worker_generation = None
+        ownership.physical_state = (
+            TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+            if request.acceptance_order == 0
+            else TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+        )
+
+    def _mark_preload_generation_physically_settled(self, generation: int) -> None:
+        for ownership in self._preload_physical_ownership.values():
+            if (
+                ownership.worker_generation == generation
+                and ownership.physical_state
+                is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+            ):
+                ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
 
     def claim_character(
         self,
@@ -2300,9 +2483,7 @@ class TtsService(QObject):
         request.lifecycle = _RequestLifecycle.DISPATCHED
         request.dispatched_generation = worker.generation
         if isinstance(request, _QueuedPreloadRequest):
-            worker.preload_lifecycle_owner_id = request.lifecycle_owner_id
-            worker.preload_cleanup_request_id = request.request_id
-            worker.preload_cleanup_owner_id = request.lifecycle_owner_id
+            self._assign_preload_physical_ownership(worker, request)
         self._active = request
         self._send_active_request()
 
@@ -2380,14 +2561,9 @@ class TtsService(QObject):
             None,
         )
         if worker.capability_negotiation_request is not None:
-            worker.preload_lifecycle_owner_id = (
-                worker.capability_negotiation_request.lifecycle_owner_id
-            )
-            worker.preload_cleanup_request_id = (
-                worker.capability_negotiation_request.request_id
-            )
-            worker.preload_cleanup_owner_id = (
-                worker.capability_negotiation_request.lifecycle_owner_id
+            self._assign_preload_physical_ownership(
+                worker,
+                worker.capability_negotiation_request,
             )
         self._current_worker = worker
         self._connect_process(worker)
@@ -2527,40 +2703,6 @@ class TtsService(QObject):
             worker.capability_negotiation_request = None
             return None
         return request
-
-    def _preload_worker_generation(
-        self,
-        request_id: str,
-        *,
-        lifecycle_owner_id: str,
-    ) -> int | None:
-        worker = self._current_worker
-        if (
-            worker is None
-            or not self._owns_worker(worker)
-            or worker.lifecycle
-            not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
-            or self._generation_transition is not None
-        ):
-            return None
-        request = next(
-            (
-                item
-                for item in self._accepted_requests.values()
-                if isinstance(item, _QueuedPreloadRequest)
-                and item.request_id == request_id
-                and item.lifecycle_owner_id == lifecycle_owner_id
-                and item.terminal_kind is None
-            ),
-            None,
-        )
-        if request is None:
-            return None
-        if request.dispatched_generation not in (None, worker.generation):
-            return None
-        if worker.capability_negotiation_request is not request:
-            return None
-        return worker.generation
 
     def _character_session_preload_request(
         self,
@@ -2828,9 +2970,7 @@ class TtsService(QObject):
 
         if isinstance(request, _QueuedPreloadRequest):
             worker.capability_negotiation_request = request
-            worker.preload_lifecycle_owner_id = request.lifecycle_owner_id
-            worker.preload_cleanup_request_id = request.request_id
-            worker.preload_cleanup_owner_id = request.lifecycle_owner_id
+            self._assign_preload_physical_ownership(worker, request)
             worker.readiness_state = TtsPreloadState.LOADING
             worker.readiness_request_id = request.request_id
             payload = {
@@ -3543,6 +3683,14 @@ class TtsService(QObject):
         request.acceptance_order = self._acceptance_sequence
         request.lifecycle = _RequestLifecycle.PENDING
         self._accepted_requests[request.acceptance_order] = request
+        if (
+            isinstance(request, _QueuedPreloadRequest)
+            and request.lifecycle_owner_id is not None
+        ):
+            self._ensure_preload_physical_ownership(
+                request_id=request.request_id,
+                lifecycle_owner_id=request.lifecycle_owner_id,
+            )
 
     def _emit_generation_request_accepted(
         self,
@@ -3606,6 +3754,20 @@ class TtsService(QObject):
     def _settle_request(self, request: _QueuedRequest) -> None:
         if isinstance(request, _QueuedGenerationRequest):
             self._mark_generation_logically_terminal(request)
+        elif isinstance(request, _QueuedPreloadRequest):
+            physical_generation = self._owned_preload_worker_generation(request)
+            if physical_generation is not None:
+                if request.lifecycle_owner_id is not None:
+                    ownership = self._ensure_preload_physical_ownership(
+                        request_id=request.request_id,
+                        lifecycle_owner_id=request.lifecycle_owner_id,
+                    )
+                    ownership.worker_generation = physical_generation
+                    ownership.physical_state = (
+                        TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                    )
+            else:
+                self._mark_preload_without_physical_allocation(request)
         if not self._request_terminal_work_complete(request):
             self._schedule_cleanup_handoff_retry(request)
             return
@@ -4950,6 +5112,7 @@ class TtsService(QObject):
             transition.kill_timer = None
         self._dispose_worker_timers(transition.worker)
         transition.worker.lifecycle = _WorkerLifecycle.RETIRED
+        self._mark_preload_generation_physically_settled(transition.generation)
         self._generation_transition = None
         runtime_loss_event = transition.runtime_loss
         retirement = self._runtime_retirement
