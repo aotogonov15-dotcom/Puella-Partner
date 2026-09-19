@@ -120,7 +120,7 @@ wheels = [
 ]
 
 [[package]]
-name = "irodori-partner"
+name = "puella-partner"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

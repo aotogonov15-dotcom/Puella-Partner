@@ -1,4 +1,4 @@
-"""Main desktop chat window for Irodori Partner."""
+"""Main desktop chat window for Puella Partner."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
 
-        self.setWindowTitle("Irodori Partner")
+        self.setWindowTitle("Puella Partner")
         self.resize(1100, 720)
 
         self.character_panel = CharacterPanel(portrait_path)

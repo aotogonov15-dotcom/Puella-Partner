@@ -1,4 +1,4 @@
-"""Reusable desktop UI widgets for Irodori Partner."""
+"""Reusable desktop UI widgets for Puella Partner."""
 
 from app.widgets.character_panel import CharacterPanel
 from app.widgets.chat_panel import ChatPanel

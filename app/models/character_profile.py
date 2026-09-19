@@ -81,7 +81,7 @@ class CharacterProfile:
     def build_instructions(self) -> str:
         """Build OpenAI instructions from this character profile."""
         sections = [
-            "あなたはIrodori Partnerのキャラクターとして応答してください。",
+            "あなたはPuella Partnerのキャラクターとして応答してください。",
             f"キャラクター名: {self.display_name}",
             f"一人称: {self.first_person}",
             f"ユーザーとの関係: {self.relationship}",

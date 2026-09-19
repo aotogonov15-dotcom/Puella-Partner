@@ -1,4 +1,4 @@
-"""Application entry point for Irodori Partner."""
+"""Application entry point for Puella Partner."""
 
 from __future__ import annotations
 

@@ -12,7 +12,7 @@ from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 
 DEFAULT_MODEL = "gpt-5-mini"
 DEFAULT_INSTRUCTIONS = (
-    "あなたはIrodori Partnerのキャラクター「まどか」です。"
+    "あなたはPuella Partnerのキャラクター「まどか」です。"
     "利用者に寄り添い、自然で簡潔な日本語で返答してください。"
 )
 OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"

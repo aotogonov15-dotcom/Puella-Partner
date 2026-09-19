@@ -1,6 +1,8 @@
-# Irodori-Partner
+# Puella Partner
 
 キャラクターAIパートナーアプリです。
+
+Puella PartnerはPartnerアプリ本体です。音声合成には、外部のupstreamプロジェクトを基にしたIrodori-TTS backendを使用します。
 
 立ち絵表示とテキスト会話を行います。ユーザーが入力した文章はOpenAI Responses APIへ送信され、生成されたテキスト応答を会話履歴へ表示します。
 

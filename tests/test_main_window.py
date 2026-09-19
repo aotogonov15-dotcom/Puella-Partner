@@ -326,7 +326,7 @@ def make_voice_config(enabled: bool = True) -> VoiceConfig:
 def test_main_window_can_be_created(qapp: QApplication) -> None:
     window = MainWindow()
 
-    assert window.windowTitle() == "Irodori Partner"
+    assert window.windowTitle() == "Puella Partner"
     assert window.size().width() == 1100
     assert window.size().height() == 720
 
@@ -606,7 +606,7 @@ def test_missing_portrait_does_not_prevent_startup(
     window = MainWindow(portrait_path=missing_path)
 
     assert window.portrait_label.text() == "立ち絵が見つかりません"
-    assert window.windowTitle() == "Irodori Partner"
+    assert window.windowTitle() == "Puella Partner"
 
 
 def test_partial_reply_does_not_start_tts_but_final_reply_does(
