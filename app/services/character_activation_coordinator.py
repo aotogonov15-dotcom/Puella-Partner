@@ -1,0 +1,428 @@
+"""Product authority for character activation attempts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+from PySide6.QtCore import QObject, Signal
+
+from app.models.character_activation import (
+    ActiveSnapshot,
+    ActivatingSnapshot,
+    ActivationCleanupStatus,
+    ActivationError,
+    ActivationFailure,
+    ActivationId,
+    ActivationOperation,
+    ActivationTarget,
+    CharacterActivationPlan,
+    CharacterDisplay,
+    FailedSnapshot,
+    NoCharacterSnapshot,
+    ProductActivationSnapshot,
+    ShuttingDownSnapshot,
+    TextOnlySnapshot,
+)
+
+
+class _ActivationAuthority:
+    """One-way authority cell retained by an immutable activation attempt."""
+
+    __slots__ = ("_valid",)
+
+    def __init__(self) -> None:
+        self._valid = True
+
+    @property
+    def valid(self) -> bool:
+        return self._valid
+
+    def invalidate(self) -> None:
+        self._valid = False
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ActivationAttempt:
+    """One accepted plan with authority that can only be invalidated."""
+
+    activation_id: ActivationId
+    plan: CharacterActivationPlan
+    _authority: _ActivationAuthority = field(
+        default_factory=_ActivationAuthority,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    @property
+    def has_authority(self) -> bool:
+        return self._authority.valid
+
+    def _invalidate_authority(self) -> None:
+        self._authority.invalidate()
+
+
+class ActivationRequestOutcome(str, Enum):
+    ACCEPTED = "accepted"
+    NO_OP = "no_op"
+    REJECTED = "rejected"
+
+
+class ActivationRequestReason(str, Enum):
+    ACCEPTED = "accepted"
+    SAME_CURRENT = "same_current"
+    SAME_DESIRED = "same_desired"
+    SHUTDOWN_STARTED = "shutdown_started"
+    RETRY_REQUIRED = "retry_required"
+    FAILURE_NOT_CURRENT = "failure_not_current"
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationRequestResult:
+    outcome: ActivationRequestOutcome
+    reason: ActivationRequestReason
+    attempt: ActivationAttempt | None
+
+
+class ActivationCommitOutcome(str, Enum):
+    COMMITTED = "committed"
+    REJECTED = "rejected"
+
+
+class ActivationCommitReason(str, Enum):
+    COMMITTED = "committed"
+    SHUTDOWN_STARTED = "shutdown_started"
+    STALE_OR_INVALID = "stale_or_invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationCommitResult:
+    outcome: ActivationCommitOutcome
+    reason: ActivationCommitReason
+
+
+class CharacterActivationCoordinator(QObject):
+    """Own the accepted, committed, and invalidated product activation facts."""
+
+    state_changed = Signal(object)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._shutdown_started = False
+        self._desired: ActivationAttempt | None = None
+        self._current: ActivationAttempt | None = None
+        self._operation: ActivationOperation | None = None
+        self._failure: ActivationFailure | None = None
+        self._failed_attempt: ActivationAttempt | None = None
+        self._cleanup_status: ActivationCleanupStatus | None = None
+        self._from_display: CharacterDisplay | None = None
+
+    @property
+    def shutdown_started(self) -> bool:
+        return self._shutdown_started
+
+    @property
+    def desired(self) -> ActivationAttempt | None:
+        return self._desired
+
+    @property
+    def current(self) -> ActivationAttempt | None:
+        return self._current
+
+    @property
+    def operation(self) -> ActivationOperation | None:
+        return self._operation
+
+    @property
+    def failure(self) -> ActivationFailure | None:
+        return self._failure
+
+    @property
+    def cleanup_status(self) -> ActivationCleanupStatus | None:
+        return self._cleanup_status
+
+    @property
+    def from_display(self) -> CharacterDisplay | None:
+        return self._from_display
+
+    @property
+    def snapshot(self) -> ProductActivationSnapshot:
+        if self._shutdown_started:
+            return ShuttingDownSnapshot()
+        if self._desired is not None:
+            operation = self._operation
+            if operation is None:  # pragma: no cover - internal invariant
+                raise RuntimeError("desired activation has no operation")
+            return ActivatingSnapshot(
+                target=operation.target,
+                stage=operation.stage,
+                from_display=self._from_display,
+            )
+        if self._current is not None:
+            target = self._target(self._current)
+            if self._current.plan.is_text_only:
+                return TextOnlySnapshot(character=target)
+            return ActiveSnapshot(character=target)
+        if self._failure is not None:
+            cleanup_status = self._cleanup_status
+            if cleanup_status is None:  # pragma: no cover - internal invariant
+                raise RuntimeError("activation failure has no cleanup status")
+            return FailedSnapshot(
+                failure=self._failure,
+                cleanup_status=cleanup_status,
+                from_display=self._from_display,
+            )
+        return NoCharacterSnapshot()
+
+    def has_authority(self, attempt: ActivationAttempt) -> bool:
+        """Return whether this exact attempt still owns product authority."""
+
+        return attempt.has_authority and (
+            attempt is self._desired or attempt is self._current
+        )
+
+    def can_start_activation(self, attempt: ActivationAttempt) -> bool:
+        """Authorize later lifecycle start work without starting it here."""
+
+        return (
+            not self._shutdown_started
+            and attempt is self._desired
+            and self.has_authority(attempt)
+            and self._failure is None
+        )
+
+    def accept(
+        self,
+        plan: CharacterActivationPlan,
+        *,
+        stage: str = "accepted",
+    ) -> ActivationRequestResult:
+        """Accept a selection, or deterministically deduplicate the same target."""
+
+        self._validate_stage(stage)
+        if self._shutdown_started:
+            return self._request_rejected(ActivationRequestReason.SHUTDOWN_STARTED)
+        if (
+            self._current is not None
+            and self._current.plan.character_id == plan.character_id
+        ):
+            return ActivationRequestResult(
+                ActivationRequestOutcome.NO_OP,
+                ActivationRequestReason.SAME_CURRENT,
+                self._current,
+            )
+        if (
+            self._desired is not None
+            and self._desired.plan.character_id == plan.character_id
+        ):
+            return ActivationRequestResult(
+                ActivationRequestOutcome.NO_OP,
+                ActivationRequestReason.SAME_DESIRED,
+                self._desired,
+            )
+        if (
+            self._failed_attempt is not None
+            and self._failed_attempt.plan.character_id == plan.character_id
+        ):
+            return self._request_rejected(ActivationRequestReason.RETRY_REQUIRED)
+        return self._accept_new(plan, stage=stage)
+
+    def reactivate(
+        self,
+        plan: CharacterActivationPlan,
+        *,
+        stage: str = "accepted",
+    ) -> ActivationRequestResult:
+        """Explicitly accept a fresh attempt even when the target is unchanged."""
+
+        self._validate_stage(stage)
+        if self._shutdown_started:
+            return self._request_rejected(ActivationRequestReason.SHUTDOWN_STARTED)
+        return self._accept_new(plan, stage=stage)
+
+    def retry(
+        self,
+        failed_attempt: ActivationAttempt,
+        *,
+        stage: str = "accepted",
+    ) -> ActivationRequestResult:
+        """Retry only the currently visible failed attempt with a fresh identity."""
+
+        self._validate_stage(stage)
+        if self._shutdown_started:
+            return self._request_rejected(ActivationRequestReason.SHUTDOWN_STARTED)
+        if (
+            failed_attempt is not self._failed_attempt
+            or self._failure is None
+            or self._failure.activation_id != failed_attempt.activation_id
+        ):
+            return self._request_rejected(
+                ActivationRequestReason.FAILURE_NOT_CURRENT
+            )
+        return self._accept_new(failed_attempt.plan, stage=stage)
+
+    def update_stage(self, attempt: ActivationAttempt, stage: str) -> bool:
+        """Publish progress only for the still-authoritative desired attempt."""
+
+        self._validate_stage(stage)
+        if not self.can_start_activation(attempt):
+            return False
+        operation = self._operation
+        if operation is None:  # pragma: no cover - internal invariant
+            return False
+        if operation.stage == stage:
+            return True
+        self._operation = ActivationOperation(operation.target, stage)
+        self._emit_snapshot()
+        return True
+
+    def commit(self, attempt: ActivationAttempt) -> ActivationCommitResult:
+        """Commit an externally validated desired attempt as product-current."""
+
+        if self._shutdown_started:
+            return ActivationCommitResult(
+                ActivationCommitOutcome.REJECTED,
+                ActivationCommitReason.SHUTDOWN_STARTED,
+            )
+        if not self.can_start_activation(attempt):
+            return ActivationCommitResult(
+                ActivationCommitOutcome.REJECTED,
+                ActivationCommitReason.STALE_OR_INVALID,
+            )
+
+        self._current = attempt
+        self._desired = None
+        self._operation = None
+        self._failure = None
+        self._failed_attempt = None
+        self._cleanup_status = None
+        self._from_display = None
+        self._emit_snapshot()
+        return ActivationCommitResult(
+            ActivationCommitOutcome.COMMITTED,
+            ActivationCommitReason.COMMITTED,
+        )
+
+    def report_failure(
+        self,
+        attempt: ActivationAttempt,
+        error: ActivationError,
+        *,
+        cleanup_status: ActivationCleanupStatus,
+    ) -> bool:
+        """Expose failure only when the exact attempt still has authority."""
+
+        if self._shutdown_started or not self.has_authority(attempt):
+            return False
+
+        target = self._target(attempt)
+        failure = ActivationFailure(target=target, error=error)
+        attempt._invalidate_authority()
+        if attempt is self._desired:
+            self._desired = None
+        if attempt is self._current:
+            self._current = None
+        self._operation = None
+        self._failure = failure
+        self._failed_attempt = attempt
+        self._cleanup_status = cleanup_status
+        self._emit_snapshot()
+        return True
+
+    def update_cleanup_status(
+        self,
+        failed_attempt: ActivationAttempt,
+        cleanup_status: ActivationCleanupStatus,
+    ) -> bool:
+        """Record cleanup progress without taking ownership of cleanup work."""
+
+        if (
+            self._shutdown_started
+            or failed_attempt is not self._failed_attempt
+            or self._failure is None
+        ):
+            return False
+        if self._cleanup_status is cleanup_status:
+            return True
+        self._cleanup_status = cleanup_status
+        self._emit_snapshot()
+        return True
+
+    def begin_shutdown(self) -> bool:
+        """Latch shutdown and invalidate every product activation authority."""
+
+        if self._shutdown_started:
+            return False
+        self._shutdown_started = True
+        self._invalidate(self._desired)
+        self._invalidate(self._current)
+        self._desired = None
+        self._current = None
+        self._operation = None
+        self._emit_snapshot()
+        return True
+
+    def _accept_new(
+        self,
+        plan: CharacterActivationPlan,
+        *,
+        stage: str,
+    ) -> ActivationRequestResult:
+        attempt = ActivationAttempt(ActivationId.create(), plan)
+        target = self._target(attempt)
+        from_display = self._from_display
+        if self._current is not None:
+            from_display = CharacterDisplay(
+                character_id=self._current.plan.character_id,
+                display_name=self._current.plan.display_name,
+            )
+
+        self._invalidate(self._desired)
+        self._invalidate(self._current)
+        self._current = None
+        self._desired = attempt
+        self._operation = ActivationOperation(target=target, stage=stage)
+        self._failure = None
+        self._failed_attempt = None
+        self._cleanup_status = None
+        self._from_display = from_display
+        self._emit_snapshot()
+        return ActivationRequestResult(
+            ActivationRequestOutcome.ACCEPTED,
+            ActivationRequestReason.ACCEPTED,
+            attempt,
+        )
+
+    @staticmethod
+    def _invalidate(attempt: ActivationAttempt | None) -> None:
+        if attempt is not None:
+            attempt._invalidate_authority()
+
+    @staticmethod
+    def _target(attempt: ActivationAttempt) -> ActivationTarget:
+        return ActivationTarget(
+            activation_id=attempt.activation_id,
+            character_id=attempt.plan.character_id,
+            display_name=attempt.plan.display_name,
+        )
+
+    @staticmethod
+    def _validate_stage(stage: str) -> None:
+        if not isinstance(stage, str) or not stage.strip():
+            raise ValueError("activation stage must not be empty")
+
+    @staticmethod
+    def _request_rejected(
+        reason: ActivationRequestReason,
+    ) -> ActivationRequestResult:
+        return ActivationRequestResult(
+            ActivationRequestOutcome.REJECTED,
+            reason,
+            None,
+        )
+
+    def _emit_snapshot(self) -> None:
+        # All authoritative facts are coherent before callback-capable delivery.
+        # Callers must re-check has_authority/can_start_activation afterward.
+        self.state_changed.emit(self.snapshot)
