@@ -899,6 +899,32 @@ class TtsService(QObject):
             return None
         return binding
 
+    def is_prepared_voice_binding_current(
+        self,
+        binding: PreparedVoiceBinding,
+    ) -> bool:
+        """Purely query whether an exact prepared binding is usable now.
+
+        Unlike ``prepared_voice_binding``, this predicate never invalidates a
+        binding or emits a signal.  It is safe for readiness checks that must
+        not introduce a callback/reentrancy boundary.
+        """
+
+        worker = self._current_worker
+        return bool(
+            not self._closing
+            and self._accepts_new_requests
+            and self._owns_current_runtime(worker)
+            and worker is not None
+            and worker.capability_negotiation_complete
+            and PREPARED_VOICE_CAPABILITY in worker.capabilities
+            and binding is self._prepared_voice_binding
+            and binding.worker_generation == worker.generation
+            and binding.runtime_generation == worker.runtime_generation
+            and binding.character_session_id == worker.character_session_id
+            and binding.reference == self._intended_reference
+        )
+
     @property
     def worker_startup_required(self) -> bool:
         """Whether the next request must wait for a worker process startup."""

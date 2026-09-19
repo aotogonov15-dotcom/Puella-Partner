@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
@@ -57,6 +60,22 @@ class CharacterSessionInitializationError(Exception):
     """Raised when product configuration cannot produce a session spec."""
 
 
+class SessionBeginResult(str, Enum):
+    STARTED = "started"
+    ALREADY_STARTED = "already_started"
+    STALE_TARGET = "stale_target"
+    INVALID_STATE = "invalid_state"
+
+
+class CloseRequestResult(str, Enum):
+    """Synchronous close request outcome, never a completion indication."""
+
+    ACCEPTED = "accepted"
+    ALREADY_CLOSING = "already_closing"
+    ALREADY_TERMINAL = "already_terminal"
+    STALE_TARGET = "stale_target"
+
+
 class CharacterSessionManager(QObject):
     """Correlate profile resolution and one explicit TTS Runtime session."""
 
@@ -78,6 +97,9 @@ class CharacterSessionManager(QObject):
             legacy_project_root or Path(__file__).resolve().parents[2]
         ).resolve(strict=False)
         self._current: CharacterSession | None = None
+        self._sessions: WeakValueDictionary[str, CharacterSession] = (
+            WeakValueDictionary()
+        )
 
         tts_service.preload_succeeded.connect(self._on_preload_succeeded)
         tts_service.preload_failed.connect(self._on_preload_failed)
@@ -106,10 +128,38 @@ class CharacterSessionManager(QObject):
     @property
     def can_accept_speech(self) -> bool:
         session = self._current
-        return session is not None and session.can_accept_speech
+        return session is not None and self.session_readiness(session)
 
-    def start_session(self, profile: CharacterProfile) -> CharacterSession:
-        """Begin one fresh initialization attempt without performing a switch."""
+    def resolve_activation(
+        self,
+        profile: CharacterProfile,
+    ) -> CharacterActivationPlan:
+        """Synchronously freeze product inputs without creating a Session.
+
+        The returned C-C1 plan remains the single frozen product plan.  This
+        manager later consumes only its TTS-specific resolved fields.
+        """
+
+        try:
+            resolved_voice = None
+            if profile.voice_profile_id is not None or (
+                profile.voice is not None and profile.voice.enabled
+            ):
+                resolved_voice = self._resolve_voice(profile)
+            resolved_lora = self._resolve_lora(profile)
+            return CharacterActivationPlan.from_resolved_profile(
+                profile,
+                voice_profile=resolved_voice,
+                character_lora=resolved_lora,
+            )
+        except (VoiceProfileError, AssetPathError, ValueError) as exc:
+            raise CharacterSessionInitializationError(str(exc)) from exc
+
+    def reserve_session(
+        self,
+        activation: CharacterActivationPlan,
+    ) -> CharacterSession:
+        """Reserve exact Session identity without callback-capable work."""
 
         current = self._current
         if current is not None and current.state not in {
@@ -117,119 +167,178 @@ class CharacterSessionManager(QObject):
             CharacterSessionState.FAILED,
         }:
             raise RuntimeError("the current character session must be closed first")
-
-        try:
-            resolved_voice = self._resolve_voice(profile)
-            resolved_lora = self._resolve_lora(profile)
-        except (VoiceProfileError, AssetPathError, ValueError) as exc:
-            raise CharacterSessionInitializationError(str(exc)) from exc
-
+        resolved_voice = activation.voice_profile
+        if resolved_voice is None:
+            raise CharacterSessionInitializationError(
+                "text-only activation does not require a character session"
+            )
         spec = CharacterSessionSpec.create(
-            character_id=profile.character_id,
+            character_id=activation.character_id,
             voice_profile_id=resolved_voice.voice_profile_id,
             voice_profile_revision=resolved_voice.revision,
             neutral=resolved_voice.neutral,
-            character_lora=resolved_lora,
+            character_lora=activation.character_lora,
         )
         session = CharacterSession(spec)
+        self._sessions[session.character_session_id] = session
         self._current = session
-        self.current_session_changed.emit(session)
-        if not self._is_current_initializing(session):
-            return session
-        self._publish(session, "session_created")
-        if not self._is_current_initializing(session):
-            return session
+        return session
 
+    def begin_session(self, expected_session: CharacterSession) -> SessionBeginResult:
+        """Begin callback-capable initialization for one reserved Session."""
+
+        if (
+            not self._owns_session(expected_session)
+            or expected_session is not self._current
+        ):
+            return SessionBeginResult.STALE_TARGET
+        if expected_session.state is not CharacterSessionState.INITIALIZING:
+            return SessionBeginResult.INVALID_STATE
+        if expected_session.initialization_begun:
+            return SessionBeginResult.ALREADY_STARTED
+
+        expected_session.mark_initialization_begun()
+        self.current_session_changed.emit(expected_session)
+        if not self._is_current_initializing(expected_session):
+            return SessionBeginResult.STARTED
+        self._publish(expected_session, "session_created")
+        if not self._is_current_initializing(expected_session):
+            return SessionBeginResult.STARTED
+
+        spec = expected_session.spec
         if not spec.neutral.reference_audio.is_file():
             self._fail_without_runtime(
-                session,
+                expected_session,
                 code="missing_reference",
                 stage="profile_validation",
                 reason="neutral_reference_not_file",
                 message="neutral reference audioが見つかりません。",
             )
-            return session
+            return SessionBeginResult.STARTED
         if spec.character_lora is not None and not spec.character_lora.path.is_dir():
             self._fail_without_runtime(
-                session,
+                expected_session,
                 code="invalid_character_voice",
                 stage="profile_validation",
                 reason="lora_path_not_directory",
                 message="Character LoRA assetが見つかりません。",
             )
-            return session
+            return SessionBeginResult.STARTED
 
         request_id = f"preload-{uuid4().hex}"
-        session.preload_attempt_id = request_id
-        session.preload_attempt_phase = CharacterPreloadAttemptPhase.RESERVED
-        session.pending_preload_request_id = request_id
-        session.progress_stage = "base_preload_started"
-        self._publish(session, session.progress_stage)
+        expected_session.preload_attempt_id = request_id
+        expected_session.preload_attempt_phase = CharacterPreloadAttemptPhase.RESERVED
+        expected_session.pending_preload_request_id = request_id
+        expected_session.progress_stage = "base_preload_started"
+        self._publish(expected_session, expected_session.progress_stage)
         if not self._owns_pending(
-            session, "pending_preload_request_id", request_id
+            expected_session, "pending_preload_request_id", request_id
         ):
-            return session
+            return SessionBeginResult.STARTED
         if not self._service_accepts_session_work():
-            self._begin_service_unavailable_close(session)
-            return session
+            self._begin_service_unavailable_close(expected_session)
+            return SessionBeginResult.STARTED
         # Ownership must exist before entering the callback-capable service call,
         # but SUBMITTING is deliberately not proof that TtsService accepted work.
-        session.preload_attempt_phase = CharacterPreloadAttemptPhase.SUBMITTING
+        expected_session.preload_attempt_phase = (
+            CharacterPreloadAttemptPhase.SUBMITTING
+        )
         acceptance = self._tts_service.preload_character_session(
             request_id=request_id,
-            character_session_id=session.character_session_id,
+            character_session_id=expected_session.character_session_id,
         )
         if (
-            session is not self._current
-            or session.preload_attempt_id != request_id
-            or session.preload_attempt_phase
+            expected_session is not self._current
+            or not self._owns_session(expected_session)
+            or expected_session.preload_attempt_id != request_id
+            or expected_session.preload_attempt_phase
             not in {
                 CharacterPreloadAttemptPhase.SUBMITTING,
                 CharacterPreloadAttemptPhase.MATERIALIZED,
             }
         ):
-            return session
-        session.pending_preload_request_id = acceptance.request_id
-        session.preload_attempt_id = acceptance.request_id
+            return SessionBeginResult.STARTED
+        expected_session.pending_preload_request_id = acceptance.request_id
+        expected_session.preload_attempt_id = acceptance.request_id
         if not acceptance.accepted:
-            if self._is_current_initializing(session):
+            if self._is_current_initializing(expected_session):
                 self._fail_without_runtime(
-                    session,
+                    expected_session,
                     code="preload_not_accepted",
                     stage="base_preload_failed",
                     reason="preload_start_not_owned",
                     message="character session preloadを開始できませんでした。",
                 )
-            return session
+            return SessionBeginResult.STARTED
         if acceptance.worker_generation is not None:
-            if session.worker_generation not in {
+            if expected_session.worker_generation not in {
                 None,
                 acceptance.worker_generation,
             }:
-                return session
-            session.worker_generation = acceptance.worker_generation
-            session.preload_attempt_phase = (
+                return SessionBeginResult.STARTED
+            expected_session.worker_generation = acceptance.worker_generation
+            expected_session.preload_attempt_phase = (
                 CharacterPreloadAttemptPhase.MATERIALIZED
             )
         elif (
-            session.preload_attempt_phase
+            expected_session.preload_attempt_phase
             is CharacterPreloadAttemptPhase.SUBMITTING
         ):
-            session.preload_attempt_phase = CharacterPreloadAttemptPhase.SUBMITTED
-        if session.state is CharacterSessionState.CLOSING:
-            self._retire_accepted_preload_after_reentrant_close(session)
+            expected_session.preload_attempt_phase = (
+                CharacterPreloadAttemptPhase.SUBMITTED
+            )
+        if expected_session.state is CharacterSessionState.CLOSING:
+            self._retire_accepted_preload_after_reentrant_close(expected_session)
+        return SessionBeginResult.STARTED
+
+    def start_session(self, profile: CharacterProfile) -> CharacterSession:
+        """Legacy callback-capable reserve-and-begin wrapper."""
+
+        current = self._current
+        if current is not None and current.state not in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        }:
+            raise RuntimeError("the current character session must be closed first")
+        activation = self.resolve_activation(profile)
+        if activation.voice_profile is None:
+            raise CharacterSessionInitializationError(
+                "characterに有効なVoiceProfileがありません。"
+            )
+        session = self.reserve_session(activation)
+        self.begin_session(session)
         return session
 
-    def close_current(self, reason: str = "character_switch") -> bool:
-        session = self._current
-        if session is None:
-            return True
-        if session.state is CharacterSessionState.CLOSED:
-            return True
-        if session.state is CharacterSessionState.FAILED:
-            return session.worker_generation is None
-        if session.state is CharacterSessionState.CLOSING:
-            return True
+    def close_session(
+        self,
+        expected_session: CharacterSession,
+        reason: str = "character_switch",
+    ) -> CloseRequestResult:
+        """Request close for an exact target; acceptance is not completion."""
+
+        result, _legacy_accepted = self._request_session_close(
+            expected_session,
+            reason,
+        )
+        return result
+
+    def _request_session_close(
+        self,
+        expected_session: CharacterSession,
+        reason: str,
+    ) -> tuple[CloseRequestResult, bool]:
+        if not self._owns_session(expected_session):
+            return CloseRequestResult.STALE_TARGET, False
+        if expected_session.state in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        }:
+            return CloseRequestResult.ALREADY_TERMINAL, True
+        if expected_session is not self._current:
+            return CloseRequestResult.STALE_TARGET, False
+        if expected_session.state is CharacterSessionState.CLOSING:
+            return CloseRequestResult.ALREADY_CLOSING, True
+        session = expected_session
         session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
         self._publish(session, "session_closing")
         if (
@@ -240,9 +349,9 @@ class CharacterSessionManager(QObject):
                 CharacterSessionState.FAILED,
             }
         ):
-            return True
+            return CloseRequestResult.ACCEPTED, True
         if session.state is not CharacterSessionState.CLOSING:
-            return False
+            return CloseRequestResult.STALE_TARGET, False
         if session.worker_generation is None:
             attempt_id = session.preload_attempt_id
             if (
@@ -252,7 +361,7 @@ class CharacterSessionManager(QObject):
             ):
                 session.finish_retirement()
                 self._publish(session, "session_closed")
-                return True
+                return CloseRequestResult.ACCEPTED, True
             retirement = self._tts_service.retire_character_session_preload(
                 reason,
                 request_id=attempt_id,
@@ -266,21 +375,79 @@ class CharacterSessionManager(QObject):
                     CharacterSessionState.FAILED,
                 }
             ):
-                return True
+                return CloseRequestResult.ACCEPTED, True
             if session.state is not CharacterSessionState.CLOSING:
-                return False
+                return CloseRequestResult.STALE_TARGET, False
             if retirement.worker_generation is None:
                 if retirement.accepted:
-                    return True
+                    return CloseRequestResult.ACCEPTED, True
                 session.finish_retirement()
                 self._publish(session, "session_closed")
-                return True
+                return CloseRequestResult.ACCEPTED, True
             session.worker_generation = retirement.worker_generation
             session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
-        return self._tts_service.retire_runtime(
+        retirement_accepted = self._tts_service.retire_runtime(
             reason,
             worker_generation=session.worker_generation,
             character_session_id=session.character_session_id,
+        )
+        return CloseRequestResult.ACCEPTED, retirement_accepted
+
+    def close_current(self, reason: str = "character_switch") -> bool:
+        """Legacy wrapper retaining request-acceptance bool semantics."""
+
+        session = self._current
+        if session is None:
+            return True
+        _result, accepted = self._request_session_close(session, reason)
+        return accepted
+
+    def is_session_terminal(self, expected_session: CharacterSession) -> bool:
+        """Return exact correlated terminal completion, not close acceptance."""
+
+        return bool(
+            self._owns_session(expected_session)
+            and expected_session.state
+            in {CharacterSessionState.CLOSED, CharacterSessionState.FAILED}
+            and expected_session.runtime_retirement_complete
+            and expected_session.worker_generation is None
+            and expected_session.runtime_generation is None
+            and expected_session.neutral_binding is None
+            and expected_session.preload_attempt_id is None
+            and expected_session.pending_preload_request_id is None
+            and expected_session.pending_claim_request_id is None
+            and expected_session.pending_prepare_request_id is None
+        )
+
+    def runtime_retirement_complete(
+        self,
+        expected_session: CharacterSession,
+    ) -> bool:
+        """Return physical/no-work retirement completion for one exact Session."""
+
+        return bool(
+            self._owns_session(expected_session)
+            and expected_session.runtime_retirement_complete
+        )
+
+    def session_readiness(self, expected_session: CharacterSession) -> bool:
+        """Pure target-explicit current voice eligibility predicate."""
+
+        binding = expected_session.neutral_binding
+        return bool(
+            self._owns_session(expected_session)
+            and expected_session is self._current
+            and expected_session.state is CharacterSessionState.ACTIVE
+            and expected_session.can_accept_speech
+            and binding is not None
+            and self._service_accepts_session_work()
+            and self._tts_service.worker_generation
+            == expected_session.worker_generation
+            and self._tts_service.runtime_generation
+            == expected_session.runtime_generation
+            and self._tts_service.character_session_id
+            == expected_session.character_session_id
+            and self._tts_service.is_prepared_voice_binding_current(binding)
         )
 
     def _resolve_voice(self, profile: CharacterProfile):
@@ -838,6 +1005,9 @@ class CharacterSessionManager(QObject):
         ):
             return None
         return session
+
+    def _owns_session(self, session: CharacterSession) -> bool:
+        return self._sessions.get(session.character_session_id) is session
 
     def _is_current_initializing(self, session: CharacterSession) -> bool:
         return (

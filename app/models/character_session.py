@@ -81,6 +81,9 @@ class CharacterSession:
     """Mutable runtime realization; deliberately has no persistence serializer."""
 
     __slots__ = (
+        "__weakref__",
+        "_initialization_begun",
+        "_runtime_retirement_complete",
         "_terminal_after_retirement",
         "failure",
         "neutral_binding",
@@ -107,13 +110,29 @@ class CharacterSession:
         self.pending_preload_request_id: str | None = None
         self.pending_claim_request_id: str | None = None
         self.pending_prepare_request_id: str | None = None
-        self.progress_stage = "session_created"
+        self.progress_stage = "session_reserved"
         self.failure: CharacterSessionFailure | None = None
+        self._initialization_begun = False
+        self._runtime_retirement_complete = False
         self._terminal_after_retirement: CharacterSessionState | None = None
 
     @property
     def character_session_id(self) -> str:
         return self.spec.character_session_id
+
+    @property
+    def initialization_begun(self) -> bool:
+        return self._initialization_begun
+
+    @property
+    def runtime_retirement_complete(self) -> bool:
+        """Whether this Session's Runtime ownership is physically settled.
+
+        This becomes true only after authoritative Runtime retirement completes,
+        or after a terminal path proves that no Runtime/preload work exists.
+        """
+
+        return self._runtime_retirement_complete
 
     @property
     def can_accept_speech(self) -> bool:
@@ -123,6 +142,14 @@ class CharacterSession:
             and self.runtime_generation is not None
             and self.neutral_binding is not None
         )
+
+    def mark_initialization_begun(self) -> None:
+        if self.state is not CharacterSessionState.INITIALIZING:
+            raise RuntimeError(f"cannot begin session from {self.state.value}")
+        if self._initialization_begun:
+            raise RuntimeError("session initialization has already begun")
+        self._initialization_begun = True
+        self.progress_stage = "session_created"
 
     def activate(self, binding: PreparedVoiceBinding) -> None:
         if self.state is not CharacterSessionState.INITIALIZING:
@@ -169,6 +196,7 @@ class CharacterSession:
         self.preload_attempt_id = None
         self.preload_attempt_phase = None
         self.state = terminal
+        self._runtime_retirement_complete = True
         self.progress_stage = "session_failed" if terminal is CharacterSessionState.FAILED else "session_closed"
         self._terminal_after_retirement = None
 
@@ -184,3 +212,4 @@ class CharacterSession:
         self.pending_preload_request_id = None
         self.pending_claim_request_id = None
         self.pending_prepare_request_id = None
+        self._runtime_retirement_complete = True

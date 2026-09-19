@@ -21,7 +21,11 @@ from app.models.character_session import (
     CharacterSessionState,
 )
 from app.models.voice_profile import ResolvedNeutralVoiceProfile, freeze_mapping
-from app.services.character_session_manager import CharacterSessionManager
+from app.services.character_session_manager import (
+    CharacterSessionManager,
+    CloseRequestResult,
+    SessionBeginResult,
+)
 from app.services.tts_service import (
     PreparedVoiceBinding,
     TtsCharacterClaimFailure,
@@ -147,6 +151,19 @@ class FakeTtsService(QObject):
             return
         self.accepts_new_requests = False
         self.admission_closed.emit()
+
+    def is_prepared_voice_binding_current(
+        self,
+        binding: PreparedVoiceBinding,
+    ) -> bool:
+        return bool(
+            not self.is_closing
+            and self.accepts_new_requests
+            and binding is self.prepared_voice_binding
+            and binding.worker_generation == self.worker_generation
+            and binding.runtime_generation == self.runtime_generation
+            and binding.character_session_id == self.character_session_id
+        )
 
     def preload_character_session(self, **kwargs: object) -> TtsPreloadAcceptance:
         self.preload_calls.append(dict(kwargs))
@@ -333,6 +350,268 @@ def advance_to_prepare(tts: FakeTtsService, session: CharacterSession) -> str:
         )
     )
     return str(tts.prepare_calls[-1]["request_id"])
+
+
+def test_resolve_activation_is_synchronous_pure_and_uses_c_c1_plan(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    notifications: list[object] = []
+    manager.current_session_changed.connect(notifications.append)
+    manager.session_event.connect(notifications.append)
+
+    plan = manager.resolve_activation(make_profile("a", "voice-a"))
+
+    assert plan.character_id == "a"
+    assert plan.voice_profile is not None
+    assert plan.voice_profile.voice_profile_id == "voice-a"
+    assert manager.current_session is None
+    assert notifications == []
+    assert tts.preload_calls == []
+    assert tts.worker_generation == 0
+    assert tts.runtime_generation is None
+
+
+def test_reserve_session_has_stable_identity_without_runtime_or_callbacks(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    notifications: list[object] = []
+    manager.current_session_changed.connect(notifications.append)
+    manager.session_event.connect(notifications.append)
+    plan = manager.resolve_activation(make_profile("a", "voice-a"))
+
+    session = manager.reserve_session(plan)
+
+    assert manager.current_session is session
+    assert session.character_session_id == session.spec.character_session_id
+    assert session.state is CharacterSessionState.INITIALIZING
+    assert session.progress_stage == "session_reserved"
+    assert not session.initialization_begun
+    assert not session.can_accept_speech
+    assert not manager.session_readiness(session)
+    assert not manager.is_session_terminal(session)
+    assert not manager.runtime_retirement_complete(session)
+    assert session.worker_generation is None
+    assert session.runtime_generation is None
+    assert session.neutral_binding is None
+    assert notifications == []
+    assert tts.preload_calls == []
+
+
+def test_reserve_close_before_begin_terminalizes_without_tts_work(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.reserve_session(
+        manager.resolve_activation(make_profile("a", "voice-a"))
+    )
+
+    result = manager.close_session(session, "character_switch")
+
+    assert result is CloseRequestResult.ACCEPTED
+    assert session.state is CharacterSessionState.CLOSED
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+    assert manager.begin_session(session) is SessionBeginResult.INVALID_STATE
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_TERMINAL
+    assert tts.preload_calls == []
+    assert tts.retire_preload_calls == []
+    assert tts.retire_calls == []
+
+
+def test_begin_session_first_callback_observes_external_exact_correlation(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.reserve_session(
+        manager.resolve_activation(make_profile("a", "voice-a"))
+    )
+    correlations = {session.character_session_id: session}
+    observations: list[tuple[str, str]] = []
+
+    def observe_current(callback_session: CharacterSession) -> None:
+        assert correlations[callback_session.character_session_id] is callback_session
+        assert callback_session is session
+        assert callback_session.initialization_begun
+        observations.append((callback_session.character_session_id, "current"))
+
+    def observe_event(event) -> None:
+        assert correlations[event.character_session_id] is session
+        observations.append((event.character_session_id, event.stage))
+
+    manager.current_session_changed.connect(observe_current)
+    manager.session_event.connect(observe_event)
+
+    assert manager.begin_session(session) is SessionBeginResult.STARTED
+
+    assert observations[0] == (session.character_session_id, "current")
+    assert observations[1] == (session.character_session_id, "session_created")
+    assert observations[2] == (session.character_session_id, "base_preload_started")
+    assert len(tts.preload_calls) == 1
+    assert (
+        tts.preload_calls[0]["character_session_id"]
+        == session.character_session_id
+    )
+    assert manager.begin_session(session) is SessionBeginResult.ALREADY_STARTED
+    assert len(tts.preload_calls) == 1
+
+
+def test_shutdown_reentry_during_begin_cannot_create_or_activate_runtime(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.reserve_session(
+        manager.resolve_activation(make_profile("a", "voice-a"))
+    )
+    manager.current_session_changed.connect(lambda _session: tts.close_admission())
+
+    assert manager.begin_session(session) is SessionBeginResult.STARTED
+
+    assert session.state is CharacterSessionState.FAILED
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+    assert not manager.session_readiness(session)
+    assert tts.preload_calls == []
+
+
+def test_close_result_and_physical_completion_are_separate_and_targeted(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.reserve_session(
+        manager.resolve_activation(make_profile("a", "voice-a"))
+    )
+    assert manager.begin_session(session) is SessionBeginResult.STARTED
+
+    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.is_session_terminal(session)
+    assert not manager.runtime_retirement_complete(session)
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert len(tts.retire_calls) == 1
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=1,
+            character_session_id=session.character_session_id,
+            reason="character_switch",
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSED
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_TERMINAL
+    assert len(tts.retire_calls) == 1
+
+
+def test_reentrant_targeted_close_terminalizes_and_retires_exactly_once(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    nested_results: list[CloseRequestResult] = []
+
+    def reenter(event) -> None:
+        if event.stage == "session_closing":
+            nested_results.append(manager.close_session(session))
+
+    manager.session_event.connect(reenter)
+
+    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+
+    assert nested_results == [CloseRequestResult.ALREADY_CLOSING]
+    assert session.state is CharacterSessionState.CLOSING
+    assert len(tts.retire_calls) == 1
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(1, session.character_session_id, "character_switch")
+    )
+    assert manager.is_session_terminal(session)
+
+
+def test_stale_targeted_close_cannot_mutate_replacement_session(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    first = manager.start_session(make_profile("a", "voice-a"))
+    assert manager.close_session(first) is CloseRequestResult.ACCEPTED
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(1, first.character_session_id, "character_switch")
+    )
+    assert manager.is_session_terminal(first)
+    second = manager.reserve_session(
+        manager.resolve_activation(make_profile("b", "voice-b"))
+    )
+    assert manager.begin_session(second) is SessionBeginResult.STARTED
+    second_snapshot = (
+        second.state,
+        second.preload_attempt_id,
+        second.worker_generation,
+        len(tts.retire_calls),
+    )
+
+    assert manager.close_session(first) is CloseRequestResult.ALREADY_TERMINAL
+    assert manager.begin_session(first) is SessionBeginResult.STALE_TARGET
+
+    assert manager.current_session is second
+    assert (
+        second.state,
+        second.preload_attempt_id,
+        second.worker_generation,
+        len(tts.retire_calls),
+    ) == second_snapshot
+    assert not manager.is_session_terminal(second)
+    assert not manager.runtime_retirement_complete(second)
+
+
+def test_session_readiness_is_exact_pure_and_continuously_revalidated(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    invalidations: list[object] = []
+    tts.prepared_voice_binding_invalidated.connect(invalidations.append)
+    binding = session.neutral_binding
+    assert binding is not None
+    assert manager.session_readiness(session)
+
+    tts.prepared_voice_binding = None
+    assert not manager.session_readiness(session)
+    assert invalidations == []
+    tts.prepared_voice_binding = binding
+
+    tts.runtime_generation = "2" * 32
+    assert not manager.session_readiness(session)
+    tts.runtime_generation = RUNTIME
+
+    tts.worker_generation = 2
+    assert not manager.session_readiness(session)
+    tts.worker_generation = 1
+
+    tts.character_session_id = "replacement"
+    assert not manager.session_readiness(session)
+    tts.character_session_id = session.character_session_id
+
+    tts.accepts_new_requests = False
+    assert not manager.session_readiness(session)
+    tts.accepts_new_requests = True
+    assert manager.session_readiness(session)
+
+    foreign = CharacterSession(make_spec(tmp_path / "foreign.wav", "foreign"))
+    assert not manager.session_readiness(foreign)
+    assert not manager.is_session_terminal(foreign)
+    assert not manager.runtime_retirement_complete(foreign)
 
 
 def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
