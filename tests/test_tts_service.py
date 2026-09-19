@@ -57,6 +57,7 @@ from app.services.tts_service import (
     TtsPreloadFailure,
     TtsPreloadResult,
     TtsPreloadState,
+    TtsPreloadWorkerMaterialized,
     TtsPrepareCancellation,
     TtsPrepareFailure,
     TtsPrepareResult,
@@ -4610,6 +4611,52 @@ def wait_for_session_state(
     )
 
 
+@pytest.mark.parametrize(
+    ("missing_component", "expected_code"),
+    [
+        ("tts_root", "tts_root_not_found"),
+        ("python_executable", "executable_not_found"),
+    ],
+)
+def test_manager_pre_registration_rejection_settles_and_legacy_retry_recovers(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    missing_component: str,
+    expected_code: str,
+) -> None:
+    missing_path = tmp_path / f"missing-{missing_component}"
+    service = service_factory(**{missing_component: missing_path})
+    manager, profiles = make_real_character_manager(service, tmp_path)
+
+    rejected = manager.start_session(profiles["a"])
+
+    assert rejected.state is CharacterSessionState.FAILED
+    assert rejected.failure is not None
+    assert rejected.failure.code == expected_code
+    assert rejected.pending_preload_request_id is None
+    assert rejected.preload_attempt_id is None
+    assert rejected.preload_attempt_phase is None
+    assert rejected.worker_generation is None
+    assert manager.runtime_retirement_complete(rejected)
+    assert service._accepted_requests == {}
+    assert service._current_worker is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+    if missing_component == "tts_root":
+        service._tts_root = PROJECT_ROOT
+    else:
+        service._python_executable = Path(sys.executable)
+
+    retry = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, retry, CharacterSessionState.ACTIVE)
+
+    assert retry is manager.current_session
+    assert retry.character_session_id != rejected.character_session_id
+    assert retry.worker_generation == service.worker_generation == 1
+    assert manager.session_readiness(retry)
+
+
 def test_manager_real_tts_submitted_preload_adopts_late_worker_through_shutdown(
     qapp: QApplication,
     service_factory,
@@ -4915,6 +4962,119 @@ def test_manager_start_timeout_during_materialization_delivery_blocks_replacemen
 
     replacement = manager.reserve_session(owner["replacement"])
     assert manager.close_session(replacement).value == "accepted"
+
+
+def test_manager_generationless_cancel_during_start_timeout_cannot_capture_replacement(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "ownership-race-a",
+        "ownership-race-b",
+        "ownership-race-b-claim",
+        "ownership-race-b-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    owner: dict[str, object] = {}
+    cancellations: list[TtsPreloadCancellation] = []
+    nested_snapshots: list[
+        tuple[CharacterSessionState, bool, int | None, bool, bool]
+    ] = []
+    service.preload_cancelled.connect(cancellations.append)
+
+    def close_during_runtime_loss(event: TtsRuntimeLost) -> None:
+        if event.physical_retirement_complete:
+            return
+        manager = owner["manager"]
+        assert isinstance(manager, CharacterSessionManager)
+        session = manager.current_session
+        assert session is not None
+        assert manager.close_session(session).value == "accepted"
+
+        # retire_character_session_preload posts its cancellation. Deliver it
+        # while the old generation transition and outer timeout frame remain.
+        nested = QEventLoop()
+        QTimer.singleShot(0, nested.quit)
+        nested.exec()
+
+        transition = service._generation_transition
+        assert transition is not None
+        replacement_blocked = False
+        try:
+            replacement = manager.reserve_session(owner["replacement"])
+            manager.begin_session(replacement)
+        except RuntimeError as exc:
+            replacement_blocked = "physically retired" in str(exc)
+        nested_snapshots.append(
+            (
+                session.state,
+                manager.runtime_retirement_complete(session),
+                session.worker_generation,
+                replacement_blocked,
+                (
+                    transition.worker.preload_cleanup_request_id
+                    == "preload-ownership-race-a"
+                    and transition.worker.preload_cleanup_owner_id
+                    == session.character_session_id
+                ),
+            )
+        )
+
+    # This adversarial listener runs before the lifecycle owner and requests a
+    # close while CharacterSessionManager's materialization slot is paused.
+    service.runtime_lost.connect(close_during_runtime_loss)
+
+    def expire_startup_during_materialization(
+        event: TtsPreloadWorkerMaterialized,
+    ) -> None:
+        if event.request_id != "preload-ownership-race-a":
+            return
+        nested = QEventLoop()
+
+        def expire() -> None:
+            worker = service._current_worker
+            assert worker is not None
+            service._on_start_timeout(worker)
+            nested.quit()
+
+        QTimer.singleShot(0, expire)
+        nested.exec()
+
+    service.preload_worker_materialized.connect(
+        expire_startup_during_materialization
+    )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    owner["manager"] = manager
+    owner["replacement"] = manager.resolve_activation(profiles["b"])
+
+    first = manager.start_session(profiles["a"])
+
+    assert nested_snapshots == [
+        (CharacterSessionState.CLOSING, False, 1, True, True)
+    ]
+    assert [event.worker_generation for event in cancellations] == [1]
+    assert service.worker_generation == 1
+    wait_for_signal_condition(
+        service.runtime_retired,
+        lambda: manager.runtime_retirement_complete(first),
+    )
+    assert manager.is_session_terminal(first)
+    assert manager.runtime_retirement_complete(first)
+    assert first.preload_attempt_id is None
+    assert first.worker_generation is None
+    assert service._generation_transition is None
+    assert service._accepted_requests == {}
+
+    replacement = manager.reserve_session(owner["replacement"])
+    manager.begin_session(replacement)
+    wait_for_session_state(manager, replacement, CharacterSessionState.ACTIVE)
+
+    assert replacement.character_session_id != first.character_session_id
+    assert replacement.worker_generation == service.worker_generation == 2
+    assert manager.session_readiness(replacement)
 
 
 def test_successful_generation_reinstalls_equivalent_binding_without_losing_readiness(

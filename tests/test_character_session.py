@@ -34,6 +34,7 @@ from app.services.tts_service import (
     TtsPreloadAcceptance,
     TtsPreloadCancellation,
     TtsPreloadFailure,
+    TtsPreloadPhysicalState,
     TtsPreloadResult,
     TtsPreloadWorkerMaterialized,
     TtsPrepareResult,
@@ -184,7 +185,12 @@ class FakeTtsService(QObject):
         self.preload_worker_generations[request_id] = generation
         if self.preload_hook is not None:
             self.preload_hook(request_id)
-        return TtsPreloadAcceptance(request_id, generation, True)
+        return TtsPreloadAcceptance(
+            request_id,
+            generation,
+            True,
+            TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+        )
 
     def character_session_preload_worker_generation(
         self,
@@ -220,6 +226,11 @@ class FakeTtsService(QObject):
             request_id,
             self.retire_preload_worker_generation,
             True,
+            (
+                TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                if self.retire_preload_worker_generation is not None
+                else TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+            ),
         )
 
     def claim_character(
@@ -982,6 +993,43 @@ def test_initializing_cancellation_with_worker_waits_for_physical_exit(
     assert session.state is CharacterSessionState.FAILED
     assert session.preload_attempt_id is None
     assert session.worker_generation is None
+
+
+def test_generationless_cancellation_recovers_retiring_worker_ownership(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+
+    assert manager.close_current()
+    tts.worker_generation = 7
+    tts.preload_worker_generations[request_id] = 7
+    tts.preload_cancelled.emit(
+        TtsPreloadCancellation(
+            request_id,
+            "runtime_retired:character_switch",
+        )
+    )
+
+    assert session.state is CharacterSessionState.CLOSING
+    assert session.worker_generation == 7
+    assert not manager.runtime_retirement_complete(session)
+
+    tts.runtime_lost.emit(
+        TtsRuntimeLost(
+            worker_generation=7,
+            runtime_generation=None,
+            character_session_id=session.character_session_id,
+            reason="process_start_timeout",
+            physical_retirement_complete=True,
+        )
+    )
+
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
 
 
 def test_close_between_materialization_signal_slots_still_adopts_cleanup(
