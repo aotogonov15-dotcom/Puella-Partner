@@ -254,6 +254,7 @@ class CharacterSessionManager(QObject):
         if (
             acceptance.physical_state
             is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+            and expected_session.state is not CharacterSessionState.CLOSING
         ):
             self._reconcile_conclusively_unallocated_submission(
                 expected_session,
@@ -1309,17 +1310,6 @@ class CharacterSessionManager(QObject):
         ):
             return
         if retirement.worker_generation is None:
-            if (
-                not retirement.accepted
-                and retirement.physical_state
-                in {
-                    TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
-                    TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
-                }
-                and not session.runtime_retirement_complete
-            ):
-                session.finish_retirement()
-                self._publish(session, session.progress_stage)
             return
         if session.worker_generation not in {None, retirement.worker_generation}:
             return

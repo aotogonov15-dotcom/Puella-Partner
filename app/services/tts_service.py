@@ -1537,11 +1537,7 @@ class TtsService(QObject):
             lifecycle_owner_id=request.lifecycle_owner_id,
         )
         ownership.worker_generation = None
-        ownership.physical_state = (
-            TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
-            if request.acceptance_order == 0
-            else TtsPreloadPhysicalState.PHYSICALLY_SETTLED
-        )
+        ownership.physical_state = TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
 
     def _mark_preload_generation_physically_settled(self, generation: int) -> None:
         for ownership in self._preload_physical_ownership.values():
