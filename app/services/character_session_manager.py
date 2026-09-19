@@ -162,11 +162,14 @@ class CharacterSessionManager(QObject):
         """Reserve exact Session identity without callback-capable work."""
 
         current = self._current
-        if current is not None and current.state not in {
-            CharacterSessionState.CLOSED,
-            CharacterSessionState.FAILED,
-        }:
-            raise RuntimeError("the current character session must be closed first")
+        if current is not None and (
+            not self.is_session_terminal(current)
+            or not self.runtime_retirement_complete(current)
+        ):
+            raise RuntimeError(
+                "the current character session must be terminal and its Runtime "
+                "physically retired first"
+            )
         resolved_voice = activation.voice_profile
         if resolved_voice is None:
             raise CharacterSessionInitializationError(
@@ -403,27 +406,29 @@ class CharacterSessionManager(QObject):
         return accepted
 
     def is_session_terminal(self, expected_session: CharacterSession) -> bool:
-        """Return exact correlated terminal completion, not close acceptance."""
+        """Return logical Session terminality, independent of Runtime cleanup.
+
+        A terminal Session can never become ACTIVE or accept Session-level work
+        again.  Physical worker/Runtime ownership may nevertheless still be
+        retiring; callers that need replacement eligibility must also require
+        ``runtime_retirement_complete(expected_session)``.
+        """
 
         return bool(
             self._owns_session(expected_session)
             and expected_session.state
             in {CharacterSessionState.CLOSED, CharacterSessionState.FAILED}
-            and expected_session.runtime_retirement_complete
-            and expected_session.worker_generation is None
-            and expected_session.runtime_generation is None
-            and expected_session.neutral_binding is None
-            and expected_session.preload_attempt_id is None
-            and expected_session.pending_preload_request_id is None
-            and expected_session.pending_claim_request_id is None
-            and expected_session.pending_prepare_request_id is None
         )
 
     def runtime_retirement_complete(
         self,
         expected_session: CharacterSession,
     ) -> bool:
-        """Return physical/no-work retirement completion for one exact Session."""
+        """Return conclusive physical/no-work completion for one exact Session.
+
+        This is deliberately not implied by logical terminality, cleared
+        pointers, a retirement request, or a missing worker generation.
+        """
 
         return bool(
             self._owns_session(expected_session)
@@ -485,8 +490,6 @@ class CharacterSessionManager(QObject):
         if session is None:
             return
         session.pending_preload_request_id = None
-        session.preload_attempt_id = None
-        session.preload_attempt_phase = None
         if (
             result.worker_generation is None
             or result.runtime_generation is None
@@ -496,9 +499,20 @@ class CharacterSessionManager(QObject):
             or result.character_session_mode != EXPLICIT_CHARACTER_SESSION_MODE
             or result.character_state != "unclaimed"
         ):
-            if result.worker_generation is not None:
-                session.worker_generation = result.worker_generation
+            worker_generation = result.worker_generation
+            if worker_generation is None:
+                worker_generation = (
+                    self._tts_service.character_session_preload_worker_generation(
+                        request_id=result.request_id,
+                        character_session_id=session.character_session_id,
+                    )
+                )
+            if worker_generation is not None:
+                session.worker_generation = worker_generation
                 session.runtime_generation = result.runtime_generation
+                session.preload_attempt_phase = (
+                    CharacterPreloadAttemptPhase.MATERIALIZED
+                )
                 self._fail_after_runtime(
                     session,
                     CharacterSessionFailure(
@@ -508,7 +522,12 @@ class CharacterSessionManager(QObject):
                         message="explicit character session preload responseが不正です。",
                     ),
                 )
-            else:
+            elif self._tts_service.character_session_preload_retirement_complete(
+                request_id=result.request_id,
+                character_session_id=session.character_session_id,
+            ):
+                session.preload_attempt_id = None
+                session.preload_attempt_phase = None
                 self._fail_without_runtime(
                     session,
                     code="invalid_preload_contract",
@@ -516,8 +535,21 @@ class CharacterSessionManager(QObject):
                     reason="explicit_contract_mismatch",
                     message="explicit character session preload responseが不正です。",
                 )
+            else:
+                session.fail_without_runtime(
+                    CharacterSessionFailure(
+                        code="invalid_preload_contract",
+                        stage="base_preload_failed",
+                        reason="explicit_contract_mismatch",
+                        message="explicit character session preload responseが不正です。",
+                    )
+                )
+                self._publish(session, "base_preload_failed")
+                self._publish(session, "session_failed")
             return
 
+        session.preload_attempt_id = None
+        session.preload_attempt_phase = None
         session.worker_generation = result.worker_generation
         session.runtime_generation = result.runtime_generation
         session.progress_stage = "base_preload_completed"
@@ -564,22 +596,44 @@ class CharacterSessionManager(QObject):
         if session is None:
             return
         session.pending_preload_request_id = None
-        session.preload_attempt_id = None
-        session.preload_attempt_phase = None
         recorded = CharacterSessionFailure(
             code=failure.code,
             stage=failure.stage or "base_preload_failed",
             reason=failure.reason,
             message=failure.message,
         )
-        if failure.worker_generation is not None:
-            session.worker_generation = failure.worker_generation
+        worker_generation = failure.worker_generation
+        if worker_generation is None:
+            worker_generation = (
+                self._tts_service.character_session_preload_worker_generation(
+                    request_id=failure.request_id,
+                    character_session_id=session.character_session_id,
+                )
+            )
+        if worker_generation is not None:
+            session.worker_generation = worker_generation
             session.runtime_generation = failure.runtime_generation
+            session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
         if session.worker_generation is not None:
             self._fail_after_runtime(session, recorded)
+            return
+        if self._tts_service.character_session_preload_retirement_complete(
+            request_id=failure.request_id,
+            character_session_id=session.character_session_id,
+        ):
+            session.preload_attempt_id = None
+            session.preload_attempt_phase = None
+            self._fail_without_runtime(
+                session,
+                code=recorded.code,
+                stage=recorded.stage,
+                reason=recorded.reason,
+                message=recorded.message,
+            )
         else:
             session.fail_without_runtime(recorded)
             self._publish(session, "base_preload_failed")
+            self._publish(session, "session_failed")
 
     def _on_preload_cancelled(self, event: TtsPreloadCancellation) -> None:
         current = self._current
@@ -645,16 +699,19 @@ class CharacterSessionManager(QObject):
         self,
         event: TtsPreloadWorkerMaterialized,
     ) -> None:
-        """Adopt cleanup ownership even after the Session started closing."""
+        """Adopt cleanup ownership even after logical Session terminalization."""
 
-        session = self._current
+        session = self._sessions.get(event.character_session_id)
         if (
             session is None
             or session.state
             not in {
                 CharacterSessionState.INITIALIZING,
                 CharacterSessionState.CLOSING,
+                CharacterSessionState.CLOSED,
+                CharacterSessionState.FAILED,
             }
+            or session.runtime_retirement_complete
             or session.preload_attempt_id != event.request_id
             or session.character_session_id != event.character_session_id
             or event.worker_generation != self._tts_service.worker_generation
@@ -677,6 +734,19 @@ class CharacterSessionManager(QObject):
         session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
         if session.state is CharacterSessionState.CLOSING:
             self._retire_accepted_preload_after_reentrant_close(session)
+        elif session.state in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        } and not self._tts_service.is_closing:
+            self._tts_service.retire_runtime(
+                (
+                    "session_initialization_failed"
+                    if session.failure is not None
+                    else "character_switch"
+                ),
+                worker_generation=event.worker_generation,
+                character_session_id=session.character_session_id,
+            )
 
     def _on_claim_succeeded(self, result: TtsCharacterClaimResult) -> None:
         session = self._matching_initializing(
@@ -858,10 +928,20 @@ class CharacterSessionManager(QObject):
             )
 
     def _on_runtime_retired(self, event: TtsRuntimeRetired) -> None:
-        session = self._current
+        session = (
+            self._sessions.get(event.character_session_id)
+            if event.character_session_id is not None
+            else self._current
+        )
         if (
             session is None
-            or session.state is not CharacterSessionState.CLOSING
+            or session.state
+            not in {
+                CharacterSessionState.CLOSING,
+                CharacterSessionState.CLOSED,
+                CharacterSessionState.FAILED,
+            }
+            or session.runtime_retirement_complete
             or event.worker_generation != session.worker_generation
             or event.character_session_id not in (
                 None,
@@ -869,12 +949,33 @@ class CharacterSessionManager(QObject):
             )
         ):
             return
+        was_closing = session.state is CharacterSessionState.CLOSING
         session.finish_retirement()
         self._publish(session, "worker_retired")
-        self._publish(session, session.progress_stage)
+        if was_closing:
+            self._publish(session, session.progress_stage)
 
     def _on_runtime_lost(self, event: TtsRuntimeLost) -> None:
-        session = self._current
+        session = (
+            self._sessions.get(event.character_session_id)
+            if event.character_session_id is not None
+            else self._current
+        )
+        if (
+            session is not None
+            and session.worker_generation is None
+            and not session.runtime_retirement_complete
+            and event.character_session_id == session.character_session_id
+            and session.preload_attempt_id is not None
+            and session.preload_attempt_phase
+            in {
+                CharacterPreloadAttemptPhase.SUBMITTING,
+                CharacterPreloadAttemptPhase.SUBMITTED,
+                CharacterPreloadAttemptPhase.MATERIALIZED,
+            }
+        ):
+            session.worker_generation = event.worker_generation
+            session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
         if (
             session is None
             or event.worker_generation != session.worker_generation
@@ -892,6 +993,17 @@ class CharacterSessionManager(QObject):
             CharacterSessionState.CLOSED,
             CharacterSessionState.FAILED,
         }:
+            if session.runtime_retirement_complete:
+                return
+            if event.physical_retirement_complete:
+                session.finish_retirement()
+                self._publish(session, "worker_retired")
+            elif not self._tts_service.is_closing:
+                self._tts_service.retire_runtime(
+                    "worker_failure",
+                    worker_generation=event.worker_generation,
+                    character_session_id=session.character_session_id,
+                )
             return
         session.runtime_generation = None
         if (
@@ -926,6 +1038,14 @@ class CharacterSessionManager(QObject):
             self._publish(session, "session_closing")
             if not self._is_current_closing(session):
                 return
+            session.finish_terminalization()
+            self._publish(session, "session_failed")
+            if (
+                session is not self._current
+                or session.state is not CharacterSessionState.FAILED
+                or session.runtime_retirement_complete
+            ):
+                return
         if not event.physical_retirement_complete:
             self._tts_service.retire_runtime(
                 "worker_failure",
@@ -933,9 +1053,13 @@ class CharacterSessionManager(QObject):
                 character_session_id=session.character_session_id,
             )
             return
+        if session.runtime_retirement_complete:
+            return
+        was_closing = session.state is CharacterSessionState.CLOSING
         session.finish_retirement()
         self._publish(session, "worker_retired")
-        self._publish(session, session.progress_stage)
+        if was_closing:
+            self._publish(session, session.progress_stage)
 
     def _on_prepared_voice_binding_invalidated(
         self,
@@ -1168,11 +1292,14 @@ class CharacterSessionManager(QObject):
         reason: str | None,
         message: str,
     ) -> None:
+        """Fail after the caller has proved no TTS physical ownership exists."""
+
         if session is not self._current or session.state is not CharacterSessionState.INITIALIZING:
             return
         session.fail_without_runtime(
             CharacterSessionFailure(code, stage, reason, message)
         )
+        session.finish_retirement()
         self._publish(session, stage)
         self._publish(session, "session_failed")
 
@@ -1193,8 +1320,9 @@ class CharacterSessionManager(QObject):
             return
         worker_generation = session.worker_generation
         if worker_generation is None:
-            session.finish_retirement()
-            self._publish(session, "session_failed")
+            # A missing adopted generation is not evidence that TtsService did
+            # not allocate one.  Correlated materialization/loss/retirement
+            # evidence remains responsible for completing this Session.
             return
         self._tts_service.retire_runtime(
             "session_initialization_failed",

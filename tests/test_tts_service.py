@@ -4843,6 +4843,128 @@ def test_manager_real_tts_shutdown_between_allocation_and_adoption_tracks_exit(
     assert service._process.state() == QProcess.ProcessState.NotRunning
 
 
+def test_manager_start_timeout_during_materialization_delivery_blocks_replacement(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(monkeypatch, "allocation-gap")
+    service = service_factory(shutdown_timeout_ms=200)
+    owner: dict[str, object] = {}
+    snapshots: list[tuple[CharacterSessionState, bool, bool, int | None, bool]] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.runtime_retired.connect(retired.append)
+
+    def fail_inside_nested_event_loop(_event: object) -> None:
+        nested = QEventLoop()
+
+        def expire_startup() -> None:
+            manager = owner["manager"]
+            assert isinstance(manager, CharacterSessionManager)
+            worker = service._current_worker
+            session = manager.current_session
+            assert worker is not None
+            assert session is not None
+
+            service._on_start_timeout(worker)
+
+            replacement_blocked = False
+            try:
+                manager.reserve_session(owner["replacement"])
+            except RuntimeError as exc:
+                replacement_blocked = "physically retired" in str(exc)
+            snapshots.append(
+                (
+                    session.state,
+                    manager.is_session_terminal(session),
+                    manager.runtime_retirement_complete(session),
+                    session.worker_generation,
+                    replacement_blocked,
+                )
+            )
+            nested.quit()
+
+        QTimer.singleShot(0, expire_startup)
+        nested.exec()
+
+    # Connect before the manager so its materialization slot is paused behind
+    # this subscriber while the nested loop delivers the startup timeout.
+    service.preload_worker_materialized.connect(fail_inside_nested_event_loop)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    owner["manager"] = manager
+    owner["replacement"] = manager.resolve_activation(profiles["b"])
+
+    session = manager.start_session(profiles["a"])
+
+    assert snapshots == [
+        (CharacterSessionState.FAILED, True, False, 1, True)
+    ]
+    assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
+    assert session.worker_generation == 1
+    assert manager.is_session_terminal(session)
+    assert not manager.runtime_retirement_complete(session)
+
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+
+    assert retired[0].worker_generation == 1
+    assert retired[0].character_session_id == session.character_session_id
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+
+    replacement = manager.reserve_session(owner["replacement"])
+    assert manager.close_session(replacement).value == "accepted"
+
+
+def test_successful_generation_reinstalls_equivalent_binding_without_losing_readiness(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "binding-refresh",
+        "binding-refresh-claim",
+        "binding-refresh-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    results: list[TtsGenerationResult] = []
+    service.generation_succeeded.connect(results.append)
+
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    original = session.neutral_binding
+    assert original is not None
+
+    service.generate(
+        "equivalent prepared realization",
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id="generation-binding-refresh",
+        character_session_id=session.character_session_id,
+        runtime_generation=session.runtime_generation,
+        worker_generation=session.worker_generation,
+    )
+    wait_for_signal_condition(
+        service.generation_succeeded,
+        lambda: len(results) == 1,
+    )
+
+    reinstalled = service.prepared_voice_binding
+    assert reinstalled is not None
+    assert reinstalled is not original
+    assert reinstalled == original
+    assert manager.session_readiness(session)
+    assert manager.can_accept_speech
+    assert service.discard_generated_output(
+        results[0].request_id,
+        reservation_key=results[0].reservation_key,
+    )
+
+
 def explicit_preload_and_claim(
     qapp: QApplication,
     service: TtsService,

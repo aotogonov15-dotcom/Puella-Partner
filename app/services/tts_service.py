@@ -918,7 +918,7 @@ class TtsService(QObject):
             and worker is not None
             and worker.capability_negotiation_complete
             and PREPARED_VOICE_CAPABILITY in worker.capabilities
-            and binding is self._prepared_voice_binding
+            and binding == self._prepared_voice_binding
             and binding.worker_generation == worker.generation
             and binding.runtime_generation == worker.runtime_generation
             and binding.character_session_id == worker.character_session_id
@@ -1272,6 +1272,45 @@ class TtsService(QObject):
             ),
         )
         return TtsPreloadAcceptance(request_id, None, True)
+
+    def character_session_preload_worker_generation(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> int | None:
+        """Return the physically owned worker for an accepted preload, if any.
+
+        This pure query intentionally includes a worker that is already retiring.
+        It lets the Session owner recover correlation while a materialization
+        signal is paused in another subscriber's nested event loop.
+        """
+
+        request = self._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=character_session_id,
+        )
+        if request is None:
+            return None
+        return self._owned_preload_worker_generation(request)
+
+    def character_session_preload_retirement_complete(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> bool:
+        """Prove that one accepted preload can no longer acquire a worker."""
+
+        request = self._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=character_session_id,
+        )
+        return bool(
+            request is not None
+            and request.terminal_kind is not None
+            and self._owned_preload_worker_generation(request) is None
+        )
 
     def claim_character(
         self,
@@ -2458,6 +2497,23 @@ class TtsService(QObject):
             return None
         return worker.generation
 
+    def _character_session_preload_request(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> _QueuedPreloadRequest | None:
+        return next(
+            (
+                item
+                for item in self._accepted_requests.values()
+                if isinstance(item, _QueuedPreloadRequest)
+                and item.request_id == request_id
+                and item.lifecycle_owner_id == character_session_id
+            ),
+            None,
+        )
+
     def _owned_preload_worker_generation(
         self,
         request: _QueuedPreloadRequest,
@@ -2575,7 +2631,9 @@ class TtsService(QObject):
         event = TtsRuntimeLost(
             worker_generation=worker.generation,
             runtime_generation=worker.runtime_generation,
-            character_session_id=worker.character_session_id,
+            character_session_id=(
+                worker.character_session_id or worker.preload_lifecycle_owner_id
+            ),
             reason="runtime_unavailable",
             physical_retirement_complete=False,
         )
@@ -3937,7 +3995,10 @@ class TtsService(QObject):
                 transition.runtime_loss = TtsRuntimeLost(
                     worker_generation=worker.generation,
                     runtime_generation=worker.runtime_generation,
-                    character_session_id=worker.character_session_id,
+                    character_session_id=(
+                        worker.character_session_id
+                        or worker.preload_lifecycle_owner_id
+                    ),
                     reason=(
                         "service_shutdown"
                         if self._closing
@@ -3973,7 +4034,9 @@ class TtsService(QObject):
             TtsRuntimeLost(
                 worker_generation=worker.generation,
                 runtime_generation=worker.runtime_generation,
-                character_session_id=worker.character_session_id,
+                character_session_id=(
+                    worker.character_session_id or worker.preload_lifecycle_owner_id
+                ),
                 reason=code,
                 physical_retirement_complete=False,
             )
@@ -4482,6 +4545,7 @@ class TtsService(QObject):
             return None
         if isinstance(request, _QueuedPreloadRequest):
             worker = self._current_worker
+            worker_generation = self._owned_preload_worker_generation(request)
             if (
                 worker is not None
                 and request.dispatched_generation == worker.generation
@@ -4494,15 +4558,16 @@ class TtsService(QObject):
                 message=message,
                 stage=stage,
                 reason=reason,
-                worker_generation=(
-                    worker.generation
-                    if worker is not None and request.dispatched_generation is not None
+                worker_generation=worker_generation,
+                runtime_generation=(
+                    worker.runtime_generation
+                    if worker is not None
+                    and worker_generation == worker.generation
                     else None
                 ),
-                runtime_generation=(
-                    worker.runtime_generation if worker is not None else None
+                retirement_required=bool(
+                    retirement_required or worker_generation is not None
                 ),
-                retirement_required=bool(retirement_required),
             )
         if isinstance(request, _QueuedCharacterClaimRequest):
             worker = self._current_worker

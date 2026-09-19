@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,9 @@ def test_every_session_attempt_gets_a_fresh_opaque_id(tmp_path: Path) -> None:
 def test_initializing_is_not_speech_ready_and_active_is_ready(tmp_path: Path) -> None:
     session = CharacterSession(make_spec(tmp_path / "voice.wav"))
     assert not session.can_accept_speech
+    with pytest.raises(RuntimeError, match="not closing or terminal"):
+        session.finish_retirement()
+    assert not session.runtime_retirement_complete
     session.worker_generation = 1
     session.runtime_generation = RUNTIME
     session.activate(make_binding(session))
@@ -99,8 +103,12 @@ def test_initializing_is_not_speech_ready_and_active_is_ready(tmp_path: Path) ->
 def test_failed_and_closed_sessions_cannot_revive(tmp_path: Path) -> None:
     failed = CharacterSession(make_spec(tmp_path / "voice-a.wav"))
     failed.fail_without_runtime(CharacterSessionFailure("bad", "profile"))
+    assert failed.state is CharacterSessionState.FAILED
+    assert not failed.runtime_retirement_complete
     with pytest.raises(RuntimeError, match="cannot activate"):
         failed.activate(make_binding(failed))
+    failed.finish_retirement()
+    assert failed.runtime_retirement_complete
 
     closed = CharacterSession(make_spec(tmp_path / "voice-b.wav"))
     closed.begin_closing()
@@ -145,6 +153,7 @@ class FakeTtsService(QObject):
         self.runtime_generation: str | None = None
         self.character_session_id: str | None = None
         self.prepared_voice_binding: PreparedVoiceBinding | None = None
+        self.preload_worker_generations: dict[str, int | None] = {}
 
     def close_admission(self) -> None:
         if not self.accepts_new_requests:
@@ -159,7 +168,7 @@ class FakeTtsService(QObject):
         return bool(
             not self.is_closing
             and self.accepts_new_requests
-            and binding is self.prepared_voice_binding
+            and binding == self.prepared_voice_binding
             and binding.worker_generation == self.worker_generation
             and binding.runtime_generation == self.runtime_generation
             and binding.character_session_id == self.character_session_id
@@ -172,9 +181,31 @@ class FakeTtsService(QObject):
         if generation is not None:
             self.next_worker_generation += 1
             self.worker_generation = generation
+        self.preload_worker_generations[request_id] = generation
         if self.preload_hook is not None:
             self.preload_hook(request_id)
         return TtsPreloadAcceptance(request_id, generation, True)
+
+    def character_session_preload_worker_generation(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> int | None:
+        del character_session_id
+        return self.preload_worker_generations.get(request_id)
+
+    def character_session_preload_retirement_complete(
+        self,
+        *,
+        request_id: str,
+        character_session_id: str,
+    ) -> bool:
+        del character_session_id
+        return (
+            request_id in self.preload_worker_generations
+            and self.preload_worker_generations[request_id] is None
+        )
 
     def retire_character_session_preload(
         self,
@@ -614,6 +645,40 @@ def test_session_readiness_is_exact_pure_and_continuously_revalidated(
     assert not manager.runtime_retirement_complete(foreign)
 
 
+@pytest.mark.parametrize(
+    ("changed_field", "changed_value"),
+    [
+        ("prepared_voice_id", "c" * 32),
+        ("runtime_generation", "2" * 32),
+        ("character_session_id", "replacement-session"),
+    ],
+)
+def test_session_readiness_uses_authoritative_realization_not_wrapper_identity(
+    qapp,
+    tmp_path: Path,
+    changed_field: str,
+    changed_value: str,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    binding = session.neutral_binding
+    assert binding is not None
+
+    equivalent_wrapper = replace(binding)
+    assert equivalent_wrapper is not binding
+    tts.prepared_voice_binding = equivalent_wrapper
+    assert manager.session_readiness(session)
+    assert manager.can_accept_speech
+
+    tts.prepared_voice_binding = replace(
+        binding,
+        **{changed_field: changed_value},
+    )
+    assert not manager.session_readiness(session)
+    assert not manager.can_accept_speech
+
+
 def test_manager_activates_only_after_correlated_claim_and_neutral_prepare(
     qapp, tmp_path: Path
 ) -> None:
@@ -760,6 +825,50 @@ def test_submitted_preload_adopts_materialized_worker_idempotently(
     assert session.preload_attempt_phase is CharacterPreloadAttemptPhase.MATERIALIZED
     assert session.worker_generation == 2
     assert tts.retire_calls == []
+
+
+def test_preload_failure_without_generation_uses_service_allocation_evidence(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    tts.next_worker_generation = None
+    session = manager.start_session(make_profile("a", "voice-a"))
+    request_id = str(tts.preload_calls[-1]["request_id"])
+
+    # TtsService owns a concrete allocation, but its materialization delivery
+    # has not reached the manager and the failure payload omits the generation.
+    tts.worker_generation = 7
+    tts.preload_worker_generations[request_id] = 7
+    tts.preload_failed.emit(
+        TtsPreloadFailure(
+            request_id=request_id,
+            code="process_start_timeout",
+            message="failed",
+        )
+    )
+
+    assert session.worker_generation == 7
+    assert session.state is CharacterSessionState.CLOSING
+    assert not manager.runtime_retirement_complete(session)
+    assert tts.retire_calls == [
+        {
+            "reason": "session_initialization_failed",
+            "worker_generation": 7,
+            "character_session_id": session.character_session_id,
+        }
+    ]
+
+    tts.runtime_retired.emit(
+        TtsRuntimeRetired(
+            worker_generation=7,
+            character_session_id=session.character_session_id,
+            reason="session_initialization_failed",
+        )
+    )
+
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
 
 
 def test_stale_materialization_cannot_mutate_superseding_preload_attempt(
@@ -1395,7 +1504,9 @@ def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
         )
     )
 
-    assert first.state is CharacterSessionState.CLOSING
+    assert first.state is CharacterSessionState.FAILED
+    assert manager.is_session_terminal(first)
+    assert not manager.runtime_retirement_complete(first)
     assert not manager.can_accept_speech
     assert first.neutral_binding is None
     assert first.runtime_generation is None
@@ -1406,8 +1517,12 @@ def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
             "character_session_id": first.character_session_id,
         }
     ]
+    with pytest.raises(RuntimeError, match="physically retired"):
+        manager.reserve_session(
+            manager.resolve_activation(make_profile("b", "voice-b"))
+        )
     assert manager.close_current()
-    assert first.state is CharacterSessionState.CLOSING
+    assert first.state is CharacterSessionState.FAILED
     assert first.failure is not None
     assert first.failure.code == "worker_lost"
     tts.runtime_lost.emit(
@@ -1419,6 +1534,8 @@ def test_current_active_worker_loss_fails_gate_and_stale_loss_cannot_fail_retry(
         )
     )
     assert first.state is CharacterSessionState.FAILED
+    assert manager.is_session_terminal(first)
+    assert manager.runtime_retirement_complete(first)
 
     second = manager.start_session(make_profile("a", "voice-a"))
     activate_session(tts, second)

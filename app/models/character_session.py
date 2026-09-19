@@ -128,8 +128,9 @@ class CharacterSession:
     def runtime_retirement_complete(self) -> bool:
         """Whether this Session's Runtime ownership is physically settled.
 
+        Logical Session terminalization is independent from this physical fact.
         This becomes true only after authoritative Runtime retirement completes,
-        or after a terminal path proves that no Runtime/preload work exists.
+        or after the owner proves that no Runtime/preload work exists.
         """
 
         return self._runtime_retirement_complete
@@ -187,29 +188,43 @@ class CharacterSession:
         self.pending_prepare_request_id = None
 
     def finish_retirement(self) -> None:
-        if self.state is not CharacterSessionState.CLOSING:
-            raise RuntimeError("session is not closing")
-        terminal = self._terminal_after_retirement or CharacterSessionState.CLOSED
+        if self.state is CharacterSessionState.CLOSING:
+            self.finish_terminalization()
+        elif self.state not in {
+            CharacterSessionState.CLOSED,
+            CharacterSessionState.FAILED,
+        }:
+            raise RuntimeError("session is not closing or terminal")
         self.worker_generation = None
         self.runtime_generation = None
         self.neutral_binding = None
         self.preload_attempt_id = None
         self.preload_attempt_phase = None
-        self.state = terminal
         self._runtime_retirement_complete = True
-        self.progress_stage = "session_failed" if terminal is CharacterSessionState.FAILED else "session_closed"
+
+    def finish_terminalization(self) -> None:
+        """Finish the logical Session lifecycle without claiming physical cleanup."""
+
+        if self.state is not CharacterSessionState.CLOSING:
+            raise RuntimeError("session is not closing")
+        terminal = self._terminal_after_retirement or CharacterSessionState.CLOSED
+        self.state = terminal
+        self.progress_stage = (
+            "session_failed"
+            if terminal is CharacterSessionState.FAILED
+            else "session_closed"
+        )
         self._terminal_after_retirement = None
 
     def fail_without_runtime(self, failure: CharacterSessionFailure) -> None:
+        """Fail logically without asserting that physical ownership is absent."""
+
         if self.state is not CharacterSessionState.INITIALIZING:
             raise RuntimeError(f"cannot fail session from {self.state.value}")
         self.failure = failure
         self.state = CharacterSessionState.FAILED
         self.progress_stage = "session_failed"
         self.neutral_binding = None
-        self.preload_attempt_id = None
-        self.preload_attempt_phase = None
         self.pending_preload_request_id = None
         self.pending_claim_request_id = None
         self.pending_prepare_request_id = None
-        self._runtime_retirement_complete = True
