@@ -117,6 +117,8 @@ class CharacterActivationCoordinator(QObject):
         self._failed_attempt: ActivationAttempt | None = None
         self._cleanup_status: ActivationCleanupStatus | None = None
         self._from_display: CharacterDisplay | None = None
+        self._snapshot_dispatch_active = False
+        self._snapshot_dispatch_pending = False
 
     @property
     def shutdown_started(self) -> bool:
@@ -425,4 +427,21 @@ class CharacterActivationCoordinator(QObject):
     def _emit_snapshot(self) -> None:
         # All authoritative facts are coherent before callback-capable delivery.
         # Callers must re-check has_authority/can_start_activation afterward.
-        self.state_changed.emit(self.snapshot)
+        if self._snapshot_dispatch_active:
+            self._snapshot_dispatch_pending = True
+            return
+
+        self._snapshot_dispatch_active = True
+        try:
+            while True:
+                self._snapshot_dispatch_pending = False
+                emitted_snapshot = self.snapshot
+                self.state_changed.emit(emitted_snapshot)
+                if (
+                    not self._snapshot_dispatch_pending
+                    and self.snapshot == emitted_snapshot
+                ):
+                    break
+        finally:
+            self._snapshot_dispatch_pending = False
+            self._snapshot_dispatch_active = False

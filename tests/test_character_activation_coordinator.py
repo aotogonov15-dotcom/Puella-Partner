@@ -330,6 +330,32 @@ def test_reentrant_accept_can_start_shutdown_without_resurrection() -> None:
     assert isinstance(coordinator.snapshot, ShuttingDownSnapshot)
 
 
+def test_reentrant_accept_converges_all_subscribers_on_shutdown() -> None:
+    coordinator = CharacterActivationCoordinator()
+    passive_notifications: list[object] = []
+
+    def shutdown_on_b_activation(snapshot: object) -> None:
+        if (
+            isinstance(snapshot, ActivatingSnapshot)
+            and snapshot.target.character_id == "b"
+        ):
+            coordinator.begin_shutdown()
+
+    coordinator.state_changed.connect(shutdown_on_b_activation)
+    coordinator.state_changed.connect(passive_notifications.append)
+
+    result = coordinator.accept(make_plan("b"))
+
+    assert result.outcome is ActivationRequestOutcome.ACCEPTED
+    assert isinstance(coordinator.snapshot, ShuttingDownSnapshot)
+    assert passive_notifications
+    assert passive_notifications[-1] == coordinator.snapshot
+    assert [notification.state for notification in passive_notifications] == [
+        ProductActivationState.ACTIVATING,
+        ProductActivationState.SHUTTING_DOWN,
+    ]
+
+
 def test_reentrant_commit_can_accept_new_target_without_outer_overwrite() -> None:
     coordinator = CharacterActivationCoordinator()
     attempt_b = accept_attempt(coordinator, "b")
@@ -352,6 +378,159 @@ def test_reentrant_commit_can_accept_new_target_without_outer_overwrite() -> Non
     assert not attempt_b.has_authority
     assert isinstance(coordinator.snapshot, ActivatingSnapshot)
     assert coordinator.snapshot.target.character_id == "c"
+
+
+def test_reentrant_commit_converges_passive_subscriber_on_new_target() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt_b = accept_attempt(coordinator, "b")
+    passive_notifications: list[object] = []
+
+    def accept_c_on_b_active(snapshot: object) -> None:
+        if (
+            isinstance(snapshot, ActiveSnapshot)
+            and snapshot.character.character_id == "b"
+        ):
+            coordinator.accept(make_plan("c"))
+
+    coordinator.state_changed.connect(accept_c_on_b_active)
+    coordinator.state_changed.connect(passive_notifications.append)
+
+    result = coordinator.commit(attempt_b)
+
+    assert result.outcome is ActivationCommitOutcome.COMMITTED
+    assert coordinator.current is None
+    assert coordinator.desired is not None
+    assert coordinator.desired.plan.character_id == "c"
+    assert isinstance(coordinator.snapshot, ActivatingSnapshot)
+    assert coordinator.snapshot.target.character_id == "c"
+    assert passive_notifications[-1] == coordinator.snapshot
+    assert not any(
+        isinstance(snapshot, ActiveSnapshot)
+        and snapshot.character.character_id == "b"
+        for snapshot in passive_notifications[1:]
+    )
+
+
+def test_reentrant_failure_converges_passive_subscriber_on_new_target() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt_b = accept_attempt(coordinator, "b")
+    passive_notifications: list[object] = []
+
+    def accept_c_on_b_failure(snapshot: object) -> None:
+        if (
+            isinstance(snapshot, FailedSnapshot)
+            and snapshot.failure.target.character_id == "b"
+        ):
+            coordinator.accept(make_plan("c"))
+
+    coordinator.state_changed.connect(accept_c_on_b_failure)
+    coordinator.state_changed.connect(passive_notifications.append)
+
+    assert coordinator.report_failure(
+        attempt_b,
+        ActivationError(code="b_failed", stage="prepare"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+
+    assert coordinator.failure is None
+    assert coordinator.desired is not None
+    assert coordinator.desired.plan.character_id == "c"
+    assert isinstance(coordinator.snapshot, ActivatingSnapshot)
+    assert coordinator.snapshot.target.character_id == "c"
+    assert passive_notifications[-1] == coordinator.snapshot
+    assert not any(
+        isinstance(snapshot, FailedSnapshot)
+        and snapshot.failure.target.character_id == "b"
+        for snapshot in passive_notifications[1:]
+    )
+
+
+def test_reentrant_stage_update_converges_passive_subscriber_on_new_target() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt_b = accept_attempt(coordinator, "b")
+    passive_notifications: list[object] = []
+
+    def accept_c_on_b_stage(snapshot: object) -> None:
+        if (
+            isinstance(snapshot, ActivatingSnapshot)
+            and snapshot.target.character_id == "b"
+            and snapshot.stage == "voice_prepare"
+        ):
+            coordinator.accept(make_plan("c"))
+
+    coordinator.state_changed.connect(accept_c_on_b_stage)
+    coordinator.state_changed.connect(passive_notifications.append)
+
+    assert coordinator.update_stage(attempt_b, "voice_prepare")
+
+    assert not attempt_b.has_authority
+    assert coordinator.current is None
+    assert coordinator.desired is not None
+    assert coordinator.desired.plan.character_id == "c"
+    assert isinstance(coordinator.snapshot, ActivatingSnapshot)
+    assert coordinator.snapshot.target.character_id == "c"
+    assert passive_notifications[-1] == coordinator.snapshot
+    assert not any(
+        isinstance(snapshot, ActivatingSnapshot)
+        and snapshot.target.character_id == "b"
+        for snapshot in passive_notifications[1:]
+    )
+
+
+def test_failure_of_current_active_attempt_is_visible_and_invalidates_authority() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = accept_attempt(coordinator, "a")
+    assert coordinator.commit(attempt).outcome is ActivationCommitOutcome.COMMITTED
+
+    assert coordinator.report_failure(
+        attempt,
+        ActivationError(code="active_failed", stage="active"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+
+    assert coordinator.current is None
+    assert coordinator.desired is None
+    assert not attempt.has_authority
+    assert coordinator.failure is not None
+    assert coordinator.failure.activation_id == attempt.activation_id
+    assert isinstance(coordinator.snapshot, FailedSnapshot)
+    assert coordinator.snapshot.state is ProductActivationState.FAILED
+
+
+def test_failed_activation_cannot_commit_or_restore_authority() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = accept_attempt(coordinator, "b")
+    fail_attempt(coordinator, attempt)
+    failed_snapshot = coordinator.snapshot
+
+    result = coordinator.commit(attempt)
+
+    assert result.outcome is ActivationCommitOutcome.REJECTED
+    assert result.reason is ActivationCommitReason.STALE_OR_INVALID
+    assert coordinator.current is None
+    assert coordinator.desired is None
+    assert not attempt.has_authority
+    assert coordinator.snapshot == failed_snapshot
+
+
+def test_stale_failure_cannot_overwrite_newer_visible_failure() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt_b = accept_attempt(coordinator, "b")
+    attempt_c = accept_attempt(coordinator, "c")
+    fail_attempt(coordinator, attempt_c, code="c_failed")
+    failure_c = coordinator.snapshot
+
+    changed = coordinator.report_failure(
+        attempt_b,
+        ActivationError(code="late_b", stage="prepare"),
+        cleanup_status=ActivationCleanupStatus.COMPLETE,
+    )
+
+    assert not changed
+    assert coordinator.snapshot == failure_c
+    assert isinstance(coordinator.snapshot, FailedSnapshot)
+    assert coordinator.snapshot.failure.activation_id == attempt_c.activation_id
+    assert coordinator.snapshot.failure.error.code == "c_failed"
 
 
 def test_explicit_fresh_reactivation_replaces_same_current_with_new_identity() -> None:
@@ -405,6 +584,49 @@ def test_plan_freezes_profile_instructions_and_nested_voice_configuration() -> N
         plan.voice_profile.neutral.preprocessing["new"] = "value"
     with pytest.raises(FrozenInstanceError):
         plan.display_name = "changed"
+
+
+def test_accepted_plan_isolated_from_nested_source_configuration_mutation() -> None:
+    coordinator = CharacterActivationCoordinator()
+    profile = make_profile("a")
+    nested_levels = [1, {"gain": [2, 3]}]
+    preprocessing: dict[str, object] = {"levels": nested_levels}
+    backend_options: dict[str, object] = {"sampling": {"steps": [4, 5]}}
+    resolved_voice = make_voice(
+        "a",
+        preprocessing=preprocessing,
+        backend_options=backend_options,
+    )
+    source_lora = ResolvedCharacterLora(
+        path=Path("C:/private/a/lora"),
+        backend="irodori",
+        base_model_id="base-a",
+    )
+    plan = CharacterActivationPlan.from_resolved_profile(
+        profile,
+        voice_profile=resolved_voice,
+        character_lora=source_lora,
+    )
+
+    attempt = coordinator.accept(plan).attempt
+    assert attempt is not None
+    profile.personality.append("mutated-after-accept")
+    nested_levels.append(99)
+    gain = nested_levels[1]
+    assert isinstance(gain, dict)
+    gain["gain"] = [999]
+    sampling = backend_options["sampling"]
+    assert isinstance(sampling, dict)
+    sampling["steps"] = [999]
+
+    assert "mutated-after-accept" not in attempt.plan.instructions
+    assert attempt.plan.voice_profile is not None
+    assert attempt.plan.voice_profile.neutral.effective_settings() == {
+        "sampling": {"steps": [4, 5]},
+        "levels": [1, {"gain": [2, 3]}],
+    }
+    assert attempt.plan.character_lora == source_lora
+    assert attempt.plan.character_lora is not source_lora
 
 
 def test_activation_identity_is_runtime_only_exact_and_not_a_session_identity() -> None:
