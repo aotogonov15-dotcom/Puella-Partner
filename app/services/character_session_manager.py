@@ -889,6 +889,7 @@ class CharacterSessionManager(QObject):
             character_session_id=session.character_session_id,
             runtime_generation=session.runtime_generation,
             worker_generation=session.worker_generation,
+            retirement_required_on_cancel=True,
         )
 
     def _on_claim_failed(self, failure: TtsCharacterClaimFailure) -> None:

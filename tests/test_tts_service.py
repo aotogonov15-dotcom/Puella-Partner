@@ -8162,6 +8162,348 @@ def test_no_ref_binding_invalidation_fences_before_external_callback(
     "subscriber_before_manager",
     [True, False],
     ids=[
+        "f11-a-subscriber-before-manager",
+        "f11-b-manager-before-subscriber",
+    ],
+)
+def test_initialization_prepare_cancellation_fences_before_external_callback(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subscriber_before_manager: bool,
+) -> None:
+    case_id = "f11-a" if subscriber_before_manager else "f11-b"
+    prepare_request_id = "prepare-admission-barrier"
+    next_request_id = f"{case_id}-next-b"
+    install_character_session_request_ids(
+        monkeypatch,
+        case_id,
+        f"{case_id}-claim",
+        "admission-barrier",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    stderr: list[str] = []
+    accepted_b: list[TtsPreloadAcceptance] = []
+    callback_transitions: list[object] = []
+    cohort_snapshots: list[
+        tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+    ] = []
+    prepare_cancellations: list[TtsPrepareCancellation] = []
+    preload_results: list[TtsPreloadResult] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    retired: list[TtsRuntimeRetired] = []
+    session_events = []
+    session = None
+
+    service.stderr_received.connect(stderr.append)
+    service.prepare_cancelled.connect(prepare_cancellations.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+    service.runtime_retired.connect(retired.append)
+
+    def accept_b_during_prepare_cancellation(
+        event: TtsPrepareCancellation,
+    ) -> None:
+        assert session is not None
+        assert event.request_id == prepare_request_id
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.generation == session.worker_generation
+        assert transition.failure_frozen
+        assert transition.retirement_frozen
+        assert transition.worker.lifecycle.value == "retiring"
+        assert not service._owns_current_runtime(transition.worker)
+        retirement = service._runtime_retirement
+        assert retirement is not None
+        assert retirement.worker_generation == session.worker_generation
+        assert retirement.character_session_id == session.character_session_id
+        failure_before = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        callback_transitions.append(transition)
+        accepted_b.append(
+            service.preload_character_session(
+                request_id=next_request_id,
+                character_session_id=f"{case_id}-session-b",
+            )
+        )
+        failure_after = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        cohort_snapshots.append(
+            (
+                failure_before,
+                failure_after,
+                retirement_before,
+                retirement_after,
+            )
+        )
+
+    if subscriber_before_manager:
+        service.prepare_cancelled.connect(accept_b_during_prepare_cancellation)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    manager.session_event.connect(session_events.append)
+    if not subscriber_before_manager:
+        service.prepare_cancelled.connect(accept_b_during_prepare_cancellation)
+
+    session = manager.start_session(profiles["a"])
+    wait_for_signal_condition(
+        service.stderr_received,
+        lambda: (
+            f'"id": "{prepare_request_id}"' in "".join(stderr)
+            and service._active is not None
+            and service._active.request_id == prepare_request_id
+        ),
+    )
+    old_generation = session.worker_generation
+    assert old_generation is not None
+
+    assert service.cancel_prepare(prepare_request_id)
+    assert len(callback_transitions) == 1
+    assert service._generation_transition is callback_transitions[0]
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == next_request_id for result in preload_results
+        ),
+    )
+
+    assert prepare_cancellations == [
+        TtsPrepareCancellation(prepare_request_id, "prepare_cancelled")
+    ]
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [
+        (
+            (prepare_request_id,),
+            (prepare_request_id,),
+            (prepare_request_id,),
+            (prepare_request_id,),
+        )
+    ]
+    assert next_request_id not in {
+        request_id
+        for snapshot in cohort_snapshots[0]
+        for request_id in snapshot
+    }
+    assert not any(
+        event.request_id == next_request_id for event in preload_failures
+    )
+    assert not any(
+        event.request_id == next_request_id for event in preload_cancellations
+    )
+    replacement = next(
+        result
+        for result in preload_results
+        if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation is not None
+    assert replacement.worker_generation != old_generation
+    assert session.state is CharacterSessionState.FAILED
+    assert session.runtime_retirement_complete
+    assert [event.stage for event in session_events].count(
+        "neutral_prepare_failed"
+    ) == 1
+    assert [event.stage for event in session_events].count("session_failed") == 1
+    assert len(retired) == 1
+    assert retired[0].worker_generation == old_generation
+    assert service._generation_transition is None
+
+
+@pytest.mark.parametrize(
+    "subscriber_before_manager",
+    [True, False],
+    ids=[
+        "f11-c-subscriber-before-manager",
+        "f11-d-manager-before-subscriber",
+    ],
+)
+def test_non_equivalent_binding_replacement_preserves_retirement_responsibility(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subscriber_before_manager: bool,
+) -> None:
+    case_id = "f11-c" if subscriber_before_manager else "f11-d"
+    install_character_session_request_ids(
+        monkeypatch,
+        case_id,
+        f"{case_id}-claim",
+        f"{case_id}-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    invalidating_request_id = f"{case_id}-invalidate-a"
+    next_request_id = f"{case_id}-next-b"
+    accepted_b: list[TtsPreloadAcceptance] = []
+    callback_transitions: list[object] = []
+    cohort_snapshots: list[
+        tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+    ] = []
+    prepare_results: list[TtsPrepareResult] = []
+    generation_failures: list[TtsFailure] = []
+    generation_cancellations: list[TtsCancellation] = []
+    preload_results: list[TtsPreloadResult] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    retired: list[TtsRuntimeRetired] = []
+    session = None
+
+    service.prepare_succeeded.connect(prepare_results.append)
+    service.generation_failed.connect(generation_failures.append)
+    service.generation_cancelled.connect(generation_cancellations.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+    service.runtime_retired.connect(retired.append)
+
+    def accept_b_during_invalidation(
+        event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        assert session is not None
+        assert event.character_session_id == session.character_session_id
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.generation == session.worker_generation
+        assert transition.retirement_frozen
+        assert transition.worker.lifecycle.value == "retiring"
+        assert not service._owns_current_runtime(transition.worker)
+        retirement = service._runtime_retirement
+        assert retirement is not None
+        assert retirement.worker_generation == session.worker_generation
+        assert retirement.character_session_id == session.character_session_id
+        failure_before = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        callback_transitions.append(transition)
+        accepted_b.append(
+            service.preload_character_session(
+                request_id=next_request_id,
+                character_session_id=f"{case_id}-session-b",
+            )
+        )
+        failure_after = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        cohort_snapshots.append(
+            (
+                failure_before,
+                failure_after,
+                retirement_before,
+                retirement_after,
+            )
+        )
+
+    if subscriber_before_manager:
+        service.prepared_voice_binding_invalidated.connect(
+            accept_b_during_invalidation
+        )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    if not subscriber_before_manager:
+        service.prepared_voice_binding_invalidated.connect(
+            accept_b_during_invalidation
+        )
+
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    original = session.neutral_binding
+    old_generation = session.worker_generation
+    old_runtime = session.runtime_generation
+    assert original is not None
+    assert old_generation is not None
+    assert old_runtime is not None
+
+    session.spec.neutral.reference_audio.write_bytes(b"changed realization")
+    replacement_prepare_id = f"{case_id}-replacement-prepare"
+    service.prepare_voice(
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id=replacement_prepare_id,
+        character_session_id=session.character_session_id,
+        runtime_generation=old_runtime,
+        worker_generation=old_generation,
+    )
+    wait_for_signal_condition(
+        service.prepare_succeeded,
+        lambda: any(
+            result.request_id == replacement_prepare_id for result in prepare_results
+        ),
+    )
+    replacement_binding = service.prepared_voice_binding
+    assert replacement_binding is not None
+    assert replacement_binding != original
+    assert replacement_binding.worker_generation == original.worker_generation
+    assert replacement_binding.runtime_generation == original.runtime_generation
+    assert replacement_binding.character_session_id == original.character_session_id
+    assert not manager.session_readiness(session)
+
+    service.generate(
+        "invalidate replacement binding with no_ref",
+        request_id=invalidating_request_id,
+        no_ref=True,
+        character_session_id=session.character_session_id,
+        runtime_generation=old_runtime,
+        worker_generation=old_generation,
+    )
+
+    assert len(callback_transitions) == 1
+    assert service._generation_transition is callback_transitions[0]
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == next_request_id for result in preload_results
+        ),
+    )
+
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [((), (), (), ())]
+    assert [failure.request_id for failure in generation_failures] == [
+        invalidating_request_id
+    ]
+    assert generation_failures[0].code == "character_session_mismatch"
+    assert generation_cancellations == []
+    assert not any(
+        event.request_id == next_request_id for event in preload_failures
+    )
+    assert not any(
+        event.request_id == next_request_id for event in preload_cancellations
+    )
+    replacement = next(
+        result
+        for result in preload_results
+        if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation is not None
+    assert replacement.worker_generation != old_generation
+    assert session.state is CharacterSessionState.FAILED
+    assert session.runtime_retirement_complete
+    assert len(retired) == 1
+    assert retired[0].worker_generation == old_generation
+    assert service._generation_transition is None
+
+
+@pytest.mark.parametrize(
+    "subscriber_before_manager",
+    [True, False],
+    ids=[
         "f7-a-subscriber-before-manager",
         "f7-b-manager-before-subscriber",
     ],

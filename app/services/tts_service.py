@@ -562,6 +562,7 @@ class _QueuedPrepareVoiceRequest:
     runtime_generation: str | None = None
     character_session_id: str | None = None
     required_worker_generation: int | None = None
+    retirement_required_on_cancel: bool = False
     terminal_kind: str | None = None
     notification_state: _NotificationState = _NotificationState.PENDING
     cleanup_handed_off: bool = True
@@ -714,6 +715,15 @@ class _RuntimeRetirement:
     reason: str
 
 
+@dataclass(frozen=True)
+class _PreparedVoiceRetirementOwner:
+    """Exact Session/Runtime lifecycle that owns binding-loss retirement."""
+
+    worker_generation: int
+    runtime_generation: str
+    character_session_id: str
+
+
 class TtsService(QObject):
     """Own a persistent QProcess and exchange UTF-8 JSON Lines with it."""
 
@@ -820,7 +830,9 @@ class TtsService(QObject):
         self._preload_request_id: str | None = None
         self._last_preload_failure: TtsPreloadFailure | None = None
         self._prepared_voice_binding: PreparedVoiceBinding | None = None
-        self._retirement_required_binding: PreparedVoiceBinding | None = None
+        self._prepared_voice_retirement_owner: _PreparedVoiceRetirementOwner | None = (
+            None
+        )
         self._intended_reference: VoiceReferenceSnapshot | None = None
         self._reference_epoch = 0
 
@@ -965,7 +977,15 @@ class TtsService(QObject):
             or not self.is_prepared_voice_binding_current(binding)
         ):
             return False
-        self._retirement_required_binding = binding
+        owner = _PreparedVoiceRetirementOwner(
+            worker_generation=binding.worker_generation,
+            runtime_generation=binding.runtime_generation,
+            character_session_id=binding.character_session_id,
+        )
+        existing = self._prepared_voice_retirement_owner
+        if existing is not None and existing != owner:
+            return False
+        self._prepared_voice_retirement_owner = owner
         return True
 
     @property
@@ -1667,6 +1687,7 @@ class TtsService(QObject):
         character_session_id: str | None = None,
         runtime_generation: str | None = None,
         worker_generation: int | None = None,
+        retirement_required_on_cancel: bool = False,
     ) -> str:
         """Queue reference preparation without allocating a WAV.
 
@@ -1684,6 +1705,7 @@ class TtsService(QObject):
             runtime_generation=runtime_generation,
             character_session_id=character_session_id,
             required_worker_generation=worker_generation,
+            retirement_required_on_cancel=retirement_required_on_cancel,
         )
         if self._closing or not self._accepts_new_requests:
             self._emit_failure(
@@ -1711,6 +1733,13 @@ class TtsService(QObject):
                 request,
                 "invalid_request",
                 "explicit prepareにはworker generationが必要です。",
+            )
+            return request_id
+        if retirement_required_on_cancel and character_session_id is None:
+            self._emit_failure(
+                request,
+                "invalid_request",
+                "cancel時のRuntime退役には明示session ownershipが必要です。",
             )
             return request_id
 
@@ -2088,9 +2117,8 @@ class TtsService(QObject):
             ),
             None,
         )
-        if request is not None:
-            self._queue = deque(item for item in self._queue if item is not request)
-        else:
+        was_queued = request is not None
+        if request is None:
             active = self._active
             if (
                 not isinstance(active, _QueuedPrepareVoiceRequest)
@@ -2100,12 +2128,42 @@ class TtsService(QObject):
             request = active
             request.retired = True
 
+        prepared_retirement = self._prepare_retirement_required_prepare_cancellation(
+            request
+        )
+        transition = (
+            prepared_retirement[0]
+            if prepared_retirement is not None
+            else None
+        )
+        retirement = (
+            prepared_retirement[1]
+            if prepared_retirement is not None
+            else None
+        )
+        if was_queued:
+            self._queue = deque(item for item in self._queue if item is not request)
         if not self._claim_terminal(request, "cancelled"):
             return False
-        self._emit_claimed_prepare_cancelled(
-            request,
-            TtsPrepareCancellation(request_id, "prepare_cancelled"),
-        )
+        if transition is not None:
+            # Keep the exact transition alive through every synchronous slot,
+            # including a Manager-first slot that starts physical retirement.
+            transition.initiator_depth += 1
+        try:
+            self._emit_claimed_prepare_cancelled(
+                request,
+                TtsPrepareCancellation(request_id, "prepare_cancelled"),
+            )
+        finally:
+            if retirement is not None:
+                self.retire_runtime(
+                    retirement.reason,
+                    worker_generation=retirement.worker_generation,
+                    character_session_id=retirement.character_session_id,
+                )
+            if transition is not None:
+                transition.initiator_depth -= 1
+                self._try_complete_generation_transition(transition)
         if request is not self._active:
             self._dispatch_next()
         return True
@@ -2907,7 +2965,13 @@ class TtsService(QObject):
         A stale binding must never retire whichever generation is current now.
         """
 
-        if binding != self._retirement_required_binding:
+        owner = self._prepared_voice_retirement_owner
+        if (
+            owner is None
+            or binding.worker_generation != owner.worker_generation
+            or binding.runtime_generation != owner.runtime_generation
+            or binding.character_session_id != owner.character_session_id
+        ):
             return None
         worker = self._current_worker
         if (
@@ -2953,8 +3017,6 @@ class TtsService(QObject):
             binding.worker_generation,
         )
         self._prepared_voice_binding = None
-        if self._retirement_required_binding == binding:
-            self._retirement_required_binding = None
         self.prepared_voice_binding_invalidated.emit(
             TtsPreparedVoiceBindingInvalidated(
                 worker_generation=binding.worker_generation,
@@ -3126,11 +3188,6 @@ class TtsService(QObject):
             reference=reference,
             character_session_id=character_session_id,
         )
-        if (
-            self._retirement_required_binding is not None
-            and self._retirement_required_binding != binding
-        ):
-            self._retirement_required_binding = None
         self._prepared_voice_binding = binding
         logger.info(
             "Prepared voice binding %s (%s, worker_generation=%s, handle=%s...)",
@@ -4180,6 +4237,39 @@ class TtsService(QObject):
         if retirement is None:
             raise RuntimeError("prepared Runtime retirement lost exact ownership")
         return transition, retirement
+
+    def _prepare_retirement_required_prepare_cancellation(
+        self,
+        request: _QueuedPrepareVoiceRequest,
+    ) -> tuple[_WorkerGenerationTransition, _RuntimeRetirement] | None:
+        """Fence an initialization-owned prepare before publishing cancellation."""
+
+        if not request.retirement_required_on_cancel:
+            return None
+        worker = self._current_worker
+        correlated = bool(
+            request.character_session_id is not None
+            and worker is not None
+            and self._owns_worker(worker)
+            and request.required_worker_generation == worker.generation
+            and request.runtime_generation == worker.runtime_generation
+            and request.character_session_id == worker.character_session_id
+        )
+        if not correlated:
+            if not self._closing and self._generation_transition is None:
+                raise RuntimeError(
+                    "retirement-required prepare cancellation lost exact ownership"
+                )
+            return None
+        prepared = self._prepare_retirement_required_failure(
+            request,
+            retirement_required=True,
+        )
+        if prepared is None and not self._closing and self._generation_transition is None:
+            raise RuntimeError(
+                "retirement-required prepare cancellation did not establish a transition"
+            )
+        return prepared
 
     def _complete_active_failure(
         self,
@@ -5633,6 +5723,14 @@ class TtsService(QObject):
         self._dispose_worker_timers(transition.worker)
         transition.worker.lifecycle = _WorkerLifecycle.RETIRED
         self._mark_preload_generation_physically_settled(transition.generation)
+        retirement_owner = self._prepared_voice_retirement_owner
+        if (
+            retirement_owner is not None
+            and retirement_owner.worker_generation == transition.generation
+        ):
+            # The lifecycle obligation ends only with authoritative physical
+            # retirement of its exact worker generation.
+            self._prepared_voice_retirement_owner = None
         self._generation_transition = None
         runtime_loss_event = transition.runtime_loss
         retirement = self._runtime_retirement
