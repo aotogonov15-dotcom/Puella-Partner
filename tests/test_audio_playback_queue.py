@@ -24,6 +24,8 @@ class QueueMediaPlayer(QObject):
         self.name = name
         self.release_error: Exception | None = None
         self.auto_release = True
+        self.on_set_source: object | None = None
+        self.play_calls = 0
 
     def _record(self, event: object) -> None:
         if self.events is not None:
@@ -36,8 +38,11 @@ class QueueMediaPlayer(QObject):
         self._record(("source", source))
         if source.isEmpty() and self.release_error is not None:
             raise self.release_error
+        if not source.isEmpty() and callable(self.on_set_source):
+            self.on_set_source()
 
     def play(self) -> None:
+        self.play_calls += 1
         self._record("play")
         self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
 
@@ -591,3 +596,194 @@ def test_factory_reentrant_targeted_cancel_does_not_start_old_queue_item(
             ("C", "completed"),
         ]
         assert releases == ["A", "B", "C"]
+
+
+def test_c4f2_authorization_shutdown_settles_exact_item_without_playback(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authorization-shutdown.wav"
+    path.write_bytes(b"wav")
+    queue, backends = make_queue()
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+
+    def authorize() -> bool:
+        queue.shutdown()
+        return True
+
+    queue.enqueue(path, item_id="A", start_authorized=authorize)
+    process(qapp)
+
+    assert backends == []
+    assert [(event.item.item_id, event.playback_id) for event in terminals] == [
+        ("A", None)
+    ]
+    assert queue._authorizing is None
+    assert queue.current is None
+    assert queue.is_quiescent()
+
+
+def test_c4f2_authorization_targeted_cancel_catches_exact_item(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authorization-cancel.wav"
+    path.write_bytes(b"wav")
+    queue, backends = make_queue()
+    cancelled: list[str] = []
+
+    def authorize() -> bool:
+        cancelled.extend(item.item_id for item in queue.cancel_items(("A",)))
+        return True
+
+    queue.enqueue(path, item_id="A", start_authorized=authorize)
+    process(qapp)
+
+    assert cancelled == ["A"]
+    assert backends == []
+    assert queue._authorizing is None
+    assert queue.current is None
+    assert queue.is_quiescent()
+
+
+def test_c4f2_queue_and_player_shutdown_during_authorization_leave_no_phantom(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authorization-full-shutdown.wav"
+    path.write_bytes(b"wav")
+    queue, backends = make_queue()
+
+    def authorize() -> bool:
+        queue.shutdown()
+        queue._player.shutdown()
+        return True
+
+    queue.enqueue(path, item_id="A", start_authorized=authorize)
+    process(qapp)
+
+    assert backends == []
+    assert queue._authorizing is None
+    assert queue.current is None
+    assert queue.is_quiescent()
+    assert queue._player.is_quiescent()
+
+
+def test_c4f2_queue_admission_close_during_set_source_prevents_backend_play(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue-source-close.wav"
+    path.write_bytes(b"wav")
+    backends: list[QueueMediaPlayer] = []
+    queue: AudioPlaybackQueue
+
+    def factory() -> QueueMediaPlayer:
+        backend = QueueMediaPlayer()
+        backend.auto_release = False
+        backend.on_set_source = queue.close_admission
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(
+        media_player_factory=factory,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    queue = AudioPlaybackQueue(player)
+    queue.enqueue(path, item_id="A", start_authorized=lambda: True)
+    process(qapp)
+
+    assert len(backends) == 1
+    assert backends[0].play_calls == 0
+    assert queue.current is not None
+    assert not queue.is_quiescent()
+
+    backends[0].releaseCompleted.emit()
+    process(qapp)
+
+    assert queue.current is None
+    assert queue.is_quiescent()
+
+
+def test_c4f2_player_rejection_settles_without_nonexistent_release(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    class RejectingPlayer(QObject):
+        playback_attempt_started = Signal(object)
+        playback_terminal = Signal(object)
+        source_released = Signal(object)
+        source_release_failed = Signal(object)
+
+        def play(self, *_args: object, **_kwargs: object) -> bool:
+            return False
+
+        def stop(self, **_kwargs: object) -> None:
+            pass
+
+    path = tmp_path / "rejected.wav"
+    path.write_bytes(b"wav")
+    queue = AudioPlaybackQueue(RejectingPlayer())  # type: ignore[arg-type]
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+
+    queue.enqueue(path, item_id="A")
+    process(qapp)
+
+    assert [(event.item.item_id, event.playback_id, event.message) for event in terminals] == [
+        ("A", None, "playback_not_accepted")
+    ]
+    assert queue.current is None
+    assert queue._authorizing is None
+    assert queue.is_quiescent()
+
+
+def test_c4f2_rejecting_player_terminal_without_release_completes_queue_ownership(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    class RejectingTerminalPlayer(QObject):
+        playback_attempt_started = Signal(object)
+        playback_terminal = Signal(object)
+        source_released = Signal(object)
+        source_release_failed = Signal(object)
+
+        def play(
+            self,
+            path: Path,
+            *,
+            playback_id: str,
+            **_kwargs: object,
+        ) -> bool:
+            self.playback_terminal.emit(
+                PlaybackTerminal(
+                    playback_id,
+                    path.resolve(strict=False),
+                    "failed",
+                    "rejected",
+                )
+            )
+            return False
+
+        def stop(self, **_kwargs: object) -> None:
+            pass
+
+    path = tmp_path / "rejected-terminal.wav"
+    path.write_bytes(b"wav")
+    queue = AudioPlaybackQueue(RejectingTerminalPlayer())  # type: ignore[arg-type]
+    terminals = []
+    releases = []
+    queue.item_terminal.connect(terminals.append)
+    queue.item_released.connect(releases.append)
+
+    queue.enqueue(path, item_id="A")
+    process(qapp)
+
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("A", "failed")
+    ]
+    assert [event.item.item_id for event in releases] == ["A"]
+    assert queue.current is None
+    assert queue.is_quiescent()

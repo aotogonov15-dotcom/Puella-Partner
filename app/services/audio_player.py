@@ -195,6 +195,22 @@ class AudioPlayer(QObject):
 
         return bool(self._release_pending or self._retired)
 
+    def owns_playback_responsibility(self, playback_id: str) -> bool:
+        """Whether an exact attempt still owns a physical backend/source."""
+
+        candidates = (
+            self._current,
+            self._release_pending.get(playback_id),
+            self._retired.get(playback_id),
+        )
+        return any(
+            attempt is not None
+            and attempt.playback_id == playback_id
+            and attempt.backend is not None
+            and not attempt.released
+            for attempt in candidates
+        )
+
     def is_quiescent(self) -> bool:
         """Whether every accepted playback and physical source is settled."""
 

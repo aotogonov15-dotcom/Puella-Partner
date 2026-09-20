@@ -17,6 +17,7 @@ from app.services.assistant_speech_pipeline import (
 )
 from app.services.character_activation_coordinator import ActivationAttempt
 from app.services.audio_playback_queue import (
+    AudioPlaybackQueue,
     PlaybackQueueItem,
     PlaybackQueueReleased,
     PlaybackQueueStarted,
@@ -1912,6 +1913,323 @@ def test_c4_i_shutdown_rejects_new_speech_and_late_success_is_cleanup_only(
     assert queue.enqueued == []
     assert tts.discarded[-1] == (request_id, result.reservation_key)
     assert pipeline.interaction_status("interaction-b") is None
+
+
+def test_c4f2_playback_authorization_rechecks_pipeline_after_admission_close(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    calls = 0
+
+    def close_admission(_candidate: ActivationAttempt) -> bool:
+        nonlocal calls
+        calls += 1
+        pipeline.close_admission()
+        return True
+
+    pipeline._activation_authorized = close_admission
+
+    assert item._start_authorized is not None
+    assert not item._start_authorized()
+    assert calls == 1
+
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+
+
+def test_c4f2_pipeline_close_during_player_final_authorization_prevents_backend(
+    qapp: QApplication,
+) -> None:
+    class AuthorizingPlayer(QObject):
+        playback_attempt_started = Signal(object)
+        playback_terminal = Signal(object)
+        source_released = Signal(object)
+        source_release_failed = Signal(object)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.backend_play_count = 0
+
+        def play(
+            self,
+            _path: Path,
+            *,
+            playback_id: str,
+            start_authorized: object,
+        ) -> bool:
+            assert playback_id
+            assert callable(start_authorized)
+            if not start_authorized():
+                return False
+            self.backend_play_count += 1
+            return True
+
+        def stop(self, **_kwargs: object) -> None:
+            pass
+
+    activation = make_activation("activation-a")
+    tts = FakeTtsService()
+    player = AuthorizingPlayer()
+    queue = AudioPlaybackQueue(player)  # type: ignore[arg-type]
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,
+        activation_authorized=lambda candidate: candidate is activation,
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    calls = 0
+
+    def close_on_player_authorization(candidate: ActivationAttempt) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            pipeline.close_admission()
+        return candidate is activation
+
+    pipeline._activation_authorized = close_on_player_authorization
+    qapp.processEvents()
+    qapp.processEvents()
+
+    assert calls == 2
+    assert player.backend_play_count == 0
+    assert queue.current is None
+    assert queue.is_quiescent()
+    assert pipeline.is_quiescent()
+
+
+def test_c4f2_playback_authorization_rechecks_pipeline_after_shutdown(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+
+    def shutdown(_candidate: ActivationAttempt) -> bool:
+        pipeline.shutdown()
+        return True
+
+    pipeline._activation_authorized = shutdown
+
+    assert item._start_authorized is not None
+    assert not item._start_authorized()
+    assert pipeline.current_interaction_id is None
+    assert pipeline.interaction_status("interaction-a") is SpeechInteractionStatus.CANCELLED
+    assert pipeline.is_quiescent()
+
+
+def test_c4f2_playback_authorization_denies_superseded_exact_speech(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    entered = False
+    nested: list[bool] = []
+
+    def supersede(_candidate: ActivationAttempt) -> bool:
+        nonlocal entered
+        if not entered:
+            entered = True
+            nested.append(
+                pipeline.begin_interaction(
+                    "interaction-b",
+                    chat_request=ActivationOwnedChatRequest(
+                        "interaction-b",
+                        activation,
+                    ),
+                    reference_audio=Path("voice-b.wav"),
+                )
+            )
+        return True
+
+    pipeline._activation_authorized = supersede
+
+    assert item._start_authorized is not None
+    assert not item._start_authorized()
+    assert nested == [True]
+    assert pipeline.current_interaction_id == "interaction-b"
+    assert pipeline.interaction_status("interaction-a") is SpeechInteractionStatus.CANCELLED
+    assert pipeline.interaction_status("interaction-b") is SpeechInteractionStatus.ACTIVE
+
+
+def test_c4f2_playback_authorization_allows_unchanged_exact_state(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    calls = 0
+
+    def authorize(candidate: ActivationAttempt) -> bool:
+        nonlocal calls
+        calls += 1
+        return candidate is activation
+
+    pipeline._activation_authorized = authorize
+
+    assert item._start_authorized is not None
+    assert item._start_authorized()
+    assert calls == 1
+
+
+def test_c4f2_begin_authorization_shutdown_cannot_commit_stale_interaction(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    tts = FakeTtsService()
+    queue = FakePlaybackQueue()
+    pipeline: AssistantSpeechPipeline
+
+    def shutdown(_candidate: ActivationAttempt) -> bool:
+        pipeline.shutdown()
+        return True
+
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,  # type: ignore[arg-type]
+        activation_authorized=shutdown,
+    )
+
+    assert not pipeline.begin_interaction(
+        "interaction-a",
+        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        reference_audio=Path("voice-a.wav"),
+    )
+    assert pipeline.current_interaction_id is None
+    assert pipeline.interaction_status("interaction-a") is None
+    assert pipeline.is_quiescent()
+
+    pipeline.shutdown()
+    assert pipeline.is_quiescent()
+
+
+def test_c4f2_nested_same_activation_newer_begin_wins(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    tts = FakeTtsService()
+    queue = FakePlaybackQueue()
+    pipeline: AssistantSpeechPipeline
+    entered = False
+    nested: list[bool] = []
+
+    def authorize(_candidate: ActivationAttempt) -> bool:
+        nonlocal entered
+        if not entered:
+            entered = True
+            nested.append(
+                pipeline.begin_interaction(
+                    "interaction-b",
+                    chat_request=ActivationOwnedChatRequest(
+                        "interaction-b",
+                        activation,
+                    ),
+                    reference_audio=Path("voice-b.wav"),
+                )
+            )
+        return True
+
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,  # type: ignore[arg-type]
+        activation_authorized=authorize,
+    )
+
+    assert not pipeline.begin_interaction(
+        "interaction-a",
+        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        reference_audio=Path("voice-a.wav"),
+    )
+    assert nested == [True]
+    assert pipeline.current_interaction_id == "interaction-b"
+    assert pipeline.interaction_status("interaction-a") is None
+    assert pipeline.interaction_status("interaction-b") is SpeechInteractionStatus.ACTIVE
+    assert sum(
+        interaction.status is SpeechInteractionStatus.ACTIVE
+        for interaction in pipeline._interactions.values()
+    ) == 1
+
+
+def test_c4f2_rejected_nested_different_activation_does_not_supersede_begin(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    tts = FakeTtsService()
+    queue = FakePlaybackQueue()
+    pipeline: AssistantSpeechPipeline
+    entered = False
+    nested: list[bool] = []
+
+    def authorize(candidate: ActivationAttempt) -> bool:
+        nonlocal entered
+        if candidate is activation_a and not entered:
+            entered = True
+            nested.append(
+                pipeline.begin_interaction(
+                    "interaction-b",
+                    chat_request=ActivationOwnedChatRequest(
+                        "interaction-b",
+                        activation_b,
+                    ),
+                    reference_audio=Path("voice-b.wav"),
+                )
+            )
+        return candidate is activation_a
+
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,  # type: ignore[arg-type]
+        activation_authorized=authorize,
+    )
+
+    assert pipeline.begin_interaction(
+        "interaction-a",
+        chat_request=ActivationOwnedChatRequest("interaction-a", activation_a),
+        reference_audio=Path("voice-a.wav"),
+    )
+    assert nested == [False]
+    assert pipeline.current_interaction_id == "interaction-a"
+    assert pipeline.interaction_status("interaction-b") is None
+
+
+def test_c4f2_normal_owned_begin_still_succeeds(qapp: QApplication) -> None:
+    activation = make_activation("activation-a")
+    pipeline, _tts, _queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+
+    assert pipeline.begin_interaction(
+        "interaction-a",
+        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        reference_audio=Path("voice-a.wav"),
+    )
+    assert pipeline.current_interaction_id == "interaction-a"
+    assert pipeline.interaction_status("interaction-a") is SpeechInteractionStatus.ACTIVE
 
 
 def test_c4_f1_reference_failure_has_no_phantom_playback_responsibility(

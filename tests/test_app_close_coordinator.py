@@ -33,6 +33,7 @@ from app.services.app_close_coordinator import (
     AppCloseState,
 )
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
+from app.services.audio_playback_queue import AudioPlaybackQueue
 from app.services.audio_player import AudioPlayer
 from app.services.character_session_manager import CharacterSessionManager
 from app.services.openai_chat_service import OpenAIChatServiceCancelled
@@ -2754,4 +2755,57 @@ def test_real_source_release_failure_enters_blocked_and_retry_recovers(
     assert coordinator.state is AppCloseState.QUIT_REQUESTED
     assert player.is_quiescent()
     assert queue.is_quiescent()
+    assert app.quit_calls == 1
+
+
+def test_c4f2_real_coordinator_clears_authorizing_queue_item_and_quits(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    wav_path = tmp_path / "authorizing-close.wav"
+    wav_path.write_bytes(b"RIFF-fake-wave")
+    backends: list[DeferredDeleteMediaPlayer] = []
+
+    def factory() -> DeferredDeleteMediaPlayer:
+        backend = DeferredDeleteMediaPlayer()
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(
+        media_player_factory=factory,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+    )
+    queue = AudioPlaybackQueue(player)
+    order: list[str] = []
+    window = FakeWindow(order)
+    tts = FakeTtsService(order)
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,  # type: ignore[arg-type]
+        blocked_diagnostic_ms=1234,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+
+    queue.enqueue(
+        wav_path,
+        item_id="authorizing-close",
+        start_authorized=lambda: (coordinator.request_close() or True),
+    )
+    qapp.processEvents()
+    scheduler.run_all()
+
+    assert backends == []
+    assert queue._authorizing is None
+    assert queue.current is None
+    assert queue.is_quiescent()
+    assert player.is_quiescent()
+    assert "queue" not in coordinator.blocking_owners
+    assert coordinator.state is AppCloseState.QUIT_REQUESTED
     assert app.quit_calls == 1

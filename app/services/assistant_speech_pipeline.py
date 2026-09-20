@@ -261,6 +261,7 @@ class AssistantSpeechPipeline(QObject):
         self._physical_tts_requests: set[TtsAcceptedRequestIdentity] = set()
         self._invalidated_activation_ids: set[ActivationId] = set()
         self._begin_generation = 0
+        self._latest_eligible_begin_generation = 0
         self._cancellation_generation = 0
         self._closing = False
         self._accepts_new_interactions = True
@@ -324,6 +325,7 @@ class AssistantSpeechPipeline(QObject):
             return
         self._accepts_new_interactions = False
         self._begin_generation += 1
+        self._latest_eligible_begin_generation = self._begin_generation
 
     @tracks_quiescence
     def shutdown(self) -> None:
@@ -408,13 +410,36 @@ class AssistantSpeechPipeline(QObject):
             ownership is not None
             and (
                 ownership.interaction_id != interaction_id
-                or not self._ownership_has_activation_authority(ownership)
+                or not self._ownership_has_internal_activation_authority(ownership)
             )
         ):
             return False
-        voice = VoiceSnapshot.create(reference_audio, settings)
+
+        # Establish request-local ordering before any callback-capable
+        # authorization or settings-copy boundary. A nested newer begin (or
+        # shutdown) permanently makes this operation stale.
         self._begin_generation += 1
         begin_generation = self._begin_generation
+        if (
+            ownership is not None
+            and not self._ownership_has_activation_authority(ownership)
+        ):
+            return False
+        if not self._claim_begin_eligibility(
+            interaction_id,
+            ownership,
+            begin_generation,
+        ):
+            return False
+
+        voice = VoiceSnapshot.create(reference_audio, settings)
+        if not self._begin_is_eligible(
+            interaction_id,
+            ownership,
+            begin_generation,
+        ):
+            return False
+
         previous_id = self._current_interaction_id
         if previous_id is not None and previous_id != interaction_id:
             previous = self._interactions.get(previous_id)
@@ -430,14 +455,21 @@ class AssistantSpeechPipeline(QObject):
         # begin_interaction() can synchronously re-enter while the previous
         # interaction is notifying cancellation.  Only the newest accepted
         # begin operation may commit current state.
+        if not self._begin_is_eligible(
+            interaction_id,
+            ownership,
+            begin_generation,
+        ):
+            return False
         if (
-            begin_generation != self._begin_generation
-            or self._closing
-            or not self._accepts_new_interactions
-            or (
-                ownership is not None
-                and not self._ownership_has_activation_authority(ownership)
-            )
+            ownership is not None
+            and not self._ownership_has_activation_authority(ownership)
+        ):
+            return False
+        if not self._begin_is_eligible(
+            interaction_id,
+            ownership,
+            begin_generation,
         ):
             return False
 
@@ -671,20 +703,30 @@ class AssistantSpeechPipeline(QObject):
         self,
         ownership: SpeechInteractionOwnership,
     ) -> bool:
-        if (
-            ownership.activation_id in self._invalidated_activation_ids
-            or ownership.activation_id != ownership.activation.activation_id
-            or ownership.interaction_id != ownership.chat_request.request_id
-            or ownership.activation is not ownership.chat_request.activation
-        ):
+        if not self._ownership_has_internal_activation_authority(ownership):
             return False
         authorize = self._activation_authorized
         if authorize is None:
-            return ownership.activation.has_authority
+            return self._ownership_has_internal_activation_authority(ownership)
         try:
-            return bool(authorize(ownership.activation))
+            authorized = bool(authorize(ownership.activation))
         except Exception:
             return False
+        return authorized and self._ownership_has_internal_activation_authority(
+            ownership
+        )
+
+    def _ownership_has_internal_activation_authority(
+        self,
+        ownership: SpeechInteractionOwnership,
+    ) -> bool:
+        return (
+            ownership.activation_id not in self._invalidated_activation_ids
+            and ownership.activation_id == ownership.activation.activation_id
+            and ownership.interaction_id == ownership.chat_request.request_id
+            and ownership.activation is ownership.chat_request.activation
+            and ownership.activation.has_authority
+        )
 
     def _interaction_has_activation_authority(
         self,
@@ -697,6 +739,23 @@ class AssistantSpeechPipeline(QObject):
         self,
         record: _SpeechChunkRecord,
     ) -> bool:
+        if not self._record_has_internal_playback_authority(record):
+            return False
+        interaction = self._interactions.get(record.interaction_id)
+        if interaction is None:
+            return False
+        ownership = interaction.ownership
+        if (
+            ownership is not None
+            and not self._ownership_has_activation_authority(ownership)
+        ):
+            return False
+        return self._record_has_internal_playback_authority(record)
+
+    def _record_has_internal_playback_authority(
+        self,
+        record: _SpeechChunkRecord,
+    ) -> bool:
         interaction = self._interactions.get(record.interaction_id)
         if (
             self._closing
@@ -704,7 +763,19 @@ class AssistantSpeechPipeline(QObject):
             or interaction is None
             or interaction.status is not SpeechInteractionStatus.ACTIVE
             or interaction.interaction_id != self._current_interaction_id
-            or not self._interaction_has_activation_authority(interaction)
+            or record.status
+            not in {
+                SpeechChunkStatus.GENERATING,
+                SpeechChunkStatus.READY,
+                SpeechChunkStatus.QUEUED,
+                SpeechChunkStatus.PLAYING,
+            }
+            or (
+                interaction.ownership is not None
+                and not self._ownership_has_internal_activation_authority(
+                    interaction.ownership
+                )
+            )
         ):
             return False
         speech_ownership = record.speech_ownership
@@ -715,6 +786,51 @@ class AssistantSpeechPipeline(QObject):
             and record.speech_request_id == speech_ownership.speech_request_id
             and self._speech_requests.get(speech_ownership.speech_request_id) is record
         )
+
+    def _begin_is_eligible(
+        self,
+        interaction_id: str,
+        ownership: SpeechInteractionOwnership | None,
+        begin_generation: int,
+    ) -> bool:
+        return (
+            begin_generation == self._latest_eligible_begin_generation
+            and not self._closing
+            and self._accepts_new_interactions
+            and interaction_id not in self._interactions
+            and (
+                ownership is None
+                or (
+                    ownership.interaction_id == interaction_id
+                    and self._ownership_has_internal_activation_authority(ownership)
+                )
+            )
+        )
+
+    def _claim_begin_eligibility(
+        self,
+        interaction_id: str,
+        ownership: SpeechInteractionOwnership | None,
+        begin_generation: int,
+    ) -> bool:
+        if (
+            self._closing
+            or not self._accepts_new_interactions
+            or interaction_id in self._interactions
+            or begin_generation < self._latest_eligible_begin_generation
+            or (
+                ownership is not None
+                and (
+                    ownership.interaction_id != interaction_id
+                    or not self._ownership_has_internal_activation_authority(
+                        ownership
+                    )
+                )
+            )
+        ):
+            return False
+        self._latest_eligible_begin_generation = begin_generation
+        return True
 
     def _accept_chunks(
         self, interaction: _Interaction, chunks: list[TextChunk]
@@ -1259,13 +1375,14 @@ class AssistantSpeechPipeline(QObject):
                 return
         elif cancellation.accepted_request != record.accepted_request:
             return
-        record.status = SpeechChunkStatus.CANCELLED
         interaction = self._interactions.get(record.interaction_id)
+        record_authorized = self._record_has_playback_authority(record)
+        record.status = SpeechChunkStatus.CANCELLED
         if (
             interaction is not None
             and interaction.status is SpeechInteractionStatus.ACTIVE
             and interaction.interaction_id == self._current_interaction_id
-            and self._record_has_playback_authority(record)
+            and record_authorized
         ):
             self._stop_interaction(
                 interaction,
