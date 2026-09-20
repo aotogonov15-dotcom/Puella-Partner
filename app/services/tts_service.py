@@ -2865,14 +2865,19 @@ class TtsService(QObject):
         self,
         request: _QueuedRequest,
         worker: _WorkerGenerationRecord,
-    ) -> None:
+        *,
+        message: str = "TTS Runtimeが利用できません。",
+        stage: str | None = None,
+        failure_reason: str | None = None,
+        retirement_required: bool | None = None,
+    ) -> bool:
         """Apply a correlated worker health signal without adopting its result."""
 
         if (
             request.dispatched_generation != worker.generation
             or not self._owns_current_runtime(worker)
         ):
-            return
+            return False
         if isinstance(
             request,
             (_QueuedGenerationRequest, _QueuedPrepareVoiceRequest),
@@ -2883,13 +2888,22 @@ class TtsService(QObject):
                 worker.generation,
                 request.request_id,
             )
-            return
+            return False
         if worker.runtime_generation is None:
-            return
-        self._invalidate_current_runtime_state(
-            worker,
-            "worker reported runtime unavailable",
+            return False
+        self._fail_and_force_stop(
+            "runtime_unavailable",
+            message,
+            prepared_voice_invalidation_reason=(
+                "worker reported runtime unavailable"
+            ),
+            response_request=request,
+            response_stage=stage,
+            response_reason=failure_reason,
+            response_retirement_required=retirement_required,
+            publish_runtime_loss_after_failure_claims=True,
         )
+        return True
 
     def _observe_runtime_generation(
         self,
@@ -3227,7 +3241,16 @@ class TtsService(QObject):
                 and isinstance(error, dict)
                 and error.get("code") == "runtime_unavailable"
             ):
-                self._apply_runtime_unavailable_health_signal(request, worker)
+                message = error.get("message")
+                self._apply_runtime_unavailable_health_signal(
+                    request,
+                    worker,
+                    message=(
+                        message
+                        if isinstance(message, str)
+                        else "TTS Runtimeが利用できません。"
+                    ),
+                )
             if worker.request_timer is not None:
                 worker.request_timer.stop()
             self._active = None
@@ -3259,12 +3282,35 @@ class TtsService(QObject):
             except ValueError:
                 self._protocol_failure("TTS workerのstructured errorが正しくありません。")
                 return False
-            if code == "runtime_unavailable":
-                self._apply_runtime_unavailable_health_signal(request, worker)
-            elif code == "stale_handle":
-                self._invalidate_prepared_voice_binding(
-                    "worker rejected prepared voice handle"
+            if code == "runtime_unavailable" and (
+                self._apply_runtime_unavailable_health_signal(
+                    request,
+                    worker,
+                    message=message,
+                    stage=stage,
+                    failure_reason=reason,
+                    retirement_required=isinstance(
+                        request, _QueuedCharacterClaimRequest
+                    ),
                 )
+            ):
+                return True
+            if code == "stale_handle":
+                self._fail_and_force_stop(
+                    code,
+                    message,
+                    prepared_voice_invalidation_reason=(
+                        "worker rejected prepared voice handle"
+                    ),
+                    response_request=request,
+                    response_stage=stage,
+                    response_reason=reason,
+                    response_retirement_required=isinstance(
+                        request, _QueuedCharacterClaimRequest
+                    ),
+                    publish_runtime_loss_after_failure_claims=True,
+                )
+                return True
             self._complete_active_failure(
                 code,
                 message,
@@ -4315,7 +4361,18 @@ class TtsService(QObject):
     def _protocol_failure(self, message: str) -> None:
         self._fail_and_force_stop("protocol_error", message)
 
-    def _fail_and_force_stop(self, code: str, message: str) -> None:
+    def _fail_and_force_stop(
+        self,
+        code: str,
+        message: str,
+        *,
+        prepared_voice_invalidation_reason: str = "worker became unusable",
+        response_request: _QueuedRequest | None = None,
+        response_stage: str | None = None,
+        response_reason: str | None = None,
+        response_retirement_required: bool | None = None,
+        publish_runtime_loss_after_failure_claims: bool = False,
+    ) -> None:
         worker = self._current_worker
         if worker is None:
             return
@@ -4329,6 +4386,9 @@ class TtsService(QObject):
             worker,
             failure_code=code,
             failure_message=message,
+            prepared_voice_invalidation_reason=(
+                prepared_voice_invalidation_reason
+            ),
         )
         if transition is None:
             return
@@ -4366,7 +4426,9 @@ class TtsService(QObject):
                 self._begin_forced_stop(transition)
                 return
 
-            if runtime_loss is not None:
+            if runtime_loss is not None and not (
+                publish_runtime_loss_after_failure_claims
+            ):
                 with self._lifecycle_notification_barrier():
                     self.runtime_lost.emit(runtime_loss)
 
@@ -4381,11 +4443,27 @@ class TtsService(QObject):
                 return
 
             self._forced_stopping = True
+
+            def before_failure_notifications() -> None:
+                self._begin_forced_stop(transition)
+                if (
+                    publish_runtime_loss_after_failure_claims
+                    and runtime_loss is not None
+                ):
+                    with self._lifecycle_notification_barrier():
+                        self.runtime_lost.emit(runtime_loss)
+
             claimed = self._fail_all(
                 code,
                 message,
                 transition=transition,
-                before_notifications=lambda: self._begin_forced_stop(transition),
+                before_notifications=before_failure_notifications,
+                response_request=response_request,
+                response_stage=response_stage,
+                response_reason=response_reason,
+                response_retirement_required=(
+                    response_retirement_required
+                ),
             )
             if claimed and preload_request_id is not None:
                 self._emit_worker_preload_failure(
@@ -4438,6 +4516,10 @@ class TtsService(QObject):
         *,
         transition: _WorkerGenerationTransition | None = None,
         before_notifications: Callable[[], None] | None = None,
+        response_request: _QueuedRequest | None = None,
+        response_stage: str | None = None,
+        response_reason: str | None = None,
+        response_retirement_required: bool | None = None,
     ) -> bool:
         worker = self._current_worker
         if worker is not None and worker.request_timer is not None:
@@ -4470,7 +4552,22 @@ class TtsService(QObject):
                     request.cleanup_handed_off = self._request_generation_cleanup(
                         request
                     )
-                notification = self._prepare_failure(request, code, message)
+                notification = self._prepare_failure(
+                    request,
+                    code,
+                    message,
+                    stage=(
+                        response_stage if request is response_request else None
+                    ),
+                    reason=(
+                        response_reason if request is response_request else None
+                    ),
+                    retirement_required=(
+                        response_retirement_required
+                        if request is response_request
+                        else None
+                    ),
+                )
                 if notification is not None:
                     notifications.append((request, notification))
             if before_notifications is not None:
@@ -5094,6 +5191,7 @@ class TtsService(QObject):
         failure_code: str | None = None,
         failure_message: str | None = None,
         freeze_failure_membership: bool = False,
+        prepared_voice_invalidation_reason: str = "worker became unusable",
     ) -> _WorkerGenerationTransition | None:
         if (failure_code is None) != (failure_message is None):
             raise ValueError("failure code and message must be provided together")
@@ -5125,7 +5223,9 @@ class TtsService(QObject):
             # Register generation ownership before publishing product-health
             # loss. A listener may synchronously shut down the service and run
             # a nested event loop through physical process completion.
-            self._invalidate_prepared_voice_binding("worker became unusable")
+            self._invalidate_prepared_voice_binding(
+                prepared_voice_invalidation_reason
+            )
 
             # Absence now means the registered transition may already have
             # completed; never replace or return that stale outer-frame owner.
