@@ -45,6 +45,44 @@ class AdmissionTrackingChatService:
         return f"reply: {user_text}: {instructions}"
 
 
+class ReentrantShutdownAdmissionService:
+    def __init__(
+        self,
+        coordinator: CharacterActivationCoordinator,
+        activation_a: ActivationAttempt,
+        stale_activation_b: ActivationAttempt,
+    ) -> None:
+        self._coordinator = coordinator
+        self._activation_a = activation_a
+        self._stale_activation_b = stale_activation_b
+        self.accepts_new_requests = True
+        self.close_calls = 0
+        self.events: list[str] = []
+        self.notifications: list[object] = []
+        self.publication_admission: list[bool] = []
+        self.observations: dict[str, object] = {}
+        self.reenter: Callable[[], object] | None = None
+
+    def close_admission(self) -> None:
+        self.close_calls += 1
+        self.accepts_new_requests = False
+        self.events.append("closer")
+        self.observations = {
+            "shutdown_started": self._coordinator.shutdown_started,
+            "a_authority": self._coordinator.has_authority(self._activation_a),
+            "accept": self._coordinator.accept(make_plan("b")),
+            "commit": self._coordinator.commit(self._stale_activation_b),
+            "retry": self._coordinator.retry(self._stale_activation_b),
+            "reactivate": self._coordinator.reactivate(make_plan("b")),
+            "notifications_during_closer": tuple(self.notifications),
+        }
+        if self.reenter is not None:
+            self.reenter()
+
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
+        raise AssertionError(f"unexpected run: {user_text=}, {instructions=}")
+
+
 class ReentrantStopAuthorizationService:
     def __init__(self) -> None:
         self.window: MainWindow | None = None
@@ -619,6 +657,70 @@ def test_f1_normal_shutdown_closes_provider_before_activation_notification(
     assert service.provider_entries == []
     assert len(runner.workers) == worker_count
     assert "late provider completion" not in window.history_edit.toPlainText()
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    ["window.begin_shutdown", "window.close_admission", "coordinator.begin_shutdown"],
+)
+def test_f5_shutdown_entries_commit_authority_before_reentrant_provider_closer(
+    qapp: QApplication,
+    entry_point: str,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    stale_activation_b = coordinator.accept(make_plan("b")).attempt
+    assert stale_activation_b is not None
+    activation_a = coordinator.accept(make_plan("a")).attempt
+    assert activation_a is not None
+    assert coordinator.commit(activation_a).outcome.value == "committed"
+    service = ReentrantShutdownAdmissionService(
+        coordinator,
+        activation_a,
+        stale_activation_b,
+    )
+    window = MainWindow(
+        chat_service=service,  # type: ignore[arg-type]
+        thread_pool=ManualExecutionRunner(),
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+
+    def record_publication(snapshot: object) -> None:
+        service.events.append("published")
+        service.notifications.append(snapshot)
+        service.publication_admission.append(service.accepts_new_requests)
+
+    coordinator.state_changed.connect(record_publication)
+    if entry_point == "window.begin_shutdown":
+        service.reenter = window.begin_shutdown
+        window.begin_shutdown()
+    elif entry_point == "window.close_admission":
+        service.reenter = window.close_admission
+        window.close_admission()
+    else:
+        service.reenter = coordinator.begin_shutdown
+        assert coordinator.begin_shutdown()
+
+    observations = service.observations
+    assert observations["shutdown_started"] is True
+    assert observations["a_authority"] is False
+    assert observations["accept"].reason.value == "shutdown_started"  # type: ignore[union-attr]
+    assert observations["commit"].reason.value == "shutdown_started"  # type: ignore[union-attr]
+    assert observations["retry"].reason.value == "shutdown_started"  # type: ignore[union-attr]
+    assert observations["reactivate"].reason.value == "shutdown_started"  # type: ignore[union-attr]
+    assert observations["notifications_during_closer"] == ()
+    assert [snapshot.state.value for snapshot in service.notifications] == [
+        "shutting_down"
+    ]
+    assert service.publication_admission == [False]
+    assert service.events == ["closer", "published"]
+    assert service.close_calls == 1
+
+    window.begin_shutdown()
+    window.close_admission()
+    assert not coordinator.begin_shutdown()
+    assert service.close_calls == 1
+    assert not coordinator.has_authority(activation_a)
 
 
 def test_f1_external_shutdown_rejects_queued_start_before_window_listener(

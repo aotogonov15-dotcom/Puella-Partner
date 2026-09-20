@@ -299,8 +299,9 @@ class MainWindow(QMainWindow):
         return self._audio_playback_queue
 
     def close_admission(self) -> None:
-        """Synchronously close chat/OpenAI admission without publishing callbacks."""
+        """Commit product shutdown before closing callback-capable admission."""
 
+        self._activation_coordinator.begin_shutdown()
         self._provider_entry_gate.close()
         for record in tuple(self._chat_records.values()):
             if record.worker is not None:
@@ -308,7 +309,6 @@ class MainWindow(QMainWindow):
         self._is_closing = True
         self._accepts_new_interactions = False
         self._close_chat_provider_admission()
-        self._activation_coordinator.begin_shutdown()
 
     def _close_chat_provider_admission(self) -> None:
         self._provider_entry_gate.close()
@@ -325,7 +325,7 @@ class MainWindow(QMainWindow):
 
     @tracks_quiescence
     def begin_shutdown(self) -> None:
-        """Close chat admission before any shutdown callback can re-enter."""
+        """Converge window shutdown on the coordinator-first admission barrier."""
 
         if self._shutdown_started:
             return
