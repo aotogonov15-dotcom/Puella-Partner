@@ -1265,10 +1265,7 @@ class TtsService(QObject):
         ):
             # A callback-capable pre-registration rejection returned without
             # ever making this exact submission eligible for allocation.
-            ownership.worker_generation = None
-            ownership.physical_state = (
-                TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
-            )
+            self._mark_preload_ownership_without_physical_allocation(ownership)
             physical_state = ownership.physical_state
         return TtsPreloadAcceptance(
             request_id=accepted_request_id,
@@ -1481,7 +1478,16 @@ class TtsService(QObject):
             ownership = self._preload_physical_ownership[
                 (request_id, character_session_id)
             ]
-            return ownership.physical_state, None, True
+            return (
+                ownership.physical_state,
+                (
+                    ownership.worker_generation
+                    if ownership.physical_state
+                    is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                    else None
+                ),
+                True,
+            )
         if ownership is None:
             return TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING, None, False
         return (
@@ -1538,7 +1544,20 @@ class TtsService(QObject):
             request_id=request.request_id,
             lifecycle_owner_id=request.lifecycle_owner_id,
         )
-        ownership.worker_generation = None
+        self._mark_preload_ownership_without_physical_allocation(ownership)
+
+    @staticmethod
+    def _mark_preload_ownership_without_physical_allocation(
+        ownership: _PreloadPhysicalOwnershipRecord,
+    ) -> None:
+        """Record proven non-allocation without erasing physical provenance."""
+
+        if (
+            ownership.worker_generation is not None
+            or ownership.physical_state
+            is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+        ):
+            return
         ownership.physical_state = TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
 
     def _mark_preload_generation_physically_settled(self, generation: int) -> None:
@@ -2085,6 +2104,22 @@ class TtsService(QObject):
     ) -> bool:
         """Fence one exact Runtime and freeze its cohort without completing retirement."""
 
+        transition = self._generation_transition
+        if transition is not None and transition.generation == worker_generation:
+            worker = transition.worker
+            if (
+                not self._owns_worker(worker)
+                or (
+                    character_session_id is not None
+                    and worker.character_session_id is not None
+                    and worker.character_session_id != character_session_id
+                )
+            ):
+                return False
+            # A worker-failure owner may already have established the stronger
+            # fence.  Do not replace its runtime_lost lifecycle with a logical
+            # Session retirement merely to satisfy this preparation barrier.
+            return True
         return (
             self._prepare_runtime_retirement_transition(
                 reason,
@@ -4048,7 +4083,16 @@ class TtsService(QObject):
             and request.runtime_generation == worker.runtime_generation
             and request.character_session_id == worker.character_session_id
         )
-        if not retirement_required and not correlated_explicit_prepare_failure:
+        correlated_explicit_preload_failure = bool(
+            isinstance(request, _QueuedPreloadRequest)
+            and request.lifecycle_owner_id is not None
+            and self._owned_preload_worker_generation(request) == worker.generation
+        )
+        if (
+            not retirement_required
+            and not correlated_explicit_prepare_failure
+            and not correlated_explicit_preload_failure
+        ):
             return None
         transition = self._prepare_runtime_retirement_transition(
             "session_initialization_failed",
