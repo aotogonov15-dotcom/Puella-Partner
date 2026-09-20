@@ -118,14 +118,20 @@ class ChatWorkerControl:
                 or self._stop_requested.is_set()
             ):
                 return False
+            committed_by_this_call = False
+
+            def commit_this_call() -> None:
+                nonlocal committed_by_this_call
+                committed_by_this_call = self._commit_provider_entry()
+
             if not self._provider_entry_gate.commit(
                 authorization,
-                self._commit_provider_entry,
+                commit_this_call,
             ):
                 return False
-            return self._provider_entry_committed
+            return committed_by_this_call
 
-    def _commit_provider_entry(self) -> None:
+    def _commit_provider_entry(self) -> bool:
         # The authorization callback may re-enter request_stop() through the
         # same-thread RLock. Re-read every request-local monotonic blocker at
         # the actual commit point instead of trusting the pre-callback check.
@@ -134,8 +140,9 @@ class ChatWorkerControl:
             or self._terminal_kind is not None
             or self._stop_requested.is_set()
         ):
-            return
+            return False
         self._provider_entry_committed = True
+        return True
 
     def deliver_if_active(self, callback: Callable[[], None]) -> bool:
         """Linearize a callback against stop acceptance and terminal claims."""

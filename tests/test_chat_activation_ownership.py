@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Callable
 
 import pytest
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
@@ -827,6 +827,101 @@ def test_f3_a_to_d_same_activation_newer_submission_survives_outer_reentry(
     assert "あなた: NEWER submission" in window.history_edit.toPlainText()
     assert "A: NEWER partial reply" in window.history_edit.toPlainText()
     assert speech_calls == [("cancel", "previous speech")]
+
+
+def test_f4_timer_reentry_keeps_newer_same_activation_submission_current(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    timer_reentered = False
+    newer_workers: list[ChatWorker] = []
+    window: MainWindow
+
+    def reentrant_timer() -> float:
+        nonlocal timer_reentered
+        if not timer_reentered:
+            timer_reentered = True
+            newer_workers.append(submit(window, "NEWER submission from timer"))
+        return 10.0
+
+    window = MainWindow(
+        chat_service=NeverRunChatService(),  # type: ignore[arg-type]
+        thread_pool=runner,
+        timer=reentrant_timer,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+
+    window.message_input.setText("OLDER submission around timer")
+    window.send_current_message()
+
+    assert len(newer_workers) == 1
+    newer_worker = newer_workers[0]
+    assert runner.workers == [newer_worker]
+    assert not newer_worker.is_stop_requested()
+    assert window._chat_worker is newer_worker
+    current = window._current_chat_record()
+    assert current is not None
+    assert current.worker is newer_worker
+    assert window.chat_panel._is_submitting
+    assert window.send_button.text() == "割り込み送信"
+    assert tuple(
+        window._chat_request_registry.requests_for_activation(
+            activation_a.activation_id
+        )
+    ) == (current.ownership,)
+
+
+def test_f4_enabled_change_reentry_converges_to_new_activation_ui_and_worker(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    workers_b: list[ChatWorker] = []
+
+    class BindAndSubmitBOnDisable(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reentered = False
+
+        def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+            if (
+                event.type() is QEvent.Type.EnabledChange
+                and watched is window.message_input
+                and not window.message_input.isEnabled()
+                and not self.reentered
+            ):
+                self.reentered = True
+                activation_b = coordinator.desired
+                assert activation_b is not None
+                assert (
+                    coordinator.commit(activation_b).outcome.value == "committed"
+                )
+                assert window.bind_chat_activation(activation_b)
+                workers_b.append(submit(window, "B submitted during EnabledChange"))
+            return False
+
+    reentry = BindAndSubmitBOnDisable()
+    window.message_input.installEventFilter(reentry)
+
+    activation_b = coordinator.accept(make_plan("b")).attempt
+
+    assert activation_b is not None
+    assert reentry.reentered
+    assert window.chat_activation is activation_b
+    assert window.chat_panel._accepts_messages
+    assert window.message_input.isEnabled()
+    assert window.send_button.isEnabled()
+    assert len(workers_b) == 1
+    worker_b = workers_b[0]
+    assert not worker_b.is_stop_requested()
+    assert window._chat_worker is worker_b
+    assert window._current_chat_record() is not None
+    assert window._current_chat_record().worker is worker_b
 
 
 def test_f3_f_main_window_reentrant_stop_during_authorization_denies_entry(

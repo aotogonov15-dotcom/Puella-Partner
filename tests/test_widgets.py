@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QEvent, QObject
 from PySide6.QtWidgets import QApplication
 
 from app.widgets.character_panel import CharacterPanel, DEFAULT_MISSING_MESSAGE
@@ -138,3 +139,35 @@ def test_chat_panel_preserves_input_while_new_messages_are_disabled(
     assert submitted_messages == []
     assert panel.message_input.text() == "終了中の入力"
     assert not panel.send_button.isEnabled()
+
+
+def test_f4_enabled_change_reentry_applies_latest_accepting_state(
+    qapp: QApplication,
+) -> None:
+    panel = ChatPanel()
+
+    class EnableLatestStateOnDisable(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reentered = False
+
+        def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+            if (
+                event.type() is QEvent.Type.EnabledChange
+                and watched is panel.message_input
+                and not panel.message_input.isEnabled()
+                and not self.reentered
+            ):
+                self.reentered = True
+                panel.set_accepting_messages(True)
+            return False
+
+    reentry = EnableLatestStateOnDisable()
+    panel.message_input.installEventFilter(reentry)
+
+    panel.set_accepting_messages(False)
+
+    assert reentry.reentered
+    assert panel._accepts_messages
+    assert panel.message_input.isEnabled()
+    assert panel.send_button.isEnabled()

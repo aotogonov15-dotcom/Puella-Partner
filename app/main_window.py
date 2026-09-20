@@ -534,8 +534,22 @@ class MainWindow(QMainWindow):
             self._refresh_chat_panel_state()
             return
         self._chat_begin_generation = begin_generation
-        started_at = self._timer()
         previous = self._current_chat_record()
+        started_at = self._timer()
+        if (
+            self._latest_chat_submission is not submission_owner
+            or submission_owner.submission_id != submission.submission_id
+            or submission_owner.user_text != submission.user_text
+            or submission_owner.input_revision != submission.input_revision
+            or self._chat_activation is not submission_owner.activation
+            or ownership.activation is not submission_owner.activation
+            or not self.accepts_new_interactions
+            or not self._chat_request_registry.is_authoritative(ownership)
+            or self._chat_begin_generation != begin_generation
+            or self._current_chat_record() is not previous
+        ):
+            self._chat_request_registry.release(ownership)
+            return
         record = _ChatInteractionRecord(
             ownership=ownership,
             generation=begin_generation,

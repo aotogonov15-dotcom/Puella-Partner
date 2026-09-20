@@ -311,6 +311,75 @@ def test_shutdown_while_active_invalidates_current_and_prevents_new_selection() 
     )
 
 
+def test_f4_shutdown_commits_authority_closure_before_closer_reentry() -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = accept_attempt(coordinator, "a")
+    assert coordinator.commit(activation_a).outcome is ActivationCommitOutcome.COMMITTED
+    activation_b = accept_attempt(coordinator, "b")
+    notifications: list[object] = []
+    events: list[str] = []
+    observations: dict[str, object] = {}
+    coordinator.state_changed.connect(notifications.append)
+    coordinator.state_changed.connect(lambda _snapshot: events.append("published"))
+
+    def reenter_during_closer() -> None:
+        events.append("closer")
+        observations["shutdown_started"] = coordinator.shutdown_started
+        observations["a_authority"] = coordinator.has_authority(activation_a)
+        observations["b_authority"] = coordinator.has_authority(activation_b)
+        observations["accept"] = coordinator.accept(make_plan("b"))
+        observations["commit"] = coordinator.commit(activation_b)
+        observations["retry"] = coordinator.retry(activation_b)
+        observations["reactivate"] = coordinator.reactivate(make_plan("b"))
+        observations["nested_shutdown"] = coordinator.begin_shutdown()
+        observations["notifications_during_closer"] = tuple(notifications)
+
+    assert coordinator.register_shutdown_admission_closer(reenter_during_closer)
+
+    assert coordinator.begin_shutdown()
+
+    assert observations["shutdown_started"] is True
+    assert observations["a_authority"] is False
+    assert observations["b_authority"] is False
+    assert observations["nested_shutdown"] is False
+    assert observations["notifications_during_closer"] == ()
+    accept_result = observations["accept"]
+    assert isinstance(accept_result, ActivationRequestResult)
+    assert accept_result.reason is ActivationRequestReason.SHUTDOWN_STARTED
+    commit_result = observations["commit"]
+    assert commit_result.reason is ActivationCommitReason.SHUTDOWN_STARTED  # type: ignore[union-attr]
+    retry_result = observations["retry"]
+    assert retry_result.reason is ActivationRequestReason.SHUTDOWN_STARTED  # type: ignore[union-attr]
+    reactivate_result = observations["reactivate"]
+    assert reactivate_result.reason is ActivationRequestReason.SHUTDOWN_STARTED  # type: ignore[union-attr]
+    assert events == ["closer", "published"]
+    assert len(notifications) == 1
+    assert isinstance(notifications[0], ShuttingDownSnapshot)
+
+
+def test_f4_shutdown_remains_committed_when_one_closer_raises() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = accept_attempt(coordinator, "a")
+    later_closer_observations: list[tuple[bool, bool]] = []
+
+    def failing_closer() -> None:
+        raise RuntimeError("expected closer failure")
+
+    coordinator.register_shutdown_admission_closer(failing_closer)
+    coordinator.register_shutdown_admission_closer(
+        lambda: later_closer_observations.append(
+            (coordinator.shutdown_started, coordinator.has_authority(attempt))
+        )
+    )
+
+    assert coordinator.begin_shutdown()
+
+    assert later_closer_observations == [(True, False)]
+    assert coordinator.shutdown_started
+    assert isinstance(coordinator.snapshot, ShuttingDownSnapshot)
+    assert not coordinator.begin_shutdown()
+
+
 def test_reentrant_accept_can_start_shutdown_without_resurrection() -> None:
     coordinator = CharacterActivationCoordinator()
 

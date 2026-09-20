@@ -359,20 +359,26 @@ class CharacterActivationCoordinator(QObject):
 
         if self._shutdown_started or self._shutdown_transition_active:
             return False
+
+        # Commit the product shutdown facts without crossing a callback-capable
+        # boundary. Admission and old authority must already be irreversible
+        # when an execution-layer closer re-enters this coordinator.
         self._shutdown_transition_active = True
-        for close_admission in tuple(self._shutdown_admission_closers):
-            try:
-                close_admission()
-            except Exception:
-                # One integration must never leave product shutdown reopenable.
-                continue
         self._shutdown_started = True
-        self._shutdown_transition_active = False
         self._invalidate(self._desired)
         self._invalidate(self._current)
         self._desired = None
         self._current = None
         self._operation = None
+        try:
+            for close_admission in tuple(self._shutdown_admission_closers):
+                try:
+                    close_admission()
+                except Exception:
+                    # One integration must never prevent shutdown publication.
+                    continue
+        finally:
+            self._shutdown_transition_active = False
         self._emit_snapshot()
         return True
 

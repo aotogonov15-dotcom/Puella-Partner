@@ -39,6 +39,8 @@ class ChatPanel(QWidget):
         self.send_button = QPushButton("送信")
         self._is_submitting = False
         self._accepts_messages = True
+        self._accepting_messages_apply_active = False
+        self._accepting_messages_apply_pending = False
         self._input_revision = 0
         self._submission_owner_capture: (
             Callable[[ChatSubmission], object | None] | None
@@ -147,9 +149,31 @@ class ChatPanel(QWidget):
 
     def set_accepting_messages(self, accepts_messages: bool) -> None:
         """Enable or disable new input independently of response activity."""
-        self._accepts_messages = accepts_messages
-        self.message_input.setEnabled(accepts_messages)
-        self.send_button.setEnabled(accepts_messages)
+        self._accepts_messages = bool(accepts_messages)
+        if self._accepting_messages_apply_active:
+            self._accepting_messages_apply_pending = True
+            return
+
+        self._accepting_messages_apply_active = True
+        try:
+            while True:
+                self._accepting_messages_apply_pending = False
+                desired = self._accepts_messages
+                self.message_input.setEnabled(desired)
+                if (
+                    self._accepting_messages_apply_pending
+                    or self._accepts_messages != desired
+                ):
+                    continue
+                self.send_button.setEnabled(desired)
+                if (
+                    not self._accepting_messages_apply_pending
+                    and self._accepts_messages == desired
+                ):
+                    break
+        finally:
+            self._accepting_messages_apply_pending = False
+            self._accepting_messages_apply_active = False
 
     def _build_ui(self) -> None:
         chat_layout = QVBoxLayout(self)

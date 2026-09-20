@@ -305,6 +305,34 @@ def test_f3_g_gate_close_during_authorization_and_duplicate_entry_are_denied(
     assert not committed.begin_provider_entry(lambda: True)
 
 
+def test_f4_nested_provider_entry_reports_success_only_for_committing_call(
+    qapp: QApplication,
+) -> None:
+    control = ChatWorkerControl()
+    inner_results: list[bool] = []
+
+    def authorize_outer() -> bool:
+        inner_results.append(control.begin_provider_entry(lambda: True))
+        return True
+
+    outer_result = control.begin_provider_entry(authorize_outer)
+
+    assert inner_results == [True]
+    assert not outer_result
+    assert control.provider_entry_committed
+    assert sum((outer_result, *inner_results)) == 1
+
+
+def test_f4_sequential_duplicate_provider_entry_reports_false(
+    qapp: QApplication,
+) -> None:
+    control = ChatWorkerControl()
+
+    assert control.begin_provider_entry(lambda: True)
+    assert not control.begin_provider_entry(lambda: True)
+    assert control.provider_entry_committed
+
+
 def test_delta_callback_stop_blocks_partial_late_delta_and_success(
     qapp: QApplication,
 ) -> None:
