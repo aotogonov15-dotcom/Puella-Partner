@@ -13,15 +13,24 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
+from app.models.character_activation import ActivationId, CharacterActivationPlan
 from app.models.character_profile import CharacterProfile
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
+from app.services.activation_owned_chat import (
+    ActivationOwnedChatRequest,
+    ActivationOwnedChatRequestRegistry,
+)
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechFailure,
 )
 from app.services.audio_playback_queue import AudioPlaybackQueue
 from app.services.audio_player import AudioPlayer
-from app.services.openai_chat_service import OpenAIChatService
+from app.services.character_activation_coordinator import (
+    ActivationAttempt,
+    CharacterActivationCoordinator,
+)
+from app.services.openai_chat_service import DEFAULT_INSTRUCTIONS, OpenAIChatService
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 from app.services.tts_service import TtsService
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
@@ -46,7 +55,7 @@ class _ChatStartState(Enum):
 
 @dataclass
 class _ChatInteractionRecord:
-    interaction_id: str
+    ownership: ActivationOwnedChatRequest
     generation: int
     request_started_at: float
     assistant_message_id: int | None = None
@@ -64,6 +73,10 @@ class _ChatInteractionRecord:
     speech_failure: SpeechFailure | None = None
     speech_completed: bool = False
 
+    @property
+    def interaction_id(self) -> str:
+        return self.ownership.request_id
+
 
 class MainWindow(QMainWindow):
     chat_quiescence_changed = Signal()
@@ -78,6 +91,8 @@ class MainWindow(QMainWindow):
         audio_player: AudioPlayer | None = None,
         thread_pool: ChatWorkerExecutor | None = None,
         timer: Callable[[], float] = perf_counter,
+        activation_coordinator: CharacterActivationCoordinator | None = None,
+        chat_activation: ActivationAttempt | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -88,13 +103,16 @@ class MainWindow(QMainWindow):
         self.character_panel = CharacterPanel(portrait_path)
         self.chat_panel = ChatPanel()
         self._character_profile = character_profile
-        self._character_display_name = (
-            character_profile.display_name if character_profile is not None else "まどか"
+        (
+            self._activation_coordinator,
+            self._chat_activation,
+        ) = self._resolve_initial_chat_activation(
+            character_profile,
+            activation_coordinator,
+            chat_activation,
         )
-        self._character_instructions = (
-            character_profile.build_instructions()
-            if character_profile is not None
-            else None
+        self._chat_request_registry = ActivationOwnedChatRequestRegistry(
+            self._activation_coordinator
         )
         self._chat_service = chat_service or OpenAIChatService()
         self._tts_service = tts_service
@@ -120,6 +138,7 @@ class MainWindow(QMainWindow):
         self._timer = timer
         self._chat_request_started_at: float | None = None
         self._chat_interaction_id: str | None = None
+        self._chat_interaction_ownership: ActivationOwnedChatRequest | None = None
         self._chat_begin_generation = 0
         self._is_closing = False
         self._accepts_new_interactions = True
@@ -147,9 +166,113 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._activation_coordinator.state_changed.connect(
+            self._on_activation_state_changed
+        )
 
     def send_current_message(self) -> None:
         self.chat_panel.submit_current_message()
+
+    @staticmethod
+    def _resolve_initial_chat_activation(
+        character_profile: CharacterProfile | None,
+        coordinator: CharacterActivationCoordinator | None,
+        activation: ActivationAttempt | None,
+    ) -> tuple[CharacterActivationCoordinator, ActivationAttempt]:
+        if coordinator is None:
+            if activation is not None:
+                raise ValueError(
+                    "chat_activation requires its CharacterActivationCoordinator"
+                )
+            coordinator = CharacterActivationCoordinator()
+            plan = CharacterActivationPlan(
+                character_id=(
+                    character_profile.character_id
+                    if character_profile is not None
+                    else "default"
+                ),
+                display_name=(
+                    character_profile.display_name
+                    if character_profile is not None
+                    else "まどか"
+                ),
+                instructions=(
+                    character_profile.build_instructions()
+                    if character_profile is not None
+                    else DEFAULT_INSTRUCTIONS
+                ),
+                voice_profile=None,
+                character_lora=None,
+            )
+            accepted = coordinator.accept(plan).attempt
+            if accepted is None:  # pragma: no cover - fresh coordinator invariant
+                raise RuntimeError("initial chat activation was not accepted")
+            coordinator.commit(accepted)
+            activation = accepted
+        elif activation is None:
+            activation = coordinator.current or coordinator.desired
+
+        if activation is None or not coordinator.has_authority(activation):
+            raise ValueError("chat activation must have product authority")
+        if (
+            character_profile is not None
+            and activation.plan.character_id != character_profile.character_id
+        ):
+            raise ValueError("chat activation does not match the character profile")
+        return coordinator, activation
+
+    @property
+    def activation_coordinator(self) -> CharacterActivationCoordinator:
+        """Return the C-C1 product authority consumed by chat requests."""
+
+        return self._activation_coordinator
+
+    @property
+    def chat_activation(self) -> ActivationAttempt:
+        """Return the activation to which newly accepted chat work is bound."""
+
+        return self._chat_activation
+
+    @tracks_quiescence
+    def bind_chat_activation(self, activation: ActivationAttempt) -> bool:
+        """Bind future chat work to one already-authoritative activation.
+
+        This is a chat-side primitive for later orchestration. It neither accepts
+        nor commits a product activation and therefore does not implement a
+        character switch.
+        """
+
+        if not self._chat_request_registry.can_accept(activation):
+            return False
+        self._chat_activation = activation
+        self._cancel_unauthorized_chat_requests()
+        self._refresh_chat_panel_state()
+        return (
+            self._chat_activation is activation
+            and self._chat_request_registry.can_accept(activation)
+            and not self._is_closing
+        )
+
+    @tracks_quiescence
+    def cancel_chat_requests_for_activation(
+        self,
+        activation_id: ActivationId,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        """Logically cancel exact requests owned by one activation."""
+
+        cancelled: list[str] = []
+        for ownership in self._chat_request_registry.requests_for_activation(
+            activation_id
+        ):
+            record = self._chat_records.get(ownership.request_id)
+            if record is None or record.ownership is not ownership:
+                continue
+            if self._cancel_chat_record(record, reason=reason):
+                cancelled.append(record.interaction_id)
+        self._refresh_chat_panel_state()
+        return tuple(cancelled)
 
     @property
     def speech_pipeline(self) -> AssistantSpeechPipeline | None:
@@ -168,6 +291,7 @@ class MainWindow(QMainWindow):
 
         self._is_closing = True
         self._accepts_new_interactions = False
+        self._activation_coordinator.begin_shutdown()
         close_chat_admission = getattr(
             self._chat_service,
             "close_admission",
@@ -241,7 +365,8 @@ class MainWindow(QMainWindow):
         if record is None or record.result_collected:
             return False
         accepted = self._cancel_chat_record(record, reason="user_cancelled")
-        self._refresh_chat_panel_state()
+        if self._owns_current_ui(record):
+            self._refresh_chat_panel_state()
         return accepted
 
     @property
@@ -250,7 +375,11 @@ class MainWindow(QMainWindow):
 
     @property
     def accepts_new_interactions(self) -> bool:
-        return self._accepts_new_interactions and not self._is_closing
+        return (
+            self._accepts_new_interactions
+            and not self._is_closing
+            and self._chat_request_registry.can_accept(self._chat_activation)
+        )
 
     @property
     def live_chat_worker_count(self) -> int:
@@ -303,6 +432,21 @@ class MainWindow(QMainWindow):
             )
 
     @tracks_quiescence
+    def _on_activation_state_changed(self, _snapshot: object) -> None:
+        """Retire requests immediately when their C-C1 authority is lost."""
+
+        self._cancel_unauthorized_chat_requests()
+        self._refresh_chat_panel_state()
+
+    def _cancel_unauthorized_chat_requests(self) -> None:
+        for record in tuple(self._chat_records.values()):
+            if not self._chat_request_registry.is_authoritative(record.ownership):
+                self._cancel_chat_record(
+                    record,
+                    reason="activation_superseded",
+                )
+
+    @tracks_quiescence
     def _on_message_submitted(self, message: str) -> None:
         if not self.accepts_new_interactions:
             return
@@ -310,10 +454,17 @@ class MainWindow(QMainWindow):
         self._chat_begin_generation += 1
         begin_generation = self._chat_begin_generation
         interaction_id = uuid4().hex
+        ownership = self._chat_request_registry.accept(
+            self._chat_activation,
+            request_id=interaction_id,
+        )
+        if ownership is None:
+            self._refresh_chat_panel_state()
+            return
         started_at = self._timer()
         previous = self._current_chat_record()
         record = _ChatInteractionRecord(
-            interaction_id=interaction_id,
+            ownership=ownership,
             generation=begin_generation,
             request_started_at=started_at,
         )
@@ -332,13 +483,13 @@ class MainWindow(QMainWindow):
             self._cancel_chat_record(record, reason="superseded_during_begin")
             return
 
-        speech_begin_accepted = self._begin_speech_interaction(interaction_id)
+        speech_begin_accepted = self._begin_speech_interaction(record)
         if not speech_begin_accepted or not self._is_current_generation(record):
             self._cancel_chat_record(record, reason="superseded_during_begin")
             return
 
         record.assistant_message_id = self.chat_panel.begin_assistant_message(
-            self._character_display_name
+            record.ownership.display_name
         )
         if not self._is_current_generation(record):
             self.chat_panel.cancel_assistant_message(record.assistant_message_id)
@@ -348,7 +499,7 @@ class MainWindow(QMainWindow):
         worker = ChatWorker(
             self._chat_service,
             message,
-            instructions=self._character_instructions,
+            instructions=record.ownership.instructions,
             interaction_id=interaction_id,
         )
         record.worker = worker
@@ -435,8 +586,9 @@ class MainWindow(QMainWindow):
             self._chat_starts_in_progress -= 1
 
         if start_failed:
-            self._refresh_chat_panel_state()
-            self._schedule_waiting_chat_start()
+            if self._owns_current_ui(record):
+                self._refresh_chat_panel_state()
+                self._schedule_waiting_chat_start()
             return
 
         live = self._chat_records.get(record.interaction_id)
@@ -452,8 +604,9 @@ class MainWindow(QMainWindow):
                 record.start_state = _ChatStartState.COMPLETE
                 self._try_reclaim_chat_record(record)
                 self._start_newest_waiting_chat()
-        self._refresh_chat_panel_state()
-        self._schedule_waiting_chat_start()
+        if self._owns_current_ui(record):
+            self._refresh_chat_panel_state()
+            self._schedule_waiting_chat_start()
 
     def _on_raw_delta_ready(
         self,
@@ -490,6 +643,8 @@ class MainWindow(QMainWindow):
             record.assistant_message_id,
             partial_reply,
         )
+        if not self._owns_current_ui(record):
+            return
         self._record_first_ui_display_timing(record, partial_reply)
 
     @tracks_quiescence
@@ -511,14 +666,27 @@ class MainWindow(QMainWindow):
             self._try_reclaim_chat_record(record)
             return
         if record.assistant_message_id is None:
-            self.chat_panel.add_message(self._character_display_name, reply)
+            self.chat_panel.add_message(record.ownership.display_name, reply)
         else:
             self.chat_panel.finish_assistant_message(record.assistant_message_id, reply)
+            if not self._owns_current_ui(record):
+                self._try_reclaim_chat_record(record)
+                return
             self._record_first_ui_display_timing(record, reply)
+        if not self._owns_current_ui(record):
+            self._try_reclaim_chat_record(record)
+            return
         assistant_reply_completed_at = self._record_ui_complete_timing(record, timing)
         self._record_assistant_reply_complete_timing(record, assistant_reply_completed_at)
+        if not self._owns_current_ui(record):
+            self._try_reclaim_chat_record(record)
+            return
         if self._speech_pipeline is not None:
-            if self._speech_pipeline.interaction_status(interaction_id) is None:
+            interaction_status = self._speech_pipeline.interaction_status(interaction_id)
+            if not self._owns_current_ui(record):
+                self._try_reclaim_chat_record(record)
+                return
+            if interaction_status is None:
                 self._speech_pipeline.complete_text_only_interaction(
                     interaction_id,
                     reason="voice_disabled_or_unavailable",
@@ -526,6 +694,9 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._speech_pipeline.finish_interaction(interaction_id, reply)
+        if not self._owns_current_ui(record):
+            self._try_reclaim_chat_record(record)
+            return
         self._sync_current_record_aliases(record)
         self._refresh_chat_panel_state()
         self._try_reclaim_chat_record(record)
@@ -557,13 +728,22 @@ class MainWindow(QMainWindow):
             self._try_reclaim_chat_record(record)
             return
         if record.assistant_message_id is None:
-            self.chat_panel.add_message(self._character_display_name, message)
+            self.chat_panel.add_message(record.ownership.display_name, message)
         else:
             self.chat_panel.fail_assistant_message(record.assistant_message_id, message)
+            if not self._owns_current_ui(record):
+                self._try_reclaim_chat_record(record)
+                return
             self._record_first_ui_display_timing(record, message)
+        if not self._owns_current_ui(record):
+            self._try_reclaim_chat_record(record)
+            return
         self._record_ui_complete_timing(record, timing)
         if self._speech_pipeline is not None:
             self._speech_pipeline.abort_interaction(record.interaction_id)
+        if not self._owns_current_ui(record):
+            self._try_reclaim_chat_record(record)
+            return
         self._sync_current_record_aliases(record)
         self._refresh_chat_panel_state()
         self._try_reclaim_chat_record(record)
@@ -584,9 +764,11 @@ class MainWindow(QMainWindow):
             record.logical_terminal = ChatWorkerTerminalKind.CANCELLED
         if owns_ui and record.assistant_message_id is not None:
             self.chat_panel.cancel_assistant_message(record.assistant_message_id)
+            owns_ui = self._owns_current_ui(record)
         if self._speech_pipeline is not None:
             self._speech_pipeline.cancel_interaction(interaction_id)
-        if owns_ui:
+            owns_ui = owns_ui and self._owns_current_ui(record)
+        if owns_ui and self._owns_current_ui(record):
             self._sync_current_record_aliases(record)
             self._refresh_chat_panel_state()
         self._try_reclaim_chat_record(record)
@@ -628,12 +810,14 @@ class MainWindow(QMainWindow):
         record = self._record_for_execution_handle(handle)
         if record is None or record.runner_completed:
             return
+        owned_current = self._owns_current_ui(record)
         record.execution_handle = handle
         record.runner_completed = True
         record.start_state = _ChatStartState.COMPLETE
         self._try_reclaim_chat_record(record)
         self._start_newest_waiting_chat()
-        self._refresh_chat_panel_state()
+        if owned_current and self._owns_current_ui(record):
+            self._refresh_chat_panel_state()
 
     def _start_newest_waiting_chat(self) -> None:
         if not self.accepts_new_interactions:
@@ -722,6 +906,7 @@ class MainWindow(QMainWindow):
                 record.signal_binding.release()
                 record.signal_binding = None
             del self._chat_records[record.interaction_id]
+            self._chat_request_registry.release(record.ownership)
 
     def _record_for_worker(
         self,
@@ -761,6 +946,7 @@ class MainWindow(QMainWindow):
 
     def _set_current_chat_record(self, record: _ChatInteractionRecord) -> None:
         self._chat_interaction_id = record.interaction_id
+        self._chat_interaction_ownership = record.ownership
         self._sync_current_record_aliases(record)
 
     def _sync_current_record_aliases(
@@ -780,8 +966,7 @@ class MainWindow(QMainWindow):
 
     def _is_current_generation(self, record: _ChatInteractionRecord) -> bool:
         return (
-            self._chat_records.get(record.interaction_id) is record
-            and self._chat_interaction_id == record.interaction_id
+            self._owns_current_ui(record)
             and self._chat_begin_generation == record.generation
             and self.accepts_new_interactions
             and not record.result_collected
@@ -796,20 +981,34 @@ class MainWindow(QMainWindow):
             and self._chat_records.get(record.interaction_id) is record
             and self._chat_interaction_id == record.interaction_id
             and self._chat_begin_generation == record.generation
+            and self._chat_activation is record.ownership.activation
+            and self._chat_request_registry.is_authoritative(record.ownership)
             and not self._is_closing
         )
 
     def _refresh_chat_panel_state(self) -> None:
         current = self._current_chat_record()
         response_active = (
-            current is not None
+            self._owns_current_ui(current)
+            and current is not None
             and not current.result_collected
             and current.logical_terminal is None
         )
         self.chat_panel.set_submitting(response_active)
         self.chat_panel.set_accepting_messages(self.accepts_new_interactions)
 
-    def _begin_speech_interaction(self, interaction_id: str) -> bool:
+    def _begin_speech_interaction(self, record: _ChatInteractionRecord) -> bool:
+        interaction_id = record.interaction_id
+        if not self._owns_current_ui(record):
+            return False
+        if (
+            self._character_profile is not None
+            and self._character_profile.character_id
+            != record.ownership.character_id
+        ):
+            # C-C3 must not route a newly bound character through an old
+            # profile's voice. C-C5 will bind the matching speech/session side.
+            return True
         voice = self._character_profile.voice if self._character_profile is not None else None
         if self._speech_pipeline is None:
             return True
@@ -817,7 +1016,7 @@ class MainWindow(QMainWindow):
             previous_id = self._speech_pipeline.current_interaction_id
             if previous_id is not None:
                 self._speech_pipeline.cancel_interaction(previous_id)
-            return True
+            return self._owns_current_ui(record)
 
         try:
             reference_audio = voice.resolve_reference_audio(
@@ -828,29 +1027,28 @@ class MainWindow(QMainWindow):
             if previous_id is not None:
                 self._speech_pipeline.cancel_interaction(previous_id)
             if (
-                self._chat_interaction_id == interaction_id
+                self._owns_current_ui(record)
                 and not self._current_chat_was_cancelled
-                and not self._is_closing
             ):
                 self.statusBar().showMessage(
                     f"音声生成に失敗しました: {exc}", 5_000
                 )
-            return True
-        return self._speech_pipeline.begin_interaction(
+            return self._owns_current_ui(record)
+        accepted = self._speech_pipeline.begin_interaction(
             interaction_id,
             reference_audio=reference_audio,
             settings=voice.settings,
-            user_submitted_at=self._chat_records[interaction_id].request_started_at,
+            user_submitted_at=record.request_started_at,
         )
+        return accepted and self._owns_current_ui(record)
 
     def _on_speech_failed(self, failure: SpeechFailure) -> None:
         record = self._chat_records.get(failure.interaction_id)
         if record is not None:
             record.speech_failure = failure
         if (
-            failure.interaction_id != self._chat_interaction_id
+            not self._current_interaction_has_authority(failure.interaction_id)
             or self._current_chat_was_cancelled
-            or self._is_closing
         ):
             return
         self.statusBar().showMessage(
@@ -863,11 +1061,22 @@ class MainWindow(QMainWindow):
         if record is not None:
             record.speech_completed = True
         if (
-            interaction_id != self._chat_interaction_id
+            not self._current_interaction_has_authority(interaction_id)
             or self._current_chat_was_cancelled
-            or self._is_closing
         ):
             return
+
+    def _current_interaction_has_authority(self, interaction_id: str) -> bool:
+        ownership = self._chat_interaction_ownership
+        return (
+            ownership is not None
+            and ownership.request_id == interaction_id
+            and self._chat_interaction_id == interaction_id
+            and self._chat_activation is ownership.activation
+            and ownership.activation_id == ownership.activation.activation_id
+            and self._activation_coordinator.has_authority(ownership.activation)
+            and not self._is_closing
+        )
 
     def _record_first_ui_display_timing(
         self,

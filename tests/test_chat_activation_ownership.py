@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from app.main_window import MainWindow
+from app.models.character_activation import CharacterActivationPlan
+from app.models.chat_timing import ChatTimingMetrics
+from app.services.character_activation_coordinator import (
+    ActivationAttempt,
+    CharacterActivationCoordinator,
+)
+from app.workers.chat_worker import ChatWorker, ChatWorkerTerminalKind
+
+
+class NeverRunChatService:
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
+        raise AssertionError(f"unexpected run: {user_text=}, {instructions=}")
+
+
+class ManualExecutionHandle:
+    def __init__(self, worker: ChatWorker) -> None:
+        self.identity = SimpleNamespace(
+            interaction_id=worker.interaction_id,
+            worker_identity=id(worker),
+        )
+        self._completed = False
+
+    def is_completed(self) -> bool:
+        return self._completed
+
+
+class ManualExecutionRunner(QObject):
+    execution_completed = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.workers: list[ChatWorker] = []
+        self.handles: dict[int, ManualExecutionHandle] = {}
+
+    def start(self, worker: ChatWorker) -> ManualExecutionHandle:
+        handle = ManualExecutionHandle(worker)
+        self.workers.append(worker)
+        self.handles[id(worker)] = handle
+        return handle
+
+
+def make_plan(character_id: str) -> CharacterActivationPlan:
+    return CharacterActivationPlan(
+        character_id=character_id,
+        display_name=character_id.upper(),
+        instructions=f"You are character {character_id}.",
+        voice_profile=None,
+        character_lora=None,
+    )
+
+
+def make_active(
+    coordinator: CharacterActivationCoordinator,
+    character_id: str,
+) -> ActivationAttempt:
+    attempt = coordinator.accept(make_plan(character_id)).attempt
+    assert attempt is not None
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    return attempt
+
+
+def make_window(
+    coordinator: CharacterActivationCoordinator,
+    activation: ActivationAttempt,
+    runner: ManualExecutionRunner,
+) -> MainWindow:
+    return MainWindow(
+        chat_service=NeverRunChatService(),  # type: ignore[arg-type]
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation,
+    )
+
+
+def submit(window: MainWindow, text: str) -> ChatWorker:
+    window.message_input.setText(text)
+    window.send_button.click()
+    record = window._current_chat_record()
+    assert record is not None
+    assert record.worker is not None
+    return record.worker
+
+
+def switch_to(
+    window: MainWindow,
+    coordinator: CharacterActivationCoordinator,
+    character_id: str,
+) -> ActivationAttempt:
+    activation = coordinator.accept(make_plan(character_id)).attempt
+    assert activation is not None
+    assert coordinator.commit(activation).outcome.value == "committed"
+    assert window.bind_chat_activation(activation)
+    return activation
+
+
+def test_c3_request_captures_immutable_activation_and_separate_request_identity(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+
+    worker = submit(window, "hello A")
+    record = window._chat_records[worker.interaction_id]
+    ownership = record.ownership
+
+    assert ownership.activation is activation_a
+    assert ownership.activation_id == activation_a.activation_id
+    assert ownership.character_id == "a"
+    assert ownership.request_id == worker.interaction_id
+    assert ownership.request_id != ownership.activation_id.value
+    with pytest.raises(FrozenInstanceError):
+        ownership.activation_id = activation_a.activation_id
+
+
+def test_c3_a_success_after_b_supersession_cannot_mutate_b_state_or_history(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+
+    activation_b = switch_to(window, coordinator, "b")
+    worker_b = submit(window, "ask B")
+    worker_b.signals.partial_reply_ready.emit(worker_b.interaction_id, "B partial")
+    history_before = window.history_edit.toPlainText()
+
+    worker_a.signals.reply_ready.emit(
+        worker_a.interaction_id,
+        "late A success",
+        ChatTimingMetrics(),
+    )
+
+    current = window._current_chat_record()
+    assert current is not None
+    assert current.worker is worker_b
+    assert current.ownership.activation is activation_b
+    assert window.send_button.text() == "割り込み送信"
+    assert window.history_edit.toPlainText() == history_before
+    assert "late A success" not in history_before
+
+
+def test_c3_a_failure_after_b_supersession_cannot_set_b_error_or_clear_loading(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+    switch_to(window, coordinator, "b")
+    worker_b = submit(window, "ask B")
+    worker_b.signals.partial_reply_ready.emit(worker_b.interaction_id, "B owns UI")
+    history_before = window.history_edit.toPlainText()
+
+    worker_a.signals.error_occurred.emit(
+        worker_a.interaction_id,
+        "late A failure",
+        ChatTimingMetrics(),
+    )
+
+    assert window._chat_worker is worker_b
+    assert window.send_button.text() == "割り込み送信"
+    assert window.history_edit.toPlainText() == history_before
+    assert "late A failure" not in history_before
+
+
+def test_c3_a_cancellation_completion_after_supersession_is_request_local(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+    switch_to(window, coordinator, "b")
+    worker_b = submit(window, "ask B")
+    worker_b.signals.partial_reply_ready.emit(worker_b.interaction_id, "B pending")
+    history_before = window.history_edit.toPlainText()
+    request_local_cancellations: list[str] = []
+    window._speech_pipeline = SimpleNamespace(
+        cancel_interaction=request_local_cancellations.append,
+    )
+
+    worker_a.signals.cancelled.emit(worker_a.interaction_id, ChatTimingMetrics())
+
+    assert request_local_cancellations == [worker_a.interaction_id]
+    assert worker_b.interaction_id not in request_local_cancellations
+    assert window._chat_worker is worker_b
+    assert window.send_button.text() == "割り込み送信"
+    assert window.history_edit.toPlainText() == history_before
+
+
+def test_c3_logical_cancellation_wins_race_with_late_provider_success(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "cancel A")
+    record = window._chat_records[worker_a.interaction_id]
+
+    assert window.request_chat_stop()
+    worker_a.signals.reply_ready.emit(
+        worker_a.interaction_id,
+        "provider ignored cancellation",
+        ChatTimingMetrics(),
+    )
+    worker_a.signals.error_occurred.emit(
+        worker_a.interaction_id,
+        "second terminal",
+        ChatTimingMetrics(),
+    )
+
+    assert record.logical_terminal is ChatWorkerTerminalKind.CANCELLED
+    assert record.result_collected
+    history = window.history_edit.toPlainText()
+    assert "provider ignored cancellation" not in history
+    assert "second terminal" not in history
+
+
+@pytest.mark.parametrize("terminal", ["success", "failure"])
+def test_c3_reentrant_supersession_stops_resumed_a_handler(
+    qapp: QApplication,
+    terminal: str,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+    worker_b: list[ChatWorker] = []
+
+    if terminal == "success":
+        original = window.chat_panel.finish_assistant_message
+
+        def supersede_during_ui(message_id: int, text: str) -> None:
+            original(message_id, text)
+            switch_to(window, coordinator, "b")
+            worker_b.append(submit(window, "ask B reentrantly"))
+
+        window.chat_panel.finish_assistant_message = supersede_during_ui
+        worker_a.signals.reply_ready.emit(
+            worker_a.interaction_id,
+            "valid A final before supersession",
+            ChatTimingMetrics(),
+        )
+    else:
+        original_failure = window.chat_panel.fail_assistant_message
+
+        def supersede_during_error(message_id: int, text: str) -> None:
+            original_failure(message_id, text)
+            switch_to(window, coordinator, "b")
+            worker_b.append(submit(window, "ask B reentrantly"))
+
+        window.chat_panel.fail_assistant_message = supersede_during_error
+        worker_a.signals.error_occurred.emit(
+            worker_a.interaction_id,
+            "valid A error before supersession",
+            ChatTimingMetrics(),
+        )
+
+    assert len(worker_b) == 1
+    assert window._chat_worker is worker_b[0]
+    assert window.send_button.text() == "割り込み送信"
+    assert window._last_chat_timing is None
+
+
+def test_c3_late_stream_chunks_and_final_do_not_reach_b_history_or_speech(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "stream A")
+    switch_to(window, coordinator, "b")
+    worker_b = submit(window, "stream B")
+    worker_b.signals.partial_reply_ready.emit(worker_b.interaction_id, "B chunk")
+    forwarded: list[tuple[str, str]] = []
+    window._speech_pipeline = SimpleNamespace(
+        feed_delta=lambda interaction_id, delta: forwarded.append(
+            (interaction_id, delta)
+        ),
+        cancel_interaction=lambda _interaction_id: None,
+    )
+    history_before = window.history_edit.toPlainText()
+
+    worker_a.signals.raw_delta_ready.emit(worker_a.interaction_id, "late A raw")
+    worker_a.signals.partial_reply_ready.emit(worker_a.interaction_id, "late A chunk")
+    worker_a.signals.reply_ready.emit(
+        worker_a.interaction_id,
+        "late A final",
+        ChatTimingMetrics(),
+    )
+
+    assert forwarded == []
+    assert window.history_edit.toPlainText() == history_before
+    assert window._chat_worker is worker_b
+
+
+def test_c3_shutdown_invalidates_activation_and_late_completion_is_cleanup_only(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "shutdown A")
+
+    window.begin_shutdown()
+    history_before = window.history_edit.toPlainText()
+    worker_a.signals.partial_reply_ready.emit(worker_a.interaction_id, "late chunk")
+    worker_a.signals.reply_ready.emit(
+        worker_a.interaction_id,
+        "late final",
+        ChatTimingMetrics(),
+    )
+
+    assert coordinator.shutdown_started
+    assert not activation_a.has_authority
+    assert not window.accepts_new_interactions
+    assert not window.send_button.isEnabled()
+    assert window.history_edit.toPlainText() == history_before
+
+
+def test_c3_old_failure_has_no_implicit_retry_or_activation_transfer(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+    activation_b = switch_to(window, coordinator, "b")
+    worker_b = submit(window, "ask B")
+    starts_before = tuple(runner.workers)
+
+    worker_a.signals.error_occurred.emit(
+        worker_a.interaction_id,
+        "retry me",
+        ChatTimingMetrics(),
+    )
+
+    assert tuple(runner.workers) == starts_before
+    assert window.chat_activation is activation_b
+    assert window._chat_worker is worker_b
+    assert window._chat_records[worker_a.interaction_id].ownership.activation is (
+        activation_a
+    )
+
+
+def test_c3_new_work_is_rejected_until_new_authority_is_explicitly_bound(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+
+    activation_b = coordinator.accept(make_plan("b")).attempt
+    assert activation_b is not None
+    assert not window.accepts_new_interactions
+    window._on_message_submitted("must not inherit B")
+
+    assert runner.workers == [worker_a]
+    assert window.chat_activation is activation_a
+    assert window._chat_records[worker_a.interaction_id].ownership.activation is (
+        activation_a
+    )
+    assert window.bind_chat_activation(activation_b)
+    worker_b = submit(window, "explicit B")
+    assert window._chat_records[worker_b.interaction_id].ownership.activation is (
+        activation_b
+    )
