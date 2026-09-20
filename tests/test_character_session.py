@@ -176,6 +176,12 @@ class FakeTtsService(QObject):
             and binding.character_session_id == self.character_session_id
         )
 
+    def require_runtime_retirement_on_binding_invalidation(
+        self,
+        binding: PreparedVoiceBinding,
+    ) -> bool:
+        return self.is_prepared_voice_binding_current(binding)
+
     def preload_character_session(self, **kwargs: object) -> TtsPreloadAcceptance:
         self.preload_calls.append(dict(kwargs))
         request_id = str(kwargs["request_id"])

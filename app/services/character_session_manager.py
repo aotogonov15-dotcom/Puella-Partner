@@ -988,6 +988,19 @@ class CharacterSessionManager(QObject):
                     ),
                 )
             return
+        if not self._tts_service.require_runtime_retirement_on_binding_invalidation(
+            binding
+        ):
+            self._fail_after_runtime(
+                session,
+                CharacterSessionFailure(
+                    code="invalid_prepare_completion",
+                    stage="neutral_prepare_failed",
+                    reason="binding_retirement_owner_changed",
+                    message="neutral voice realizationの退役所有権を確立できませんでした。",
+                ),
+            )
+            return
         session.activate(binding)
         self._publish(session, "session_active")
         if (

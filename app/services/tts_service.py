@@ -820,6 +820,7 @@ class TtsService(QObject):
         self._preload_request_id: str | None = None
         self._last_preload_failure: TtsPreloadFailure | None = None
         self._prepared_voice_binding: PreparedVoiceBinding | None = None
+        self._retirement_required_binding: PreparedVoiceBinding | None = None
         self._intended_reference: VoiceReferenceSnapshot | None = None
         self._reference_epoch = 0
 
@@ -952,6 +953,20 @@ class TtsService(QObject):
             and binding.character_session_id == worker.character_session_id
             and binding.reference == self._intended_reference
         )
+
+    def require_runtime_retirement_on_binding_invalidation(
+        self,
+        binding: PreparedVoiceBinding,
+    ) -> bool:
+        """Make loss of one exact Session binding a Runtime retirement event."""
+
+        if (
+            binding.character_session_id is None
+            or not self.is_prepared_voice_binding_current(binding)
+        ):
+            return False
+        self._retirement_required_binding = binding
+        return True
 
     @property
     def worker_startup_required(self) -> bool:
@@ -2880,16 +2895,66 @@ class TtsService(QObject):
             return None
         return binding
 
+    def _prepare_binding_invalidation_retirement(
+        self,
+        binding: PreparedVoiceBinding,
+    ) -> _WorkerGenerationTransition | None:
+        """Fence a current explicit binding before publishing its loss.
+
+        Legacy bindings are metadata-only.  An exact explicit-session binding,
+        however, is the Manager's Runtime-health authority: invalidating it
+        makes that Session unusable and therefore requires a generation fence.
+        A stale binding must never retire whichever generation is current now.
+        """
+
+        if binding != self._retirement_required_binding:
+            return None
+        worker = self._current_worker
+        if (
+            worker is None
+            or not self._owns_worker(worker)
+            or worker.generation != binding.worker_generation
+            or worker.runtime_generation != binding.runtime_generation
+            or worker.character_session_id != binding.character_session_id
+        ):
+            return None
+
+        transition = self._generation_transition
+        if transition is not None:
+            if transition.worker is not worker:
+                return None
+            # A stronger failure/mismatch path already owns the exact
+            # transition. Do not replace its reason, Runtime-loss ownership,
+            # or frozen cohorts.
+            return transition
+        if not self._owns_current_runtime(worker):
+            return None
+
+        transition = self._prepare_runtime_retirement_transition(
+            "worker_failure",
+            worker_generation=binding.worker_generation,
+            character_session_id=binding.character_session_id,
+        )
+        if transition is None:
+            raise RuntimeError(
+                "current explicit binding invalidation did not establish "
+                "a generation transition"
+            )
+        return transition
+
     def _invalidate_prepared_voice_binding(self, reason: str) -> None:
         binding = self._prepared_voice_binding
         if binding is None:
             return
+        self._prepare_binding_invalidation_retirement(binding)
         logger.info(
             "Prepared voice binding invalidated (%s, worker_generation=%s)",
             reason,
             binding.worker_generation,
         )
         self._prepared_voice_binding = None
+        if self._retirement_required_binding == binding:
+            self._retirement_required_binding = None
         self.prepared_voice_binding_invalidated.emit(
             TtsPreparedVoiceBindingInvalidated(
                 worker_generation=binding.worker_generation,
@@ -3061,6 +3126,11 @@ class TtsService(QObject):
             reference=reference,
             character_session_id=character_session_id,
         )
+        if (
+            self._retirement_required_binding is not None
+            and self._retirement_required_binding != binding
+        ):
+            self._retirement_required_binding = None
         self._prepared_voice_binding = binding
         logger.info(
             "Prepared voice binding %s (%s, worker_generation=%s, handle=%s...)",
