@@ -123,9 +123,18 @@ class ChatWorkerControl:
                 self._commit_provider_entry,
             ):
                 return False
-            return True
+            return self._provider_entry_committed
 
     def _commit_provider_entry(self) -> None:
+        # The authorization callback may re-enter request_stop() through the
+        # same-thread RLock. Re-read every request-local monotonic blocker at
+        # the actual commit point instead of trusting the pre-callback check.
+        if (
+            self._provider_entry_committed
+            or self._terminal_kind is not None
+            or self._stop_requested.is_set()
+        ):
+            return
         self._provider_entry_committed = True
 
     def deliver_if_active(self, callback: Callable[[], None]) -> bool:

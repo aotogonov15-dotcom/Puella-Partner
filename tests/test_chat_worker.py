@@ -12,7 +12,12 @@ from app.services.openai_chat_service import (
     OpenAIChatResult,
     OpenAIChatServiceError,
 )
-from app.workers.chat_worker import ChatWorker, ChatWorkerTerminalKind
+from app.workers.chat_worker import (
+    ChatProviderEntryGate,
+    ChatWorker,
+    ChatWorkerControl,
+    ChatWorkerTerminalKind,
+)
 
 
 class SequenceTimer:
@@ -245,6 +250,59 @@ def test_provider_start_revalidates_after_request_acceptance(
     assert cancelled == [worker.interaction_id]
     assert finished == [worker.interaction_id]
     assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+
+
+def test_f3_e_reentrant_stop_during_authorization_prevents_provider_commit(
+    qapp: QApplication,
+) -> None:
+    control = ChatWorkerControl()
+    authorization_calls = 0
+
+    def stop_then_authorize() -> bool:
+        nonlocal authorization_calls
+        authorization_calls += 1
+        assert control.request_stop()
+        return True
+
+    assert not control.begin_provider_entry(stop_then_authorize)
+    assert authorization_calls == 1
+    assert control.is_stop_requested()
+    assert control.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+    assert not control.provider_entry_committed
+    assert not control.begin_provider_entry(lambda: True)
+
+
+def test_f3_e_terminal_during_authorization_prevents_provider_commit(
+    qapp: QApplication,
+) -> None:
+    control = ChatWorkerControl()
+
+    def finish_then_authorize() -> bool:
+        assert (
+            control.claim_terminal(ChatWorkerTerminalKind.ERROR)
+            is ChatWorkerTerminalKind.ERROR
+        )
+        return True
+
+    assert not control.begin_provider_entry(finish_then_authorize)
+    assert control.terminal_kind is ChatWorkerTerminalKind.ERROR
+    assert not control.provider_entry_committed
+
+
+def test_f3_g_gate_close_during_authorization_and_duplicate_entry_are_denied(
+    qapp: QApplication,
+) -> None:
+    gate = ChatProviderEntryGate()
+    denied = ChatWorkerControl(gate)
+
+    assert not denied.begin_provider_entry(lambda: gate.close() or True)
+    assert gate.closed
+    assert not denied.provider_entry_committed
+
+    committed = ChatWorkerControl()
+    assert committed.begin_provider_entry(lambda: True)
+    assert committed.provider_entry_committed
+    assert not committed.begin_provider_entry(lambda: True)
 
 
 def test_delta_callback_stop_blocks_partial_late_delta_and_success(

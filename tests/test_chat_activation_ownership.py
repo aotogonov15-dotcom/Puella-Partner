@@ -45,6 +45,25 @@ class AdmissionTrackingChatService:
         return f"reply: {user_text}: {instructions}"
 
 
+class ReentrantStopAuthorizationService:
+    def __init__(self) -> None:
+        self.window: MainWindow | None = None
+        self.authorization_checks = 0
+        self.provider_entries: list[str] = []
+
+    @property
+    def accepts_new_requests(self) -> bool:
+        self.authorization_checks += 1
+        window = self.window
+        assert window is not None
+        assert window.request_chat_stop()
+        return True
+
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
+        self.provider_entries.append(user_text)
+        return f"reply: {user_text}: {instructions}"
+
+
 class PausingProviderEntryGate(ChatProviderEntryGate):
     """Expose the instant immediately before the real gate lock is acquired."""
 
@@ -721,6 +740,118 @@ def test_f2_a_to_d_submission_owner_is_captured_before_contents_change_reentry(
     assert "あなた: A intended message" in window.history_edit.toPlainText()
     assert "B: B partial response" in window.history_edit.toPlainText()
     assert speech_calls == []
+
+
+def test_f3_a_to_d_same_activation_newer_submission_survives_outer_reentry(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    captures: dict[str, ActivationOwnedChatSubmission] = {}
+    capture_order: list[str] = []
+    public_emits: list[tuple[str, int]] = []
+    speech_calls: list[tuple[str, str]] = []
+    original_capture = window._capture_chat_submission
+
+    def capture(
+        submission: ChatSubmission,
+    ) -> ActivationOwnedChatSubmission | None:
+        owner = original_capture(submission)
+        if owner is not None:
+            captures[submission.user_text] = owner
+            capture_order.append(submission.user_text)
+        return owner
+
+    window.chat_panel.set_submission_owner_capture(capture)
+    window.chat_panel.message_submitted.connect(
+        lambda submission, _owner: public_emits.append(
+            (submission.user_text, len(runner.workers))
+        )
+    )
+    window._speech_pipeline = SimpleNamespace(
+        current_interaction_id="previous speech",
+        cancel_interaction=lambda interaction_id: speech_calls.append(
+            ("cancel", interaction_id)
+        ),
+    )
+    reentered: list[ChatWorker] = []
+
+    def submit_newer_during_outer_render(*_args: object) -> None:
+        if reentered:
+            return
+        older = captures.get("OLDER submission")
+        assert older is not None
+        assert older.activation is activation_a
+        assert runner.workers == []
+        window.message_input.setText("NEWER submission")
+        window.send_current_message()
+        worker = runner.workers[-1]
+        reentered.append(worker)
+        worker.signals.partial_reply_ready.emit(
+            worker.interaction_id,
+            "NEWER partial reply",
+        )
+        window.message_input.setText("NEWER draft survives")
+
+    window.history_edit.document().contentsChange.connect(
+        submit_newer_during_outer_render
+    )
+    window.message_input.setText("OLDER submission")
+    window.send_current_message()
+
+    assert capture_order == ["OLDER submission", "NEWER submission"]
+    older = captures["OLDER submission"]
+    newer = captures["NEWER submission"]
+    assert older.submission_id < newer.submission_id
+    assert older.input_revision < newer.input_revision
+    assert older.activation is newer.activation is activation_a
+    assert public_emits == [
+        ("NEWER submission", 1),
+        ("OLDER submission", 1),
+    ]
+    assert len(reentered) == 1
+    worker_newer = reentered[0]
+    assert runner.workers == [worker_newer]
+    assert worker_newer.user_text == "NEWER submission"
+    assert not worker_newer.is_stop_requested()
+    assert window._chat_worker is worker_newer
+    assert window._current_chat_record() is not None
+    assert window._current_chat_record().worker is worker_newer
+    assert window._chat_begin_generation == newer.submission_id
+    assert window.chat_panel._is_submitting
+    assert window.message_input.text() == "NEWER draft survives"
+    assert window.history_edit.toPlainText() == rendered_message_model(window)
+    assert "あなた: OLDER submission" in window.history_edit.toPlainText()
+    assert "あなた: NEWER submission" in window.history_edit.toPlainText()
+    assert "A: NEWER partial reply" in window.history_edit.toPlainText()
+    assert speech_calls == [("cancel", "previous speech")]
+
+
+def test_f3_f_main_window_reentrant_stop_during_authorization_denies_entry(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    service = ReentrantStopAuthorizationService()
+    window = MainWindow(
+        chat_service=service,  # type: ignore[arg-type]
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+    service.window = window
+    worker = submit(window, "stop during authorization")
+
+    worker.run()
+
+    assert service.authorization_checks == 1
+    assert service.provider_entries == []
+    assert worker.is_stop_requested()
+    assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+    assert not worker.control.provider_entry_committed
 
 
 def test_f2_e_g_shutdown_wins_provider_entry_before_adversarial_listener(

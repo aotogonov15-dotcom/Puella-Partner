@@ -145,6 +145,7 @@ class MainWindow(QMainWindow):
         self._chat_request_started_at: float | None = None
         self._chat_interaction_id: str | None = None
         self._chat_interaction_ownership: ActivationOwnedChatRequest | None = None
+        self._latest_chat_submission: ActivationOwnedChatSubmission | None = None
         self._chat_begin_generation = 0
         self._is_closing = False
         self._accepts_new_interactions = True
@@ -483,11 +484,24 @@ class MainWindow(QMainWindow):
             or not self._chat_request_registry.can_accept(activation)
         ):
             return None
-        return ActivationOwnedChatSubmission(
+        latest = self._latest_chat_submission
+        # ChatPanel allocates this immutable order before its first document
+        # write. It orders submissions within the activation; it is not a
+        # second product-activation epoch.
+        if (
+            latest is not None
+            and latest.activation is activation
+            and submission.submission_id <= latest.submission_id
+        ):
+            return None
+        owner = ActivationOwnedChatSubmission(
             submission_id=submission.submission_id,
             user_text=submission.user_text,
+            input_revision=submission.input_revision,
             activation=activation,
         )
+        self._latest_chat_submission = owner
+        return owner
 
     @tracks_quiescence
     def _on_owned_message_submitted(
@@ -497,18 +511,20 @@ class MainWindow(QMainWindow):
     ) -> None:
         if (
             not isinstance(submission_owner, ActivationOwnedChatSubmission)
+            or self._latest_chat_submission is not submission_owner
             or submission_owner.submission_id != submission.submission_id
             or submission_owner.user_text != submission.user_text
+            or submission_owner.input_revision != submission.input_revision
             or self._chat_activation is not submission_owner.activation
             or not self.accepts_new_interactions
             or not self._chat_request_registry.can_accept(
                 submission_owner.activation
             )
+            or submission_owner.submission_id <= self._chat_begin_generation
         ):
             return
 
-        self._chat_begin_generation += 1
-        begin_generation = self._chat_begin_generation
+        begin_generation = submission_owner.submission_id
         interaction_id = uuid4().hex
         ownership = self._chat_request_registry.accept(
             submission_owner.activation,
@@ -517,6 +533,7 @@ class MainWindow(QMainWindow):
         if ownership is None:
             self._refresh_chat_panel_state()
             return
+        self._chat_begin_generation = begin_generation
         started_at = self._timer()
         previous = self._current_chat_record()
         record = _ChatInteractionRecord(

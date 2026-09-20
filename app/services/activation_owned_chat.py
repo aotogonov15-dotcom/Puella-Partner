@@ -17,6 +17,7 @@ class ActivationOwnedChatSubmission:
 
     submission_id: int
     user_text: str
+    input_revision: int
     activation: ActivationAttempt = field(repr=False)
     activation_id: ActivationId = field(init=False)
     character_id: str = field(init=False)
@@ -26,6 +27,8 @@ class ActivationOwnedChatSubmission:
             raise ValueError("chat submission_id must be positive")
         if not self.user_text.strip():
             raise ValueError("chat submission user_text must not be empty")
+        if self.input_revision < 0:
+            raise ValueError("chat submission input_revision must not be negative")
         object.__setattr__(self, "activation_id", self.activation.activation_id)
         object.__setattr__(self, "character_id", self.activation.plan.character_id)
 
