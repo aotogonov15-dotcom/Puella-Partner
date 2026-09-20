@@ -669,14 +669,27 @@ class AudioPlayer(QObject):
     ) -> None:
         if not self._attempt_is_current(attempt):
             return
-        if not self._start_is_authorized(attempt):
-            self._request_terminal(
-                attempt,
-                "cancelled",
-                "playback_not_authorized",
-            )
+        authorized = self._start_is_authorized(attempt)
+        # Authorization is callback-capable.  It may synchronously stop,
+        # release, shut down, or replace this attempt.  Publish no started
+        # state or watchdog until the exact attempt is revalidated afterward.
+        if not authorized:
+            if self._attempt_is_current(attempt):
+                self._request_terminal(
+                    attempt,
+                    "cancelled",
+                    "playback_not_authorized",
+                )
             return
         if attempt.started or state != QMediaPlayer.PlaybackState.PlayingState:
+            return
+        if not self._attempt_can_publish_started(attempt):
+            if self._attempt_is_current(attempt):
+                self._request_terminal(
+                    attempt,
+                    "cancelled",
+                    "playback_not_authorized",
+                )
             return
         attempt.started = True
         if attempt.start_watchdog is not None:
@@ -688,6 +701,16 @@ class AudioPlayer(QObject):
         self.playback_attempt_started.emit(event)
         if self._attempt_is_current(attempt):
             self.playback_started.emit(attempt.path)
+
+    def _attempt_can_publish_started(self, attempt: _Attempt) -> bool:
+        return (
+            self._attempt_is_startable(attempt)
+            and attempt.lifecycle is _AttemptLifecycle.ACTIVE
+            and attempt.backend is not None
+            and not attempt.released
+            and not attempt.destruction_requested
+            and not attempt.started
+        )
 
     @tracks_quiescence
     def _on_position_changed(self, attempt: _Attempt, position: int) -> None:

@@ -647,6 +647,89 @@ def test_c4f2_authorization_targeted_cancel_catches_exact_item(
     assert queue.is_quiescent()
 
 
+def test_c4f3_authorizing_cancel_resumes_later_pending_item(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "authorizing-a.wav"
+    second = tmp_path / "pending-b.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    queue, backends = make_queue()
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+
+    def cancel_a() -> bool:
+        assert [item.item_id for item in queue.cancel_items(("A",))] == ["A"]
+        return True
+
+    queue.enqueue(first, item_id="A", start_authorized=cancel_a)
+    queue.enqueue(second, item_id="B")
+    process(qapp)
+
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert len(backends) == 1
+    assert backends[0].play_calls == 1
+    assert queue.current is not None and queue.current.item_id == "B"
+    assert queue.pending == ()
+
+
+def test_c4f3_authorizing_rejection_resumes_later_pending_item(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "rejected-a.wav"
+    second = tmp_path / "pending-b.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    queue, backends = make_queue()
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+
+    queue.enqueue(first, item_id="A", start_authorized=lambda: False)
+    queue.enqueue(second, item_id="B")
+    process(qapp)
+
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert len(backends) == 1
+    assert queue.current is not None and queue.current.item_id == "B"
+
+
+def test_c4f3_authorizing_shutdown_does_not_restart_pending_item(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "shutdown-a.wav"
+    second = tmp_path / "shutdown-b.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    queue, backends = make_queue()
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+
+    def shutdown_queue() -> bool:
+        queue.shutdown()
+        return True
+
+    queue.enqueue(first, item_id="A", start_authorized=shutdown_queue)
+    queue.enqueue(second, item_id="B")
+    process(qapp)
+
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled"),
+        ("B", "cancelled"),
+    ]
+    assert backends == []
+    assert queue.current is None
+    assert queue.pending == ()
+    assert not queue._pump_scheduled
+    assert queue.is_quiescent()
+
+
 def test_c4f2_queue_and_player_shutdown_during_authorization_leave_no_phantom(
     qapp: QApplication,
     tmp_path: Path,

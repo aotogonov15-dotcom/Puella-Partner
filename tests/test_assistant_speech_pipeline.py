@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
 from app.models.character_activation import ActivationId, CharacterActivationPlan
@@ -23,6 +24,7 @@ from app.services.audio_playback_queue import (
     PlaybackQueueStarted,
     PlaybackQueueTerminal,
 )
+from app.services.audio_player import AudioPlayer
 from app.services.streaming_text_chunker import StreamingTextChunker
 from app.services.speech_playback_ownership import (
     PlaybackOwnership,
@@ -2251,6 +2253,24 @@ def test_c4_f1_reference_failure_has_no_phantom_playback_responsibility(
     assert pipeline.is_quiescent()
 
 
+def test_c4f3_reference_failure_after_admission_reentry_still_discards_output(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline()
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    request_id = request_ids(tts)[0]
+    tts.reference_result = False
+    tts.on_reference = lambda _request_id, _path: pipeline.close_admission()
+
+    result = tts.succeed(request_id)
+
+    assert queue.enqueued == []
+    assert tts.discarded == [(request_id, result.reservation_key)]
+    assert pipeline.interaction_status("A") is SpeechInteractionStatus.FAILED
+    assert pipeline.is_quiescent()
+
+
 def test_c4_f1_duplicate_success_preserves_first_artifact_owner(
     qapp: QApplication,
 ) -> None:
@@ -2360,6 +2380,181 @@ def test_c4_f1_cancel_duplicate_and_delayed_release_converge(
     pipeline.shutdown()
 
     assert tts.released == [result.output_path.resolve()]
+    assert pipeline.is_quiescent()
+
+
+def test_c4f3_enqueue_reservation_blocks_direct_reentry(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+    reentered = False
+
+    def authorize(candidate: ActivationAttempt) -> bool:
+        nonlocal reentered
+        record = pipeline._interactions["interaction-a"].chunks[0]
+        if (
+            record.status is SpeechChunkStatus.READY
+            and record.enqueue_reservation is not None
+            and not reentered
+        ):
+            reentered = True
+            tts.complete_physically(request_id)
+        return candidate is activation
+
+    pipeline._activation_authorized = authorize
+    result = tts.succeed(request_id)
+    record = pipeline._interactions["interaction-a"].chunks[0]
+    committed_id = record.playback_item_id
+
+    assert reentered
+    assert len(queue.enqueued) == 1
+    interaction = pipeline._interactions["interaction-a"]
+    assert interaction.next_playback_index == 1
+    assert committed_id == queue.enqueued[0].item_id
+    assert record.enqueue_reservation is None
+
+    queue.start()
+    queue.finish()
+    pipeline.shutdown()
+
+    assert record.playback_item_id == committed_id
+    assert tts.released == [result.output_path.resolve()]
+    assert pipeline.is_quiescent()
+
+
+def test_c4f3_real_queue_keeps_output_until_exact_playback_release(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    class HeldReleaseBackend(QObject):
+        errorOccurred = Signal(object, str)
+        playbackStateChanged = Signal(object)
+        mediaStatusChanged = Signal(object)
+        positionChanged = Signal(int)
+
+        def setAudioOutput(self, _output: object) -> None:
+            pass
+
+        def setSource(self, _source: QUrl) -> None:
+            pass
+
+        def play(self) -> None:
+            self.playbackStateChanged.emit(
+                QMediaPlayer.PlaybackState.PlayingState
+            )
+
+        def stop(self) -> None:
+            self.playbackStateChanged.emit(
+                QMediaPlayer.PlaybackState.StoppedState
+            )
+
+        def deleteLater(self) -> None:
+            pass
+
+    activation = make_activation("activation-a")
+    tts = FakeTtsService()
+    backend = HeldReleaseBackend()
+    release_callbacks: list[object] = []
+    player = AudioPlayer(
+        media_player=backend,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+        backend_destroyed_connector=lambda _backend, callback: (
+            release_callbacks.append(callback)
+        ),
+    )
+    queue = AudioPlaybackQueue(player)
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,
+        activation_authorized=lambda candidate: candidate is activation,
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+    reentered = False
+
+    def authorize(candidate: ActivationAttempt) -> bool:
+        nonlocal reentered
+        record = pipeline._interactions["interaction-a"].chunks[0]
+        if (
+            record.status is SpeechChunkStatus.READY
+            and record.enqueue_reservation is not None
+            and not reentered
+        ):
+            reentered = True
+            tts.complete_physically(request_id)
+        return candidate is activation
+
+    pipeline._activation_authorized = authorize
+    output = tmp_path / "held-exact-playback.wav"
+    output.write_bytes(b"wav")
+    tts.succeed(request_id, output)
+    qapp.processEvents()
+
+    record = pipeline._interactions["interaction-a"].chunks[0]
+    assert reentered
+    assert record.status is SpeechChunkStatus.PLAYING
+    assert queue.current is not None
+    assert queue.pending == ()
+    assert len(release_callbacks) == 1
+
+    pipeline.cancel_interaction("interaction-a")
+    pipeline.close_admission()
+
+    assert tts.released == []
+    assert not pipeline.is_quiescent()
+    assert not queue.is_quiescent()
+    assert not player.is_quiescent()
+
+    release_callback = release_callbacks[0]
+    assert callable(release_callback)
+    release_callback()
+    qapp.processEvents()
+
+    assert tts.released == [output.resolve()]
+    assert pipeline.is_quiescent()
+    assert queue.is_quiescent()
+    assert player.is_quiescent()
+
+
+def test_c4f3_invalidated_enqueue_reservation_aborts_without_phantom_wait(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+
+    def cancel_when_reserved(candidate: ActivationAttempt) -> bool:
+        record = pipeline._interactions["interaction-a"].chunks[0]
+        if (
+            record.status is SpeechChunkStatus.READY
+            and record.enqueue_reservation is not None
+        ):
+            pipeline.cancel_interaction("interaction-a")
+        return candidate is activation
+
+    pipeline._activation_authorized = cancel_when_reserved
+    result = tts.succeed(request_id)
+    record = pipeline._interactions["interaction-a"].chunks[0]
+
+    assert queue.enqueued == []
+    assert record.playback_item_id is None
+    assert record.enqueue_reservation is None
+    assert pipeline._interactions["interaction-a"].next_playback_index == 0
+    assert tts.discarded == [(request_id, result.reservation_key)]
+    assert tts.released == []
+
+    pipeline.shutdown()
     assert pipeline.is_quiescent()
 
 

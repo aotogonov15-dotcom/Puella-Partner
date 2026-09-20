@@ -286,6 +286,7 @@ class AudioPlaybackQueue(QObject):
                     "item_cancelled",
                 )
             )
+        self._ensure_pump_progress()
         current_items = () if operation.current is None else (operation.current,)
         authorizing_items = (
             () if authorizing_target is None else (authorizing_target,)
@@ -510,13 +511,27 @@ class AudioPlaybackQueue(QObject):
         message: str,
     ) -> None:
         if self._authorizing is not item:
+            # A callback may already have settled this exact item.  Its stale
+            # outer continuation owns no terminal action, but it must preserve
+            # progress for any later pending work left without an owner.
+            self._ensure_pump_progress()
             return
         self._authorizing = None
         self._retire_items((item,))
         self.item_terminal.emit(
             PlaybackQueueTerminal(item, None, "cancelled", message)
         )
-        self._schedule_pump()
+        self._ensure_pump_progress()
+
+    def _ensure_pump_progress(self) -> None:
+        if (
+            self._accepts_new_items
+            and not self._clearing
+            and self._authorizing is None
+            and self._current is None
+            and self._pending
+        ):
+            self._schedule_pump()
 
     def _settle_unaccepted_current(
         self,

@@ -157,6 +157,10 @@ class _SpeechChunkRecord:
     artifact_ownership: AudioArtifactOwnership | None = None
     output_released: bool = False
     outstanding_accounted: bool = False
+    enqueue_reservation: _EnqueueReservation | None = field(
+        default=None,
+        repr=False,
+    )
 
     def snapshot(self) -> SpeechChunkSnapshot:
         return SpeechChunkSnapshot(
@@ -199,6 +203,23 @@ class _Interaction:
     user_submit_to_first_playback_ms: float | None = None
     last_playback_completed_at: float | None = None
     final_playback_completed_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _EnqueueReservation:
+    """Immutable right to hand one exact generated artifact to playback."""
+
+    interaction: _Interaction
+    record: _SpeechChunkRecord
+    interaction_id: str
+    chunk_index: int
+    speech_request_id: str | None
+    request_id: str
+    accepted_request: TtsAcceptedRequestIdentity | None
+    output_path: Path
+    reservation_key: str | None
+    artifact_ownership: AudioArtifactOwnership | None
+    playback_item_id: str
 
 
 @dataclass(frozen=True)
@@ -1240,7 +1261,27 @@ class AssistantSpeechPipeline(QObject):
                 break
             if record.request_id is None or record.output_path is None:
                 raise RuntimeError("ready speech chunk has incomplete correlation")
+            # Reserve the exact chunk before invoking any application callback.
+            # A reentrant pump must wait at this ordered position rather than
+            # consuming the same enqueue right or advancing its cursor.
+            if record.enqueue_reservation is not None:
+                break
+            reservation = _EnqueueReservation(
+                interaction,
+                record,
+                interaction.interaction_id,
+                record.chunk_index,
+                record.speech_request_id,
+                record.request_id,
+                record.accepted_request,
+                record.output_path,
+                record.reservation_key,
+                record.artifact_ownership,
+                uuid4().hex,
+            )
+            record.enqueue_reservation = reservation
             if not self._record_has_playback_authority(record):
+                self._release_enqueue_reservation(record, reservation)
                 self._stop_interaction(
                     interaction,
                     SpeechInteractionStatus.CANCELLED,
@@ -1249,38 +1290,60 @@ class AssistantSpeechPipeline(QObject):
                     notify=False,
                 )
                 return
-            # Advance the ordering cursor before the TTS handoff because the
-            # service may synchronously publish a physical-request terminal.
-            # Do not register a playback item until the media reference is
-            # actually acquired: a failed handoff has no playback release
-            # responsibility and therefore no source callback to await.
-            item_id = uuid4().hex
-            interaction.next_playback_index += 1
-            if not self._tts_service.reference_generated_output(
+            referenced = self._tts_service.reference_generated_output(
                 record.request_id, record.output_path
-            ):
-                if record.reservation_key is not None:
+            )
+            if not referenced:
+                reservation_owns_failure = (
+                    self._enqueue_reservation_matches_record(
+                        interaction,
+                        record,
+                        reservation,
+                    )
+                    and record.status is SpeechChunkStatus.READY
+                    and record.playback_item_id is None
+                )
+                self._release_enqueue_reservation(record, reservation)
+                if (
+                    reservation_owns_failure
+                    and record.reservation_key is not None
+                ):
                     self._tts_service.discard_generated_output(
                         record.request_id,
                         reservation_key=record.reservation_key,
                     )
-                record.status = SpeechChunkStatus.FAILED
-                self._stop_interaction(
-                    interaction,
-                    SpeechInteractionStatus.FAILED,
-                    "output_reference_failed",
-                    "音声出力の所有権を確認できませんでした。",
-                    chunk_index=record.chunk_index,
-                )
+                if reservation_owns_failure:
+                    record.status = SpeechChunkStatus.FAILED
+                    self._stop_interaction(
+                        interaction,
+                        SpeechInteractionStatus.FAILED,
+                        "output_reference_failed",
+                        "音声出力の所有権を確認できませんでした。",
+                        chunk_index=record.chunk_index,
+                    )
                 return
 
             # Referencing can be callback-capable in service/test adapters. If
             # authority changed, no player has seen this exact artifact yet, so
             # release the reference directly and keep the result cleanup-only.
-            if not self._record_has_playback_authority(record):
+            if (
+                not self._enqueue_reservation_is_current(
+                    interaction,
+                    record,
+                    reservation,
+                )
+                or not self._record_has_playback_authority(record)
+                or not self._enqueue_reservation_is_current(
+                    interaction,
+                    record,
+                    reservation,
+                )
+            ):
+                self._release_enqueue_reservation(record, reservation)
                 record.status = SpeechChunkStatus.DISCARDED
-                record.output_released = True
-                self._tts_service.release_generated_output(record.output_path)
+                if not record.output_released:
+                    record.output_released = True
+                    self._tts_service.release_generated_output(record.output_path)
                 if interaction.status is SpeechInteractionStatus.ACTIVE:
                     self._stop_interaction(
                         interaction,
@@ -1291,9 +1354,15 @@ class AssistantSpeechPipeline(QObject):
                     )
                 return
 
+            # Commit is one callback-free state transition.  From this point
+            # every callback observes the immutable item identity and the
+            # cursor already beyond this exact chunk.
+            item_id = reservation.playback_item_id
             record.playback_item_id = item_id
             record.status = SpeechChunkStatus.QUEUED
             self._playback_items[item_id] = record
+            interaction.next_playback_index += 1
+            self._release_enqueue_reservation(record, reservation)
 
             try:
                 self._playback_queue.enqueue(
@@ -1319,6 +1388,57 @@ class AssistantSpeechPipeline(QObject):
                         notify=False,
                     )
                 return
+
+    def _enqueue_reservation_is_current(
+        self,
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+        reservation: _EnqueueReservation,
+    ) -> bool:
+        return (
+            self._enqueue_reservation_matches_record(
+                interaction,
+                record,
+                reservation,
+            )
+            and interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.interaction_id == self._current_interaction_id
+            and interaction.next_playback_index == reservation.chunk_index
+            and record.status is SpeechChunkStatus.READY
+            and record.playback_item_id is None
+            and self._record_has_internal_playback_authority(record)
+        )
+
+    def _enqueue_reservation_matches_record(
+        self,
+        interaction: _Interaction,
+        record: _SpeechChunkRecord,
+        reservation: _EnqueueReservation,
+    ) -> bool:
+        return (
+            record.enqueue_reservation is reservation
+            and reservation.interaction is interaction
+            and reservation.record is record
+            and self._interactions.get(reservation.interaction_id) is interaction
+            and interaction.interaction_id == reservation.interaction_id
+            and reservation.chunk_index < len(interaction.chunks)
+            and interaction.chunks[reservation.chunk_index] is record
+            and record.chunk_index == reservation.chunk_index
+            and record.speech_request_id == reservation.speech_request_id
+            and record.request_id == reservation.request_id
+            and record.accepted_request is reservation.accepted_request
+            and record.output_path == reservation.output_path
+            and record.reservation_key == reservation.reservation_key
+            and record.artifact_ownership is reservation.artifact_ownership
+        )
+
+    @staticmethod
+    def _release_enqueue_reservation(
+        record: _SpeechChunkRecord,
+        reservation: _EnqueueReservation,
+    ) -> None:
+        if record.enqueue_reservation is reservation:
+            record.enqueue_reservation = None
 
     @tracks_quiescence
     def _on_generation_failed(self, failure: TtsFailure) -> None:

@@ -263,6 +263,138 @@ def test_c4_f1_newer_playback_from_authorization_prevents_old_play(
     assert "play" in backends[1].calls
 
 
+def test_c4f3_playing_authorization_shutdown_cannot_publish_started(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "playing-shutdown.wav"
+    path.write_bytes(b"wav")
+    backend = FakeMediaPlayer(auto_start=False)
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    armed = False
+    started = []
+    terminals = []
+    releases = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.source_released.connect(releases.append)
+
+    def authorize() -> bool:
+        if armed:
+            player.shutdown()
+        return True
+
+    assert player.play(path, playback_id="A", start_authorized=authorize)
+    attempt = player._current
+    assert attempt is not None and attempt.start_watchdog is not None
+    armed = True
+    backend.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    assert started == []
+    assert not attempt.started
+    assert not attempt.start_watchdog.isActive()
+    assert attempt.progress_watchdog is not None
+    assert not attempt.progress_watchdog.isActive()
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert [event.playback_id for event in releases] == ["A"]
+    assert player.is_quiescent()
+
+
+def test_c4f3_playing_authorization_targeted_stop_cannot_publish_started(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "playing-stop.wav"
+    path.write_bytes(b"wav")
+    backend = FakeMediaPlayer(auto_start=False)
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    armed = False
+    started = []
+    terminals = []
+    releases = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+    player.source_released.connect(releases.append)
+
+    def authorize() -> bool:
+        if armed:
+            player.stop(playback_id="A")
+        return True
+
+    assert player.play(path, playback_id="A", start_authorized=authorize)
+    attempt = player._current
+    assert attempt is not None
+    armed = True
+    backend.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    assert started == []
+    assert not attempt.started
+    assert attempt.progress_watchdog is not None
+    assert not attempt.progress_watchdog.isActive()
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert [event.playback_id for event in releases] == ["A"]
+    assert player.is_quiescent()
+
+
+def test_c4f3_playing_authorization_replacement_cannot_mutate_new_attempt(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "playing-old.wav"
+    second = tmp_path / "playing-new.wav"
+    first.write_bytes(b"wav")
+    second.write_bytes(b"wav")
+    backends = [FakeMediaPlayer(auto_start=False), FakeMediaPlayer()]
+    player = AudioPlayer(
+        media_player_factory=lambda: backends.pop(0),
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    armed = False
+    started = []
+    terminals = []
+    player.playback_attempt_started.connect(started.append)
+    player.playback_terminal.connect(terminals.append)
+
+    def authorize_old() -> bool:
+        nonlocal armed
+        if armed:
+            armed = False
+            assert player.play(second, playback_id="B")
+        return True
+
+    assert player.play(first, playback_id="A", start_authorized=authorize_old)
+    old_attempt = player._current
+    assert old_attempt is not None and old_attempt.backend is not None
+    old_backend = old_attempt.backend
+    armed = True
+    old_backend.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    assert [event.playback_id for event in started] == ["B"]
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("A", "cancelled")
+    ]
+    assert not old_attempt.started
+    assert old_attempt.progress_watchdog is not None
+    assert not old_attempt.progress_watchdog.isActive()
+    assert player.current_playback_id == "B"
+
+    player.stop()
+    flush_deletes(qapp)
+
+
 def test_c4_j_cleanup_waits_for_physical_source_release_barrier(
     qapp: QApplication,
     tmp_path: Path,
