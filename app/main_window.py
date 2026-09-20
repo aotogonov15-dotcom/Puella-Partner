@@ -142,6 +142,7 @@ class MainWindow(QMainWindow):
         self._chat_begin_generation = 0
         self._is_closing = False
         self._accepts_new_interactions = True
+        self._provider_admission_closed = False
         self._shutdown_started = False
         self._final_close_authorized = False
         self._current_chat_was_cancelled = False
@@ -291,7 +292,19 @@ class MainWindow(QMainWindow):
 
         self._is_closing = True
         self._accepts_new_interactions = False
+        self._close_chat_provider_admission()
+        # Stop every admitted worker before activation invalidation publishes
+        # synchronous coordinator callbacks. A start-time gate independently
+        # protects externally initiated coordinator shutdown.
+        for record in tuple(self._chat_records.values()):
+            if record.worker is not None:
+                record.worker.request_stop()
         self._activation_coordinator.begin_shutdown()
+
+    def _close_chat_provider_admission(self) -> None:
+        if self._provider_admission_closed:
+            return
+        self._provider_admission_closed = True
         close_chat_admission = getattr(
             self._chat_service,
             "close_admission",
@@ -299,11 +312,6 @@ class MainWindow(QMainWindow):
         )
         if callable(close_chat_admission):
             close_chat_admission()
-        # A waiting/racing runner observes cooperative stop before the global
-        # DRAINING state becomes externally visible.
-        for record in tuple(self._chat_records.values()):
-            if record.worker is not None:
-                record.worker.request_stop()
 
     @tracks_quiescence
     def begin_shutdown(self) -> None:
@@ -435,6 +443,13 @@ class MainWindow(QMainWindow):
     def _on_activation_state_changed(self, _snapshot: object) -> None:
         """Retire requests immediately when their C-C1 authority is lost."""
 
+        if self._activation_coordinator.shutdown_started:
+            self._is_closing = True
+            self._accepts_new_interactions = False
+            self._close_chat_provider_admission()
+            for record in tuple(self._chat_records.values()):
+                if record.worker is not None:
+                    record.worker.request_stop()
         self._cancel_unauthorized_chat_requests()
         self._refresh_chat_panel_state()
 
@@ -501,6 +516,9 @@ class MainWindow(QMainWindow):
             message,
             instructions=record.ownership.instructions,
             interaction_id=interaction_id,
+            provider_start_authorized=lambda owned=record.ownership: (
+                self._chat_provider_start_authorized(owned)
+            ),
         )
         record.worker = worker
         self._chat_worker = worker
@@ -984,6 +1002,24 @@ class MainWindow(QMainWindow):
             and self._chat_activation is record.ownership.activation
             and self._chat_request_registry.is_authoritative(record.ownership)
             and not self._is_closing
+        )
+
+    def _chat_provider_start_authorized(
+        self,
+        ownership: ActivationOwnedChatRequest,
+    ) -> bool:
+        """Revalidate exact request authority immediately before provider entry."""
+
+        if self._activation_coordinator.shutdown_started:
+            self._close_chat_provider_admission()
+            return False
+        service_accepts = getattr(self._chat_service, "accepts_new_requests", True)
+        return (
+            not self._provider_admission_closed
+            and self._accepts_new_interactions
+            and not self._is_closing
+            and service_accepts is not False
+            and self._chat_request_registry.is_authoritative(ownership)
         )
 
     def _refresh_chat_panel_state(self) -> None:

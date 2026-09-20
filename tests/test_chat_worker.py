@@ -219,6 +219,34 @@ def test_stop_before_run_skips_service_and_emits_cancelled_then_finished_once(
     assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
 
 
+def test_provider_start_revalidates_after_request_acceptance(
+    qapp: QApplication,
+) -> None:
+    service = MetricsChatService()
+    authorization_checks: list[bool] = []
+    worker = ChatWorker(
+        service,  # type: ignore[arg-type]
+        "accepted before shutdown",
+        provider_start_authorized=lambda: (
+            authorization_checks.append(True) or False
+        ),
+    )
+    cancelled: list[str] = []
+    finished: list[str] = []
+    worker.signals.cancelled.connect(
+        lambda interaction_id, _timing: cancelled.append(interaction_id)
+    )
+    worker.signals.finished.connect(finished.append)
+
+    worker.run()
+
+    assert authorization_checks == [True]
+    assert service.requests == []
+    assert cancelled == [worker.interaction_id]
+    assert finished == [worker.interaction_id]
+    assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+
+
 def test_delta_callback_stop_blocks_partial_late_delta_and_success(
     qapp: QApplication,
 ) -> None:

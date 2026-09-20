@@ -38,6 +38,8 @@ class ChatPanel(QWidget):
         self._accepts_messages = True
         self._messages: list[_ChatMessage] = []
         self._next_message_id = 1
+        self._history_render_active = False
+        self._history_render_pending = False
 
         self._build_ui()
         self._connect_signals()
@@ -200,9 +202,20 @@ class ChatPanel(QWidget):
         )
 
     def _render_history(self) -> None:
-        self.history_edit.setPlainText(
-            "\n".join(
-                f"{message.speaker}: {message.text}" for message in self._messages
-            )
-        )
-        self.history_edit.moveCursor(QTextCursor.MoveOperation.End)
+        """Project the latest message model without nesting document writes."""
+
+        self._history_render_pending = True
+        if self._history_render_active:
+            return
+
+        self._history_render_active = True
+        try:
+            while self._history_render_pending:
+                self._history_render_pending = False
+                projection = "\n".join(
+                    f"{message.speaker}: {message.text}" for message in self._messages
+                )
+                self.history_edit.setPlainText(projection)
+                self.history_edit.moveCursor(QTextCursor.MoveOperation.End)
+        finally:
+            self._history_render_active = False

@@ -33,6 +33,7 @@ class ChatWorkerControl:
         self._stop_requested = Event()
         self._state_lock = RLock()
         self._run_started = False
+        self._provider_started = False
         self._terminal_kind: ChatWorkerTerminalKind | None = None
 
     def request_stop(self) -> bool:
@@ -61,6 +62,29 @@ class ChatWorkerControl:
             if self._terminal_kind is None:
                 self._terminal_kind = terminal_kind
             return self._terminal_kind
+
+    def authorize_provider_start(self, authorization: Callable[[], bool]) -> bool:
+        """Linearize the one provider-entry decision against cancellation."""
+
+        with self._state_lock:
+            if (
+                self._provider_started
+                or self._terminal_kind is not None
+                or self._stop_requested.is_set()
+            ):
+                return False
+            try:
+                authorized = authorization()
+            except Exception:
+                authorized = False
+            if (
+                not authorized
+                or self._terminal_kind is not None
+                or self._stop_requested.is_set()
+            ):
+                return False
+            self._provider_started = True
+            return True
 
     def deliver_if_active(self, callback: Callable[[], None]) -> bool:
         """Linearize a callback against stop acceptance and terminal claims."""
@@ -100,6 +124,7 @@ class ChatWorker(QRunnable):
         timer: Callable[[], float] = perf_counter,
         interaction_id: str | None = None,
         control: ChatWorkerControl | None = None,
+        provider_start_authorized: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.service = service
@@ -108,6 +133,7 @@ class ChatWorker(QRunnable):
         self.interaction_id = interaction_id or uuid4().hex
         self._timer = timer
         self.control = control or ChatWorkerControl()
+        self._provider_start_authorized = provider_start_authorized or (lambda: True)
         self.signals = ChatWorkerSignals()
 
     def request_stop(self) -> bool:
@@ -175,6 +201,7 @@ class ChatWorker(QRunnable):
 
     def _generate_reply(self) -> tuple[str, ChatTimingMetrics]:
         self._raise_if_stopped()
+        self._raise_if_provider_start_rejected()
         if hasattr(self.service, "stream_reply_with_metrics"):
             accumulated_reply = ""
 
@@ -248,6 +275,12 @@ class ChatWorker(QRunnable):
 
     def _raise_if_stopped(self) -> None:
         if self.is_stop_requested():
+            self._raise_cancelled()
+
+    def _raise_if_provider_start_rejected(self) -> None:
+        if not self.control.authorize_provider_start(
+            self._provider_start_authorized
+        ):
             self._raise_cancelled()
 
     def _raise_cancelled(self) -> None:

@@ -22,6 +22,19 @@ class NeverRunChatService:
         raise AssertionError(f"unexpected run: {user_text=}, {instructions=}")
 
 
+class AdmissionTrackingChatService:
+    def __init__(self) -> None:
+        self.accepts_new_requests = True
+        self.provider_entries: list[str] = []
+
+    def close_admission(self) -> None:
+        self.accepts_new_requests = False
+
+    def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
+        self.provider_entries.append(user_text)
+        return f"reply: {user_text}: {instructions}"
+
+
 class ManualExecutionHandle:
     def __init__(self, worker: ChatWorker) -> None:
         self.identity = SimpleNamespace(
@@ -101,6 +114,13 @@ def switch_to(
     assert coordinator.commit(activation).outcome.value == "committed"
     assert window.bind_chat_activation(activation)
     return activation
+
+
+def rendered_message_model(window: MainWindow) -> str:
+    return "\n".join(
+        f"{message.speaker}: {message.text}"
+        for message in window.chat_panel._messages
+    )
 
 
 def test_c3_request_captures_immutable_activation_and_separate_request_identity(
@@ -388,3 +408,162 @@ def test_c3_new_work_is_rejected_until_new_authority_is_explicitly_bound(
     assert window._chat_records[worker_b.interaction_id].ownership.activation is (
         activation_b
     )
+
+
+@pytest.mark.parametrize(
+    "callback_path",
+    ["partial", "success", "failure", "cancellation", "worker_finished"],
+)
+def test_f1_contents_change_nested_b_render_supersedes_outer_a_projection(
+    qapp: QApplication,
+    callback_path: str,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    worker_a = submit(window, "ask A")
+    reentered: list[ChatWorker] = []
+    speech_calls: list[tuple[str, str]] = []
+    window._speech_pipeline = SimpleNamespace(
+        current_interaction_id=None,
+        cancel_interaction=lambda interaction_id: speech_calls.append(
+            ("cancel", interaction_id)
+        ),
+        interaction_status=lambda interaction_id: speech_calls.append(
+            ("status", interaction_id)
+        ),
+        finish_interaction=lambda interaction_id, _reply: speech_calls.append(
+            ("finish", interaction_id)
+        ),
+        abort_interaction=lambda interaction_id: speech_calls.append(
+            ("abort", interaction_id)
+        ),
+    )
+
+    def activate_and_render_b(*_args: object) -> None:
+        if reentered:
+            return
+        switch_to(window, coordinator, "b")
+        worker_b = submit(window, "ask B")
+        reentered.append(worker_b)
+        worker_b.signals.partial_reply_ready.emit(
+            worker_b.interaction_id,
+            "B owns the visible document",
+        )
+
+    window.history_edit.document().contentsChange.connect(activate_and_render_b)
+
+    if callback_path == "partial":
+        worker_a.signals.partial_reply_ready.emit(
+            worker_a.interaction_id,
+            "A partial before supersession",
+        )
+    elif callback_path == "success":
+        worker_a.signals.reply_ready.emit(
+            worker_a.interaction_id,
+            "A final before supersession",
+            ChatTimingMetrics(),
+        )
+    elif callback_path == "failure":
+        worker_a.signals.error_occurred.emit(
+            worker_a.interaction_id,
+            "A error before supersession",
+            ChatTimingMetrics(),
+        )
+    elif callback_path == "cancellation":
+        worker_a.signals.cancelled.emit(
+            worker_a.interaction_id,
+            ChatTimingMetrics(),
+        )
+    else:
+        worker_a.signals.finished.emit(worker_a.interaction_id)
+
+    assert len(reentered) == 1
+    worker_b = reentered[0]
+    assert window._chat_worker is worker_b
+    assert window.chat_panel._is_submitting
+    assert window.send_button.text() == "割り込み送信"
+    assert window.history_edit.toPlainText() == rendered_message_model(window)
+    assert window.history_edit.toPlainText().count("あなた: ask A") == 1
+    assert "B: B owns the visible document" in window.history_edit.toPlainText()
+    assert ("finish", worker_a.interaction_id) not in speech_calls
+    assert ("abort", worker_a.interaction_id) not in speech_calls
+
+
+def test_f1_normal_shutdown_closes_provider_before_activation_notification(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    service = AdmissionTrackingChatService()
+    window = MainWindow(
+        chat_service=service,  # type: ignore[arg-type]
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+    worker_a = submit(window, "queued A")
+    observations: list[tuple[bool, bool]] = []
+    coordinator.state_changed.connect(
+        lambda _snapshot: observations.append(
+            (service.accepts_new_requests, worker_a.is_stop_requested())
+        )
+    )
+
+    window.close_admission()
+    worker_count = len(runner.workers)
+    window._on_message_submitted("rejected after shutdown")
+    worker_a.run()
+    worker_a.signals.reply_ready.emit(
+        worker_a.interaction_id,
+        "late provider completion",
+        ChatTimingMetrics(),
+    )
+
+    assert observations == [(False, True)]
+    assert not service.accepts_new_requests
+    assert service.provider_entries == []
+    assert len(runner.workers) == worker_count
+    assert "late provider completion" not in window.history_edit.toPlainText()
+
+
+def test_f1_external_shutdown_rejects_queued_start_before_window_listener(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    service = AdmissionTrackingChatService()
+    queued: list[ChatWorker] = []
+    observations: list[tuple[bool, bool, int]] = []
+
+    def adversarial_first_listener(_snapshot: object) -> None:
+        if not coordinator.shutdown_started or not queued:
+            return
+        queued[0].run()
+        observations.append(
+            (
+                service.accepts_new_requests,
+                activation_a.has_authority,
+                len(service.provider_entries),
+            )
+        )
+
+    coordinator.state_changed.connect(adversarial_first_listener)
+    window = MainWindow(
+        chat_service=service,  # type: ignore[arg-type]
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+    queued.append(submit(window, "queued before external shutdown"))
+
+    assert coordinator.begin_shutdown()
+
+    assert observations == [(False, False, 0)]
+    assert not service.accepts_new_requests
+    assert service.provider_entries == []
+    assert queued[0].is_stop_requested()
+    assert not window.accepts_new_interactions
