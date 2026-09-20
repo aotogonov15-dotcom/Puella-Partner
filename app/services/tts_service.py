@@ -648,6 +648,17 @@ class _WorkerGenerationRecord:
     request_timer: QTimer | None = None
     shutdown_timer: QTimer | None = None
     forced_stop_timer: QTimer | None = None
+    lifecycle_owner: _WorkerLifecycleOwnership | None = None
+
+
+@dataclass(frozen=True)
+class _WorkerLifecycleOwnership:
+    """Exact Session lifecycle that exclusively owns one worker generation."""
+
+    submission_request_id: str
+    worker_generation: int
+    character_session_id: str
+    runtime_generation: str | None = None
 
 
 @dataclass
@@ -675,6 +686,7 @@ class _TerminalizationBatch:
 @dataclass
 class _WorkerGenerationTransition:
     worker: _WorkerGenerationRecord
+    lifecycle_owner: _WorkerLifecycleOwnership | None = None
     reason: str | None = None
     initiator_depth: int = 0
     finalizer_active: bool = False
@@ -711,17 +723,9 @@ class _WorkerGenerationTransition:
 @dataclass(frozen=True)
 class _RuntimeRetirement:
     worker_generation: int
+    runtime_generation: str | None
     character_session_id: str | None
     reason: str
-
-
-@dataclass(frozen=True)
-class _PreparedVoiceRetirementOwner:
-    """Exact Session/Runtime lifecycle that owns binding-loss retirement."""
-
-    worker_generation: int
-    runtime_generation: str
-    character_session_id: str
 
 
 class TtsService(QObject):
@@ -830,9 +834,6 @@ class TtsService(QObject):
         self._preload_request_id: str | None = None
         self._last_preload_failure: TtsPreloadFailure | None = None
         self._prepared_voice_binding: PreparedVoiceBinding | None = None
-        self._prepared_voice_retirement_owner: _PreparedVoiceRetirementOwner | None = (
-            None
-        )
         self._intended_reference: VoiceReferenceSnapshot | None = None
         self._reference_epoch = 0
 
@@ -970,23 +971,23 @@ class TtsService(QObject):
         self,
         binding: PreparedVoiceBinding,
     ) -> bool:
-        """Make loss of one exact Session binding a Runtime retirement event."""
+        """Compatibility verification for already-authoritative ownership.
 
-        if (
-            binding.character_session_id is None
-            or not self.is_prepared_voice_binding_current(binding)
-        ):
-            return False
-        owner = _PreparedVoiceRetirementOwner(
-            worker_generation=binding.worker_generation,
-            runtime_generation=binding.runtime_generation,
-            character_session_id=binding.character_session_id,
+        Lifecycle retirement responsibility begins when the Session is assigned
+        its worker generation.  This method intentionally cannot create,
+        transfer, or restore that responsibility from PreparedVoice metadata.
+        """
+
+        worker = self._current_worker
+        owner = worker.lifecycle_owner if worker is not None else None
+        return bool(
+            binding.character_session_id is not None
+            and self.is_prepared_voice_binding_current(binding)
+            and owner is not None
+            and owner.worker_generation == binding.worker_generation
+            and owner.runtime_generation == binding.runtime_generation
+            and owner.character_session_id == binding.character_session_id
         )
-        existing = self._prepared_voice_retirement_owner
-        if existing is not None and existing != owner:
-            return False
-        self._prepared_voice_retirement_owner = owner
-        return True
 
     @property
     def worker_startup_required(self) -> bool:
@@ -1233,9 +1234,10 @@ class TtsService(QObject):
                 _WorkerLifecycle.RUNNING,
             }
             and self._generation_transition is None
+            and self._request_assignment_eligible(worker, request)
         ):
-            worker.capability_negotiation_request = request
-            self._assign_preload_physical_ownership(worker, request)
+            if self._assign_preload_physical_ownership(worker, request):
+                worker.capability_negotiation_request = request
         self._set_preload_state(TtsPreloadState.LOADING)
         if self._closing or not self._accepts_new_requests:
             return request_id
@@ -1556,18 +1558,119 @@ class TtsService(QObject):
         self,
         worker: _WorkerGenerationRecord,
         request: _QueuedPreloadRequest,
-    ) -> None:
+    ) -> bool:
+        if not self._associate_worker_lifecycle(
+            worker,
+            submission_request_id=request.request_id,
+            character_session_id=request.lifecycle_owner_id,
+        ):
+            return False
         worker.preload_lifecycle_owner_id = request.lifecycle_owner_id
         worker.preload_cleanup_request_id = request.request_id
         worker.preload_cleanup_owner_id = request.lifecycle_owner_id
         if request.lifecycle_owner_id is None:
-            return
+            return True
         ownership = self._ensure_preload_physical_ownership(
             request_id=request.request_id,
             lifecycle_owner_id=request.lifecycle_owner_id,
         )
         ownership.worker_generation = worker.generation
         ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+        return True
+
+    def _associate_worker_lifecycle(
+        self,
+        worker: _WorkerGenerationRecord,
+        *,
+        submission_request_id: str,
+        character_session_id: str | None,
+        runtime_generation: str | None = None,
+    ) -> bool:
+        """Assign or verify the one exact Session owner of a worker generation."""
+
+        if character_session_id is None:
+            return worker.lifecycle_owner is None
+        if (
+            not self._owns_worker(worker)
+            or worker.lifecycle
+            not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
+            or self._generation_transition is not None
+        ):
+            return False
+        owner = worker.lifecycle_owner
+        if owner is None:
+            worker.lifecycle_owner = _WorkerLifecycleOwnership(
+                submission_request_id=submission_request_id,
+                worker_generation=worker.generation,
+                character_session_id=character_session_id,
+                runtime_generation=runtime_generation,
+            )
+            return True
+        if (
+            owner.worker_generation != worker.generation
+            or owner.character_session_id != character_session_id
+        ):
+            return False
+        if runtime_generation is None or owner.runtime_generation == runtime_generation:
+            return True
+        if owner.runtime_generation is not None:
+            return False
+        worker.lifecycle_owner = _WorkerLifecycleOwnership(
+            submission_request_id=owner.submission_request_id,
+            worker_generation=owner.worker_generation,
+            character_session_id=owner.character_session_id,
+            runtime_generation=runtime_generation,
+        )
+        return True
+
+    def _worker_lifecycle_matches(
+        self,
+        worker: _WorkerGenerationRecord,
+        *,
+        character_session_id: str,
+        worker_generation: int,
+        runtime_generation: str | None = None,
+    ) -> bool:
+        """Central assignment/retirement eligibility rule for explicit work."""
+
+        owner = worker.lifecycle_owner
+        return bool(
+            self._owns_worker(worker)
+            and owner is not None
+            and owner.worker_generation == worker_generation == worker.generation
+            and owner.character_session_id == character_session_id
+            and (
+                runtime_generation is None
+                or owner.runtime_generation == runtime_generation
+            )
+        )
+
+    def _request_assignment_eligible(
+        self,
+        worker: _WorkerGenerationRecord,
+        request: _QueuedRequest,
+    ) -> bool:
+        """Return whether queued work may use this physical generation."""
+
+        if isinstance(request, _QueuedPreloadRequest):
+            owner_id = request.lifecycle_owner_id
+            owner = worker.lifecycle_owner
+            if owner_id is None:
+                return owner is None
+            return bool(owner is None or owner.character_session_id == owner_id)
+        character_session_id = getattr(request, "character_session_id", None)
+        required_generation = getattr(request, "required_worker_generation", None)
+        runtime_generation = getattr(request, "runtime_generation", None)
+        if character_session_id is None:
+            return True
+        if required_generation is None:
+            return False
+        return self._worker_lifecycle_matches(
+            worker,
+            character_session_id=character_session_id,
+            worker_generation=required_generation,
+            runtime_generation=runtime_generation,
+        )
 
     def _mark_preload_without_physical_allocation(
         self,
@@ -1668,6 +1771,21 @@ class TtsService(QObject):
                 request,
                 "duplicate_request_id",
                 "TTS request IDが重複しています。",
+                retirement_required=False,
+            )
+            return request_id
+        if not self._associate_worker_lifecycle(
+            worker,
+            submission_request_id=request_id,
+            character_session_id=character_session_id,
+            runtime_generation=runtime_generation,
+        ):
+            self._emit_failure(
+                request,
+                "runtime_unavailable",
+                "character claimのworker generationは別のsessionが所有しています。",
+                stage="claim",
+                reason="worker_lifecycle_owned_by_other_session",
                 retirement_required=False,
             )
             return request_id
@@ -2182,10 +2300,11 @@ class TtsService(QObject):
             worker = transition.worker
             if (
                 not self._owns_worker(worker)
-                or (
-                    character_session_id is not None
-                    and worker.character_session_id is not None
-                    and worker.character_session_id != character_session_id
+                or not self._retirement_target_matches(
+                    worker,
+                    worker_generation=worker_generation,
+                    character_session_id=character_session_id,
+                    transition=transition,
                 )
             ):
                 return False
@@ -2225,32 +2344,67 @@ class TtsService(QObject):
             worker is None
             or not self._owns_worker(worker)
             or worker.generation != worker_generation
-            or (
-                character_session_id is not None
-                and worker.character_session_id is not None
-                and worker.character_session_id != character_session_id
+            or not self._retirement_target_matches(
+                worker,
+                worker_generation=worker_generation,
+                character_session_id=character_session_id,
             )
         ):
             return None
-        retirement = _RuntimeRetirement(
-            worker_generation=worker_generation,
-            character_session_id=character_session_id,
-            reason=reason,
+        owner = worker.lifecycle_owner
+        runtime_generation = (
+            owner.runtime_generation if owner is not None else worker.runtime_generation
         )
         existing = self._runtime_retirement
-        if existing is not None and existing != retirement:
-            return None
+        if existing is not None:
+            if (
+                existing.worker_generation != worker_generation
+                or existing.runtime_generation != runtime_generation
+                or existing.character_session_id != character_session_id
+            ):
+                return None
+            retirement = existing
+        else:
+            retirement = _RuntimeRetirement(
+                worker_generation=worker_generation,
+                runtime_generation=runtime_generation,
+                character_session_id=character_session_id,
+                reason=reason,
+            )
 
         transition = self._enter_generation_transition(
             worker,
             freeze_failure_membership=freeze_failure_membership,
-            notify_prepared_voice_invalidation=False,
         )
         if transition is None:
             return None
-        transition.reason = f"runtime_retirement:{reason}"
+        if transition.reason == "worker_retirement":
+            transition.reason = f"runtime_retirement:{retirement.reason}"
         self._runtime_retirement = retirement
         return transition
+
+    def _retirement_target_matches(
+        self,
+        worker: _WorkerGenerationRecord,
+        *,
+        worker_generation: int,
+        character_session_id: str | None,
+        transition: _WorkerGenerationTransition | None = None,
+    ) -> bool:
+        """Match an exact saved lifecycle; ``None`` is never a Session wildcard."""
+
+        owner = (
+            transition.lifecycle_owner
+            if transition is not None
+            else worker.lifecycle_owner
+        )
+        if owner is None:
+            return character_session_id is None
+        return bool(
+            character_session_id is not None
+            and owner.worker_generation == worker_generation
+            and owner.character_session_id == character_session_id
+        )
 
     def retire_runtime(
         self,
@@ -2635,14 +2789,25 @@ class TtsService(QObject):
         if state == QProcess.ProcessState.Starting:
             return
 
-        request = self._queue.popleft()
         worker = self._current_worker
         if worker is None:
             raise RuntimeError("running process has no worker generation record")
+        request = next(
+            (
+                queued
+                for queued in self._queue
+                if self._request_assignment_eligible(worker, queued)
+            ),
+            None,
+        )
+        if request is None:
+            return
+        self._queue = deque(queued for queued in self._queue if queued is not request)
         request.lifecycle = _RequestLifecycle.DISPATCHED
         request.dispatched_generation = worker.generation
         if isinstance(request, _QueuedPreloadRequest):
-            self._assign_preload_physical_ownership(worker, request)
+            if not self._assign_preload_physical_ownership(worker, request):
+                raise RuntimeError("preload lost worker lifecycle assignment")
         self._active = request
         self._send_active_request()
 
@@ -2701,6 +2866,7 @@ class TtsService(QObject):
             generation=self._worker_generation,
             process=self._process,
         )
+        self._current_worker = worker
         worker.start_timer = self._make_timer(
             lambda owned_worker=worker: self._on_start_timeout(owned_worker)
         )
@@ -2720,11 +2886,11 @@ class TtsService(QObject):
             None,
         )
         if worker.capability_negotiation_request is not None:
-            self._assign_preload_physical_ownership(
+            if not self._assign_preload_physical_ownership(
                 worker,
                 worker.capability_negotiation_request,
-            )
-        self._current_worker = worker
+            ):
+                raise RuntimeError("new worker rejected its initial lifecycle owner")
         self._connect_process(worker)
 
         process = worker.process
@@ -2795,6 +2961,12 @@ class TtsService(QObject):
             and worker is not None
             and worker.generation == worker_generation
             and worker.runtime_generation == runtime_generation
+            and self._worker_lifecycle_matches(
+                worker,
+                character_session_id=character_session_id,
+                worker_generation=worker_generation,
+                runtime_generation=runtime_generation,
+            )
             and worker.character_session_id == character_session_id
             and self.supports_character_sessions
         )
@@ -2965,7 +3137,8 @@ class TtsService(QObject):
         A stale binding must never retire whichever generation is current now.
         """
 
-        owner = self._prepared_voice_retirement_owner
+        worker = self._current_worker
+        owner = worker.lifecycle_owner if worker is not None else None
         if (
             owner is None
             or binding.worker_generation != owner.worker_generation
@@ -2973,7 +3146,6 @@ class TtsService(QObject):
             or binding.character_session_id != owner.character_session_id
         ):
             return None
-        worker = self._current_worker
         if (
             worker is None
             or not self._owns_worker(worker)
@@ -3010,21 +3182,43 @@ class TtsService(QObject):
         binding = self._prepared_voice_binding
         if binding is None:
             return
-        self._prepare_binding_invalidation_retirement(binding)
+        transition = self._prepare_binding_invalidation_retirement(binding)
+        retirement = self._runtime_retirement
+        if (
+            retirement is not None
+            and (
+                retirement.worker_generation != binding.worker_generation
+                or retirement.character_session_id != binding.character_session_id
+            )
+        ):
+            retirement = None
+        if transition is not None:
+            transition.initiator_depth += 1
         logger.info(
             "Prepared voice binding invalidated (%s, worker_generation=%s)",
             reason,
             binding.worker_generation,
         )
         self._prepared_voice_binding = None
-        self.prepared_voice_binding_invalidated.emit(
-            TtsPreparedVoiceBindingInvalidated(
-                worker_generation=binding.worker_generation,
-                runtime_generation=binding.runtime_generation,
-                character_session_id=binding.character_session_id,
-                reason=reason,
+        try:
+            self.prepared_voice_binding_invalidated.emit(
+                TtsPreparedVoiceBindingInvalidated(
+                    worker_generation=binding.worker_generation,
+                    runtime_generation=binding.runtime_generation,
+                    character_session_id=binding.character_session_id,
+                    reason=reason,
+                )
             )
-        )
+        finally:
+            if retirement is not None:
+                self.retire_runtime(
+                    retirement.reason,
+                    worker_generation=retirement.worker_generation,
+                    character_session_id=retirement.character_session_id,
+                )
+            if transition is not None:
+                transition.initiator_depth -= 1
+                self._try_complete_generation_transition(transition)
 
     def _clear_worker_capability_negotiation(
         self,
@@ -3053,12 +3247,14 @@ class TtsService(QObject):
 
         if not self._owns_current_runtime(worker):
             return None
-        return self._enter_generation_transition(
+        transition = self._enter_generation_transition(
             worker,
             freeze_failure_membership=True,
-            prepared_voice_invalidation_reason=reason,
             acquire_initiator=True,
         )
+        if transition is not None:
+            self._invalidate_prepared_voice_binding(reason)
+        return transition
 
     def _finish_runtime_mismatch_transition_after_notification(
         self,
@@ -3141,7 +3337,7 @@ class TtsService(QObject):
         self,
         worker: _WorkerGenerationRecord,
         runtime_generation: str,
-    ) -> None:
+    ) -> bool:
         previous = worker.runtime_generation
         if previous is not None and previous != runtime_generation:
             logger.info(
@@ -3149,7 +3345,56 @@ class TtsService(QObject):
                 worker.generation,
             )
             self._invalidate_prepared_voice_binding("runtime generation changed")
+        owner = worker.lifecycle_owner
+        if previous is not None and previous != runtime_generation and owner is not None:
+            # A validated Runtime identity is immutable for an exact Session
+            # lifecycle. The mismatch path may retire it, but cannot retarget it.
+            transition = self._prepare_runtime_retirement_transition(
+                "worker_failure",
+                worker_generation=owner.worker_generation,
+                character_session_id=owner.character_session_id,
+                freeze_failure_membership=True,
+            )
+            if transition is not None:
+                self.retire_runtime(
+                    "worker_failure",
+                    worker_generation=owner.worker_generation,
+                    character_session_id=owner.character_session_id,
+                )
+            return False
+        if owner is not None:
+            if (
+                owner.runtime_generation is not None
+                and owner.runtime_generation != runtime_generation
+            ):
+                logger.info(
+                    "Ignored replacement Runtime identity for owned lifecycle "
+                    "(worker_generation=%s)",
+                    worker.generation,
+                )
+                self._invalidate_prepared_voice_binding("runtime generation changed")
+                transition = self._prepare_runtime_retirement_transition(
+                    "worker_failure",
+                    worker_generation=owner.worker_generation,
+                    character_session_id=owner.character_session_id,
+                    freeze_failure_membership=True,
+                )
+                if transition is not None:
+                    self.retire_runtime(
+                        "worker_failure",
+                        worker_generation=owner.worker_generation,
+                        character_session_id=owner.character_session_id,
+                    )
+                return False
+            if not self._associate_worker_lifecycle(
+                worker,
+                submission_request_id=owner.submission_request_id,
+                character_session_id=owner.character_session_id,
+                runtime_generation=runtime_generation,
+            ):
+                return False
         worker.runtime_generation = runtime_generation
+        return True
 
     def _install_prepared_voice_binding(
         self,
@@ -3220,8 +3465,9 @@ class TtsService(QObject):
             return
 
         if isinstance(request, _QueuedPreloadRequest):
+            if not self._assign_preload_physical_ownership(worker, request):
+                raise RuntimeError("preload dispatch violated lifecycle ownership")
             worker.capability_negotiation_request = request
-            self._assign_preload_physical_ownership(worker, request)
             worker.readiness_state = TtsPreloadState.LOADING
             worker.readiness_request_id = request.request_id
             payload = {
@@ -3239,6 +3485,12 @@ class TtsService(QObject):
                 not self._owns_current_runtime(worker)
                 or worker.generation != request.required_worker_generation
                 or worker.runtime_generation != request.runtime_generation
+                or not self._worker_lifecycle_matches(
+                    worker,
+                    character_session_id=request.character_session_id,
+                    worker_generation=request.required_worker_generation,
+                    runtime_generation=request.runtime_generation,
+                )
                 or worker.character_session_mode
                 != EXPLICIT_CHARACTER_SESSION_MODE
                 or not self.supports_character_sessions
@@ -3276,6 +3528,12 @@ class TtsService(QObject):
                 request.required_worker_generation != worker.generation
                 or request.runtime_generation != worker.runtime_generation
                 or request.character_session_id != worker.character_session_id
+                or not self._worker_lifecycle_matches(
+                    worker,
+                    character_session_id=request.character_session_id or "",
+                    worker_generation=request.required_worker_generation or -1,
+                    runtime_generation=request.runtime_generation,
+                )
             ):
                 self._complete_active_failure(
                     "character_session_mismatch",
@@ -3304,6 +3562,12 @@ class TtsService(QObject):
                 request.required_worker_generation != worker.generation
                 or request.runtime_generation != worker.runtime_generation
                 or request.character_session_id != worker.character_session_id
+                or not self._worker_lifecycle_matches(
+                    worker,
+                    character_session_id=request.character_session_id,
+                    worker_generation=request.required_worker_generation or -1,
+                    runtime_generation=request.runtime_generation,
+                )
             ):
                 self._complete_active_failure(
                     "character_session_mismatch",
@@ -3644,6 +3908,18 @@ class TtsService(QObject):
                     )
                     return True
 
+            if runtime_generation is not None and not self._observe_runtime_generation(
+                worker,
+                runtime_generation,
+            ):
+                self._complete_active_failure(
+                    "runtime_unavailable",
+                    "TTS workerが応答したRuntime generationが一致しません。",
+                    stage="preload",
+                    reason="runtime_generation_mismatch",
+                    retirement_required=True,
+                )
+                return True
             if not self._claim_terminal(request, "succeeded"):
                 return True
             if worker.request_timer is not None:
@@ -3657,9 +3933,7 @@ class TtsService(QObject):
                 worker.readiness_request_id = request.request_id
                 worker.protocol_version = protocol_version_value
                 worker.capabilities = capabilities
-                if runtime_generation is not None:
-                    self._observe_runtime_generation(worker, runtime_generation)
-                else:
+                if runtime_generation is None:
                     worker.runtime_generation = None
                     self._invalidate_prepared_voice_binding(
                         "legacy preload has no runtime generation"
@@ -4639,6 +4913,7 @@ class TtsService(QObject):
         retirement_batch = self._retirement_terminal_batch(transition)
         transition.finalizer_active = True
         try:
+            self._invalidate_prepared_voice_binding("worker exited")
             self._stop_worker_timers(worker)
             if transition.kill_timer is not None:
                 transition.kill_timer.stop()
@@ -4727,8 +5002,9 @@ class TtsService(QObject):
                     worker_generation=worker.generation,
                     runtime_generation=worker.runtime_generation,
                     character_session_id=(
-                        worker.character_session_id
-                        or worker.preload_cleanup_owner_id
+                        transition.lifecycle_owner.character_session_id
+                        if transition.lifecycle_owner is not None
+                        else worker.character_session_id
                     ),
                     reason=(
                         "service_shutdown"
@@ -4776,21 +5052,26 @@ class TtsService(QObject):
             worker,
             failure_code=code,
             failure_message=message,
-            prepared_voice_invalidation_reason=(
-                prepared_voice_invalidation_reason
-            ),
         )
         if transition is None:
             return
         if transition.reason == "worker_retirement":
             transition.reason = code
+        # The callback-free transition above is authoritative before binding
+        # loss or Runtime loss can become externally visible.
+        transition.initiator_depth += 1
+        self._invalidate_prepared_voice_binding(
+            prepared_voice_invalidation_reason
+        )
         retirement = self._runtime_retirement
         runtime_loss = (
             TtsRuntimeLost(
                 worker_generation=worker.generation,
                 runtime_generation=worker.runtime_generation,
                 character_session_id=(
-                    worker.character_session_id or worker.preload_cleanup_owner_id
+                    transition.lifecycle_owner.character_session_id
+                    if transition.lifecycle_owner is not None
+                    else worker.character_session_id
                 ),
                 reason=code,
                 physical_retirement_complete=False,
@@ -4805,7 +5086,6 @@ class TtsService(QObject):
         # Own the initiation before publishing the logical loss. Signal
         # receivers may synchronously shut down the service and run a nested
         # event loop that finalizes this exact process.
-        transition.initiator_depth += 1
         try:
             preload_request_id = (
                 worker.readiness_request_id
@@ -5613,10 +5893,10 @@ class TtsService(QObject):
         failure_code: str | None = None,
         failure_message: str | None = None,
         freeze_failure_membership: bool = False,
-        prepared_voice_invalidation_reason: str = "worker became unusable",
         acquire_initiator: bool = False,
-        notify_prepared_voice_invalidation: bool = True,
     ) -> _WorkerGenerationTransition | None:
+        """Close assignment and freeze cohorts without invoking callbacks."""
+
         if (failure_code is None) != (failure_message is None):
             raise ValueError("failure code and message must be provided together")
         transition = self._generation_transition
@@ -5627,6 +5907,7 @@ class TtsService(QObject):
             worker.lifecycle = _WorkerLifecycle.RETIRING
             transition = _WorkerGenerationTransition(
                 worker=worker,
+                lifecycle_owner=worker.lifecycle_owner,
                 reason="worker_retirement",
             )
             self._generation_transition = transition
@@ -5646,20 +5927,6 @@ class TtsService(QObject):
             if acquire_initiator:
                 transition.initiator_depth += 1
 
-            # Register generation ownership before publishing product-health
-            # loss. A listener may synchronously shut down the service and run
-            # a nested event loop through physical process completion.
-            if notify_prepared_voice_invalidation:
-                self._invalidate_prepared_voice_binding(
-                    prepared_voice_invalidation_reason
-                )
-
-            # Absence now means the registered transition may already have
-            # completed; never replace or return that stale outer-frame owner.
-            if self._generation_transition is not transition:
-                if acquire_initiator:
-                    transition.initiator_depth -= 1
-                return None
             if not acquire_initiator and (
                 transition.finalizer_active
                 or transition.process_finalized
@@ -5723,14 +5990,9 @@ class TtsService(QObject):
         self._dispose_worker_timers(transition.worker)
         transition.worker.lifecycle = _WorkerLifecycle.RETIRED
         self._mark_preload_generation_physically_settled(transition.generation)
-        retirement_owner = self._prepared_voice_retirement_owner
-        if (
-            retirement_owner is not None
-            and retirement_owner.worker_generation == transition.generation
-        ):
-            # The lifecycle obligation ends only with authoritative physical
-            # retirement of its exact worker generation.
-            self._prepared_voice_retirement_owner = None
+        # The exact owner remains attached through logical terminality and is
+        # released only at authoritative physical retirement.
+        transition.worker.lifecycle_owner = None
         self._generation_transition = None
         runtime_loss_event = transition.runtime_loss
         retirement = self._runtime_retirement
@@ -5809,6 +6071,7 @@ class TtsService(QObject):
             transition = self._enter_generation_transition(worker)
             if transition is not None:
                 transition.reason = "forced_stop"
+                self._invalidate_prepared_voice_binding("worker became unusable")
         if transition is None:
             return
 

@@ -989,19 +989,6 @@ class CharacterSessionManager(QObject):
                     ),
                 )
             return
-        if not self._tts_service.require_runtime_retirement_on_binding_invalidation(
-            binding
-        ):
-            self._fail_after_runtime(
-                session,
-                CharacterSessionFailure(
-                    code="invalid_prepare_completion",
-                    stage="neutral_prepare_failed",
-                    reason="binding_retirement_owner_changed",
-                    message="neutral voice realizationの退役所有権を確立できませんでした。",
-                ),
-            )
-            return
         session.activate(binding)
         self._publish(session, "session_active")
         if (
@@ -1198,9 +1185,8 @@ class CharacterSessionManager(QObject):
         ):
             return
         if not self._tts_service.is_closing:
-            # This exact Runtime is no longer safe for the ACTIVE Session.
-            # Fence its generation and freeze its cohort before either logical
-            # invalidation notification can accept replacement work.
+            # TtsService established the exact fence before emitting this
+            # notification. This remains only an idempotent close request.
             self._tts_service.prepare_runtime_retirement(
                 "worker_failure",
                 worker_generation=event.worker_generation,

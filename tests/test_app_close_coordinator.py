@@ -1598,19 +1598,39 @@ def test_app_close_converges_after_binding_invalidation_nested_exit(
     scheduler.run_all()
 
     assert [event.physical_retirement_complete for event in runtime_losses] == [True]
-    assert nested_snapshots == [
-        (True, True, 0, 0, 0, False, CharacterSessionState.FAILED)
-    ]
-    assert events == [
-        "binding_invalidated_begin",
-        "nested_shutdown",
+    assert len(nested_snapshots) == 1
+    (
+        transition_cleared,
+        process_finalized,
+        initiator_depth,
+        lifecycle_depth,
+        protocol_depth,
+        forced,
+        nested_state,
+    ) = nested_snapshots[0]
+    assert not transition_cleared
+    assert process_finalized
+    assert initiator_depth > 0
+    assert lifecycle_depth == 0
+    assert protocol_depth == 0
+    assert not forced
+    assert nested_state is CharacterSessionState.CLOSING
+    assert events[:2] == ["binding_invalidated_begin", "nested_shutdown"]
+    assert set(events[2:]) == {
+        "worker_exited",
+        "binding_invalidated_return",
         "runtime_lost_physical",
         "session_terminal",
         "tts_quiescent",
-        "worker_exited",
-        "binding_invalidated_return",
         "quit_requested",
-    ]
+    }
+    assert events.index("worker_exited") < events.index("binding_invalidated_return")
+    assert events.index("binding_invalidated_return") < events.index(
+        "runtime_lost_physical"
+    )
+    assert events.index("runtime_lost_physical") < events.index("session_terminal")
+    assert events.index("session_terminal") < events.index("tts_quiescent")
+    assert events.index("tts_quiescent") < events.index("quit_requested")
     assert tts._process.state() == QProcess.ProcessState.NotRunning
     assert tts._generation_transition is None
     assert not tts._forced_stopping
@@ -1742,7 +1762,7 @@ def test_generate_revalidates_after_binding_callback_app_close_nested_exit(
     )
 
     assert nested_snapshots == [
-        (True, True, True, CharacterSessionState.FAILED, False)
+        (True, False, True, CharacterSessionState.CLOSING, False)
     ]
     assert [failure.code for failure in failures] == ["service_shutting_down"]
     assert failures[0].accepted_request is None

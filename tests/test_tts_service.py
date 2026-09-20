@@ -4979,14 +4979,14 @@ def test_allocated_preload_provenance_survives_success_callback_reassignment(
     )
     wait_for_signal_condition(
         service.preload_succeeded,
-        lambda: any(result.request_id == next_request_id for result in results),
+        lambda: any(result.request_id == old_request_id for result in results),
     )
 
     assert accepted_a.accepted
     assert accepted_a.worker_generation == 1
     assert len(accepted_b) == 1
     assert accepted_b[0].accepted
-    assert accepted_b[0].worker_generation == 1
+    assert accepted_b[0].worker_generation is None
     assert callback_snapshots == [
         (1, TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING, False)
     ]
@@ -4998,6 +4998,14 @@ def test_allocated_preload_provenance_survives_success_callback_reassignment(
         character_session_id=old_session_id,
     )
     wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(result.request_id == next_request_id for result in results),
+    )
+    replacement = next(
+        result for result in results if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation == 2
 
     settled = service.retire_character_session_preload(
         "character_switch",
@@ -5975,6 +5983,9 @@ def test_explicit_prepare_and_all_generation_forms_carry_session_identity(
         **explicit,
     )
     wait_until(qapp, lambda: len(generation_results) == 2)
+    # This test isolates wire payload forms. Binding-loss retirement is covered
+    # separately by the lifecycle invalidation contract tests.
+    service._prepared_voice_binding = None
     service.generate(
         "no ref generation",
         None,
@@ -6296,16 +6307,29 @@ def test_binding_invalidation_nested_exit_cannot_recreate_transition(
 
     assert len(invalidations) == 1
     assert [event.physical_retirement_complete for event in losses] == [True]
-    assert nested_snapshots == [(True, True, 0, False, CharacterSessionState.FAILED)]
-    assert events == [
-        "binding_invalidated_begin",
-        "nested_shutdown",
+    assert len(nested_snapshots) == 1
+    transition_cleared, process_finalized, initiator_depth, forced, nested_state = (
+        nested_snapshots[0]
+    )
+    assert not transition_cleared
+    assert process_finalized
+    assert initiator_depth > 0
+    assert not forced
+    assert nested_state is CharacterSessionState.CLOSING
+    assert events[:2] == ["binding_invalidated_begin", "nested_shutdown"]
+    assert set(events[2:]) == {
+        "worker_exited",
+        "binding_invalidated_return",
         "runtime_lost_physical",
         "session_terminal",
         "tts_quiescent",
-        "worker_exited",
-        "binding_invalidated_return",
-    ]
+    }
+    assert events.index("worker_exited") < events.index("binding_invalidated_return")
+    assert events.index("binding_invalidated_return") < events.index(
+        "runtime_lost_physical"
+    )
+    assert events.index("runtime_lost_physical") < events.index("session_terminal")
+    assert events.index("session_terminal") < events.index("tts_quiescent")
     assert service._process.state() == QProcess.ProcessState.NotRunning
     assert service._generation_transition is None
     assert not service._forced_stopping
@@ -6374,30 +6398,38 @@ def test_generate_binding_callback_continues_only_with_same_live_identity(
         runtime_generation=claim.runtime_generation,
         worker_generation=claim.worker_generation,
     )
-    wait_for_signal_condition(service.generation_succeeded, lambda: len(results) == 1)
-
-    payload = next(
-        item
-        for item in dispatched_payloads(stderr)
-        if item.get("id") == request_id
-    )
-    assert len(invalidations) == expected_invalidations
-    assert failures == []
-    assert len(accepted) == 1
-    assert dispatched_request_counts(stderr)[request_id] == 1
-    if generation_mode == "no_ref":
-        assert payload["no_ref"] is True
-        assert "reference" not in payload
-        assert "prepared_voice_id" not in payload
-    elif generation_mode == "reference":
-        assert "reference" in payload
-        assert "prepared_voice_id" not in payload
+    if generation_mode == "prepared_handle":
+        wait_for_signal_condition(
+            service.generation_succeeded,
+            lambda: len(results) == 1,
+        )
     else:
+        wait_for_signal_condition(
+            service.generation_failed,
+            lambda: len(failures) == 1,
+        )
+    assert len(invalidations) == expected_invalidations
+    if generation_mode == "prepared_handle":
+        payload = next(
+            item
+            for item in dispatched_payloads(stderr)
+            if item.get("id") == request_id
+        )
+        assert failures == []
+        assert len(accepted) == 1
+        assert dispatched_request_counts(stderr)[request_id] == 1
         assert payload["prepared_voice_id"] == prepared[0].prepared_voice_id
-    assert service.discard_generated_output(
-        request_id,
-        reservation_key=results[0].reservation_key,
-    )
+        assert service.discard_generated_output(
+            request_id,
+            reservation_key=results[0].reservation_key,
+        )
+    else:
+        assert [failure.code for failure in failures] == [
+            "character_session_mismatch"
+        ]
+        assert accepted == []
+        assert results == []
+        assert dispatched_request_counts(stderr)[request_id] == 0
 
 
 def test_prepare_voice_revalidates_after_binding_callback_shutdown(
@@ -6473,7 +6505,9 @@ def test_prepare_voice_revalidates_after_binding_callback_shutdown(
         worker_generation=claim.worker_generation,
     )
 
-    assert nested_snapshots == [(True, True)]
+    # The transition remains authoritative until the invalidation notification
+    # unwinds, so shutdown cannot declare quiescence inside this callback.
+    assert nested_snapshots == [(True, False)]
     assert [failure.code for failure in failures] == ["service_shutting_down"]
     assert cancellations == []
     assert dispatched_request_counts(stderr)["fix-11-rejected-prepare"] == 0
@@ -10011,3 +10045,376 @@ def test_manager_real_tts_current_invalid_prepare_completion_fails_session(
     assert session.neutral_binding is None
     assert not manager.can_accept_speech
     assert not service.is_running
+
+
+def test_session_lifecycle_owner_is_continuous_before_manager_adoption(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "c2lr1-owner",
+        "c2lr1-owner-claim",
+        "c2lr1-owner-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    observations: list[tuple[str, str, int, str | None]] = []
+
+    def observe_owner(stage: str, runtime_generation: str | None = None) -> None:
+        worker = service._current_worker
+        assert worker is not None
+        owner = worker.lifecycle_owner
+        assert owner is not None
+        assert owner.worker_generation == worker.generation
+        if runtime_generation is not None:
+            assert owner.runtime_generation == runtime_generation
+        observations.append(
+            (
+                stage,
+                owner.character_session_id,
+                owner.worker_generation,
+                owner.runtime_generation,
+            )
+        )
+
+    service.preload_worker_materialized.connect(
+        lambda _event: observe_owner("worker_materialized")
+    )
+    service.preload_succeeded.connect(
+        lambda result: observe_owner("preload_succeeded", result.runtime_generation)
+    )
+    service.character_claim_succeeded.connect(
+        lambda result: observe_owner("claim_succeeded", result.runtime_generation)
+    )
+    service.prepare_succeeded.connect(
+        lambda result: observe_owner("prepare_succeeded", result.runtime_generation)
+    )
+
+    # Service observers run before CharacterSessionManager adopts each result.
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+
+    assert [item[0] for item in observations] == [
+        "worker_materialized",
+        "preload_succeeded",
+        "claim_succeeded",
+        "prepare_succeeded",
+    ]
+    assert all(
+        character_session_id == session.character_session_id
+        and worker_generation == session.worker_generation
+        for _, character_session_id, worker_generation, _ in observations
+    )
+    assert observations[0][3] is None
+    assert all(
+        runtime_generation == session.runtime_generation
+        for _, _, _, runtime_generation in observations[1:]
+    )
+    worker = service._current_worker
+    assert worker is not None
+    assert worker.lifecycle_owner is not None
+    assert worker.lifecycle_owner.character_session_id == session.character_session_id
+
+
+def test_unassigned_b_does_not_block_a_initialization_and_waits_for_replacement(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "c2lr1-defer-a",
+        "c2lr1-defer-a-claim",
+        "c2lr1-defer-a-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    accepted_b: list[TtsPreloadAcceptance] = []
+    preload_results: list[TtsPreloadResult] = []
+    service.preload_succeeded.connect(preload_results.append)
+
+    def submit_b_before_manager_adopts_a(result: TtsPreloadResult) -> None:
+        if result.request_id != "preload-c2lr1-defer-a" or accepted_b:
+            return
+        accepted_b.append(
+            service.preload_character_session(
+                request_id="c2lr1-defer-b",
+                character_session_id="c2lr1-defer-session-b",
+            )
+        )
+
+    service.preload_succeeded.connect(submit_b_before_manager_adopts_a)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert not any(
+        result.request_id == "c2lr1-defer-b" for result in preload_results
+    )
+    assert service._current_worker is not None
+    assert service._current_worker.lifecycle_owner is not None
+    assert (
+        service._current_worker.lifecycle_owner.character_session_id
+        == session.character_session_id
+    )
+
+    assert manager.close_current()
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == "c2lr1-defer-b" for result in preload_results
+        ),
+    )
+    replacement = next(
+        result for result in preload_results if result.request_id == "c2lr1-defer-b"
+    )
+    assert replacement.worker_generation != session.worker_generation
+
+
+@pytest.mark.parametrize(
+    ("trigger", "observer_before_manager"),
+    [
+        ("prepare_succeeded", True),
+        ("prepare_succeeded", False),
+        ("neutral_prepare_completed", True),
+        ("neutral_prepare_completed", False),
+    ],
+    ids=[
+        "prepare-external-before-manager",
+        "prepare-manager-before-external",
+        "neutral-external-before-manager",
+        "neutral-manager-before-external",
+    ],
+)
+def test_initial_prepare_invalidation_is_protected_before_every_callback_order(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+    observer_before_manager: bool,
+) -> None:
+    token = f"c2lr1-{trigger[:7]}-{'first' if observer_before_manager else 'last'}"
+    prepare_request_id = f"prepare-{token}-prepare"
+    next_request_id = f"{token}-session-b"
+    install_character_session_request_ids(
+        monkeypatch,
+        token,
+        f"{token}-claim",
+        f"{token}-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    accepted_b: list[TtsPreloadAcceptance] = []
+    preload_results: list[TtsPreloadResult] = []
+    generation_failures: list[TtsFailure] = []
+    transition_snapshots: list[
+        tuple[object, tuple[str, ...], tuple[str, ...]]
+    ] = []
+    invalidation_triggered: list[bool] = []
+
+    service.preload_succeeded.connect(preload_results.append)
+    service.generation_failed.connect(generation_failures.append)
+
+    def observe_invalidation(
+        event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.worker.lifecycle.value == "retiring"
+        assert transition.lifecycle_owner is not None
+        assert (
+            transition.lifecycle_owner.character_session_id
+            == event.character_session_id
+        )
+        assert transition.lifecycle_owner.runtime_generation == event.runtime_generation
+        assert transition.retirement_frozen
+        retirement_before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        accepted_b.append(
+            service.preload_character_session(
+                request_id=next_request_id,
+                character_session_id=f"{token}-owner-b",
+            )
+        )
+        retirement_after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        transition_snapshots.append(
+            (transition, retirement_before, retirement_after)
+        )
+
+    def invalidate_current_binding() -> None:
+        if invalidation_triggered:
+            return
+        binding = service.prepared_voice_binding
+        assert binding is not None
+        invalidation_triggered.append(True)
+        service.generate(
+            "invalidate initial binding",
+            request_id=f"{token}-no-ref",
+            no_ref=True,
+            character_session_id=binding.character_session_id,
+            runtime_generation=binding.runtime_generation,
+            worker_generation=binding.worker_generation,
+        )
+
+    def invalidate_from_prepare(result: TtsPrepareResult) -> None:
+        if result.request_id == prepare_request_id:
+            invalidate_current_binding()
+
+    if observer_before_manager:
+        service.prepared_voice_binding_invalidated.connect(observe_invalidation)
+        if trigger == "prepare_succeeded":
+            service.prepare_succeeded.connect(invalidate_from_prepare)
+
+    manager, profiles = make_real_character_manager(service, tmp_path)
+
+    if not observer_before_manager:
+        service.prepared_voice_binding_invalidated.connect(observe_invalidation)
+        if trigger == "prepare_succeeded":
+            service.prepare_succeeded.connect(invalidate_from_prepare)
+
+    if trigger == "neutral_prepare_completed":
+        manager.session_event.connect(
+            lambda event: invalidate_current_binding()
+            if event.stage == "neutral_prepare_completed"
+            else None
+        )
+
+    session = manager.start_session(profiles["a"])
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == next_request_id for result in preload_results
+        ),
+    )
+
+    assert invalidation_triggered == [True]
+    assert len(transition_snapshots) == 1
+    transition, retirement_before, retirement_after = transition_snapshots[0]
+    assert retirement_before == retirement_after
+    assert next_request_id not in retirement_after
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    replacement = next(
+        result for result in preload_results if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation is not None
+    assert replacement.worker_generation != transition.generation
+    assert session.state is CharacterSessionState.FAILED
+    assert session.runtime_retirement_complete
+    assert [failure.code for failure in generation_failures] == [
+        "character_session_mismatch"
+    ]
+    assert service._generation_transition is None
+
+
+def test_owned_runtime_identity_is_monotonic_and_stale_retirement_cannot_target_b(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    preload_results: list[TtsPreloadResult] = []
+    service.preload_succeeded.connect(preload_results.append)
+    accepted_a = service.preload_character_session(
+        request_id="c2lr1-runtime-a",
+        character_session_id="c2lr1-session-a",
+    )
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 1,
+    )
+    worker = service._current_worker
+    assert worker is not None
+    owner = worker.lifecycle_owner
+    assert owner is not None
+    old_runtime = owner.runtime_generation
+    assert old_runtime is not None
+
+    assert not service._observe_runtime_generation(worker, "2" * 32)
+    transition = service._generation_transition
+    assert transition is not None
+    assert transition.lifecycle_owner == owner
+    assert transition.lifecycle_owner.runtime_generation == old_runtime
+    accepted_b = service.preload_character_session(
+        request_id="c2lr1-runtime-b",
+        character_session_id="c2lr1-session-b",
+    )
+    assert accepted_b.accepted
+    assert accepted_b.worker_generation is None
+
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 2,
+    )
+    replacement = preload_results[-1]
+    assert replacement.worker_generation != accepted_a.worker_generation
+    replacement_worker = service._current_worker
+    assert replacement_worker is not None
+    replacement_owner = replacement_worker.lifecycle_owner
+    assert replacement_owner is not None
+    assert replacement_owner.character_session_id == "c2lr1-session-b"
+    assert not service.retire_runtime(
+        "worker_failure",
+        worker_generation=accepted_a.worker_generation or -1,
+        character_session_id="c2lr1-session-a",
+    )
+    assert replacement_worker.lifecycle_owner == replacement_owner
+
+
+def test_exact_lifecycle_reuses_transition_across_retirement_causes(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory(shutdown_timeout_ms=200)
+    preload_results: list[TtsPreloadResult] = []
+    retired: list[TtsRuntimeRetired] = []
+    service.preload_succeeded.connect(preload_results.append)
+    service.runtime_retired.connect(retired.append)
+    acceptance = service.preload_character_session(
+        request_id="c2lr1-reuse-a",
+        character_session_id="c2lr1-reuse-session-a",
+    )
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: len(preload_results) == 1,
+    )
+    assert acceptance.worker_generation is not None
+
+    assert service.prepare_runtime_retirement(
+        "character_switch",
+        worker_generation=acceptance.worker_generation,
+        character_session_id="c2lr1-reuse-session-a",
+    )
+    transition = service._generation_transition
+    retirement = service._runtime_retirement
+    assert transition is not None
+    assert retirement is not None
+    cohort = transition.retirement_cohort
+
+    assert service.prepare_runtime_retirement(
+        "session_initialization_failed",
+        worker_generation=acceptance.worker_generation,
+        character_session_id="c2lr1-reuse-session-a",
+    )
+    assert service._generation_transition is transition
+    assert service._runtime_retirement is retirement
+    assert transition.retirement_cohort is cohort
+    assert service.retire_runtime(
+        "worker_failure",
+        worker_generation=acceptance.worker_generation,
+        character_session_id="c2lr1-reuse-session-a",
+    )
+    assert service._generation_transition is transition
+    assert service._runtime_retirement is retirement
+    assert transition.retirement_cohort is cohort
+    wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
+    assert retired[0].reason == "character_switch"
