@@ -468,6 +468,8 @@ for raw_line in sys.stdin:
                 "cache_hit": cache_hit,
             }
         )
+        if text == "__success_runtime_generation_mismatch__":
+            response["runtime_generation"] = "2" * 32
     malformed_generation_fields = {
         "__bad_prepared_voice_id__": ("prepared_voice_id", 3),
         "__bad_runtime_generation__": ("runtime_generation", 3),

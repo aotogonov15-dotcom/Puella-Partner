@@ -2836,30 +2836,54 @@ class TtsService(QObject):
         worker.capability_negotiation_complete = False
         worker.preload_lifecycle_owner_id = None
 
-    def _invalidate_current_runtime_state(
+    def _begin_runtime_mismatch_transition(
         self,
         worker: _WorkerGenerationRecord,
         reason: str,
-    ) -> None:
-        """Forget B2 state proven unusable by the current worker generation."""
+    ) -> _WorkerGenerationTransition | None:
+        """Freeze an unusable generation before publishing its invalidation."""
 
         if not self._owns_current_runtime(worker):
-            return
-        event = TtsRuntimeLost(
-            worker_generation=worker.generation,
-            runtime_generation=worker.runtime_generation,
-            character_session_id=(
-                worker.character_session_id or worker.preload_cleanup_owner_id
-            ),
-            reason="runtime_unavailable",
-            physical_retirement_complete=False,
+            return None
+        return self._enter_generation_transition(
+            worker,
+            freeze_failure_membership=True,
+            prepared_voice_invalidation_reason=reason,
+            acquire_initiator=True,
         )
-        self._clear_worker_capability_negotiation(worker, reason)
-        worker.readiness_state = TtsPreloadState.NOT_STARTED
-        worker.readiness_request_id = None
-        self._set_preload_state(TtsPreloadState.NOT_STARTED)
-        with self._lifecycle_notification_barrier():
-            self.runtime_lost.emit(event)
+
+    def _finish_runtime_mismatch_transition_after_notification(
+        self,
+        transition: _WorkerGenerationTransition,
+        invalidation_reason: str,
+    ) -> None:
+        """Retire a frozen mismatch generation after its success can settle."""
+
+        callback = partial(
+            self._finish_runtime_mismatch_transition,
+            transition,
+            invalidation_reason,
+        )
+        if self._defer_during_acceptance(callback):
+            return
+        callback()
+
+    def _finish_runtime_mismatch_transition(
+        self,
+        transition: _WorkerGenerationTransition,
+        invalidation_reason: str,
+    ) -> None:
+        try:
+            if self._generation_transition is transition:
+                self._fail_and_force_stop(
+                    "runtime_unavailable",
+                    "TTS workerが応答したRuntime generationが一致しません。",
+                    prepared_voice_invalidation_reason=invalidation_reason,
+                    publish_runtime_loss_after_failure_claims=True,
+                )
+        finally:
+            transition.initiator_depth -= 1
+            self._try_complete_generation_transition(transition)
 
     def _apply_runtime_unavailable_health_signal(
         self,
@@ -3575,14 +3599,32 @@ class TtsService(QObject):
                 self._protocol_failure("TTS workerのprepare responseが正しくありません。")
                 return False
 
+            runtime_generation_mismatch = bool(
+                self._owns_current_runtime(worker)
+                and request.dispatched_generation == worker.generation
+                and request.runtime_generation is not None
+                and worker.runtime_generation == request.runtime_generation
+                and runtime_generation != request.runtime_generation
+            )
             if not self._claim_terminal(request, "succeeded"):
                 return True
             if worker.request_timer is not None:
                 worker.request_timer.stop()
+            mismatch_transition = None
+            if runtime_generation_mismatch:
+                mismatch_transition = self._begin_runtime_mismatch_transition(
+                    worker,
+                    "prepare response reported a replaced runtime",
+                )
+                if mismatch_transition is None:
+                    raise RuntimeError(
+                        "current prepare mismatch did not establish a generation transition"
+                    )
             self._active = None
             binding = None
             if (
-                runtime_generation == request.runtime_generation
+                not runtime_generation_mismatch
+                and runtime_generation == request.runtime_generation
                 and worker.runtime_generation == request.runtime_generation
             ):
                 binding = self._install_prepared_voice_binding(
@@ -3595,19 +3637,26 @@ class TtsService(QObject):
                     character_session_id=request.character_session_id,
                     source="prepare cache hit" if cache_hit else "prepare",
                 )
-            self._emit_claimed_prepare_succeeded(
-                request,
-                TtsPrepareResult(
-                    request_id=request.request_id,
-                    prepared_voice_id=prepared_voice_id,
-                    runtime_generation=runtime_generation,
-                    reference_revision=reference_revision,
-                    cache_hit=cache_hit,
-                    binding=binding,
-                    worker_generation=worker.generation,
-                    character_session_id=request.character_session_id,
-                ),
-            )
+            try:
+                self._emit_claimed_prepare_succeeded(
+                    request,
+                    TtsPrepareResult(
+                        request_id=request.request_id,
+                        prepared_voice_id=prepared_voice_id,
+                        runtime_generation=runtime_generation,
+                        reference_revision=reference_revision,
+                        cache_hit=cache_hit,
+                        binding=binding,
+                        worker_generation=worker.generation,
+                        character_session_id=request.character_session_id,
+                    ),
+                )
+            finally:
+                if mismatch_transition is not None:
+                    self._finish_runtime_mismatch_transition_after_notification(
+                        mismatch_transition,
+                        "prepare response reported a replaced runtime",
+                    )
             self._dispatch_next()
             return True
 
@@ -3667,12 +3716,6 @@ class TtsService(QObject):
             )
             return True
 
-        if worker.request_timer is not None:
-            worker.request_timer.stop()
-        timing = self._complete_timing(request)
-        if not self._claim_terminal(request, "succeeded"):
-            return True
-        self._active = None
         metadata_is_current = (
             not self._closing
             and self._owns_current_runtime(worker)
@@ -3685,13 +3728,39 @@ class TtsService(QObject):
             and worker.runtime_generation == request.runtime_generation
             and worker.character_session_id == request.character_session_id
         )
-        if metadata_is_current and runtime_generation is not None:
-            if runtime_generation != request.runtime_generation:
-                self._invalidate_current_runtime_state(
-                    worker,
-                    "generation reported a replaced runtime",
+        runtime_generation_mismatch = bool(
+            metadata_is_current
+            and runtime_generation is not None
+            and runtime_generation != request.runtime_generation
+        )
+        if worker.request_timer is not None:
+            worker.request_timer.stop()
+        timing = self._complete_timing(request)
+        if not self._claim_terminal(request, "succeeded"):
+            return True
+
+        # The WAV is already durable and A has won terminal ownership. Mark its
+        # output decision boundary before any invalidation callback can retire
+        # the old generation through a nested event loop.
+        obligation.awaiting_output_decision = True
+        request.cleanup_handed_off = True
+        mismatch_transition = None
+        if runtime_generation_mismatch:
+            mismatch_transition = self._begin_runtime_mismatch_transition(
+                worker,
+                "generation reported a replaced runtime",
+            )
+            if mismatch_transition is None:
+                raise RuntimeError(
+                    "current runtime mismatch did not establish a generation transition"
                 )
-            elif prepared_voice_id is not None and reference_revision is not None:
+        self._active = None
+        if metadata_is_current and runtime_generation is not None:
+            if (
+                not runtime_generation_mismatch
+                and prepared_voice_id is not None
+                and reference_revision is not None
+            ):
                 self._install_prepared_voice_binding(
                     worker=worker,
                     reference=request.reference_snapshot,
@@ -3704,28 +3773,35 @@ class TtsService(QObject):
                         "generation fallback" if cache_hit is False else "generation"
                     ),
                 )
-        worker.readiness_state = TtsPreloadState.READY
+        if not runtime_generation_mismatch:
+            worker.readiness_state = TtsPreloadState.READY
         self._last_preload_failure = None
-        obligation.awaiting_output_decision = True
-        request.cleanup_handed_off = True
-        self._emit_claimed_generation_succeeded(
-            request,
-            obligation,
-            TtsGenerationResult(
-                request_id=request.request_id,
-                output_path=output_path,
-                used_seed=used_seed,
-                generation_seconds=float(generation_seconds),
-                reservation_key=obligation.reservation_key,
-                timing=timing,
-                submission_token=request.submission_token,
-                prepared_voice_id=prepared_voice_id,
-                runtime_generation=runtime_generation,
-                reference_revision=reference_revision,
-                cached=cached,
-                cache_hit=cache_hit,
-            ),
-        )
+        try:
+            self._emit_claimed_generation_succeeded(
+                request,
+                obligation,
+                TtsGenerationResult(
+                    request_id=request.request_id,
+                    output_path=output_path,
+                    used_seed=used_seed,
+                    generation_seconds=float(generation_seconds),
+                    reservation_key=obligation.reservation_key,
+                    timing=timing,
+                    submission_token=request.submission_token,
+                    prepared_voice_id=prepared_voice_id,
+                    runtime_generation=runtime_generation,
+                    reference_revision=reference_revision,
+                    cached=cached,
+                    cache_hit=cache_hit,
+                ),
+                update_preload_state=not runtime_generation_mismatch,
+            )
+        finally:
+            if mismatch_transition is not None:
+                self._finish_runtime_mismatch_transition_after_notification(
+                    mismatch_transition,
+                    "generation reported a replaced runtime",
+                )
         self._dispatch_next()
         return True
 
@@ -4869,6 +4945,7 @@ class TtsService(QObject):
         obligation: _OutputObligation,
         result: TtsGenerationResult,
         *,
+        update_preload_state: bool = True,
         _deferred_delivery: bool = False,
     ) -> None:
         if not _deferred_delivery and self._defer_during_acceptance(
@@ -4877,13 +4954,15 @@ class TtsService(QObject):
                 request,
                 obligation,
                 result,
+                update_preload_state=update_preload_state,
                 _deferred_delivery=True,
             )
         ):
             return
         request.notification_state = _NotificationState.EMITTING
         try:
-            self._set_preload_state(TtsPreloadState.READY)
+            if update_preload_state:
+                self._set_preload_state(TtsPreloadState.READY)
             self.generation_succeeded.emit(result)
         finally:
             if self._closing:
@@ -5192,6 +5271,7 @@ class TtsService(QObject):
         failure_message: str | None = None,
         freeze_failure_membership: bool = False,
         prepared_voice_invalidation_reason: str = "worker became unusable",
+        acquire_initiator: bool = False,
     ) -> _WorkerGenerationTransition | None:
         if (failure_code is None) != (failure_message is None):
             raise ValueError("failure code and message must be provided together")
@@ -5219,6 +5299,8 @@ class TtsService(QObject):
                     failure_code,
                     failure_message,
                 )
+            if acquire_initiator:
+                transition.initiator_depth += 1
 
             # Register generation ownership before publishing product-health
             # loss. A listener may synchronously shut down the service and run
@@ -5229,9 +5311,12 @@ class TtsService(QObject):
 
             # Absence now means the registered transition may already have
             # completed; never replace or return that stale outer-frame owner.
-            if (
-                self._generation_transition is not transition
-                or transition.finalizer_active
+            if self._generation_transition is not transition:
+                if acquire_initiator:
+                    transition.initiator_depth -= 1
+                return None
+            if not acquire_initiator and (
+                transition.finalizer_active
                 or transition.process_finalized
                 or (
                     process_was_running
@@ -5254,6 +5339,8 @@ class TtsService(QObject):
                     failure_code,
                     failure_message,
                 )
+            if acquire_initiator:
+                transition.initiator_depth += 1
             return transition
         return None
 

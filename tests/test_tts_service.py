@@ -57,6 +57,7 @@ from app.services.tts_service import (
     TtsCharacterVoice,
     TtsFailure,
     TtsGenerationResult,
+    TtsPreloadAcceptance,
     TtsPreloadCancellation,
     TtsPreloadFailure,
     TtsPreloadPhysicalState,
@@ -7213,6 +7214,298 @@ def test_health_failure_freezes_generation_before_binding_callback(
     )
     assert replacement.worker_generation is not None
     assert replacement.worker_generation != old_generation
+    assert service._generation_transition is None
+
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+
+@pytest.mark.parametrize(
+    "subscriber_before_manager",
+    [True, False],
+    ids=[
+        "f7-a-subscriber-before-manager",
+        "f7-b-manager-before-subscriber",
+    ],
+)
+def test_success_runtime_mismatch_freezes_generation_before_binding_callback(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subscriber_before_manager: bool,
+) -> None:
+    case_id = "f7-a" if subscriber_before_manager else "f7-b"
+    install_character_session_request_ids(
+        monkeypatch,
+        case_id,
+        f"{case_id}-claim",
+        f"{case_id}-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    old_request_id = f"{case_id}-old-a"
+    next_request_id = f"{case_id}-next-b"
+    accepted_b: list[TtsPreloadAcceptance] = []
+    cohort_snapshots: list[
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+        ]
+    ] = []
+    generation_results: list[TtsGenerationResult] = []
+    generation_failures: list[TtsFailure] = []
+    generation_cancellations: list[TtsCancellation] = []
+    preload_results: list[TtsPreloadResult] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    physical_completions: list[TtsAcceptedRequestIdentity] = []
+    cleanup_results: list[bool] = []
+
+    service.generation_failed.connect(generation_failures.append)
+    service.generation_cancelled.connect(generation_cancellations.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+    service.request_physically_completed.connect(physical_completions.append)
+
+    def accept_success(result: TtsGenerationResult) -> None:
+        generation_results.append(result)
+        cleanup_results.append(
+            service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+        )
+
+    service.generation_succeeded.connect(accept_success)
+
+    def accept_b_during_invalidation(
+        _event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.failure_frozen
+        assert transition.retirement_frozen
+        failure_before = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        accepted_b.append(
+            service.preload_character_session(
+                request_id=next_request_id,
+                character_session_id=f"{case_id}-session-b",
+            )
+        )
+        failure_after = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        cohort_snapshots.append(
+            (
+                failure_before,
+                failure_after,
+                retirement_before,
+                retirement_after,
+            )
+        )
+
+    if subscriber_before_manager:
+        service.prepared_voice_binding_invalidated.connect(
+            accept_b_during_invalidation
+        )
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    if not subscriber_before_manager:
+        service.prepared_voice_binding_invalidated.connect(
+            accept_b_during_invalidation
+        )
+
+    session = manager.start_session(profiles["a"])
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
+    old_generation = session.worker_generation
+    old_runtime = session.runtime_generation
+    assert old_generation is not None
+    assert old_runtime is not None
+
+    service.generate(
+        "__success_runtime_generation_mismatch__",
+        session.spec.neutral.reference_audio,
+        session.spec.neutral.effective_settings(),
+        request_id=old_request_id,
+        character_session_id=session.character_session_id,
+        runtime_generation=old_runtime,
+        worker_generation=old_generation,
+    )
+
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == next_request_id for result in preload_results
+        ),
+    )
+
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [
+        (
+            (old_request_id,),
+            (old_request_id,),
+            (old_request_id,),
+            (old_request_id,),
+        )
+    ]
+    assert [result.request_id for result in generation_results] == [old_request_id]
+    assert generation_results[0].runtime_generation == "2" * 32
+    assert cleanup_results == [True]
+    assert generation_failures == []
+    assert generation_cancellations == []
+    assert not any(
+        event.request_id == next_request_id for event in preload_failures
+    )
+    assert not any(
+        event.request_id == next_request_id for event in preload_cancellations
+    )
+    replacement = next(
+        result
+        for result in preload_results
+        if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation is not None
+    assert replacement.worker_generation != old_generation
+    assert [
+        event.request_id
+        for event in physical_completions
+        if event.request_id == old_request_id
+    ] == [old_request_id]
+    assert service.owned_wavs.get(old_request_id).delete_confirmed
+    assert service._generation_transition is None
+
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+
+def test_prepare_runtime_mismatch_freezes_generation_before_success_callback(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "f7-prepare",
+        "f7-prepare-claim",
+        "wrong-runtime",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    next_request_id = "f7-prepare-next-b"
+    accepted_b: list[TtsPreloadAcceptance] = []
+    cohort_snapshots: list[
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+        ]
+    ] = []
+    prepare_results: list[TtsPrepareResult] = []
+    prepare_failures: list[TtsPrepareFailure] = []
+    prepare_cancellations: list[TtsPrepareCancellation] = []
+    preload_results: list[TtsPreloadResult] = []
+    preload_failures: list[TtsPreloadFailure] = []
+    preload_cancellations: list[TtsPreloadCancellation] = []
+    service.prepare_failed.connect(prepare_failures.append)
+    service.prepare_cancelled.connect(prepare_cancellations.append)
+    service.preload_succeeded.connect(preload_results.append)
+    service.preload_failed.connect(preload_failures.append)
+    service.preload_cancelled.connect(preload_cancellations.append)
+
+    def accept_b_during_prepare_success(result: TtsPrepareResult) -> None:
+        prepare_results.append(result)
+        if result.request_id != "prepare-wrong-runtime":
+            return
+        transition = service._generation_transition
+        assert transition is not None
+        assert transition.failure_frozen
+        assert transition.retirement_frozen
+        failure_before = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_before = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        accepted_b.append(
+            service.preload_character_session(
+                request_id=next_request_id,
+                character_session_id="f7-prepare-session-b",
+            )
+        )
+        failure_after = tuple(
+            request.request_id for request in transition.failure_cohort
+        )
+        retirement_after = tuple(
+            request.request_id for request in transition.retirement_cohort
+        )
+        cohort_snapshots.append(
+            (
+                failure_before,
+                failure_after,
+                retirement_before,
+                retirement_after,
+            )
+        )
+
+    # This subscriber intentionally runs before CharacterSessionManager.
+    service.prepare_succeeded.connect(accept_b_during_prepare_success)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(
+            result.request_id == next_request_id for result in preload_results
+        ),
+    )
+
+    assert session.state is CharacterSessionState.FAILED
+    assert session.failure is not None
+    assert session.failure.code == "invalid_prepare_completion"
+    assert [result.request_id for result in prepare_results] == [
+        "prepare-wrong-runtime"
+    ]
+    assert prepare_results[0].runtime_generation == "2" * 32
+    assert prepare_results[0].binding is None
+    assert prepare_failures == []
+    assert prepare_cancellations == []
+    assert len(accepted_b) == 1
+    assert accepted_b[0].accepted
+    assert accepted_b[0].worker_generation is None
+    assert cohort_snapshots == [
+        (
+            ("prepare-wrong-runtime",),
+            ("prepare-wrong-runtime",),
+            ("prepare-wrong-runtime",),
+            ("prepare-wrong-runtime",),
+        )
+    ]
+    assert not any(
+        event.request_id == next_request_id for event in preload_failures
+    )
+    assert not any(
+        event.request_id == next_request_id for event in preload_cancellations
+    )
+    replacement = next(
+        result
+        for result in preload_results
+        if result.request_id == next_request_id
+    )
+    assert replacement.worker_generation is not None
+    assert replacement.worker_generation != 1
     assert service._generation_transition is None
 
     service.shutdown()
