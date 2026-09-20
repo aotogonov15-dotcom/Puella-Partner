@@ -687,6 +687,7 @@ class _WorkerGenerationTransition:
     retirement_frozen: bool = False
     retirement_cohort: tuple[_QueuedRequest, ...] = ()
     retirement_batch: _TerminalizationBatch | None = None
+    runtime_retirement_started: bool = False
     runtime_loss: TtsRuntimeLost | None = None
 
     @property
@@ -2075,14 +2076,33 @@ class TtsService(QObject):
             self._dispatch_next()
         return True
 
-    def retire_runtime(
+    def prepare_runtime_retirement(
         self,
         reason: str,
         *,
         worker_generation: int,
         character_session_id: str | None = None,
     ) -> bool:
-        """Retire only the correlated worker Runtime while keeping this service reusable."""
+        """Fence one exact Runtime and freeze its cohort without completing retirement."""
+
+        return (
+            self._prepare_runtime_retirement_transition(
+                reason,
+                worker_generation=worker_generation,
+                character_session_id=character_session_id,
+            )
+            is not None
+        )
+
+    def _prepare_runtime_retirement_transition(
+        self,
+        reason: str,
+        *,
+        worker_generation: int,
+        character_session_id: str | None = None,
+        freeze_failure_membership: bool = False,
+    ) -> _WorkerGenerationTransition | None:
+        """Establish exact retirement ownership without publishing callbacks."""
 
         if reason not in {
             "character_switch",
@@ -2091,7 +2111,7 @@ class TtsService(QObject):
         }:
             raise ValueError("unsupported Runtime retirement reason")
         if self._closing:
-            return False
+            return None
         worker = self._current_worker
         if (
             worker is None
@@ -2103,27 +2123,53 @@ class TtsService(QObject):
                 and worker.character_session_id != character_session_id
             )
         ):
-            return False
-        existing = self._runtime_retirement
-        if existing is not None:
-            return existing == _RuntimeRetirement(
-                worker_generation,
-                character_session_id,
-                reason,
-            )
-
-        transition = self._enter_generation_transition(worker)
-        if transition is None:
-            return False
-        transition.reason = f"runtime_retirement:{reason}"
+            return None
         retirement = _RuntimeRetirement(
             worker_generation=worker_generation,
             character_session_id=character_session_id,
             reason=reason,
         )
+        existing = self._runtime_retirement
+        if existing is not None and existing != retirement:
+            return None
+
+        transition = self._enter_generation_transition(
+            worker,
+            freeze_failure_membership=freeze_failure_membership,
+            notify_prepared_voice_invalidation=False,
+        )
+        if transition is None:
+            return None
+        transition.reason = f"runtime_retirement:{reason}"
         self._runtime_retirement = retirement
+        return transition
+
+    def retire_runtime(
+        self,
+        reason: str,
+        *,
+        worker_generation: int,
+        character_session_id: str | None = None,
+    ) -> bool:
+        """Retire only the correlated worker Runtime while keeping this service reusable."""
+
+        transition = self._prepare_runtime_retirement_transition(
+            reason,
+            worker_generation=worker_generation,
+            character_session_id=character_session_id,
+        )
+        if transition is None:
+            return False
+        if transition.runtime_retirement_started:
+            return True
+
+        worker = transition.worker
+        transition.runtime_retirement_started = True
         transition.initiator_depth += 1
         try:
+            # Preparation deliberately has no callbacks. Publish binding loss
+            # only after exact generation and immutable cohort ownership exist.
+            self._invalidate_prepared_voice_binding("worker became unusable")
             active_was_dispatched = worker.active_request is not None
             batch = self._retirement_terminal_batch(transition)
             self._terminalize_frozen_cancellations(
@@ -3716,22 +3762,26 @@ class TtsService(QObject):
             )
             return True
 
-        metadata_is_current = (
+        runtime_correlation_is_current = (
             not self._closing
             and self._owns_current_runtime(worker)
-            and worker.capability_negotiation_complete
-            and not request.no_ref
-            and request.reference_snapshot is not None
-            and request.reference_epoch == self._reference_epoch
-            and request.reference_snapshot == self._intended_reference
+            and request.dispatched_generation == worker.generation
             and request.runtime_generation is not None
             and worker.runtime_generation == request.runtime_generation
             and worker.character_session_id == request.character_session_id
         )
         runtime_generation_mismatch = bool(
-            metadata_is_current
+            runtime_correlation_is_current
             and runtime_generation is not None
             and runtime_generation != request.runtime_generation
+        )
+        metadata_is_current = (
+            runtime_correlation_is_current
+            and worker.capability_negotiation_complete
+            and not request.no_ref
+            and request.reference_snapshot is not None
+            and request.reference_epoch == self._reference_epoch
+            and request.reference_snapshot == self._intended_reference
         )
         if worker.request_timer is not None:
             worker.request_timer.stop()
@@ -3970,6 +4020,53 @@ class TtsService(QObject):
         if self._accepts_new_requests and not self._closing and self._queue:
             self._dispatch_next()
 
+    def _prepare_retirement_required_failure(
+        self,
+        request: _QueuedRequest,
+        *,
+        retirement_required: bool | None,
+    ) -> tuple[_WorkerGenerationTransition, _RuntimeRetirement] | None:
+        """Fence the exact generation for a failure that makes it unusable."""
+
+        worker = self._current_worker
+        if worker is None or not self._owns_worker(worker):
+            return None
+        retirement_owner_id = (
+            request.character_session_id
+            if isinstance(
+                request,
+                (_QueuedCharacterClaimRequest, _QueuedPrepareVoiceRequest),
+            )
+            else request.lifecycle_owner_id
+            if isinstance(request, _QueuedPreloadRequest)
+            else None
+        )
+        correlated_explicit_prepare_failure = bool(
+            isinstance(request, _QueuedPrepareVoiceRequest)
+            and request.character_session_id is not None
+            and request.required_worker_generation == worker.generation
+            and request.runtime_generation == worker.runtime_generation
+            and request.character_session_id == worker.character_session_id
+        )
+        if not retirement_required and not correlated_explicit_prepare_failure:
+            return None
+        transition = self._prepare_runtime_retirement_transition(
+            "session_initialization_failed",
+            worker_generation=worker.generation,
+            character_session_id=retirement_owner_id,
+            freeze_failure_membership=True,
+        )
+        if transition is None:
+            if not self._closing and self._generation_transition is None:
+                raise RuntimeError(
+                    "retirement-required failure did not establish a generation transition"
+                )
+            return None
+        retirement = self._runtime_retirement
+        if retirement is None:
+            raise RuntimeError("prepared Runtime retirement lost exact ownership")
+        return transition, retirement
+
     def _complete_active_failure(
         self,
         code: str,
@@ -3985,6 +4082,13 @@ class TtsService(QObject):
             return
         if worker is not None and worker.request_timer is not None:
             worker.request_timer.stop()
+        retirement: _RuntimeRetirement | None = None
+        prepared_retirement = self._prepare_retirement_required_failure(
+            request,
+            retirement_required=retirement_required,
+        )
+        if prepared_retirement is not None:
+            _transition, retirement = prepared_retirement
         self._active = None
         batch = self._begin_terminal_batch("request_failure", (request,))
         notification: object | None = None
@@ -4005,6 +4109,12 @@ class TtsService(QObject):
                 self._emit_claimed_failure(request, notification)
         finally:
             self._finish_terminal_batch(batch)
+            if retirement is not None:
+                self.retire_runtime(
+                    retirement.reason,
+                    worker_generation=retirement.worker_generation,
+                    character_session_id=retirement.character_session_id,
+                )
         self._dispatch_next()
 
     def _freeze_retirement_cohort(
@@ -5021,17 +5131,46 @@ class TtsService(QObject):
         reason: str | None = None,
         retirement_required: bool | None = None,
     ) -> None:
-        notification = self._prepare_failure(
+        prepared_retirement = self._prepare_retirement_required_failure(
             request,
-            code,
-            message,
-            stage=stage,
-            reason=reason,
             retirement_required=retirement_required,
         )
-        if notification is None:
-            return
-        self._emit_claimed_failure(request, notification)
+        transition = (
+            prepared_retirement[0]
+            if prepared_retirement is not None
+            else None
+        )
+        retirement = (
+            prepared_retirement[1]
+            if prepared_retirement is not None
+            else None
+        )
+        if transition is not None:
+            # Pre-registration failures are not retained in _accepted_requests,
+            # so keep their exact transition alive across synchronous callbacks.
+            transition.initiator_depth += 1
+        try:
+            notification = self._prepare_failure(
+                request,
+                code,
+                message,
+                stage=stage,
+                reason=reason,
+                retirement_required=retirement_required,
+            )
+            if notification is None:
+                return
+            self._emit_claimed_failure(request, notification)
+        finally:
+            if retirement is not None:
+                self.retire_runtime(
+                    retirement.reason,
+                    worker_generation=retirement.worker_generation,
+                    character_session_id=retirement.character_session_id,
+                )
+            if transition is not None:
+                transition.initiator_depth -= 1
+                self._try_complete_generation_transition(transition)
 
     def _prepare_failure(
         self,
@@ -5272,6 +5411,7 @@ class TtsService(QObject):
         freeze_failure_membership: bool = False,
         prepared_voice_invalidation_reason: str = "worker became unusable",
         acquire_initiator: bool = False,
+        notify_prepared_voice_invalidation: bool = True,
     ) -> _WorkerGenerationTransition | None:
         if (failure_code is None) != (failure_message is None):
             raise ValueError("failure code and message must be provided together")
@@ -5305,9 +5445,10 @@ class TtsService(QObject):
             # Register generation ownership before publishing product-health
             # loss. A listener may synchronously shut down the service and run
             # a nested event loop through physical process completion.
-            self._invalidate_prepared_voice_binding(
-                prepared_voice_invalidation_reason
-            )
+            if notify_prepared_voice_invalidation:
+                self._invalidate_prepared_voice_binding(
+                    prepared_voice_invalidation_reason
+                )
 
             # Absence now means the registered transition may already have
             # completed; never replace or return that stale outer-frame owner.

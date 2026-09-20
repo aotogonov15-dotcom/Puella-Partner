@@ -141,6 +141,7 @@ class FakeTtsService(QObject):
         self.retire_preload_calls: list[dict[str, object]] = []
         self.claim_calls: list[dict[str, object]] = []
         self.prepare_calls: list[dict[str, object]] = []
+        self.prepare_retire_calls: list[dict[str, object]] = []
         self.retire_calls: list[dict[str, object]] = []
         self.sync_claim_failure = False
         self.sync_retirement = False
@@ -267,6 +268,10 @@ class FakeTtsService(QObject):
     def prepare_voice(self, *args: object, **kwargs: object) -> str:
         self.prepare_calls.append({"args": args, **kwargs})
         return str(kwargs["request_id"])
+
+    def prepare_runtime_retirement(self, reason: str, **kwargs: object) -> bool:
+        self.prepare_retire_calls.append({"reason": reason, **kwargs})
+        return True
 
     def retire_runtime(self, reason: str, **kwargs: object) -> bool:
         call = {"reason": reason, **kwargs}

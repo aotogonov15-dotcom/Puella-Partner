@@ -367,6 +367,30 @@ class CharacterSessionManager(QObject):
         if expected_session.state is CharacterSessionState.CLOSING:
             return CloseRequestResult.ALREADY_CLOSING, True
         session = expected_session
+        worker_generation = session.worker_generation
+        if (
+            worker_generation is None
+            and session.preload_attempt_id is not None
+            and session.preload_attempt_phase
+            is not CharacterPreloadAttemptPhase.RESERVED
+        ):
+            worker_generation = (
+                self._tts_service.character_session_preload_worker_generation(
+                    request_id=session.preload_attempt_id,
+                    character_session_id=session.character_session_id,
+                )
+            )
+            if worker_generation is not None:
+                session.worker_generation = worker_generation
+                session.preload_attempt_phase = (
+                    CharacterPreloadAttemptPhase.MATERIALIZED
+                )
+        if worker_generation is not None and not self._tts_service.is_closing:
+            self._tts_service.prepare_runtime_retirement(
+                reason,
+                worker_generation=worker_generation,
+                character_session_id=session.character_session_id,
+            )
         session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
         self._publish(session, "session_closing")
         if (
@@ -1439,6 +1463,13 @@ class CharacterSessionManager(QObject):
     ) -> None:
         if session is not self._current or session.state is not CharacterSessionState.INITIALIZING:
             return
+        worker_generation = session.worker_generation
+        if worker_generation is not None and not self._tts_service.is_closing:
+            self._tts_service.prepare_runtime_retirement(
+                "session_initialization_failed",
+                worker_generation=worker_generation,
+                character_session_id=session.character_session_id,
+            )
         session.failure = failure
         session.begin_closing(terminal_state=CharacterSessionState.FAILED)
         self._publish(session, failure.stage)
@@ -1447,7 +1478,6 @@ class CharacterSessionManager(QObject):
         self._publish(session, "session_closing")
         if not self._is_current_closing(session):
             return
-        worker_generation = session.worker_generation
         if worker_generation is None:
             # A missing adopted generation is not evidence that TtsService did
             # not allocate one.  Correlated materialization/loss/retirement
