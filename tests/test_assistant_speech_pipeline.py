@@ -1914,6 +1914,137 @@ def test_c4_i_shutdown_rejects_new_speech_and_late_success_is_cleanup_only(
     assert pipeline.interaction_status("interaction-b") is None
 
 
+def test_c4_f1_reference_failure_has_no_phantom_playback_responsibility(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline()
+    begin(pipeline)
+    stream_sentences(pipeline, 1)
+    request_id = request_ids(tts)[0]
+    tts.reference_result = False
+
+    result = tts.succeed(request_id)
+    pipeline.shutdown()
+
+    assert queue.enqueued == []
+    assert pipeline._playback_items == {}
+    assert tts.released == []
+    assert tts.discarded == [(request_id, result.reservation_key)]
+    assert pipeline.is_quiescent()
+
+
+def test_c4_f1_duplicate_success_preserves_first_artifact_owner(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate is activation
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+
+    result = tts.succeed(request_id)
+    item = queue.enqueued[0]
+    first_owner = item.artifact_ownership
+    assert first_owner is not None
+
+    tts.succeed(request_id, result.output_path)
+
+    record = pipeline._interactions["interaction-a"].chunks[0]
+    assert record.artifact_ownership is first_owner
+    assert queue.enqueued == [item]
+
+    queue.start()
+    queue.finish()
+    pipeline.shutdown()
+
+    assert tts.released == [result.output_path.resolve()]
+    assert pipeline.is_quiescent()
+
+
+def test_c4_f1_cancel_duplicate_and_delayed_release_converge(
+    qapp: QApplication,
+) -> None:
+    class DelayedReleaseQueue(FakePlaybackQueue):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current: PlaybackQueueItem | None = None
+
+        def start(self, position: int = 0) -> None:
+            self.current = self.enqueued[position]
+            playback_id = f"play-{self.current.item_id}"
+            self.item_started.emit(
+                PlaybackQueueStarted(
+                    self.current,
+                    playback_id,
+                    playback_ownership_for(self.current),
+                )
+            )
+
+        def cancel_items(
+            self,
+            item_ids: tuple[str, ...],
+        ) -> tuple[PlaybackQueueItem, ...]:
+            self.cancel_calls.append(tuple(item_ids))
+            current = self.current
+            if current is None or current.item_id not in item_ids:
+                return super().cancel_items(item_ids)
+            playback_id = f"play-{current.item_id}"
+            self.item_terminal.emit(
+                PlaybackQueueTerminal(
+                    current,
+                    playback_id,
+                    "cancelled",
+                    "item_cancelled",
+                    ownership=playback_ownership_for(current),
+                )
+            )
+            return (current,)
+
+        def release_current(self) -> None:
+            current = self.current
+            assert current is not None
+            self.current = None
+            self.enqueued.remove(current)
+            self.item_released.emit(
+                PlaybackQueueReleased(
+                    current,
+                    f"play-{current.item_id}",
+                    playback_ownership_for(current),
+                )
+            )
+
+    activation = make_activation("activation-a")
+    tts = FakeTtsService()
+    queue = DelayedReleaseQueue()
+    pipeline = AssistantSpeechPipeline(
+        tts,
+        queue,  # type: ignore[arg-type]
+        activation_authorized=lambda candidate: candidate is activation,
+    )
+    begin_owned(pipeline, activation, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+    result = tts.succeed(request_id)
+    queue.start()
+    first_owner = queue.current.artifact_ownership
+
+    pipeline.cancel_interaction("interaction-a")
+    tts.succeed(request_id, result.output_path)
+
+    record = pipeline._interactions["interaction-a"].chunks[0]
+    assert record.artifact_ownership is first_owner
+    assert len(queue.enqueued) == 1
+    assert tts.released == []
+
+    queue.release_current()
+    pipeline.shutdown()
+
+    assert tts.released == [result.output_path.resolve()]
+    assert pipeline.is_quiescent()
+
+
 def test_warm_stream_dispatches_tts_before_final_reply_signal(
     qapp: QApplication,
 ) -> None:

@@ -124,6 +124,145 @@ def test_c4_c_player_rechecks_authority_after_source_callback(
     ]
 
 
+def test_c4_f1_authorization_shutdown_immediately_before_play_prevents_play(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authorization-shutdown.wav"
+    path.write_bytes(b"wav")
+    player, backend = make_player()
+    calls = 0
+
+    def authorize() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            player.shutdown()
+        return True
+
+    assert not player.play(
+        path,
+        playback_id="authorization-shutdown",
+        start_authorized=authorize,
+    )
+
+    assert "play" not in backend.calls
+
+
+def test_c4_f1_authorization_targeted_stop_before_play_prevents_play(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authorization-stop.wav"
+    path.write_bytes(b"wav")
+    player, backend = make_player()
+    calls = 0
+
+    def authorize() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            player.stop(playback_id="authorization-stop")
+        return True
+
+    assert not player.play(
+        path,
+        playback_id="authorization-stop",
+        start_authorized=authorize,
+    )
+
+    assert "play" not in backend.calls
+
+
+def test_c4_f1_set_source_admission_close_prevents_play(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "source-close.wav"
+    path.write_bytes(b"wav")
+    player, backend = make_player()
+    backend.on_set_source = player.close_admission
+
+    assert not player.play(path, playback_id="source-close")
+
+    assert "play" not in backend.calls
+
+
+def test_c4_f1_source_acquired_but_never_played_waits_for_physical_release(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "source-release-barrier.wav"
+    path.write_bytes(b"wav")
+    backend = FakeMediaPlayer()
+    release_callbacks: list[object] = []
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=lambda _backend, callback: (
+            release_callbacks.append(callback)
+        ),
+    )
+    releases = []
+    player.source_released.connect(releases.append)
+    backend.on_set_source = player.close_admission
+
+    assert not player.play(path, playback_id="source-release-barrier")
+
+    assert "play" not in backend.calls
+    assert player.has_pending_release()
+    assert releases == []
+    assert len(release_callbacks) == 1
+
+    release_callback = release_callbacks[0]
+    assert callable(release_callback)
+    release_callback()
+
+    assert [event.playback_id for event in releases] == [
+        "source-release-barrier"
+    ]
+    assert player.is_quiescent()
+
+
+def test_c4_f1_newer_playback_from_authorization_prevents_old_play(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    old_path = tmp_path / "authorization-old.wav"
+    new_path = tmp_path / "authorization-new.wav"
+    old_path.write_bytes(b"wav")
+    new_path.write_bytes(b"wav")
+    backends: list[FakeMediaPlayer] = []
+
+    def factory() -> FakeMediaPlayer:
+        backend = FakeMediaPlayer(name=f"backend-{len(backends)}")
+        backends.append(backend)
+        return backend
+
+    player = AudioPlayer(
+        media_player_factory=factory,
+        audio_output=QObject(),
+        backend_destroyed_connector=connect_fake_destroyed,
+    )
+    calls = 0
+
+    def authorize_old() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            assert player.play(new_path, playback_id="new")
+        return True
+
+    assert not player.play(
+        old_path,
+        playback_id="old",
+        start_authorized=authorize_old,
+    )
+
+    assert "play" not in backends[0].calls
+    assert "play" in backends[1].calls
+
+
 def test_c4_j_cleanup_waits_for_physical_source_release_barrier(
     qapp: QApplication,
     tmp_path: Path,

@@ -355,7 +355,10 @@ class AudioPlayer(QObject):
             operation.result = False
             self._emit_attempt_notifications(attempt)
             return
-        if not self._start_is_authorized(attempt):
+        if (
+            not self._start_is_authorized(attempt)
+            or not self._attempt_is_admissible(attempt)
+        ):
             self._finish_unstarted(
                 attempt,
                 "cancelled",
@@ -462,7 +465,11 @@ class AudioPlayer(QObject):
                 operation.result = False
                 return
             backend.play()
-            if not self._attempt_can_start(attempt):
+            # play() is the audible-entry boundary.  Reentrant work accepted
+            # from inside the backend call is serialized after this attempt;
+            # only a stop/terminal that already invalidated the current
+            # attempt can change its result here.
+            if not self._attempt_is_current(attempt):
                 operation.result = False
                 return
             if not attempt.started:
@@ -805,9 +812,22 @@ class AudioPlayer(QObject):
         )
 
     def _attempt_can_start(self, attempt: _Attempt) -> bool:
-        if not self._attempt_is_current(attempt):
+        if not self._attempt_is_startable(attempt):
+            self._request_terminal(
+                attempt,
+                "cancelled",
+                "playback_not_authorized",
+            )
             return False
-        if self._start_is_authorized(attempt):
+
+        # Authorization is an application callback and may synchronously
+        # close admission, stop this attempt, or accept a newer playback.
+        # Re-read exact authoritative state after it returns and before the
+        # caller crosses the next backend boundary (especially play()).
+        if (
+            self._start_is_authorized(attempt)
+            and self._attempt_is_startable(attempt)
+        ):
             return True
         self._request_terminal(
             attempt,
@@ -815,6 +835,19 @@ class AudioPlayer(QObject):
             "playback_not_authorized",
         )
         return False
+
+    def _attempt_is_startable(self, attempt: _Attempt) -> bool:
+        return self._attempt_is_current(attempt) and self._attempt_is_admissible(
+            attempt
+        )
+
+    def _attempt_is_admissible(self, attempt: _Attempt) -> bool:
+        return (
+            self._accepts_new_playback
+            and attempt.terminal_outcome is None
+            and attempt.operation_generation > self._stop_generation
+            and attempt.operation_generation == self._operation_generation
+        )
 
     @staticmethod
     def _start_is_authorized(attempt: _Attempt) -> bool:

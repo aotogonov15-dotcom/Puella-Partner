@@ -967,6 +967,39 @@ class AssistantSpeechPipeline(QObject):
             return
         normalized_output = result.output_path.expanduser().resolve(strict=False)
         interaction = self._interactions.get(record.interaction_id)
+
+        # The first accepted success fixes the artifact identity for the rest
+        # of its cleanup lifetime.  Detect duplicate delivery before creating
+        # or replacing that owner: queue/player callbacks retain the exact
+        # first object and must remain valid until physical source release.
+        success_already_accepted = (
+            record.output_path is not None
+            or record.reservation_key is not None
+            or record.artifact_ownership is not None
+        )
+        if success_already_accepted:
+            if (
+                record.output_path == normalized_output
+                and record.reservation_key == result.reservation_key
+            ):
+                return
+            if (
+                interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+            ):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "inconsistent duplicate TTS successを破棄しました。",
+                    notify=False,
+                )
+            self._tts_service.discard_generated_output(
+                result.request_id,
+                reservation_key=result.reservation_key,
+            )
+            return
+
         if record.speech_ownership is not None:
             record.artifact_ownership = AudioArtifactOwnership(
                 record.speech_ownership,
@@ -974,11 +1007,6 @@ class AssistantSpeechPipeline(QObject):
                 normalized_output,
             )
         if record.status is not SpeechChunkStatus.GENERATING:
-            if (
-                record.output_path == normalized_output
-                and record.reservation_key == result.reservation_key
-            ):
-                return
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
@@ -1105,13 +1133,12 @@ class AssistantSpeechPipeline(QObject):
                     notify=False,
                 )
                 return
-            # Freeze the exact queue identity and advance the ordering cursor
-            # before the TTS handoff. The service may synchronously publish a
-            # physical-request terminal while accepting the media reference.
+            # Advance the ordering cursor before the TTS handoff because the
+            # service may synchronously publish a physical-request terminal.
+            # Do not register a playback item until the media reference is
+            # actually acquired: a failed handoff has no playback release
+            # responsibility and therefore no source callback to await.
             item_id = uuid4().hex
-            record.playback_item_id = item_id
-            record.status = SpeechChunkStatus.QUEUED
-            self._playback_items[item_id] = record
             interaction.next_playback_index += 1
             if not self._tts_service.reference_generated_output(
                 record.request_id, record.output_path
@@ -1147,6 +1174,10 @@ class AssistantSpeechPipeline(QObject):
                         notify=False,
                     )
                 return
+
+            record.playback_item_id = item_id
+            record.status = SpeechChunkStatus.QUEUED
+            self._playback_items[item_id] = record
 
             try:
                 self._playback_queue.enqueue(
