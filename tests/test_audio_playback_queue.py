@@ -77,6 +77,32 @@ def process(qapp: QApplication) -> None:
     qapp.processEvents()
 
 
+def test_c4_playback_queue_rechecks_authority_before_player_submission(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "stale.wav"
+    path.write_bytes(b"wav")
+    queue, backends = make_queue()
+    authorized = [True]
+    terminals = []
+    queue.item_terminal.connect(terminals.append)
+    queue.enqueue(
+        path,
+        item_id="stale",
+        start_authorized=lambda: authorized[0],
+    )
+
+    authorized[0] = False
+    process(qapp)
+
+    assert backends == []
+    assert [(event.item.item_id, event.outcome) for event in terminals] == [
+        ("stale", "cancelled")
+    ]
+    assert queue.current is None
+
+
 def test_queue_quiescence_waits_for_release_and_scheduled_pump(
     qapp: QApplication,
     tmp_path: Path,

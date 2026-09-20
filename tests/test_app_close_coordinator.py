@@ -32,6 +32,7 @@ from app.services.app_close_coordinator import (
     AppCloseCoordinator,
     AppCloseState,
 )
+from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.audio_player import AudioPlayer
 from app.services.character_session_manager import CharacterSessionManager
 from app.services.openai_chat_service import OpenAIChatServiceCancelled
@@ -2658,6 +2659,10 @@ def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
     interaction_id = f"reentrant-close-{_iteration}"
     assert pipeline.begin_interaction(
         interaction_id,
+        chat_request=ActivationOwnedChatRequest(
+            interaction_id,
+            window.chat_activation,
+        ),
         reference_audio=reference,
     )
     text = "同期cancel後の終了barrierを確認する十分に長い文章です。"

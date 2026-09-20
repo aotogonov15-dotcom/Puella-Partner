@@ -97,6 +97,70 @@ def make_player(**backend_options: object) -> tuple[AudioPlayer, FakeMediaPlayer
     return player, media_player
 
 
+def test_c4_c_player_rechecks_authority_after_source_callback(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "owned.wav"
+    path.write_bytes(b"wav")
+    authorized = [True]
+    player, backend = make_player()
+    terminals = []
+    starts = []
+    player.playback_terminal.connect(terminals.append)
+    player.playback_attempt_started.connect(starts.append)
+    backend.on_set_source = lambda: authorized.__setitem__(0, False)
+
+    assert not player.play(
+        path,
+        playback_id="owned-playback",
+        start_authorized=lambda: authorized[0],
+    )
+
+    assert "play" not in backend.calls
+    assert starts == []
+    assert [(event.playback_id, event.outcome) for event in terminals] == [
+        ("owned-playback", "cancelled")
+    ]
+
+
+def test_c4_j_cleanup_waits_for_physical_source_release_barrier(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "held.wav"
+    path.write_bytes(b"wav")
+    backend = FakeMediaPlayer()
+    release_callbacks: list[object] = []
+    player = AudioPlayer(
+        media_player=backend,
+        audio_output=QObject(),
+        backend_destroyed_connector=lambda _backend, callback: (
+            release_callbacks.append(callback)
+        ),
+    )
+    releases = []
+
+    def cleanup(event: object) -> None:
+        releases.append(event)
+        path.unlink()
+
+    player.source_released.connect(cleanup)
+    assert player.play(path, playback_id="held")
+    player.stop(playback_id="held")
+
+    assert path.exists()
+    assert releases == []
+    assert player.has_pending_release()
+
+    assert callable(release_callbacks[0])
+    release_callbacks[0]()
+
+    assert not path.exists()
+    assert len(releases) == 1
+    assert not player.has_pending_release()
+
+
 def flush_deletes(qapp: QApplication) -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()

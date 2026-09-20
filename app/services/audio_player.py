@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from time import perf_counter
@@ -64,6 +64,7 @@ class _Attempt:
     playback_id: str
     path: Path
     operation_generation: int
+    start_authorized: Callable[[], bool] | None = field(default=None, repr=False)
     backend: QMediaPlayer | None = None
     start_watchdog: QTimer | None = None
     progress_watchdog: QTimer | None = None
@@ -222,7 +223,13 @@ class AudioPlayer(QObject):
         self.stop()
 
     @tracks_quiescence
-    def play(self, path: Path | str, *, playback_id: str | None = None) -> bool:
+    def play(
+        self,
+        path: Path | str,
+        *,
+        playback_id: str | None = None,
+        start_authorized: Callable[[], bool] | None = None,
+    ) -> bool:
         if not self._accepts_new_playback:
             return False
         self._operation_generation += 1
@@ -230,6 +237,7 @@ class AudioPlayer(QObject):
             path=Path(path).expanduser().resolve(strict=False),
             playback_id=playback_id or uuid4().hex,
             operation_generation=self._operation_generation,
+            start_authorized=start_authorized,
         )
         operation = _PlayOperation(attempt)
         self._operations.append(operation)
@@ -347,6 +355,14 @@ class AudioPlayer(QObject):
             operation.result = False
             self._emit_attempt_notifications(attempt)
             return
+        if not self._start_is_authorized(attempt):
+            self._finish_unstarted(
+                attempt,
+                "cancelled",
+                "playback_not_authorized",
+            )
+            operation.result = False
+            return
         if not operation.path.is_file():
             self._finish_unstarted(
                 attempt,
@@ -434,19 +450,19 @@ class AudioPlayer(QObject):
             # before it reaches _current.  Adopt the created backend so its
             # physical release remains owned, but cross no playback boundary
             # after that callback has cancelled or superseded the attempt.
-            if not self._attempt_is_current(attempt):
+            if not self._attempt_can_start(attempt):
                 operation.result = False
                 return
             backend.setAudioOutput(self._audio_output)
-            if not self._attempt_is_current(attempt):
+            if not self._attempt_can_start(attempt):
                 operation.result = False
                 return
             backend.setSource(QUrl.fromLocalFile(str(operation.path)))
-            if not self._attempt_is_current(attempt):
+            if not self._attempt_can_start(attempt):
                 operation.result = False
                 return
             backend.play()
-            if not self._attempt_is_current(attempt):
+            if not self._attempt_can_start(attempt):
                 operation.result = False
                 return
             if not attempt.started:
@@ -628,11 +644,16 @@ class AudioPlayer(QObject):
         attempt: _Attempt,
         state: QMediaPlayer.PlaybackState,
     ) -> None:
-        if (
-            not self._attempt_is_current(attempt)
-            or attempt.started
-            or state != QMediaPlayer.PlaybackState.PlayingState
-        ):
+        if not self._attempt_is_current(attempt):
+            return
+        if not self._start_is_authorized(attempt):
+            self._request_terminal(
+                attempt,
+                "cancelled",
+                "playback_not_authorized",
+            )
+            return
+        if attempt.started or state != QMediaPlayer.PlaybackState.PlayingState:
             return
         attempt.started = True
         if attempt.start_watchdog is not None:
@@ -782,6 +803,28 @@ class AudioPlayer(QObject):
             and attempt.terminal_outcome is None
             and attempt.operation_generation > self._stop_generation
         )
+
+    def _attempt_can_start(self, attempt: _Attempt) -> bool:
+        if not self._attempt_is_current(attempt):
+            return False
+        if self._start_is_authorized(attempt):
+            return True
+        self._request_terminal(
+            attempt,
+            "cancelled",
+            "playback_not_authorized",
+        )
+        return False
+
+    @staticmethod
+    def _start_is_authorized(attempt: _Attempt) -> bool:
+        authorize = attempt.start_authorized
+        if authorize is None:
+            return True
+        try:
+            return bool(authorize())
+        except Exception:
+            return False
 
     def _take_unstarted_before(
         self,

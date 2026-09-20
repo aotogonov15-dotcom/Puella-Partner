@@ -165,6 +165,7 @@ class MainWindow(QMainWindow):
                 tts_service,
                 self._audio_playback_queue,
                 timer=self._timer,
+                activation_authorized=self._activation_coordinator.has_authority,
                 parent=self,
             )
 
@@ -454,6 +455,8 @@ class MainWindow(QMainWindow):
     def _on_activation_state_changed(self, _snapshot: object) -> None:
         """Retire requests immediately when their C-C1 authority is lost."""
 
+        if self._speech_pipeline is not None:
+            self._speech_pipeline.invalidate_unauthorized_speech()
         if self._activation_coordinator.shutdown_started:
             self._is_closing = True
             self._accepts_new_interactions = False
@@ -1145,6 +1148,7 @@ class MainWindow(QMainWindow):
             return self._owns_current_ui(record)
         accepted = self._speech_pipeline.begin_interaction(
             interaction_id,
+            chat_request=record.ownership,
             reference_audio=reference_audio,
             settings=voice.settings,
             user_submitted_at=record.request_started_at,

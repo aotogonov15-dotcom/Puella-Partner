@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -17,18 +18,33 @@ from app.services.audio_player import (
     PlaybackTerminal,
 )
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
+from app.services.speech_playback_ownership import (
+    AudioArtifactOwnership,
+    PlaybackOwnership,
+)
 
 
 @dataclass(frozen=True)
 class PlaybackQueueItem:
     item_id: str
     path: Path
+    artifact_ownership: AudioArtifactOwnership | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
+    _start_authorized: Callable[[], bool] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
 
 
 @dataclass(frozen=True)
 class PlaybackQueueStarted:
     item: PlaybackQueueItem
     playback_id: str
+    ownership: PlaybackOwnership | None = None
 
 
 @dataclass(frozen=True)
@@ -38,12 +54,14 @@ class PlaybackQueueTerminal:
     outcome: str
     message: str | None = None
     completed_at: float | None = None
+    ownership: PlaybackOwnership | None = None
 
 
 @dataclass(frozen=True)
 class PlaybackQueueReleased:
     item: PlaybackQueueItem
     playback_id: str
+    ownership: PlaybackOwnership | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +93,7 @@ class AudioPlaybackQueue(QObject):
         self._pending: deque[PlaybackQueueItem] = deque()
         self._current: PlaybackQueueItem | None = None
         self._current_playback_id: str | None = None
+        self._current_ownership: PlaybackOwnership | None = None
         self._current_terminal: PlaybackTerminal | None = None
         self._current_failure: _PlaybackFailureBoundary | None = None
         self._live_item_ids: set[str] = set()
@@ -114,6 +133,7 @@ class AudioPlaybackQueue(QObject):
             and not self._pending
             and not self._live_item_ids
             and self._current_playback_id is None
+            and self._current_ownership is None
             and self._current_terminal is None
             and self._current_failure is None
             and not self._pump_scheduled
@@ -134,7 +154,14 @@ class AudioPlaybackQueue(QObject):
         self.clear_and_stop()
 
     @tracks_quiescence
-    def enqueue(self, path: Path | str, *, item_id: str | None = None) -> str:
+    def enqueue(
+        self,
+        path: Path | str,
+        *,
+        item_id: str | None = None,
+        artifact_ownership: AudioArtifactOwnership | None = None,
+        start_authorized: Callable[[], bool] | None = None,
+    ) -> str:
         if not self._accepts_new_items:
             raise RuntimeError("audio playback queue is shutting down")
         resolved_item_id = item_id or uuid4().hex
@@ -143,7 +170,14 @@ class AudioPlaybackQueue(QObject):
         item = PlaybackQueueItem(
             item_id=resolved_item_id,
             path=Path(path).expanduser().resolve(strict=False),
+            artifact_ownership=artifact_ownership,
+            _start_authorized=start_authorized,
         )
+        if (
+            artifact_ownership is not None
+            and artifact_ownership.output_path != item.path
+        ):
+            raise ValueError("playback artifact path does not match queue path")
         self._live_item_ids.add(item.item_id)
         self._pending.append(item)
         self._schedule_pump()
@@ -250,18 +284,45 @@ class AudioPlaybackQueue(QObject):
         if self._current is not None or not self._pending:
             return
         item = self._pending.popleft()
+        if not self._item_start_authorized(item):
+            self._retire_items((item,))
+            self.item_terminal.emit(
+                PlaybackQueueTerminal(
+                    item,
+                    None,
+                    "cancelled",
+                    "playback_not_authorized",
+                )
+            )
+            self._schedule_pump()
+            return
         playback_id = uuid4().hex
         self._current = item
         self._current_playback_id = playback_id
+        self._current_ownership = (
+            PlaybackOwnership(item.artifact_ownership, item.item_id, playback_id)
+            if item.artifact_ownership is not None
+            else None
+        )
         self._current_terminal = None
         self._current_failure = None
-        self._player.play(item.path, playback_id=playback_id)
+        self._player.play(
+            item.path,
+            playback_id=playback_id,
+            start_authorized=item._start_authorized,
+        )
 
     @tracks_quiescence
     def _on_started(self, event: PlaybackStarted) -> None:
         if not self._matches_current(event.playback_id, event.path):
             return
-        self.item_started.emit(PlaybackQueueStarted(self._current, event.playback_id))
+        self.item_started.emit(
+            PlaybackQueueStarted(
+                self._current,
+                event.playback_id,
+                self._current_ownership,
+            )
+        )
 
     @tracks_quiescence
     def _on_terminal(self, event: PlaybackTerminal) -> None:
@@ -280,7 +341,11 @@ class AudioPlaybackQueue(QObject):
         if terminal is None:
             return
         self.item_released.emit(
-            PlaybackQueueReleased(self._current, event.playback_id)
+            PlaybackQueueReleased(
+                self._current,
+                event.playback_id,
+                self._current_ownership,
+            )
         )
         self._finalize_current(terminal)
 
@@ -314,6 +379,7 @@ class AudioPlaybackQueue(QObject):
             terminal.playback_id,
             "failed",
             terminal.message,
+            ownership=self._current_ownership,
         )
         boundary = _PlaybackFailureBoundary(result, pending)
         # Freeze both the logical result and its cancellation targets before
@@ -340,6 +406,8 @@ class AudioPlaybackQueue(QObject):
         self._live_item_ids.discard(current.item_id)
         self._current = None
         self._current_playback_id = None
+        ownership = self._current_ownership
+        self._current_ownership = None
         self._current_terminal = None
         self._current_failure = None
 
@@ -351,6 +419,7 @@ class AudioPlaybackQueue(QObject):
                     terminal.outcome,
                     terminal.message,
                     terminal.completed_at,
+                    ownership,
                 )
             )
         self._schedule_pump()
@@ -361,6 +430,16 @@ class AudioPlaybackQueue(QObject):
             and playback_id == self._current_playback_id
             and path == self._current.path
         )
+
+    @staticmethod
+    def _item_start_authorized(item: PlaybackQueueItem) -> bool:
+        authorize = item._start_authorized
+        if authorize is None:
+            return True
+        try:
+            return bool(authorize())
+        except Exception:
+            return False
 
     def _retire_items(self, items: tuple[PlaybackQueueItem, ...]) -> None:
         for item in items:

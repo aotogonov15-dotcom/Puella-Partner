@@ -92,9 +92,21 @@ class RecordingPlaybackQueue(QObject):
         self.enqueued: list[PlaybackQueueItem] = []
         self.clear_calls = 0
 
-    def enqueue(self, path: Path, *, item_id: str) -> str:
+    def enqueue(
+        self,
+        path: Path,
+        *,
+        item_id: str,
+        artifact_ownership: object | None = None,
+        start_authorized: object | None = None,
+    ) -> str:
         self.enqueued.append(
-            PlaybackQueueItem(item_id, path.expanduser().resolve(strict=False))
+            PlaybackQueueItem(
+                item_id,
+                path.expanduser().resolve(strict=False),
+                artifact_ownership,  # type: ignore[arg-type]
+                start_authorized,  # type: ignore[arg-type]
+            )
         )
         return item_id
 

@@ -188,8 +188,22 @@ class DeterministicPlaybackQueue(QObject):
         self.enqueued: list[PlaybackQueueItem] = []
         self.clear_calls = 0
 
-    def enqueue(self, path: Path, *, item_id: str) -> str:
-        self.enqueued.append(PlaybackQueueItem(item_id, path.resolve(strict=False)))
+    def enqueue(
+        self,
+        path: Path,
+        *,
+        item_id: str,
+        artifact_ownership: object | None = None,
+        start_authorized: object | None = None,
+    ) -> str:
+        self.enqueued.append(
+            PlaybackQueueItem(
+                item_id,
+                path.resolve(strict=False),
+                artifact_ownership,  # type: ignore[arg-type]
+                start_authorized,  # type: ignore[arg-type]
+            )
+        )
         return item_id
 
     def clear_and_stop(self) -> None:

@@ -15,7 +15,9 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, Signal
 
+from app.models.character_activation import ActivationId
 from app.models.chat_timing import log_chat_timing
+from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.audio_playback_queue import (
     AudioPlaybackQueue,
     PlaybackQueueReleased,
@@ -23,6 +25,12 @@ from app.services.audio_playback_queue import (
     PlaybackQueueTerminal,
 )
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
+from app.services.character_activation_coordinator import ActivationAttempt
+from app.services.speech_playback_ownership import (
+    AudioArtifactOwnership,
+    SpeechInteractionOwnership,
+    SpeechRequestOwnership,
+)
 from app.services.streaming_text_chunker import StreamingTextChunker, TextChunk
 from app.services.tts_service import (
     TtsCancellation,
@@ -127,6 +135,8 @@ class SpeechChunkSnapshot:
     output_path: Path | None
     reservation_key: str | None
     playback_item_id: str | None
+    activation_id: ActivationId | None
+    speech_request_id: str | None
 
 
 @dataclass
@@ -136,12 +146,15 @@ class _SpeechChunkRecord:
     raw_text: str
     speech_text: str | None
     status: SpeechChunkStatus
+    speech_request_id: str | None = None
+    speech_ownership: SpeechRequestOwnership | None = None
     submission_token: TtsSubmissionToken | None = None
     request_id: str | None = None
     accepted_request: TtsAcceptedRequestIdentity | None = None
     output_path: Path | None = None
     reservation_key: str | None = None
     playback_item_id: str | None = None
+    artifact_ownership: AudioArtifactOwnership | None = None
     output_released: bool = False
     outstanding_accounted: bool = False
 
@@ -156,12 +169,19 @@ class _SpeechChunkRecord:
             output_path=self.output_path,
             reservation_key=self.reservation_key,
             playback_item_id=self.playback_item_id,
+            activation_id=(
+                self.speech_ownership.activation_id
+                if self.speech_ownership is not None
+                else None
+            ),
+            speech_request_id=self.speech_request_id,
         )
 
 
 @dataclass
 class _Interaction:
     interaction_id: str
+    ownership: SpeechInteractionOwnership | None
     voice: VoiceSnapshot | None
     chunker: StreamingTextChunker
     status: SpeechInteractionStatus = SpeechInteractionStatus.ACTIVE
@@ -209,6 +229,7 @@ class AssistantSpeechPipeline(QObject):
         interaction_chars: int = DEFAULT_INTERACTION_CHARS,
         interaction_chunks: int = DEFAULT_INTERACTION_CHUNKS,
         timer: Callable[[], float] = perf_counter,
+        activation_authorized: Callable[[ActivationAttempt], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -230,12 +251,15 @@ class AssistantSpeechPipeline(QObject):
         self._interaction_chars = interaction_chars
         self._interaction_chunks = interaction_chunks
         self._timer = timer
+        self._activation_authorized = activation_authorized
         self._current_interaction_id: str | None = None
         self._interactions: dict[str, _Interaction] = {}
         self._requests: dict[str, _SpeechChunkRecord] = {}
         self._submissions: dict[TtsSubmissionToken, _SpeechChunkRecord] = {}
         self._playback_items: dict[str, _SpeechChunkRecord] = {}
+        self._speech_requests: dict[str, _SpeechChunkRecord] = {}
         self._physical_tts_requests: set[TtsAcceptedRequestIdentity] = set()
+        self._invalidated_activation_ids: set[ActivationId] = set()
         self._begin_generation = 0
         self._cancellation_generation = 0
         self._closing = False
@@ -362,6 +386,7 @@ class AssistantSpeechPipeline(QObject):
         self,
         interaction_id: str,
         *,
+        chat_request: ActivationOwnedChatRequest | None = None,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
         user_submitted_at: float | None = None,
@@ -372,6 +397,21 @@ class AssistantSpeechPipeline(QObject):
             raise ValueError("interaction_id must not be empty")
         if interaction_id in self._interactions:
             raise ValueError("interaction_id is already registered")
+        if self._activation_authorized is not None and chat_request is None:
+            return False
+        ownership = (
+            SpeechInteractionOwnership(chat_request)
+            if chat_request is not None
+            else None
+        )
+        if (
+            ownership is not None
+            and (
+                ownership.interaction_id != interaction_id
+                or not self._ownership_has_activation_authority(ownership)
+            )
+        ):
+            return False
         voice = VoiceSnapshot.create(reference_audio, settings)
         self._begin_generation += 1
         begin_generation = self._begin_generation
@@ -394,12 +434,17 @@ class AssistantSpeechPipeline(QObject):
             begin_generation != self._begin_generation
             or self._closing
             or not self._accepts_new_interactions
+            or (
+                ownership is not None
+                and not self._ownership_has_activation_authority(ownership)
+            )
         ):
             return False
 
         self._current_interaction_id = interaction_id
         self._interactions[interaction_id] = _Interaction(
             interaction_id=interaction_id,
+            ownership=ownership,
             voice=voice,
             chunker=StreamingTextChunker(),
             user_submitted_at=user_submitted_at,
@@ -435,6 +480,7 @@ class AssistantSpeechPipeline(QObject):
             return
         interaction = _Interaction(
             interaction_id=interaction_id,
+            ownership=None,
             voice=None,
             chunker=StreamingTextChunker(),
             status=SpeechInteractionStatus.TEXT_ONLY,
@@ -555,6 +601,53 @@ class AssistantSpeechPipeline(QObject):
             notify=False,
         )
 
+    @tracks_quiescence
+    def invalidate_activation(
+        self,
+        activation_id: ActivationId,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        """Permanently remove audible authority from one exact activation."""
+
+        self._invalidated_activation_ids.add(activation_id)
+        targets = tuple(
+            interaction
+            for interaction in self._interactions.values()
+            if interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.ownership is not None
+            and interaction.ownership.activation_id == activation_id
+        )
+        for interaction in targets:
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.CANCELLED,
+                reason,
+                "activation authorityを失ったため音声を停止しました。",
+                notify=False,
+            )
+        return tuple(interaction.interaction_id for interaction in targets)
+
+    @tracks_quiescence
+    def invalidate_unauthorized_speech(self) -> tuple[str, ...]:
+        """Settle active interactions whose captured activation lost authority."""
+
+        activation_ids = tuple(
+            dict.fromkeys(
+                interaction.ownership.activation_id
+                for interaction in self._interactions.values()
+                if interaction.status is SpeechInteractionStatus.ACTIVE
+                and interaction.ownership is not None
+                and not self._ownership_has_activation_authority(
+                    interaction.ownership
+                )
+            )
+        )
+        invalidated: list[str] = []
+        for activation_id in activation_ids:
+            invalidated.extend(self.invalidate_activation(activation_id))
+        return tuple(invalidated)
+
     def _active_current(self, interaction_id: str) -> _Interaction | None:
         interaction = self._interactions.get(interaction_id)
         if (
@@ -563,7 +656,65 @@ class AssistantSpeechPipeline(QObject):
             or interaction.status is not SpeechInteractionStatus.ACTIVE
         ):
             return None
+        if not self._interaction_has_activation_authority(interaction):
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.CANCELLED,
+                "activation_superseded",
+                "activation authorityを失ったため音声を停止しました。",
+                notify=False,
+            )
+            return None
         return interaction
+
+    def _ownership_has_activation_authority(
+        self,
+        ownership: SpeechInteractionOwnership,
+    ) -> bool:
+        if (
+            ownership.activation_id in self._invalidated_activation_ids
+            or ownership.activation_id != ownership.activation.activation_id
+            or ownership.interaction_id != ownership.chat_request.request_id
+            or ownership.activation is not ownership.chat_request.activation
+        ):
+            return False
+        authorize = self._activation_authorized
+        if authorize is None:
+            return ownership.activation.has_authority
+        try:
+            return bool(authorize(ownership.activation))
+        except Exception:
+            return False
+
+    def _interaction_has_activation_authority(
+        self,
+        interaction: _Interaction,
+    ) -> bool:
+        ownership = interaction.ownership
+        return ownership is None or self._ownership_has_activation_authority(ownership)
+
+    def _record_has_playback_authority(
+        self,
+        record: _SpeechChunkRecord,
+    ) -> bool:
+        interaction = self._interactions.get(record.interaction_id)
+        if (
+            self._closing
+            or not self._accepts_new_interactions
+            or interaction is None
+            or interaction.status is not SpeechInteractionStatus.ACTIVE
+            or interaction.interaction_id != self._current_interaction_id
+            or not self._interaction_has_activation_authority(interaction)
+        ):
+            return False
+        speech_ownership = record.speech_ownership
+        if speech_ownership is None:
+            return True
+        return (
+            interaction.ownership is speech_ownership.interaction
+            and record.speech_request_id == speech_ownership.speech_request_id
+            and self._speech_requests.get(speech_ownership.speech_request_id) is record
+        )
 
     def _accept_chunks(
         self, interaction: _Interaction, chunks: list[TextChunk]
@@ -684,18 +835,27 @@ class AssistantSpeechPipeline(QObject):
         while (
             self._accepts_new_interactions
             and interaction.status is SpeechInteractionStatus.ACTIVE
+            and self._interaction_has_activation_authority(interaction)
             and interaction.backlog
             and self._ahead_count(interaction) < self._ahead_chunks
         ):
             record = interaction.backlog.popleft()
+            speech_request_id = f"speech-{uuid4().hex}"
             request_id = uuid4().hex
             submission_token = TtsSubmissionToken()
+            record.speech_request_id = speech_request_id
+            if interaction.ownership is not None:
+                record.speech_ownership = SpeechRequestOwnership(
+                    interaction.ownership,
+                    speech_request_id,
+                )
             record.submission_token = submission_token
             record.request_id = request_id
             record.status = SpeechChunkStatus.GENERATING
             if interaction.voice is None:
                 raise RuntimeError("active speech interaction has no voice snapshot")
             # Establish correlation before generate(), which may synchronously emit.
+            self._speech_requests[speech_request_id] = record
             self._requests[request_id] = record
             self._submissions[submission_token] = record
             log_chat_timing(
@@ -703,7 +863,17 @@ class AssistantSpeechPipeline(QObject):
                 interaction_id=record.interaction_id,
                 chunk_index=record.chunk_index,
                 tts_request_id=request_id,
+                speech_request_id=speech_request_id,
             )
+            if not self._record_has_playback_authority(record):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "音声生成の開始前に所有権を失いました。",
+                    notify=False,
+                )
+                return
             if self._uses_submission_binding:
                 self._tts_service.generate(
                     record.speech_text or "",
@@ -719,6 +889,18 @@ class AssistantSpeechPipeline(QObject):
                     settings=interaction.voice.settings,
                     request_id=request_id,
                 )
+
+        if (
+            interaction.status is SpeechInteractionStatus.ACTIVE
+            and not self._interaction_has_activation_authority(interaction)
+        ):
+            self._stop_interaction(
+                interaction,
+                SpeechInteractionStatus.CANCELLED,
+                "activation_superseded",
+                "activation authorityを失ったため音声を停止しました。",
+                notify=False,
+            )
 
     @tracks_quiescence
     def _on_generation_submission_accepted(
@@ -784,6 +966,13 @@ class AssistantSpeechPipeline(QObject):
             )
             return
         normalized_output = result.output_path.expanduser().resolve(strict=False)
+        interaction = self._interactions.get(record.interaction_id)
+        if record.speech_ownership is not None:
+            record.artifact_ownership = AudioArtifactOwnership(
+                record.speech_ownership,
+                identity,
+                normalized_output,
+            )
         if record.status is not SpeechChunkStatus.GENERATING:
             if (
                 record.output_path == normalized_output
@@ -793,12 +982,22 @@ class AssistantSpeechPipeline(QObject):
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
+            if (
+                interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+            ):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "late TTS successの所有権は失効しています。",
+                    notify=False,
+                )
             self._tts_service.discard_generated_output(
                 result.request_id,
                 reservation_key=result.reservation_key,
             )
             return
-        interaction = self._interactions.get(record.interaction_id)
         if (
             self._closing
             or not self._accepts_new_interactions
@@ -834,10 +1033,22 @@ class AssistantSpeechPipeline(QObject):
             or interaction.status is not SpeechInteractionStatus.ACTIVE
             or interaction.interaction_id != self._current_interaction_id
             or record.status is not SpeechChunkStatus.GENERATING
+            or not self._record_has_playback_authority(record)
         ):
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
+            if (
+                interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+            ):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "late TTS successの所有権は失効しています。",
+                    notify=False,
+                )
             self._tts_service.discard_generated_output(
                 result.request_id,
                 reservation_key=result.reservation_key,
@@ -852,6 +1063,7 @@ class AssistantSpeechPipeline(QObject):
             interaction_id=record.interaction_id,
             chunk_index=record.chunk_index,
             tts_request_id=result.request_id,
+            speech_request_id=record.speech_request_id,
             app_tts_elapsed=(
                 result.timing.app_tts_elapsed_seconds
                 if result.timing is not None
@@ -862,7 +1074,18 @@ class AssistantSpeechPipeline(QObject):
         self._enqueue_ready_in_order(interaction)
 
     def _enqueue_ready_in_order(self, interaction: _Interaction) -> None:
-        if not self._accepts_new_interactions:
+        if (
+            not self._accepts_new_interactions
+            or not self._interaction_has_activation_authority(interaction)
+        ):
+            if interaction.status is SpeechInteractionStatus.ACTIVE:
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "再生準備前に音声所有権を失いました。",
+                    notify=False,
+                )
             return
         while interaction.next_playback_index < len(interaction.chunks):
             record = interaction.chunks[interaction.next_playback_index]
@@ -873,6 +1096,23 @@ class AssistantSpeechPipeline(QObject):
                 break
             if record.request_id is None or record.output_path is None:
                 raise RuntimeError("ready speech chunk has incomplete correlation")
+            if not self._record_has_playback_authority(record):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "speech_not_authorized",
+                    "再生準備前に音声所有権を失いました。",
+                    notify=False,
+                )
+                return
+            # Freeze the exact queue identity and advance the ordering cursor
+            # before the TTS handoff. The service may synchronously publish a
+            # physical-request terminal while accepting the media reference.
+            item_id = uuid4().hex
+            record.playback_item_id = item_id
+            record.status = SpeechChunkStatus.QUEUED
+            self._playback_items[item_id] = record
+            interaction.next_playback_index += 1
             if not self._tts_service.reference_generated_output(
                 record.request_id, record.output_path
             ):
@@ -891,12 +1131,47 @@ class AssistantSpeechPipeline(QObject):
                 )
                 return
 
-            item_id = uuid4().hex
-            record.playback_item_id = item_id
-            record.status = SpeechChunkStatus.QUEUED
-            self._playback_items[item_id] = record
-            interaction.next_playback_index += 1
-            self._playback_queue.enqueue(record.output_path, item_id=item_id)
+            # Referencing can be callback-capable in service/test adapters. If
+            # authority changed, no player has seen this exact artifact yet, so
+            # release the reference directly and keep the result cleanup-only.
+            if not self._record_has_playback_authority(record):
+                record.status = SpeechChunkStatus.DISCARDED
+                record.output_released = True
+                self._tts_service.release_generated_output(record.output_path)
+                if interaction.status is SpeechInteractionStatus.ACTIVE:
+                    self._stop_interaction(
+                        interaction,
+                        SpeechInteractionStatus.CANCELLED,
+                        "speech_not_authorized",
+                        "再生開始前に音声所有権を失いました。",
+                        notify=False,
+                    )
+                return
+
+            try:
+                self._playback_queue.enqueue(
+                    record.output_path,
+                    item_id=item_id,
+                    artifact_ownership=record.artifact_ownership,
+                    start_authorized=(
+                        lambda owned=record: self._record_has_playback_authority(
+                            owned
+                        )
+                    ),
+                )
+            except RuntimeError:
+                record.status = SpeechChunkStatus.DISCARDED
+                record.output_released = True
+                self._tts_service.release_generated_output(record.output_path)
+                if interaction.status is SpeechInteractionStatus.ACTIVE:
+                    self._stop_interaction(
+                        interaction,
+                        SpeechInteractionStatus.CANCELLED,
+                        "playback_admission_closed",
+                        "音声再生の受付が終了しました。",
+                        notify=False,
+                    )
+                return
 
     @tracks_quiescence
     def _on_generation_failed(self, failure: TtsFailure) -> None:
@@ -916,7 +1191,20 @@ class AssistantSpeechPipeline(QObject):
             interaction is None
             or interaction.status is not SpeechInteractionStatus.ACTIVE
             or interaction.interaction_id != self._current_interaction_id
+            or not self._record_has_playback_authority(record)
         ):
+            if (
+                interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+                and not self._interaction_has_activation_authority(interaction)
+            ):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "activation_superseded",
+                    "late TTS failureの所有activationは失効しています。",
+                    notify=False,
+                )
             return
         record.status = SpeechChunkStatus.FAILED
         self._stop_interaction(
@@ -946,6 +1234,7 @@ class AssistantSpeechPipeline(QObject):
             interaction is not None
             and interaction.status is SpeechInteractionStatus.ACTIVE
             and interaction.interaction_id == self._current_interaction_id
+            and self._record_has_playback_authority(record)
         ):
             self._stop_interaction(
                 interaction,
@@ -978,15 +1267,36 @@ class AssistantSpeechPipeline(QObject):
     @tracks_quiescence
     def _on_playback_started(self, event: PlaybackQueueStarted) -> None:
         record = self._playback_items.get(event.item.item_id)
-        if record is None or record.output_path != event.item.path:
+        if not self._playback_event_matches(record, event):
             return
         interaction = self._interactions.get(record.interaction_id)
+        if (
+            interaction is not None
+            and interaction.status is SpeechInteractionStatus.ACTIVE
+            and interaction.interaction_id == self._current_interaction_id
+            and record.status is SpeechChunkStatus.PLAYING
+            and self._record_has_playback_authority(record)
+        ):
+            return
         if (
             interaction is None
             or interaction.status is not SpeechInteractionStatus.ACTIVE
             or interaction.interaction_id != self._current_interaction_id
             or record.status is not SpeechChunkStatus.QUEUED
+            or not self._record_has_playback_authority(record)
         ):
+            if (
+                interaction is not None
+                and interaction.status is SpeechInteractionStatus.ACTIVE
+                and not self._record_has_playback_authority(record)
+            ):
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "playback_not_authorized",
+                    "再生開始時に音声所有権を失っていました。",
+                    notify=False,
+                )
             return
         record.status = SpeechChunkStatus.PLAYING
         if interaction.first_playback_started_at is None:
@@ -1013,6 +1323,7 @@ class AssistantSpeechPipeline(QObject):
                 interaction_id=record.interaction_id,
                 chunk_index=record.chunk_index,
                 tts_request_id=record.request_id,
+                speech_request_id=record.speech_request_id,
             )
             self.chunk_playback_started.emit(
                 SpeechPlaybackStarted(
@@ -1026,11 +1337,10 @@ class AssistantSpeechPipeline(QObject):
     @tracks_quiescence
     def _on_playback_terminal(self, event: PlaybackQueueTerminal) -> None:
         record = self._playback_items.get(event.item.item_id)
-        if record is None or record.output_path != event.item.path:
+        if not self._playback_event_matches(record, event):
             return
         if event.playback_id is None and not record.output_released:
-            record.output_released = True
-            self._tts_service.release_generated_output(event.item.path)
+            self._release_record_output(record, event.item.path)
         interaction = self._interactions.get(record.interaction_id)
         if (
             interaction is None
@@ -1053,31 +1363,76 @@ class AssistantSpeechPipeline(QObject):
             self._maybe_complete(interaction)
             return
 
+        failed = event.outcome == "failed"
         record.status = (
-            SpeechChunkStatus.FAILED
-            if event.outcome == "failed"
-            else SpeechChunkStatus.CANCELLED
+            SpeechChunkStatus.FAILED if failed else SpeechChunkStatus.CANCELLED
         )
         if interaction.interaction_id == self._current_interaction_id:
             self._stop_interaction(
                 interaction,
-                SpeechInteractionStatus.FAILED,
-                "playback_failed",
-                event.message or "音声の再生に失敗しました。",
+                (
+                    SpeechInteractionStatus.FAILED
+                    if failed
+                    else SpeechInteractionStatus.CANCELLED
+                ),
+                "playback_failed" if failed else "playback_cancelled",
+                event.message
+                or (
+                    "音声の再生に失敗しました。"
+                    if failed
+                    else "音声再生を取り消しました。"
+                ),
                 chunk_index=record.chunk_index,
+                notify=failed,
             )
 
     @tracks_quiescence
     def _on_playback_released(self, event: PlaybackQueueReleased) -> None:
         record = self._playback_items.get(event.item.item_id)
         if (
-            record is None
-            or record.output_path != event.item.path
+            not self._playback_event_matches(record, event)
             or record.output_released
         ):
             return
+        self._release_record_output(record, event.item.path)
+
+    @staticmethod
+    def _playback_event_matches(
+        record: _SpeechChunkRecord | None,
+        event: PlaybackQueueStarted | PlaybackQueueTerminal | PlaybackQueueReleased,
+    ) -> bool:
+        if (
+            record is None
+            or record.output_path != event.item.path
+            or record.playback_item_id != event.item.item_id
+        ):
+            return False
+        artifact = record.artifact_ownership
+        if artifact is not None and event.item.artifact_ownership is not artifact:
+            return False
+        ownership = event.ownership
+        if ownership is None:
+            return event.playback_id is None or artifact is None
+        return (
+            artifact is ownership.artifact
+            and ownership.playback_item_id == event.item.item_id
+            and ownership.playback_id == event.playback_id
+            and ownership.output_path == event.item.path
+        )
+
+    def _release_record_output(
+        self,
+        record: _SpeechChunkRecord,
+        output_path: Path,
+    ) -> bool:
+        if record.output_released or record.output_path != output_path:
+            return False
+        artifact = record.artifact_ownership
+        if artifact is not None and artifact.output_path != output_path:
+            return False
         record.output_released = True
-        self._tts_service.release_generated_output(event.item.path)
+        self._tts_service.release_generated_output(output_path)
+        return True
 
     def _fail_limit(self, interaction: _Interaction, code: str, message: str) -> None:
         self._stop_interaction(

@@ -12,6 +12,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
+from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.audio_player import (
     AudioPlayer,
     PlaybackReleaseFailed,
@@ -240,7 +241,15 @@ class FakeAudioPlayer(QObject):
         self.auto_release = auto_release
         self.current: tuple[str, Path] | None = None
 
-    def play(self, path: Path, *, playback_id: str | None = None) -> bool:
+    def play(
+        self,
+        path: Path,
+        *,
+        playback_id: str | None = None,
+        start_authorized: object | None = None,
+    ) -> bool:
+        if callable(start_authorized) and not start_authorized():
+            return False
         self.paths.append(path)
         resolved_id = playback_id or "fake"
         self.playback_ids.append(resolved_id)
@@ -260,14 +269,16 @@ class FakeAudioPlayer(QObject):
             self.current = None
         return True
 
-    def stop(self) -> None:
+    def stop(self, *, playback_id: str | None = None) -> None:
         if self.current is None:
             return
-        playback_id, path = self.current
+        current_playback_id, path = self.current
+        if playback_id is not None and playback_id != current_playback_id:
+            return
         self.playback_terminal.emit(
-            PlaybackTerminal(playback_id, path, "cancelled", "stopped")
+            PlaybackTerminal(current_playback_id, path, "cancelled", "stopped")
         )
-        self.source_released.emit(PlaybackReleased(playback_id, path))
+        self.source_released.emit(PlaybackReleased(current_playback_id, path))
         self.current = None
 
 
@@ -829,7 +840,12 @@ def test_media_release_boundary_failure_retains_service_obligation(
     window = MainWindow(tts_service=service, audio_player=audio_player)
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
-        "release-interaction", reference_audio="voice.wav"
+        "release-interaction",
+        chat_request=ActivationOwnedChatRequest(
+            "release-interaction",
+            window.chat_activation,
+        ),
+        reference_audio="voice.wav",
     )
     window._speech_pipeline.feed_delta(
         "release-interaction", "release boundaryを確認する十分に長い文章です。"
@@ -992,7 +1008,12 @@ def test_full_response_playback_releases_more_than_registry_limit(
         for index in range(65):
             interaction_id = f"interaction-{index}"
             window._speech_pipeline.begin_interaction(
-                interaction_id, reference_audio="voice.wav"
+                interaction_id,
+                chat_request=ActivationOwnedChatRequest(
+                    interaction_id,
+                    window.chat_activation,
+                ),
+                reference_audio="voice.wav",
             )
             window._speech_pipeline.feed_delta(interaction_id, "短い返答です。")
             window._speech_pipeline.finish_interaction(
@@ -1057,7 +1078,12 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     monkeypatch.setattr(service, "generate", accept_without_worker)
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
-        "sync-interaction", reference_audio="voice.wav"
+        "sync-interaction",
+        chat_request=ActivationOwnedChatRequest(
+            "sync-interaction",
+            window.chat_activation,
+        ),
+        reference_audio="voice.wav",
     )
     window._speech_pipeline.feed_delta("sync-interaction", "同期失敗を確認します。")
     window._speech_pipeline.finish_interaction(

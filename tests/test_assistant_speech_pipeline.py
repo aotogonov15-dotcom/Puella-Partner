@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
@@ -7,11 +8,14 @@ import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
+from app.models.character_activation import ActivationId, CharacterActivationPlan
+from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
     SpeechInteractionStatus,
 )
+from app.services.character_activation_coordinator import ActivationAttempt
 from app.services.audio_playback_queue import (
     PlaybackQueueItem,
     PlaybackQueueReleased,
@@ -19,6 +23,10 @@ from app.services.audio_playback_queue import (
     PlaybackQueueTerminal,
 )
 from app.services.streaming_text_chunker import StreamingTextChunker
+from app.services.speech_playback_ownership import (
+    PlaybackOwnership,
+    SpeechInteractionOwnership,
+)
 from app.services.tts_service import (
     CancelPendingResult,
     TtsAcceptedRequestIdentity,
@@ -55,6 +63,7 @@ class FakeTtsService(QObject):
         self.released: list[Path] = []
         self.discarded: list[tuple[str, str]] = []
         self.reference_result = True
+        self.on_reference: object | None = None
         self._closing = False
 
     @property
@@ -163,6 +172,8 @@ class FakeTtsService(QObject):
 
     def reference_generated_output(self, request_id: str, path: Path) -> bool:
         self.referenced.append((request_id, path))
+        if callable(self.on_reference):
+            self.on_reference(request_id, path)
         return self.reference_result
 
     def release_generated_output(self, path: Path) -> bool:
@@ -185,8 +196,22 @@ class FakePlaybackQueue(QObject):
         self.clear_calls = 0
         self.cancel_calls: list[tuple[str, ...]] = []
 
-    def enqueue(self, path: Path, *, item_id: str) -> str:
-        self.enqueued.append(PlaybackQueueItem(item_id, path.resolve(strict=False)))
+    def enqueue(
+        self,
+        path: Path,
+        *,
+        item_id: str,
+        artifact_ownership: object | None = None,
+        start_authorized: object | None = None,
+    ) -> str:
+        self.enqueued.append(
+            PlaybackQueueItem(
+                item_id,
+                path.resolve(strict=False),
+                artifact_ownership,  # type: ignore[arg-type]
+                start_authorized,  # type: ignore[arg-type]
+            )
+        )
         return item_id
 
     def clear_and_stop(self) -> None:
@@ -215,7 +240,13 @@ class FakePlaybackQueue(QObject):
 
     def start(self, position: int = 0) -> None:
         item = self.enqueued[position]
-        self.item_started.emit(PlaybackQueueStarted(item, f"play-{item.item_id}"))
+        playback_id = f"play-{item.item_id}"
+        ownership = (
+            PlaybackOwnership(item.artifact_ownership, item.item_id, playback_id)
+            if item.artifact_ownership is not None
+            else None
+        )
+        self.item_started.emit(PlaybackQueueStarted(item, playback_id, ownership))
 
     def finish(
         self,
@@ -225,16 +256,23 @@ class FakePlaybackQueue(QObject):
         completed_at: float | None = None,
     ) -> None:
         item = self.enqueued.pop(position)
+        playback_id = f"play-{item.item_id}"
+        ownership = (
+            PlaybackOwnership(item.artifact_ownership, item.item_id, playback_id)
+            if item.artifact_ownership is not None
+            else None
+        )
         self.item_released.emit(
-            PlaybackQueueReleased(item, f"play-{item.item_id}")
+            PlaybackQueueReleased(item, playback_id, ownership)
         )
         self.item_terminal.emit(
             PlaybackQueueTerminal(
                 item,
-                f"play-{item.item_id}",
+                playback_id,
                 outcome,
                 "playback broke" if outcome == "failed" else None,
                 completed_at,
+                ownership,
             )
         )
 
@@ -275,6 +313,40 @@ def physical_request_ids(pipeline: AssistantSpeechPipeline) -> set[str]:
     return {
         identity.request_id for identity in pipeline._physical_tts_requests
     }
+
+
+def make_activation(name: str) -> ActivationAttempt:
+    return ActivationAttempt(
+        ActivationId(name),
+        CharacterActivationPlan(
+            character_id=name,
+            display_name=name,
+            instructions=f"instructions-{name}",
+            voice_profile=None,
+            character_lora=None,
+        ),
+    )
+
+
+def begin_owned(
+    pipeline: AssistantSpeechPipeline,
+    activation: ActivationAttempt,
+    interaction_id: str,
+) -> ActivationOwnedChatRequest:
+    chat_request = ActivationOwnedChatRequest(interaction_id, activation)
+    assert pipeline.begin_interaction(
+        interaction_id,
+        chat_request=chat_request,
+        reference_audio=Path(f"voice-{activation.plan.character_id}.wav"),
+    )
+    return chat_request
+
+
+def playback_ownership_for(item: PlaybackQueueItem) -> PlaybackOwnership | None:
+    if item.artifact_ownership is None:
+        return None
+    playback_id = f"play-{item.item_id}"
+    return PlaybackOwnership(item.artifact_ownership, item.item_id, playback_id)
 
 
 def outstanding_usage(
@@ -1533,6 +1605,313 @@ def test_text_only_terminal_has_no_playback_metrics(qapp: QApplication) -> None:
     assert metrics.first_playback_started_at is None
     assert metrics.user_submit_to_first_playback_ms is None
     assert metrics.final_playback_completed_at is None
+
+
+def test_c4_a_late_tts_success_after_activation_loss_is_cleanup_only(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    old_request_id = request_ids(tts)[0]
+    snapshot = pipeline.chunks_for_interaction("interaction-a")[0]
+
+    assert snapshot.activation_id == activation_a.activation_id
+    assert snapshot.speech_request_id is not None
+    assert snapshot.speech_request_id != snapshot.request_id
+
+    authoritative.clear()
+    authoritative.add(activation_b)
+    assert pipeline.invalidate_activation(activation_a.activation_id) == (
+        "interaction-a",
+    )
+    begin_owned(pipeline, activation_b, "interaction-b")
+
+    result = tts.succeed(old_request_id)
+
+    assert pipeline.interaction_status("interaction-b") is SpeechInteractionStatus.ACTIVE
+    assert queue.enqueued == []
+    assert tts.discarded[-1] == (old_request_id, result.reservation_key)
+
+
+def test_c4_speech_admission_requires_exact_immutable_chat_owner(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    authoritative = {activation}
+    pipeline, _tts, _queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+
+    assert not pipeline.begin_interaction(
+        "missing-owner",
+        reference_audio=Path("voice.wav"),
+    )
+    chat_request = ActivationOwnedChatRequest("interaction-a", activation)
+    ownership = SpeechInteractionOwnership(chat_request)
+    with pytest.raises(FrozenInstanceError):
+        ownership.interaction_id = "rewritten"  # type: ignore[misc]
+    assert not pipeline.begin_interaction(
+        "mismatched-interaction",
+        chat_request=chat_request,
+        reference_audio=Path("voice.wav"),
+    )
+
+    authoritative.clear()
+    assert not pipeline.begin_interaction(
+        "interaction-a",
+        chat_request=chat_request,
+        reference_audio=Path("voice.wav"),
+    )
+
+
+def test_c4_b_late_tts_failure_cannot_mutate_new_activation(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    old_request_id = request_ids(tts)[0]
+
+    authoritative.clear()
+    authoritative.add(activation_b)
+    pipeline.invalidate_activation(activation_a.activation_id)
+    begin_owned(pipeline, activation_b, "interaction-b")
+    tts.fail(old_request_id)
+
+    assert pipeline.interaction_status("interaction-b") is SpeechInteractionStatus.ACTIVE
+    assert pipeline.current_interaction_id == "interaction-b"
+    assert queue.enqueued == []
+
+
+def test_c4_c_success_reentry_rechecks_authority_before_playback_enqueue(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    old_request_id = request_ids(tts)[0]
+    nested: list[bool] = []
+
+    def supersede_during_reference(_request_id: str, _path: Path) -> None:
+        if nested:
+            return
+        authoritative.clear()
+        authoritative.add(activation_b)
+        pipeline.invalidate_activation(activation_a.activation_id)
+        nested.append(
+            pipeline.begin_interaction(
+                "interaction-b",
+                chat_request=ActivationOwnedChatRequest(
+                    "interaction-b",
+                    activation_b,
+                ),
+                reference_audio=Path("voice-b.wav"),
+            )
+        )
+
+    tts.on_reference = supersede_during_reference
+    result = tts.succeed(old_request_id)
+
+    assert nested == [True]
+    assert pipeline.current_interaction_id == "interaction-b"
+    assert queue.enqueued == []
+    assert result.output_path.resolve() in tts.released
+
+
+def test_c4_d_playing_activation_is_logically_stopped_on_invalidation(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    queue.start()
+
+    authoritative.clear()
+    pipeline.invalidate_activation(activation_a.activation_id)
+
+    assert pipeline.interaction_status("interaction-a") is SpeechInteractionStatus.CANCELLED
+    assert queue.cancel_calls[-1] == (item.item_id,)
+    assert pipeline.chunks_for_interaction("interaction-a")[0].status is SpeechChunkStatus.CANCELLED
+
+
+def test_c4_e_late_old_finish_cannot_clear_new_playback(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    queue.start()
+
+    authoritative.clear()
+    authoritative.add(activation_b)
+    pipeline.invalidate_activation(activation_a.activation_id)
+    begin_owned(pipeline, activation_b, "interaction-b")
+    stream_sentences(pipeline, 1, "interaction-b")
+    tts.succeed(request_ids(tts)[-1])
+    new_item = queue.enqueued[0]
+    queue.start()
+
+    old_ownership = playback_ownership_for(old_item)
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            old_item,
+            f"play-{old_item.item_id}",
+            "completed",
+            ownership=old_ownership,
+        )
+    )
+
+    assert pipeline.current_interaction_id == "interaction-b"
+    assert pipeline.chunks_for_interaction("interaction-b")[0].status is SpeechChunkStatus.PLAYING
+    assert queue.enqueued == [new_item]
+
+
+def test_c4_f_late_old_source_release_cannot_release_new_artifact(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    old_result = tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    queue.start()
+
+    authoritative.clear()
+    authoritative.add(activation_b)
+    pipeline.invalidate_activation(activation_a.activation_id)
+    begin_owned(pipeline, activation_b, "interaction-b")
+    stream_sentences(pipeline, 1, "interaction-b")
+    new_result = tts.succeed(request_ids(tts)[-1])
+    new_item = queue.enqueued[0]
+    queue.start()
+
+    queue.item_released.emit(
+        PlaybackQueueReleased(
+            old_item,
+            f"play-{old_item.item_id}",
+            playback_ownership_for(old_item),
+        )
+    )
+
+    assert old_result.output_path.resolve() in tts.released
+    assert new_result.output_path.resolve() not in tts.released
+    assert queue.enqueued == [new_item]
+    assert pipeline.chunks_for_interaction("interaction-b")[0].status is SpeechChunkStatus.PLAYING
+
+
+def test_c4_g_cancelled_active_tts_success_never_plays(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    authoritative = {activation_a}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+
+    pipeline.cancel_interaction("interaction-a")
+    result = tts.succeed(request_id)
+
+    assert queue.enqueued == []
+    assert tts.discarded[-1] == (request_id, result.reservation_key)
+    assert pipeline.interaction_status("interaction-a") is SpeechInteractionStatus.CANCELLED
+
+
+def test_c4_h_same_activation_old_interaction_cannot_affect_newer_playback(
+    qapp: QApplication,
+) -> None:
+    activation = make_activation("activation-a")
+    authoritative = {activation}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation, "interaction-old")
+    stream_sentences(pipeline, 1, "interaction-old")
+    tts.succeed(request_ids(tts)[0])
+    old_item = queue.enqueued[0]
+    queue.start()
+
+    begin_owned(pipeline, activation, "interaction-new")
+    stream_sentences(pipeline, 1, "interaction-new")
+    tts.succeed(request_ids(tts)[-1])
+    new_item = queue.enqueued[0]
+    queue.start()
+
+    queue.item_terminal.emit(
+        PlaybackQueueTerminal(
+            old_item,
+            f"play-{old_item.item_id}",
+            "completed",
+            ownership=playback_ownership_for(old_item),
+        )
+    )
+
+    assert pipeline.current_interaction_id == "interaction-new"
+    assert pipeline.chunks_for_interaction("interaction-new")[0].status is SpeechChunkStatus.PLAYING
+    assert queue.enqueued == [new_item]
+
+
+def test_c4_i_shutdown_rejects_new_speech_and_late_success_is_cleanup_only(
+    qapp: QApplication,
+) -> None:
+    activation_a = make_activation("activation-a")
+    activation_b = make_activation("activation-b")
+    authoritative = {activation_a, activation_b}
+    pipeline, tts, queue = make_pipeline(
+        activation_authorized=lambda candidate: candidate in authoritative
+    )
+    begin_owned(pipeline, activation_a, "interaction-a")
+    stream_sentences(pipeline, 1, "interaction-a")
+    request_id = request_ids(tts)[0]
+
+    pipeline.shutdown()
+    accepted = pipeline.begin_interaction(
+        "interaction-b",
+        chat_request=ActivationOwnedChatRequest("interaction-b", activation_b),
+        reference_audio=Path("voice-b.wav"),
+    )
+    result = tts.succeed(request_id)
+
+    assert not accepted
+    assert queue.enqueued == []
+    assert tts.discarded[-1] == (request_id, result.reservation_key)
+    assert pipeline.interaction_status("interaction-b") is None
 
 
 def test_warm_stream_dispatches_tts_before_final_reply_signal(
