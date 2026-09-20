@@ -26,7 +26,9 @@ def test_character_panel_handles_missing_portrait(
 def test_chat_panel_notifies_submitted_message(qapp: QApplication) -> None:
     panel = ChatPanel()
     submitted_messages: list[str] = []
-    panel.message_submitted.connect(submitted_messages.append)
+    panel.message_submitted.connect(
+        lambda submission, _owner: submitted_messages.append(submission.user_text)
+    )
 
     panel.message_input.setText("こんにちは")
     panel.send_button.click()
@@ -82,7 +84,9 @@ def test_chat_panel_keeps_partial_text_on_failure(qapp: QApplication) -> None:
 def test_chat_panel_ignores_blank_message(qapp: QApplication) -> None:
     panel = ChatPanel()
     submitted_messages: list[str] = []
-    panel.message_submitted.connect(submitted_messages.append)
+    panel.message_submitted.connect(
+        lambda submission, _owner: submitted_messages.append(submission.user_text)
+    )
     panel.message_input.setText("   ")
 
     panel.send_button.click()
@@ -106,7 +110,9 @@ def test_chat_panel_allows_submit_while_response_is_active(
 ) -> None:
     panel = ChatPanel()
     submitted_messages: list[str] = []
-    panel.message_submitted.connect(submitted_messages.append)
+    panel.message_submitted.connect(
+        lambda submission, _owner: submitted_messages.append(submission.user_text)
+    )
     panel.set_submitting(True)
     panel.message_input.setText("割り込み")
 
@@ -121,7 +127,9 @@ def test_chat_panel_preserves_input_while_new_messages_are_disabled(
 ) -> None:
     panel = ChatPanel()
     submitted_messages: list[str] = []
-    panel.message_submitted.connect(submitted_messages.append)
+    panel.message_submitted.connect(
+        lambda submission, _owner: submitted_messages.append(submission.user_text)
+    )
     panel.set_accepting_messages(False)
     panel.message_input.setText("終了中の入力")
 

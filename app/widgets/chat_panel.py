@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QTextCursor
@@ -15,6 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.models.chat_submission import ChatSubmission
+
 
 @dataclass
 class _ChatMessage:
@@ -26,7 +29,7 @@ class _ChatMessage:
 class ChatPanel(QWidget):
     """A reusable chat panel that emits submitted user messages."""
 
-    message_submitted = Signal(str)
+    message_submitted = Signal(object, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -36,6 +39,10 @@ class ChatPanel(QWidget):
         self.send_button = QPushButton("送信")
         self._is_submitting = False
         self._accepts_messages = True
+        self._input_revision = 0
+        self._submission_owner_capture: (
+            Callable[[ChatSubmission], object | None] | None
+        ) = None
         self._messages: list[_ChatMessage] = []
         self._next_message_id = 1
         self._history_render_active = False
@@ -97,13 +104,41 @@ class ChatPanel(QWidget):
         if not self._accepts_messages:
             return
 
-        message = self.message_input.text().strip()
+        input_text = self.message_input.text()
+        input_revision = self._input_revision
+        message = input_text.strip()
         if not message:
             return
 
-        self.add_message("あなた", message)
-        self.message_submitted.emit(message)
-        self.message_input.clear()
+        message_id = self._allocate_message_id()
+        submission = ChatSubmission(
+            submission_id=message_id,
+            user_text=message,
+            input_revision=input_revision,
+        )
+        owner = (
+            self._submission_owner_capture(submission)
+            if self._submission_owner_capture is not None
+            else submission
+        )
+        if owner is None:
+            return
+
+        self._messages.append(
+            _ChatMessage(message_id=message_id, speaker="あなた", text=message)
+        )
+        self._render_history()
+        self.message_submitted.emit(submission, owner)
+        if self._input_revision == input_revision:
+            self.message_input.clear()
+
+    def set_submission_owner_capture(
+        self,
+        capture: Callable[[ChatSubmission], object | None] | None,
+    ) -> None:
+        """Set the synchronous pre-render submission ownership capture."""
+
+        self._submission_owner_capture = capture
 
     def set_submitting(self, is_submitting: bool) -> None:
         """Present response activity without using it as a submit gate."""
@@ -189,6 +224,10 @@ class ChatPanel(QWidget):
     def _connect_signals(self) -> None:
         self.send_button.clicked.connect(self.submit_current_message)
         self.message_input.returnPressed.connect(self.submit_current_message)
+        self.message_input.textChanged.connect(self._on_input_text_changed)
+
+    def _on_input_text_changed(self, _text: str) -> None:
+        self._input_revision += 1
 
     def _allocate_message_id(self) -> int:
         message_id = self._next_message_id

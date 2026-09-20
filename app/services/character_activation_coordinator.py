@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Callable
 
 from PySide6.QtCore import QObject, Signal
 
@@ -119,6 +120,8 @@ class CharacterActivationCoordinator(QObject):
         self._from_display: CharacterDisplay | None = None
         self._snapshot_dispatch_active = False
         self._snapshot_dispatch_pending = False
+        self._shutdown_admission_closers: list[Callable[[], object]] = []
+        self._shutdown_transition_active = False
 
     @property
     def shutdown_started(self) -> bool:
@@ -354,15 +357,37 @@ class CharacterActivationCoordinator(QObject):
     def begin_shutdown(self) -> bool:
         """Latch shutdown and invalidate every product activation authority."""
 
-        if self._shutdown_started:
+        if self._shutdown_started or self._shutdown_transition_active:
             return False
+        self._shutdown_transition_active = True
+        for close_admission in tuple(self._shutdown_admission_closers):
+            try:
+                close_admission()
+            except Exception:
+                # One integration must never leave product shutdown reopenable.
+                continue
         self._shutdown_started = True
+        self._shutdown_transition_active = False
         self._invalidate(self._desired)
         self._invalidate(self._current)
         self._desired = None
         self._current = None
         self._operation = None
         self._emit_snapshot()
+        return True
+
+    def register_shutdown_admission_closer(
+        self,
+        close_admission: Callable[[], object],
+    ) -> bool:
+        """Register a narrow pre-publication closer for an execution boundary."""
+
+        if close_admission in self._shutdown_admission_closers:
+            return True
+        if self._shutdown_started or self._shutdown_transition_active:
+            close_admission()
+            return False
+        self._shutdown_admission_closers.append(close_admission)
         return True
 
     def _accept_new(

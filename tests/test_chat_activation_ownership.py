@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from threading import Event
 from types import SimpleNamespace
+from typing import Callable
 
 import pytest
 from PySide6.QtCore import QObject, Signal
@@ -9,12 +11,20 @@ from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
 from app.models.character_activation import CharacterActivationPlan
+from app.models.chat_submission import ChatSubmission
 from app.models.chat_timing import ChatTimingMetrics
+from app.services.activation_owned_chat import ActivationOwnedChatSubmission
 from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
 )
-from app.workers.chat_worker import ChatWorker, ChatWorkerTerminalKind
+from app.services.openai_chat_service import OpenAIChatService
+from app.workers.chat_worker import (
+    ChatProviderEntryGate,
+    ChatWorker,
+    ChatWorkerTerminalKind,
+)
+from app.workers.chat_worker_runner import ChatWorkerRunner
 
 
 class NeverRunChatService:
@@ -33,6 +43,67 @@ class AdmissionTrackingChatService:
     def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         self.provider_entries.append(user_text)
         return f"reply: {user_text}: {instructions}"
+
+
+class PausingProviderEntryGate(ChatProviderEntryGate):
+    """Expose the instant immediately before the real gate lock is acquired."""
+
+    def __init__(self, reached: Event, resume: Event) -> None:
+        super().__init__()
+        self._reached = reached
+        self._resume = resume
+
+    def commit(
+        self,
+        authorization: Callable[[], bool],
+        commitment: Callable[[], None],
+    ) -> bool:
+        self._reached.set()
+        if not self._resume.wait(2.0):
+            raise AssertionError("provider-entry boundary was not resumed")
+        return super().commit(authorization, commitment)
+
+
+class BlockingProviderResponses:
+    def __init__(self, entered: Event, resume: Event) -> None:
+        self._entered = entered
+        self._resume = resume
+        self.stream_calls: list[dict[str, object]] = []
+
+    def stream(self, **kwargs: object) -> object:
+        self.stream_calls.append(kwargs)
+        self._entered.set()
+        if not self._resume.wait(2.0):
+            raise AssertionError("fake provider was not resumed")
+        stream = CompletedProviderStream()
+
+        class StreamManager:
+            def __enter__(self) -> CompletedProviderStream:
+                return stream
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        return StreamManager()
+
+
+class CompletedProviderStream:
+    def __init__(self) -> None:
+        self._response = SimpleNamespace(headers={})
+
+    def __iter__(self) -> object:
+        return iter(())
+
+    def get_final_response(self) -> object:
+        return SimpleNamespace(output_text="provider reply", usage=None, model="fake")
+
+
+class BlockingProviderClient:
+    def __init__(self, responses: BlockingProviderResponses) -> None:
+        self.responses = responses
+
+    def with_options(self, **_kwargs: object) -> BlockingProviderClient:
+        return self
 
 
 class ManualExecutionHandle:
@@ -396,7 +467,8 @@ def test_c3_new_work_is_rejected_until_new_authority_is_explicitly_bound(
     activation_b = coordinator.accept(make_plan("b")).attempt
     assert activation_b is not None
     assert not window.accepts_new_interactions
-    window._on_message_submitted("must not inherit B")
+    window.message_input.setText("must not inherit B")
+    window.send_current_message()
 
     assert runner.workers == [worker_a]
     assert window.chat_activation is activation_a
@@ -514,7 +586,8 @@ def test_f1_normal_shutdown_closes_provider_before_activation_notification(
 
     window.close_admission()
     worker_count = len(runner.workers)
-    window._on_message_submitted("rejected after shutdown")
+    window.message_input.setText("rejected after shutdown")
+    window.send_current_message()
     worker_a.run()
     worker_a.signals.reply_ready.emit(
         worker_a.interaction_id,
@@ -567,3 +640,174 @@ def test_f1_external_shutdown_rejects_queued_start_before_window_listener(
     assert service.provider_entries == []
     assert queued[0].is_stop_requested()
     assert not window.accepts_new_interactions
+
+
+def test_f2_a_to_d_submission_owner_is_captured_before_contents_change_reentry(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    runner = ManualExecutionRunner()
+    window = make_window(coordinator, activation_a, runner)
+    captures: dict[str, ActivationOwnedChatSubmission | None] = {}
+    capture_order: list[str] = []
+    public_emits: list[tuple[str, int]] = []
+    speech_calls: list[tuple[str, str]] = []
+    original_capture = window._capture_chat_submission
+
+    def capture(
+        submission: ChatSubmission,
+    ) -> ActivationOwnedChatSubmission | None:
+        owner = original_capture(submission)
+        captures[submission.user_text] = owner
+        capture_order.append(submission.user_text)
+        return owner
+
+    window.chat_panel.set_submission_owner_capture(capture)
+    window.chat_panel.message_submitted.connect(
+        lambda submission, _owner: public_emits.append(
+            (submission.user_text, len(runner.workers))
+        )
+    )
+    window._speech_pipeline = SimpleNamespace(
+        current_interaction_id=None,
+        cancel_interaction=lambda interaction_id: speech_calls.append(
+            ("cancel", interaction_id)
+        ),
+        feed_delta=lambda interaction_id, delta: speech_calls.append(
+            (interaction_id, delta)
+        ),
+    )
+    reentered: list[tuple[ActivationAttempt, ChatWorker]] = []
+
+    def activate_and_submit_b(*_args: object) -> None:
+        if reentered:
+            return
+        owner_a = captures.get("A intended message")
+        assert owner_a is not None
+        assert owner_a.activation is activation_a
+        activation_b = switch_to(window, coordinator, "b")
+        window.message_input.setText("B intended message")
+        window.send_current_message()
+        worker_b = runner.workers[-1]
+        reentered.append((activation_b, worker_b))
+        worker_b.signals.partial_reply_ready.emit(
+            worker_b.interaction_id,
+            "B partial response",
+        )
+        window.message_input.setText("B draft survives")
+
+    window.history_edit.document().contentsChange.connect(activate_and_submit_b)
+    window.message_input.setText("A intended message")
+    window.send_current_message()
+
+    assert capture_order == ["A intended message", "B intended message"]
+    assert public_emits == [
+        ("B intended message", 1),
+        ("A intended message", 1),
+    ]
+    assert len(reentered) == 1
+    activation_b, worker_b = reentered[0]
+    assert runner.workers == [worker_b]
+    assert worker_b.user_text == "B intended message"
+    record_b = window._chat_records[worker_b.interaction_id]
+    assert record_b.ownership.activation is activation_b
+    assert record_b.ownership.character_id == "b"
+    assert not worker_b.is_stop_requested()
+    assert window._chat_worker is worker_b
+    assert window.chat_panel._is_submitting
+    assert window.message_input.text() == "B draft survives"
+    assert window.history_edit.toPlainText() == rendered_message_model(window)
+    assert "あなた: A intended message" in window.history_edit.toPlainText()
+    assert "B: B partial response" in window.history_edit.toPlainText()
+    assert speech_calls == []
+
+
+def test_f2_e_g_shutdown_wins_provider_entry_before_adversarial_listener(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    boundary_reached = Event()
+    resume_boundary = Event()
+    gate = PausingProviderEntryGate(boundary_reached, resume_boundary)
+    provider_entered = Event()
+    resume_provider = Event()
+    responses = BlockingProviderResponses(provider_entered, resume_provider)
+    service = OpenAIChatService(
+        client=BlockingProviderClient(responses),
+        model_name="fake",
+    )
+    adversarial_observations: list[tuple[bool, bool, int]] = []
+
+    def adversarial_first_listener(_snapshot: object) -> None:
+        if not coordinator.shutdown_started:
+            return
+        adversarial_observations.append(
+            (gate.closed, service.accepts_new_requests, len(responses.stream_calls))
+        )
+        resume_boundary.set()
+
+    coordinator.state_changed.connect(adversarial_first_listener)
+    runner = ChatWorkerRunner()
+    window = MainWindow(
+        chat_service=service,
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+    window._provider_entry_gate = gate
+    worker = submit(window, "shutdown wins")
+    record = window._chat_records[worker.interaction_id]
+    handle = record.execution_handle
+    assert handle is not None
+    assert boundary_reached.wait(2.0)
+
+    assert coordinator.begin_shutdown()
+    assert handle._completed.wait(2.0)  # type: ignore[attr-defined]
+    qapp.processEvents()
+
+    assert adversarial_observations == [(True, False, 0)]
+    assert responses.stream_calls == []
+    assert not provider_entered.is_set()
+    assert not worker.control.provider_entry_committed
+    assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+    assert runner.all_executions_completed()
+
+
+def test_f2_f_provider_entry_wins_then_shutdown_stops_active_work_safely(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    activation_a = make_active(coordinator, "a")
+    provider_entered = Event()
+    resume_provider = Event()
+    responses = BlockingProviderResponses(provider_entered, resume_provider)
+    service = OpenAIChatService(
+        client=BlockingProviderClient(responses),
+        model_name="fake",
+    )
+    runner = ChatWorkerRunner()
+    window = MainWindow(
+        chat_service=service,
+        thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation_a,
+    )
+    worker = submit(window, "provider wins")
+    record = window._chat_records[worker.interaction_id]
+    handle = record.execution_handle
+    assert handle is not None
+    assert provider_entered.wait(2.0)
+    assert worker.control.provider_entry_committed
+    assert len(responses.stream_calls) == 1
+
+    assert coordinator.begin_shutdown()
+    assert worker.is_stop_requested()
+    resume_provider.set()
+    assert handle._completed.wait(2.0)  # type: ignore[attr-defined]
+    qapp.processEvents()
+
+    assert len(responses.stream_calls) == 1
+    assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+    assert runner.all_executions_completed()

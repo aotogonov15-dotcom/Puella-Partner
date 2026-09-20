@@ -26,14 +26,59 @@ class ChatWorkerTerminalKind(str, Enum):
     CANCELLED = "cancelled"
 
 
+class ChatProviderEntryGate:
+    """One-way shared boundary ordering provider entry against shutdown."""
+
+    def __init__(self) -> None:
+        self._state_lock = RLock()
+        self._closed = False
+
+    def close(self) -> bool:
+        """Permanently prevent new provider-entry commitments."""
+
+        with self._state_lock:
+            if self._closed:
+                return False
+            self._closed = True
+            return True
+
+    def commit(
+        self,
+        authorization: Callable[[], bool],
+        commitment: Callable[[], None],
+    ) -> bool:
+        """Atomically authorize and commit one entry while the gate is open."""
+
+        with self._state_lock:
+            if self._closed:
+                return False
+            try:
+                authorized = bool(authorization())
+            except Exception:
+                return False
+            if not authorized or self._closed:
+                return False
+            commitment()
+            return True
+
+    @property
+    def closed(self) -> bool:
+        with self._state_lock:
+            return self._closed
+
+
 class ChatWorkerControl:
     """Thread-safe control state that can outlive the QRunnable wrapper."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        provider_entry_gate: ChatProviderEntryGate | None = None,
+    ) -> None:
         self._stop_requested = Event()
         self._state_lock = RLock()
+        self._provider_entry_gate = provider_entry_gate or ChatProviderEntryGate()
         self._run_started = False
-        self._provider_started = False
+        self._provider_entry_committed = False
         self._terminal_kind: ChatWorkerTerminalKind | None = None
 
     def request_stop(self) -> bool:
@@ -63,28 +108,25 @@ class ChatWorkerControl:
                 self._terminal_kind = terminal_kind
             return self._terminal_kind
 
-    def authorize_provider_start(self, authorization: Callable[[], bool]) -> bool:
-        """Linearize the one provider-entry decision against cancellation."""
+    def begin_provider_entry(self, authorization: Callable[[], bool]) -> bool:
+        """Linearize provider entry against cancellation and gate closure."""
 
         with self._state_lock:
             if (
-                self._provider_started
+                self._provider_entry_committed
                 or self._terminal_kind is not None
                 or self._stop_requested.is_set()
             ):
                 return False
-            try:
-                authorized = authorization()
-            except Exception:
-                authorized = False
-            if (
-                not authorized
-                or self._terminal_kind is not None
-                or self._stop_requested.is_set()
+            if not self._provider_entry_gate.commit(
+                authorization,
+                self._commit_provider_entry,
             ):
                 return False
-            self._provider_started = True
             return True
+
+    def _commit_provider_entry(self) -> None:
+        self._provider_entry_committed = True
 
     def deliver_if_active(self, callback: Callable[[], None]) -> bool:
         """Linearize a callback against stop acceptance and terminal claims."""
@@ -100,6 +142,11 @@ class ChatWorkerControl:
     def terminal_kind(self) -> ChatWorkerTerminalKind | None:
         with self._state_lock:
             return self._terminal_kind
+
+    @property
+    def provider_entry_committed(self) -> bool:
+        with self._state_lock:
+            return self._provider_entry_committed
 
 
 class ChatWorkerSignals(QObject):
@@ -124,6 +171,7 @@ class ChatWorker(QRunnable):
         timer: Callable[[], float] = perf_counter,
         interaction_id: str | None = None,
         control: ChatWorkerControl | None = None,
+        provider_entry_gate: ChatProviderEntryGate | None = None,
         provider_start_authorized: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
@@ -132,7 +180,11 @@ class ChatWorker(QRunnable):
         self.instructions = instructions
         self.interaction_id = interaction_id or uuid4().hex
         self._timer = timer
-        self.control = control or ChatWorkerControl()
+        if control is not None and provider_entry_gate is not None:
+            raise ValueError(
+                "provider_entry_gate must be supplied through ChatWorkerControl"
+            )
+        self.control = control or ChatWorkerControl(provider_entry_gate)
         self._provider_start_authorized = provider_start_authorized or (lambda: True)
         self.signals = ChatWorkerSignals()
 
@@ -201,7 +253,7 @@ class ChatWorker(QRunnable):
 
     def _generate_reply(self) -> tuple[str, ChatTimingMetrics]:
         self._raise_if_stopped()
-        self._raise_if_provider_start_rejected()
+        self._raise_if_provider_entry_rejected()
         if hasattr(self.service, "stream_reply_with_metrics"):
             accumulated_reply = ""
 
@@ -277,8 +329,8 @@ class ChatWorker(QRunnable):
         if self.is_stop_requested():
             self._raise_cancelled()
 
-    def _raise_if_provider_start_rejected(self) -> None:
-        if not self.control.authorize_provider_start(
+    def _raise_if_provider_entry_rejected(self) -> None:
+        if not self.control.begin_provider_entry(
             self._provider_start_authorized
         ):
             self._raise_cancelled()

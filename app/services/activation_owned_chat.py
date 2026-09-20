@@ -12,6 +12,25 @@ from app.services.character_activation_coordinator import (
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class ActivationOwnedChatSubmission:
+    """Pre-request submission authority captured before any history render."""
+
+    submission_id: int
+    user_text: str
+    activation: ActivationAttempt = field(repr=False)
+    activation_id: ActivationId = field(init=False)
+    character_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.submission_id < 1:
+            raise ValueError("chat submission_id must be positive")
+        if not self.user_text.strip():
+            raise ValueError("chat submission user_text must not be empty")
+        object.__setattr__(self, "activation_id", self.activation.activation_id)
+        object.__setattr__(self, "character_id", self.activation.plan.character_id)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class ActivationOwnedChatRequest:
     """Exact request identity and the activation that permanently owns it."""
 

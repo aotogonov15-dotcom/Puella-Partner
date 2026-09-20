@@ -14,9 +14,11 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
 from app.models.character_activation import ActivationId, CharacterActivationPlan
-from app.models.character_profile import CharacterProfile
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
+from app.models.character_profile import CharacterProfile
+from app.models.chat_submission import ChatSubmission
 from app.services.activation_owned_chat import (
+    ActivationOwnedChatSubmission,
     ActivationOwnedChatRequest,
     ActivationOwnedChatRequestRegistry,
 )
@@ -35,7 +37,11 @@ from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 from app.services.tts_service import TtsService
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
 from app.widgets.chat_panel import ChatPanel
-from app.workers.chat_worker import ChatWorker, ChatWorkerTerminalKind
+from app.workers.chat_worker import (
+    ChatProviderEntryGate,
+    ChatWorker,
+    ChatWorkerTerminalKind,
+)
 from app.workers.chat_worker_runner import ChatWorkerRunner
 
 
@@ -143,6 +149,7 @@ class MainWindow(QMainWindow):
         self._is_closing = False
         self._accepts_new_interactions = True
         self._provider_admission_closed = False
+        self._provider_entry_gate = ChatProviderEntryGate()
         self._shutdown_started = False
         self._final_close_authorized = False
         self._current_chat_was_cancelled = False
@@ -167,6 +174,9 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._activation_coordinator.register_shutdown_admission_closer(
+            self._close_chat_provider_admission
+        )
         self._activation_coordinator.state_changed.connect(
             self._on_activation_state_changed
         )
@@ -290,18 +300,17 @@ class MainWindow(QMainWindow):
     def close_admission(self) -> None:
         """Synchronously close chat/OpenAI admission without publishing callbacks."""
 
-        self._is_closing = True
-        self._accepts_new_interactions = False
-        self._close_chat_provider_admission()
-        # Stop every admitted worker before activation invalidation publishes
-        # synchronous coordinator callbacks. A start-time gate independently
-        # protects externally initiated coordinator shutdown.
+        self._provider_entry_gate.close()
         for record in tuple(self._chat_records.values()):
             if record.worker is not None:
                 record.worker.request_stop()
+        self._is_closing = True
+        self._accepts_new_interactions = False
+        self._close_chat_provider_admission()
         self._activation_coordinator.begin_shutdown()
 
     def _close_chat_provider_admission(self) -> None:
+        self._provider_entry_gate.close()
         if self._provider_admission_closed:
             return
         self._provider_admission_closed = True
@@ -432,7 +441,8 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
     def _connect_signals(self) -> None:
-        self.chat_panel.message_submitted.connect(self._on_message_submitted)
+        self.chat_panel.set_submission_owner_capture(self._capture_chat_submission)
+        self.chat_panel.message_submitted.connect(self._on_owned_message_submitted)
         if self._speech_pipeline is not None:
             self._speech_pipeline.speech_failed.connect(self._on_speech_failed)
             self._speech_pipeline.interaction_completed.connect(
@@ -461,16 +471,47 @@ class MainWindow(QMainWindow):
                     reason="activation_superseded",
                 )
 
+    def _capture_chat_submission(
+        self,
+        submission: ChatSubmission,
+    ) -> ActivationOwnedChatSubmission | None:
+        """Capture exact submission authority before the first history render."""
+
+        activation = self._chat_activation
+        if (
+            not self.accepts_new_interactions
+            or not self._chat_request_registry.can_accept(activation)
+        ):
+            return None
+        return ActivationOwnedChatSubmission(
+            submission_id=submission.submission_id,
+            user_text=submission.user_text,
+            activation=activation,
+        )
+
     @tracks_quiescence
-    def _on_message_submitted(self, message: str) -> None:
-        if not self.accepts_new_interactions:
+    def _on_owned_message_submitted(
+        self,
+        submission: ChatSubmission,
+        submission_owner: ActivationOwnedChatSubmission,
+    ) -> None:
+        if (
+            not isinstance(submission_owner, ActivationOwnedChatSubmission)
+            or submission_owner.submission_id != submission.submission_id
+            or submission_owner.user_text != submission.user_text
+            or self._chat_activation is not submission_owner.activation
+            or not self.accepts_new_interactions
+            or not self._chat_request_registry.can_accept(
+                submission_owner.activation
+            )
+        ):
             return
 
         self._chat_begin_generation += 1
         begin_generation = self._chat_begin_generation
         interaction_id = uuid4().hex
         ownership = self._chat_request_registry.accept(
-            self._chat_activation,
+            submission_owner.activation,
             request_id=interaction_id,
         )
         if ownership is None:
@@ -513,9 +554,10 @@ class MainWindow(QMainWindow):
 
         worker = ChatWorker(
             self._chat_service,
-            message,
+            submission_owner.user_text,
             instructions=record.ownership.instructions,
             interaction_id=interaction_id,
+            provider_entry_gate=self._provider_entry_gate,
             provider_start_authorized=lambda owned=record.ownership: (
                 self._chat_provider_start_authorized(owned)
             ),

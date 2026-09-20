@@ -909,7 +909,8 @@ def test_real_producers_reject_work_in_first_global_state_callback(
         if observations:
             return
         chat_count = len(window._chat_records)
-        window._on_message_submitted("late submit")
+        window.message_input.setText("late submit")
+        window.send_current_message()
         pipeline_begin_rejected = not pipeline.begin_interaction(
             "late-pipeline",
             reference_audio=reference,
