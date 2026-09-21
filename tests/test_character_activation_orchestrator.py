@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtMultimedia import QMediaPlayer
 
 from app.models.character_activation import (
     ActivationCleanupStatus,
@@ -27,6 +28,10 @@ from app.services.character_activation_coordinator import (
     ActivationRequestOutcome,
     CharacterActivationCoordinator,
 )
+from app.services.activation_owned_chat import ActivationOwnedChatRequest
+from app.services.assistant_speech_pipeline import AssistantSpeechPipeline
+from app.services.audio_playback_queue import AudioPlaybackQueue
+from app.services.audio_player import AudioPlayer
 from app.services.character_activation_orchestrator import (
     CharacterActivationOrchestrator,
     CharacterSwitchStage,
@@ -37,9 +42,15 @@ from app.services.character_session_manager import (
     SessionBeginResult,
 )
 from app.services.tts_service import (
+    TtsAcceptedRequestIdentity,
     TtsPreloadAcceptance,
     TtsPreloadPhysicalState,
     TtsRuntimeRetired,
+)
+from app.services.speech_playback_ownership import (
+    AudioArtifactOwnership,
+    SpeechInteractionOwnership,
+    SpeechRequestOwnership,
 )
 
 
@@ -84,6 +95,7 @@ class FakeSessionManager(QObject):
         self.close_calls: list[tuple[str, str]] = []
         self.ready: set[str] = set()
         self.reserve_error: Exception | None = None
+        self.before_retirement_emit: object | None = None
 
     def install_active(self, plan: CharacterActivationPlan) -> CharacterSession:
         session = self.reserve_session(plan)
@@ -170,6 +182,8 @@ class FakeSessionManager(QObject):
         if session.state is CharacterSessionState.CLOSING:
             session.finish_terminalization()
         session.finish_retirement()
+        if callable(self.before_retirement_emit):
+            self.before_retirement_emit()
         self.session_event.emit((session, "runtime_retired"))
 
     def make_ready(self, session: CharacterSession) -> None:
@@ -349,6 +363,64 @@ class FakePlaybackQueue(QObject):
         self.current = None
         self.item_released.emit(item)
         self.quiescence_changed.emit()
+
+
+class SpeechAdmissionTts(QObject):
+    generation_succeeded = Signal(object)
+    generation_failed = Signal(object)
+    generation_cancelled = Signal(object)
+    generation_request_accepted = Signal(object)
+    request_physically_completed = Signal(object)
+
+
+class SpeechAdmissionQueue(QObject):
+    item_started = Signal(object)
+    item_released = Signal(object)
+    item_terminal = Signal(object)
+
+
+class IntegratedControlledTts(RetirementControlledTts):
+    generation_succeeded = Signal(object)
+    generation_failed = Signal(object)
+    generation_cancelled = Signal(object)
+    generation_request_accepted = Signal(object)
+    request_physically_completed = Signal(object)
+
+
+class HeldReleaseMediaPlayer(QObject):
+    errorOccurred = Signal(object, str)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+    positionChanged = Signal(int)
+    releaseCompleted = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state = QMediaPlayer.PlaybackState.StoppedState
+        self.audio_output: object | None = None
+
+    def setAudioOutput(self, output: object | None) -> None:
+        self.audio_output = output
+
+    def playbackState(self) -> QMediaPlayer.PlaybackState:
+        return self.state
+
+    def stop(self) -> None:
+        self.state = QMediaPlayer.PlaybackState.StoppedState
+
+    def setSource(self, _source: QUrl) -> None:
+        return
+
+    def play(self) -> None:
+        self.state = QMediaPlayer.PlaybackState.PlayingState
+        self.playbackStateChanged.emit(self.state)
+
+    def deleteLater(self) -> None:
+        # The test owns the physical destruction boundary explicitly.
+        return
+
+    def finish_release(self) -> None:
+        self.releaseCompleted.emit()
 
 
 @dataclass
@@ -713,3 +785,326 @@ def test_c5_n_same_target_dedupes_but_explicit_reactivation_is_fresh() -> None:
     assert fresh.attempt is not None
     assert fresh.attempt.activation_id != harness.activation_a.activation_id
     assert harness.sessions.close_calls[-1][0] == harness.session_a.character_session_id
+
+
+def test_c5f1_a_same_desired_before_session_allocation_is_side_effect_free() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    accepted = harness.orchestrator.activate(make_plan("b"))
+    operation = harness.orchestrator._operation
+    assert accepted.attempt is not None and operation is not None
+    cleanup_counts = (len(harness.chat.cancelled), len(harness.speech.invalidated))
+
+    duplicate = harness.orchestrator.activate(make_plan("b"))
+
+    assert duplicate.outcome is ActivationRequestOutcome.NO_OP
+    assert duplicate.attempt is accepted.attempt
+    assert harness.orchestrator._operation is operation
+    assert harness.sessions.reserve_calls == ["a"]
+    assert harness.sessions.close_calls == []
+    assert cleanup_counts == (
+        len(harness.chat.cancelled),
+        len(harness.speech.invalidated),
+    )
+    assert all(
+        activation_id != accepted.attempt.activation_id
+        for activation_id, _reason in harness.speech.invalidated
+    )
+
+
+def test_c5f1_b_same_desired_during_initialization_preserves_exact_session() -> None:
+    harness = make_harness()
+    accepted = harness.orchestrator.activate(make_plan("b"))
+    assert accepted.attempt is not None
+    retire_old_a(harness)
+    session_b = harness.sessions.current_session
+    operation = harness.orchestrator._operation
+    assert session_b is not None and operation is not None
+    assert session_b.state is CharacterSessionState.INITIALIZING
+
+    duplicate = harness.orchestrator.activate(make_plan("b"))
+
+    assert duplicate.outcome is ActivationRequestOutcome.NO_OP
+    assert harness.orchestrator._operation is operation
+    assert harness.sessions.current_session is session_b
+    assert session_b.state is CharacterSessionState.INITIALIZING
+    assert harness.sessions.reserve_calls == ["a", "b"]
+    assert harness.sessions.begin_calls == [session_b.character_session_id]
+    assert all(
+        call[0] != session_b.character_session_id
+        for call in harness.sessions.close_calls
+    )
+    harness.sessions.make_ready(session_b)
+    assert harness.coordinator.current is accepted.attempt
+
+
+def test_c5f1_c_duplicate_selection_preserves_real_c4_speech_admission(
+    qapp: object,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    plan_a = make_plan("a")
+    accepted_a = coordinator.accept(plan_a)
+    assert accepted_a.attempt is not None
+    assert coordinator.commit(accepted_a.attempt).outcome.value == "committed"
+    sessions = FakeSessionManager()
+    session_a = sessions.install_active(plan_a)
+    chat = FakeChatOwner(coordinator)
+    playback = FakePlaybackQueue()
+    pipeline = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.has_authority,
+    )
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=pipeline,
+        playback_queue=playback,
+    )
+
+    accepted_b = orchestrator.activate(make_plan("b"))
+    assert accepted_b.attempt is not None
+    sessions.finish_logical_close(session_a)
+    sessions.finish_retirement(session_a)
+    session_b = sessions.current_session
+    assert session_b is not None
+    duplicate = orchestrator.activate(make_plan("b"))
+    assert duplicate.outcome is ActivationRequestOutcome.NO_OP
+    sessions.make_ready(session_b)
+    assert coordinator.current is accepted_b.attempt
+
+    request = ActivationOwnedChatRequest("interaction-b", accepted_b.attempt)
+    assert pipeline.begin_interaction(
+        "interaction-b",
+        chat_request=request,
+        reference_audio=Path("voice-b.wav"),
+    )
+
+
+def test_c5f1_d_playback_obligation_survives_runtime_retirement_and_supersession(
+) -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+    assert accepted_b.attempt is not None and harness.session_a is not None
+    harness.session_a.begin_closing()
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.finish_retirement(harness.session_a)
+
+    accepted_c = harness.orchestrator.activate(make_plan("c"))
+    assert accepted_c.attempt is not None
+    assert harness.sessions.reserve_calls == ["a"]
+    assert (
+        harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+
+    harness.playback.release()
+    assert harness.sessions.reserve_calls == ["a", "c"]
+
+
+def test_c5f1_d_real_c2_c4_physical_release_barrier_survives_supersession(
+    qapp: object,
+    tmp_path: Path,
+) -> None:
+    reference_a = tmp_path / "a.wav"
+    reference_c = tmp_path / "c.wav"
+    playback_path = tmp_path / "owned-a.wav"
+    reference_a.write_bytes(b"a")
+    reference_c.write_bytes(b"c")
+    playback_path.write_bytes(b"wav")
+
+    tts = IntegratedControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    plan_a = make_plan("a", reference_audio=reference_a)
+    session_a = manager.reserve_session(plan_a)
+    session_a.mark_initialization_begun()
+    session_a.state = CharacterSessionState.ACTIVE
+    coordinator = CharacterActivationCoordinator()
+    accepted_a = coordinator.accept(plan_a)
+    assert accepted_a.attempt is not None
+    assert coordinator.commit(accepted_a.attempt).outcome.value == "committed"
+
+    backend = HeldReleaseMediaPlayer()
+    player = AudioPlayer(
+        media_player=backend,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+        backend_destroyed_connector=(
+            lambda owned, callback: owned.releaseCompleted.connect(callback)
+        ),
+    )
+    queue = AudioPlaybackQueue(player)
+    pipeline = AssistantSpeechPipeline(
+        tts,  # type: ignore[arg-type]
+        queue,
+        activation_authorized=coordinator.has_authority,
+    )
+    chat = FakeChatOwner(coordinator)
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        manager,
+        chat_owner=chat,
+        speech_owner=pipeline,
+        playback_queue=queue,
+    )
+
+    chat_request = ActivationOwnedChatRequest("interaction-a", accepted_a.attempt)
+    interaction = SpeechInteractionOwnership(chat_request)
+    speech_request = SpeechRequestOwnership(interaction, "speech-a")
+    artifact = AudioArtifactOwnership(
+        speech_request,
+        TtsAcceptedRequestIdentity("tts-a", "reservation-a"),
+        playback_path,
+    )
+    queue.enqueue(
+        playback_path,
+        item_id="item-a",
+        artifact_ownership=artifact,
+        start_authorized=lambda: True,
+    )
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert queue.current is not None
+
+    accepted_b = orchestrator.activate(make_plan("b"))
+    assert accepted_b.attempt is not None
+    queue.cancel_items(("item-a",))
+    assert queue.current is not None
+    session_a.begin_closing()
+    session_a.finish_terminalization()
+    session_a.finish_retirement()
+
+    accepted_c = orchestrator.activate(
+        make_plan("c", reference_audio=reference_c)
+    )
+    assert accepted_c.attempt is not None
+    assert tts.preload_calls == []
+    assert manager.current_session is session_a
+    assert (
+        orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+
+    backend.finish_release()
+    assert len(tts.preload_calls) == 1
+    assert manager.current_session is not session_a
+    assert manager.current_session.spec.character_id == "c"
+
+
+def test_c5f1_e_playback_obligation_survives_multiple_supersessions() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    harness.orchestrator.activate(make_plan("b"))
+    assert harness.session_a is not None
+    harness.session_a.begin_closing()
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.finish_retirement(harness.session_a)
+
+    harness.orchestrator.activate(make_plan("c"))
+    accepted_d = harness.orchestrator.activate(make_plan("d"))
+    assert accepted_d.attempt is not None
+    assert harness.sessions.reserve_calls == ["a"]
+    assert (
+        harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+
+    harness.playback.release()
+    assert harness.sessions.reserve_calls == ["a", "d"]
+
+
+def test_c5f1_f_completed_playback_obligation_does_not_stale_block() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    harness.orchestrator.activate(make_plan("b"))
+    harness.playback.release()
+    assert (
+        harness.orchestrator.operation.stage
+        is not CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+
+    accepted_c = harness.orchestrator.activate(make_plan("c"))
+    assert accepted_c.attempt is not None
+    assert (
+        harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_SESSION_TERMINAL
+        or harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_RUNTIME_RETIREMENT
+    )
+    retire_old_a(harness)
+    assert harness.sessions.reserve_calls == ["a", "c"]
+
+
+def test_c5f1_g_nested_shutdown_during_real_begin_prevents_preload(
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "b.wav"
+    reference.write_bytes(b"b")
+    tts = RetirementControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    coordinator = CharacterActivationCoordinator()
+    orchestrator = CharacterActivationOrchestrator(coordinator, manager)
+    manager.current_session_changed.connect(
+        lambda _session: coordinator.begin_shutdown()
+    )
+
+    result = orchestrator.activate(make_plan("b", reference_audio=reference))
+
+    assert result.outcome is ActivationRequestOutcome.ACCEPTED
+    assert coordinator.shutdown_started
+    assert tts.preload_calls == []
+    assert manager.current_session is not None
+    assert manager.current_session.state in {
+        CharacterSessionState.CLOSING,
+        CharacterSessionState.CLOSED,
+    }
+
+
+def test_c5f1_h_shutdown_during_old_cleanup_never_reserves_target() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    harness.orchestrator.activate(make_plan("b"))
+
+    assert harness.coordinator.begin_shutdown()
+    harness.playback.release()
+
+    assert harness.sessions.reserve_calls == ["a"]
+    assert harness.sessions.begin_calls == []
+    assert harness.orchestrator.operation is None
+
+
+def test_c5f1_i_shutdown_at_runtime_completion_never_begins_target() -> None:
+    harness = make_harness()
+    harness.orchestrator.activate(make_plan("b"))
+    assert harness.session_a is not None
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.before_retirement_emit = harness.coordinator.begin_shutdown
+
+    harness.sessions.finish_retirement(harness.session_a)
+
+    assert harness.coordinator.shutdown_started
+    assert harness.sessions.reserve_calls == ["a"]
+    assert harness.sessions.begin_calls == []
+
+
+def test_c5f1_j_shutdown_during_readiness_callback_prevents_commit() -> None:
+    harness = make_harness()
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+    assert accepted_b.attempt is not None
+    retire_old_a(harness)
+    session_b = harness.sessions.current_session
+    assert session_b is not None
+    harness.orchestrator.stage_changed.connect(
+        lambda snapshot: (
+            harness.coordinator.begin_shutdown()
+            if snapshot.stage is CharacterSwitchStage.COMMITTING_TARGET
+            else None
+        )
+    )
+
+    harness.sessions.make_ready(session_b)
+
+    assert harness.coordinator.shutdown_started
+    assert harness.coordinator.current is None
+    assert harness.chat.bound == []
