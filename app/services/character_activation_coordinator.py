@@ -145,6 +145,16 @@ class CharacterActivationCoordinator(QObject):
         self._work_admission_preparer: Callable[[ActivationAttempt], object] | None = (
             None
         )
+        self._failure_handoff: (
+            Callable[
+                [ActivationAttempt, ActivationError, ActivationCleanupStatus],
+                ActivationCleanupStatus | None,
+            ]
+            | None
+        ) = None
+        self._failure_cleanup_drain: (
+            Callable[[ActivationAttempt], ActivationCleanupStatus | None] | None
+        ) = None
 
     @property
     def shutdown_started(self) -> bool:
@@ -344,7 +354,14 @@ class CharacterActivationCoordinator(QObject):
         *,
         cleanup_status: ActivationCleanupStatus,
     ) -> bool:
-        """Expose failure only when the exact attempt still has authority."""
+        """Commit one exact failure and synchronously hand off owned cleanup.
+
+        Exact new-work admission is closed before the lifecycle owner or any
+        public subscriber can run.  The lifecycle handoff is deliberately
+        separate from cleanup execution: its callback may settle synchronously
+        or retain the already-registered exact obligation behind physical
+        barriers.
+        """
 
         if self._shutdown_started or not self.has_authority(attempt):
             return False
@@ -360,7 +377,21 @@ class CharacterActivationCoordinator(QObject):
         self._failure = failure
         self._failed_attempt = attempt
         self._cleanup_status = cleanup_status
+        handoff = self._failure_handoff
+        if handoff is not None:
+            handed_off_status = handoff(attempt, error, cleanup_status)
+            if (
+                handed_off_status is not None
+                and self._failed_attempt is attempt
+                and self._failure is failure
+            ):
+                self._cleanup_status = handed_off_status
         self._emit_snapshot()
+        drain = self._failure_cleanup_drain
+        if drain is not None:
+            drained_status = drain(attempt)
+            if drained_status is not None:
+                self.update_cleanup_status(attempt, drained_status)
         return True
 
     def update_cleanup_status(
@@ -440,6 +471,24 @@ class CharacterActivationCoordinator(QObject):
         if existing is not None:
             raise RuntimeError("work admission preparer is already registered")
         self._work_admission_preparer = prepare
+
+    def register_failure_handoff(
+        self,
+        handoff: Callable[
+            [ActivationAttempt, ActivationError, ActivationCleanupStatus],
+            ActivationCleanupStatus | None,
+        ],
+        drain: Callable[[ActivationAttempt], ActivationCleanupStatus | None],
+    ) -> None:
+        """Install the sole exact failure-to-cleanup lifecycle handoff."""
+
+        existing = self._failure_handoff
+        if existing == handoff:
+            return
+        if existing is not None:
+            raise RuntimeError("failure cleanup handoff is already registered")
+        self._failure_handoff = handoff
+        self._failure_cleanup_drain = drain
 
     def _accept_new(
         self,

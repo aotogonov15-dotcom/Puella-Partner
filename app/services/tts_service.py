@@ -538,6 +538,7 @@ class _QueuedPreloadRequest:
     reference_audio: Path | None
     character_session_mode: str | None = None
     lifecycle_owner_id: str | None = None
+    work_admission: object | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -1106,6 +1107,7 @@ class TtsService(QObject):
         request_id: str | None = None,
         character_session_mode: str | None = None,
         lifecycle_owner_id: str | None = None,
+        work_admission: object | None = None,
     ) -> str:
         """Queue model/runtime initialization without generating audio."""
 
@@ -1120,6 +1122,8 @@ class TtsService(QObject):
             raise ValueError(
                 "lifecycle_owner_id requires an explicit character session"
             )
+        if work_admission is not None and lifecycle_owner_id is None:
+            raise ValueError("work_admission requires an explicit lifecycle owner")
         resolved_reference = (
             Path(reference_audio).expanduser().resolve(strict=False)
             if reference_audio is not None
@@ -1131,6 +1135,7 @@ class TtsService(QObject):
                 reference_audio=resolved_reference,
                 character_session_mode=character_session_mode,
                 lifecycle_owner_id=lifecycle_owner_id,
+                work_admission=work_admission,
             )
             self._emit_failure(
                 request,
@@ -1145,6 +1150,7 @@ class TtsService(QObject):
             pending_negotiation is not None
             and pending_negotiation.character_session_mode == character_session_mode
             and pending_negotiation.lifecycle_owner_id == lifecycle_owner_id
+            and pending_negotiation.work_admission is work_admission
         ):
             return pending_negotiation.request_id
         if (
@@ -1155,6 +1161,7 @@ class TtsService(QObject):
                 and item.request_id == self._preload_request_id
                 and item.character_session_mode == character_session_mode
                 and item.lifecycle_owner_id == lifecycle_owner_id
+                and item.work_admission is work_admission
                 for item in self._accepted_requests.values()
             )
         ):
@@ -1177,6 +1184,7 @@ class TtsService(QObject):
             reference_audio=resolved_reference,
             character_session_mode=character_session_mode,
             lifecycle_owner_id=lifecycle_owner_id,
+            work_admission=work_admission,
         )
         self._preload_request_id = request_id
 
@@ -1196,6 +1204,7 @@ class TtsService(QObject):
                 reference_audio=resolved_reference,
                 character_session_mode=character_session_mode,
                 lifecycle_owner_id=lifecycle_owner_id,
+                work_admission=work_admission,
             )
             self._emit_failure(
                 request,
@@ -1239,6 +1248,7 @@ class TtsService(QObject):
             if self._assign_preload_physical_ownership(worker, request):
                 worker.capability_negotiation_request = request
         self._set_preload_state(TtsPreloadState.LOADING)
+        self._cancel_revoked_preload_requests()
         if self._closing or not self._accepts_new_requests:
             return request_id
         self._dispatch_next()
@@ -1249,6 +1259,7 @@ class TtsService(QObject):
         *,
         request_id: str,
         character_session_id: str,
+        work_admission: object | None = None,
     ) -> TtsPreloadAcceptance:
         """Accept an explicit preload and expose its physical worker owner."""
 
@@ -1260,6 +1271,7 @@ class TtsService(QObject):
             request_id=request_id,
             character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
             lifecycle_owner_id=character_session_id,
+            work_admission=work_admission,
         )
         if accepted_request_id != request_id:
             self._preload_physical_ownership.pop(
@@ -1653,6 +1665,8 @@ class TtsService(QObject):
         """Return whether queued work may use this physical generation."""
 
         if isinstance(request, _QueuedPreloadRequest):
+            if not self._preload_work_admission_open(request):
+                return False
             owner_id = request.lifecycle_owner_id
             owner = worker.lifecycle_owner
             if owner_id is None:
@@ -1671,6 +1685,45 @@ class TtsService(QObject):
             worker_generation=required_generation,
             runtime_generation=runtime_generation,
         )
+
+    @staticmethod
+    def _preload_work_admission_open(request: _QueuedPreloadRequest) -> bool:
+        """Inspect the exact attempt guard without consulting product pointers."""
+
+        admission = request.work_admission
+        if admission is None:
+            return True
+        try:
+            return bool(getattr(admission, "admits_new_work"))
+        except Exception:
+            return False
+
+    def _cancel_revoked_preload_requests(self) -> None:
+        """Terminalize queued exact preloads before any new physical dispatch."""
+
+        while True:
+            request = next(
+                (
+                    queued
+                    for queued in self._queue
+                    if isinstance(queued, _QueuedPreloadRequest)
+                    and not self._preload_work_admission_open(queued)
+                ),
+                None,
+            )
+            if request is None:
+                return
+            self._queue = deque(
+                queued for queued in self._queue if queued is not request
+            )
+            self._emit_preload_cancelled(
+                request,
+                TtsPreloadCancellation(
+                    request_id=request.request_id,
+                    reason="activation_admission_closed",
+                    worker_generation=self._owned_preload_worker_generation(request),
+                ),
+            )
 
     def _mark_preload_without_physical_allocation(
         self,
@@ -2773,6 +2826,9 @@ class TtsService(QObject):
             ):
                 self._send_shutdown_request()
             return
+        self._cancel_revoked_preload_requests()
+        if self._closing or not self._accepts_new_requests:
+            return
         if not self._can_dispatch():
             return
         if self._active is not None or not self._queue:
@@ -2857,6 +2913,12 @@ class TtsService(QObject):
             )
         else:
             self._invalidate_prepared_voice_binding("worker generation changed")
+        # Capability/binding invalidation can synchronously reenter product
+        # lifecycle code.  Revalidate the exact attempt at the final boundary
+        # before a generation is allocated or a physical process is started.
+        self._cancel_revoked_preload_requests()
+        if self._closing or not self._accepts_new_requests or not self._queue:
+            return
         if self._current_worker is not None and not self._external_process:
             retired_process = self._process
             self._process = QProcess(self)
@@ -3028,6 +3090,7 @@ class TtsService(QObject):
             return None
         if (
             request.terminal_kind is not None
+            or not self._preload_work_admission_open(request)
             or self._accepted_requests.get(request.acceptance_order) is not request
             or request.dispatched_generation not in (None, worker.generation)
         ):
@@ -3465,6 +3528,20 @@ class TtsService(QObject):
             return
 
         if isinstance(request, _QueuedPreloadRequest):
+            if not self._preload_work_admission_open(request):
+                self._active = None
+                self._emit_preload_cancelled(
+                    request,
+                    TtsPreloadCancellation(
+                        request_id=request.request_id,
+                        reason="activation_admission_closed",
+                        worker_generation=self._owned_preload_worker_generation(
+                            request
+                        ),
+                    ),
+                )
+                self._dispatch_next()
+                return
             if not self._assign_preload_physical_ownership(worker, request):
                 raise RuntimeError("preload dispatch violated lifecycle ownership")
             worker.capability_negotiation_request = request

@@ -21,6 +21,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import QApplication
 
+from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
@@ -32,6 +33,10 @@ from app.services.assistant_speech_pipeline import (
     SpeechInteractionStatus,
 )
 from app.services.audio_playback_queue import PlaybackQueueItem, PlaybackQueueTerminal
+from app.services.character_activation_coordinator import (
+    ActivationAttempt,
+    CharacterActivationCoordinator,
+)
 from app.services.character_session_manager import (
     CharacterSessionManager,
     CloseRequestResult,
@@ -495,6 +500,83 @@ def test_preload_transitions_to_ready_and_coalesces_duplicates(
     )
     assert '"output_dir"' in preload_request
     assert '"reference_audio"' not in preload_request
+
+
+@pytest.mark.parametrize("same_character", [False, True])
+def test_f7_loading_callback_revocation_blocks_exact_physical_worker_dispatch(
+    qapp: QApplication,
+    service_factory,
+    same_character: bool,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    plan_b = CharacterActivationPlan(
+        character_id="b",
+        display_name="B",
+        instructions="instructions-b",
+        voice_profile=None,
+        character_lora=None,
+    )
+    plan_c = CharacterActivationPlan(
+        character_id="c",
+        display_name="C",
+        instructions="instructions-c",
+        voice_profile=None,
+        character_lora=None,
+    )
+    accepted_b = coordinator.reactivate(plan_b)
+    assert accepted_b.attempt is not None
+    stale_b = accepted_b.attempt
+    replacement: list[ActivationAttempt] = []
+    starts: list[int] = []
+    stderr: list[str] = []
+    preload_results: list[TtsPreloadResult] = []
+    service.process_started.connect(lambda: starts.append(service.worker_generation))
+    service.stderr_received.connect(stderr.append)
+    service.preload_succeeded.connect(preload_results.append)
+
+    def replace_during_loading(state: TtsPreloadState) -> None:
+        if state is not TtsPreloadState.LOADING or replacement:
+            return
+        result = coordinator.reactivate(plan_b if same_character else plan_c)
+        assert result.attempt is not None
+        replacement.append(result.attempt)
+
+    service.preload_state_changed.connect(replace_during_loading)
+    stale_acceptance = service.preload_character_session(
+        request_id="f7-stale-b",
+        character_session_id="f7-session-b",
+        work_admission=stale_b,
+    )
+
+    assert replacement
+    assert not stale_b.admits_new_work
+    assert stale_acceptance.accepted is False
+    assert (
+        stale_acceptance.physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
+    assert service.worker_generation == 0
+    assert starts == []
+    assert not service.is_running
+
+    fresh = replacement[0]
+    fresh_acceptance = service.preload_character_session(
+        request_id="f7-fresh",
+        character_session_id="f7-session-fresh",
+        work_admission=fresh,
+    )
+    assert fresh_acceptance.accepted
+    wait_for_signal_condition(
+        service.preload_succeeded,
+        lambda: any(result.request_id == "f7-fresh" for result in preload_results),
+    )
+
+    assert fresh.admits_new_work
+    assert starts == [1]
+    assert service.worker_generation == 1
+    assert dispatched_request_counts(stderr)["f7-stale-b"] == 0
+    assert dispatched_request_counts(stderr)["f7-fresh"] == 1
 
 
 def test_generate_after_preload_reuses_process_and_marks_first_request_warm(

@@ -9,6 +9,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 
 from app.models.character_activation import (
     ActivationCleanupStatus,
+    ActivationError,
     CharacterActivationPlan,
     FailedSnapshot,
     ProductActivationState,
@@ -2421,3 +2422,332 @@ def test_c5f6_h_failure_callback_retry_gets_fresh_admission_and_keeps_old_cleanu
     assert harness.coordinator.current is retry_attempt
     assert failed[0].activation_id not in harness.orchestrator._cleanup_obligations
     assert retry_attempt.activation_id in harness.orchestrator._cleanup_obligations
+
+
+@pytest.mark.parametrize("notification_stage", ["profile_validation", "session_failed"])
+def test_f7_session_failure_notifications_observe_exact_admission_closed(
+    qapp: object,
+    tmp_path: Path,
+    notification_stage: str,
+) -> None:
+    del qapp
+    missing_reference = tmp_path / "missing.wav"
+    coordinator = CharacterActivationCoordinator()
+    manager = CharacterSessionManager(RetirementControlledTts())  # type: ignore[arg-type]
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        manager,
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    attempts: list[ActivationAttempt] = []
+    observations: list[tuple[bool, bool, bool]] = []
+
+    def capture_attempt(_session: CharacterSession) -> None:
+        attempt = coordinator.desired
+        if attempt is not None and not attempts:
+            attempts.append(attempt)
+
+    def attempt_work(event: object) -> None:
+        if getattr(event, "stage", None) != notification_stage:
+            return
+        attempt = attempts[0]
+        chat_accepted = chat.accept(attempt, f"chat-{notification_stage}")
+        speech_started = speech.begin_interaction(
+            f"speech-{notification_stage}",
+            chat_request=ActivationOwnedChatRequest(
+                f"speech-chat-{notification_stage}",
+                attempt,
+            ),
+            reference_audio=missing_reference,
+        )
+        observations.append(
+            (
+                coordinator.can_start_work(attempt),
+                chat_accepted is not None,
+                speech_started,
+            )
+        )
+
+    manager.current_session_changed.connect(capture_attempt)
+    manager.session_event.connect(attempt_work)
+    result = orchestrator.activate(
+        make_plan("b", reference_audio=missing_reference)
+    )
+
+    assert result.attempt is attempts[0]
+    assert not result.attempt.admits_new_work
+    assert observations == [(False, False, False)]
+
+
+@pytest.mark.parametrize("start_during_accept", [False, True])
+def test_f7_public_failure_cleans_exact_committed_or_accept_time_work(
+    start_during_accept: bool,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    playback = FakePlaybackQueue()
+    invalidations: list[tuple[object, str]] = []
+    original_invalidate = speech.invalidate_activation
+
+    def invalidate(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        invalidations.append((activation_id, reason))
+        return original_invalidate(activation_id, reason=reason)  # type: ignore[arg-type]
+
+    speech.invalidate_activation = invalidate  # type: ignore[method-assign]
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+        playback_queue=playback,
+    )
+    started: list[ActivationAttempt] = []
+
+    def start_work(_snapshot: object) -> None:
+        attempt = coordinator.desired
+        if not start_during_accept or attempt is None or started:
+            return
+        request = chat.accept(attempt, "f7-public-work")
+        assert request is not None
+        assert speech.begin_interaction(
+            "f7-public-work",
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+        started.append(attempt)
+
+    coordinator.state_changed.connect(start_work)
+    accepted = orchestrator.reactivate(make_plan("b", text_only=True))
+    assert accepted.attempt is not None
+    attempt = accepted.attempt
+    if not start_during_accept:
+        request = chat.accept(attempt, "f7-public-work")
+        assert request is not None
+        assert speech.begin_interaction(
+            "f7-public-work",
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+    else:
+        assert started == [attempt]
+    playback.play_for(attempt)
+
+    assert coordinator.report_failure(
+        attempt,
+        ActivationError(code="public_failure", stage="test"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+
+    activation_id = attempt.activation_id
+    assert not attempt.admits_new_work
+    assert chat.cancelled == [
+        (activation_id, "activation_failed", ("f7-public-work",))
+    ]
+    assert invalidations == [(activation_id, "activation_failed")]
+    assert (
+        speech.interaction_status("f7-public-work")
+        is SpeechInteractionStatus.CANCELLED
+    )
+    assert activation_id in orchestrator._cleanup_obligations
+    snapshot = coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.PENDING
+
+    playback.release()
+
+    assert activation_id not in orchestrator._cleanup_obligations
+    snapshot = coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
+    assert len(chat.cancelled) == 1
+    assert len(invalidations) == 1
+
+
+def test_f7_public_failure_handoff_drains_while_orchestrator_is_advancing() -> None:
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    advancing: list[bool] = []
+    failures: list[bool] = []
+
+    def fail_from_bind(attempt: ActivationAttempt) -> bool:
+        advancing.append(orchestrator._advancing)
+        request = chat.accept(attempt, "f7-advancing")
+        assert request is not None
+        assert speech.begin_interaction(
+            "f7-advancing",
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+        failures.append(
+            coordinator.report_failure(
+                attempt,
+                ActivationError(code="public_reentrant", stage="bind"),
+                cleanup_status=ActivationCleanupStatus.PENDING,
+            )
+        )
+        return False
+
+    chat.bind_chat_activation = fail_from_bind  # type: ignore[method-assign]
+    result = orchestrator.reactivate(make_plan("b", text_only=True))
+
+    assert result.attempt is not None
+    activation_id = result.attempt.activation_id
+    assert advancing == [True]
+    assert failures == [True]
+    assert not result.attempt.admits_new_work
+    assert chat.cancelled == [
+        (activation_id, "activation_failed", ("f7-advancing",))
+    ]
+    assert (
+        speech.interaction_status("f7-advancing")
+        is SpeechInteractionStatus.CANCELLED
+    )
+    assert activation_id not in orchestrator._cleanup_obligations
+    snapshot = coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
+
+
+def test_f7_repeated_public_failures_remain_exact_and_bounded() -> None:
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    invalidations: list[tuple[object, str]] = []
+    original_invalidate = speech.invalidate_activation
+
+    def invalidate(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        invalidations.append((activation_id, reason))
+        return original_invalidate(activation_id, reason=reason)  # type: ignore[arg-type]
+
+    speech.invalidate_activation = invalidate  # type: ignore[method-assign]
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    attempts: list[ActivationAttempt] = []
+
+    for index in range(100):
+        result = orchestrator.reactivate(make_plan("b", text_only=True))
+        assert result.attempt is not None
+        attempt = result.attempt
+        attempts.append(attempt)
+        if index:
+            previous = attempts[index - 1]
+            assert not coordinator.report_failure(
+                previous,
+                ActivationError(code="stale_failure", stage="test"),
+                cleanup_status=ActivationCleanupStatus.PENDING,
+            )
+            assert coordinator.can_start_work(attempt)
+        request_id = f"f7-stress-{index}"
+        request = chat.accept(attempt, request_id)
+        assert request is not None
+        assert speech.begin_interaction(
+            request_id,
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+
+        assert coordinator.report_failure(
+            attempt,
+            ActivationError(code="public_failure", stage="test"),
+            cleanup_status=ActivationCleanupStatus.PENDING,
+        )
+        assert not attempt.admits_new_work
+        assert (
+            speech.interaction_status(request_id)
+            is SpeechInteractionStatus.CANCELLED
+        )
+        assert orchestrator._cleanup_obligations == {}
+
+    assert len({attempt.activation_id for attempt in attempts}) == 100
+    assert len(chat.cancelled) == 100
+    assert all(len(cancelled[2]) == 1 for cancelled in chat.cancelled)
+    assert len(invalidations) == 100
+    assert all(reason == "activation_failed" for _, reason in invalidations)
+
+
+def test_f7_failure_notification_shutdown_reentry_cleans_exactly_once() -> None:
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    speech = FakeSpeechOwner(coordinator)
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    accepted = orchestrator.reactivate(make_plan("b", text_only=True))
+    assert accepted.attempt is not None
+    attempt = accepted.attempt
+    request = chat.accept(attempt, "f7-shutdown")
+    assert request is not None
+    observations: list[tuple[bool, bool]] = []
+
+    def shutdown_from_failure(snapshot: object) -> None:
+        if not isinstance(snapshot, FailedSnapshot) or observations:
+            return
+        observations.append(
+            (
+                coordinator.can_start_work(attempt),
+                chat.accept(attempt, "f7-late") is not None,
+            )
+        )
+        assert coordinator.begin_shutdown()
+
+    coordinator.state_changed.connect(shutdown_from_failure)
+    assert coordinator.report_failure(
+        attempt,
+        ActivationError(code="public_failure", stage="test"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+
+    activation_id = attempt.activation_id
+    assert observations == [(False, False)]
+    assert coordinator.shutdown_started
+    assert chat.cancelled == [
+        (activation_id, "app_shutting_down", ("f7-shutdown",))
+    ]
+    assert speech.invalidated == [(activation_id, "app_shutting_down")]
+    assert orchestrator._cleanup_obligations == {}

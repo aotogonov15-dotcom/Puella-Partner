@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
-from weakref import WeakKeyDictionary, WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -112,6 +112,14 @@ class CharacterSessionManager(QObject):
                 Callable[[ActivationAttempt], bool],
             ],
         ] = WeakKeyDictionary()
+        self._failure_handoffs: WeakKeyDictionary[
+            CharacterSession,
+            Callable[
+                [ActivationAttempt, CharacterSession, CharacterSessionFailure],
+                bool,
+            ],
+        ] = WeakKeyDictionary()
+        self._failure_handed_off: WeakSet[CharacterSession] = WeakSet()
 
         tts_service.preload_succeeded.connect(self._on_preload_succeeded)
         tts_service.preload_failed.connect(self._on_preload_failed)
@@ -217,6 +225,30 @@ class CharacterSessionManager(QObject):
         self._work_admissions[expected_session] = (activation, authorize)
         return self._work_admission_open(expected_session)
 
+    def bind_failure_handoff(
+        self,
+        expected_session: CharacterSession,
+        activation: ActivationAttempt,
+        handoff: Callable[
+            [ActivationAttempt, CharacterSession, CharacterSessionFailure],
+            bool,
+        ],
+    ) -> bool:
+        """Bind failure publication to the exact activation lifecycle owner."""
+
+        admission = self._work_admissions.get(expected_session)
+        if (
+            not self._owns_session(expected_session)
+            or expected_session is not self._current
+            or admission is None
+            or admission[0] is not activation
+            or expected_session.initialization_begun
+            or expected_session.state is not CharacterSessionState.INITIALIZING
+        ):
+            return False
+        self._failure_handoffs[expected_session] = handoff
+        return self._work_admission_open(expected_session)
+
     def begin_session(self, expected_session: CharacterSession) -> SessionBeginResult:
         """Begin callback-capable initialization for one reserved Session."""
 
@@ -283,10 +315,14 @@ class CharacterSessionManager(QObject):
                 CharacterPreloadAttemptPhase.RESERVED
             )
             return SessionBeginResult.STARTED
-        acceptance = self._tts_service.preload_character_session(
-            request_id=request_id,
-            character_session_id=expected_session.character_session_id,
-        )
+        preload_kwargs: dict[str, object] = {
+            "request_id": request_id,
+            "character_session_id": expected_session.character_session_id,
+        }
+        admission = self._work_admissions.get(expected_session)
+        if admission is not None:
+            preload_kwargs["work_admission"] = admission[0]
+        acceptance = self._tts_service.preload_character_session(**preload_kwargs)
         if (
             acceptance.request_id == request_id
             and acceptance.physical_state
@@ -1553,6 +1589,10 @@ class CharacterSessionManager(QObject):
         )
 
     def _publish(self, session: CharacterSession, stage: str) -> None:
+        if session.failure is not None and not self._handoff_failure_before_publish(
+            session
+        ):
+            return
         self.session_event.emit(
             CharacterSessionEvent(
                 character_session_id=session.character_session_id,
@@ -1560,3 +1600,29 @@ class CharacterSessionManager(QObject):
                 stage=stage,
             )
         )
+
+    def _handoff_failure_before_publish(self, session: CharacterSession) -> bool:
+        """Close exact product admission before the first failure callback."""
+
+        if session in self._failure_handed_off:
+            return True
+        admission = self._work_admissions.get(session)
+        if admission is None:
+            # A legacy C-C2-only Session has no product attempt to revoke.
+            return True
+        activation, authorize = admission
+        if not self._work_admission_open(session):
+            self._failure_handed_off.add(session)
+            return True
+        handoff = self._failure_handoffs.get(session)
+        failure = session.failure
+        if handoff is None or failure is None:
+            return False
+        try:
+            handed_off = bool(handoff(activation, session, failure))
+        except Exception:
+            handed_off = False
+        if handed_off or not authorize(activation):
+            self._failure_handed_off.add(session)
+            return True
+        return False
