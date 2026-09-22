@@ -426,30 +426,47 @@ class CharacterActivationOrchestrator(QObject):
 
     def _stop_old_work(self, operation: _SwitchOperation) -> bool:
         for obligation in self._operation_cleanup_obligations(operation):
-            activation_id = obligation.attempt.activation_id
-            if obligation.chat_pending:
-                # Commit the one-way fact before the callback boundary.  A
-                # nested supersession then inherits only unfinished work.
-                obligation.chat_pending = False
-                if self._chat_owner is not None:
-                    self._chat_owner.cancel_chat_requests_for_activation(
-                        activation_id,
-                        reason="activation_superseded",
-                    )
-                    if not self._owns(operation):
-                        return False
-            if obligation.speech_pending:
-                obligation.speech_pending = False
-                if self._speech_owner is not None:
-                    self._speech_owner.invalidate_activation(
-                        activation_id,
-                        reason="activation_superseded",
-                    )
-                    if not self._owns(operation):
-                        return False
+            self._settle_chat_cleanup(obligation, reason="activation_superseded")
+            if not self._owns(operation):
+                return False
+            self._settle_speech_cleanup(obligation, reason="activation_superseded")
+            if not self._owns(operation):
+                return False
 
         self._refresh_cleanup_obligations()
         return self._after_old_work_invalidated(operation)
+
+    def _settle_chat_cleanup(
+        self,
+        obligation: _CleanupObligation,
+        *,
+        reason: str,
+    ) -> None:
+        if not obligation.chat_pending:
+            return
+        # Commit the one-way fact before the callback boundary.  Re-entry then
+        # observes the exact obligation as settled and cannot repeat the work.
+        obligation.chat_pending = False
+        if self._chat_owner is not None:
+            self._chat_owner.cancel_chat_requests_for_activation(
+                obligation.attempt.activation_id,
+                reason=reason,
+            )
+
+    def _settle_speech_cleanup(
+        self,
+        obligation: _CleanupObligation,
+        *,
+        reason: str,
+    ) -> None:
+        if not obligation.speech_pending:
+            return
+        obligation.speech_pending = False
+        if self._speech_owner is not None:
+            self._speech_owner.invalidate_activation(
+                obligation.attempt.activation_id,
+                reason=reason,
+            )
 
     def _after_old_work_invalidated(self, operation: _SwitchOperation) -> bool:
         if self._old_playback_responsibility_exists(operation):
@@ -1026,6 +1043,17 @@ class CharacterActivationOrchestrator(QObject):
         self._operation = None
         self._shutdown_sessions = sessions
         for attempt in attempts:
+            obligation = self._cleanup_obligations.get(attempt.activation_id)
+            if obligation is not None:
+                self._settle_chat_cleanup(
+                    obligation,
+                    reason="app_shutting_down",
+                )
+                self._settle_speech_cleanup(
+                    obligation,
+                    reason="app_shutting_down",
+                )
+                continue
             if self._chat_owner is not None:
                 self._chat_owner.cancel_chat_requests_for_activation(
                     attempt.activation_id,
@@ -1036,5 +1064,6 @@ class CharacterActivationOrchestrator(QObject):
                     attempt.activation_id,
                     reason="app_shutting_down",
                 )
+        self._refresh_cleanup_obligations()
         for session in sessions:
             self._close_stale_session(session)

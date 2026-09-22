@@ -1427,3 +1427,64 @@ def test_c5f2_j_accepted_b_superseded_in_callback_starts_no_b_work() -> None:
     assert harness.sessions.begin_calls == [
         harness.sessions.current_session.character_session_id
     ]
+
+
+@pytest.mark.parametrize(
+    "completion_order",
+    [
+        ("playback", "session", "runtime"),
+        ("session", "playback", "runtime"),
+        ("session", "runtime", "playback"),
+    ],
+)
+def test_c5f3_a_shutdown_during_acceptance_settles_exact_cleanup_obligation(
+    completion_order: tuple[str, ...],
+) -> None:
+    harness = make_harness()
+    playback = harness.playback.play_for(harness.activation_a)
+    shutdown_results: list[bool] = []
+
+    def begin_shutdown_for_b(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b":
+            shutdown_results.append(harness.coordinator.begin_shutdown())
+
+    harness.coordinator.state_changed.connect(begin_shutdown_for_b)
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+
+    activation_id = harness.activation_a.activation_id
+    assert accepted_b.outcome is ActivationRequestOutcome.ACCEPTED
+    assert shutdown_results == [True]
+    assert harness.coordinator.shutdown_started
+    assert harness.coordinator.current is None
+    assert harness.sessions.reserve_calls == ["a"]
+    assert harness.sessions.begin_calls == []
+    assert harness.chat.cancelled == [(activation_id, "app_shutting_down")]
+    assert harness.speech.invalidated == [(activation_id, "app_shutting_down")]
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert not obligation.chat_pending
+    assert not obligation.speech_pending
+    assert obligation.playback_pending
+    assert harness.session_a is not None
+    assert harness.session_a.state is CharacterSessionState.CLOSING
+    assert not harness.session_a.runtime_retirement_complete
+
+    for barrier in completion_order:
+        if barrier == "playback":
+            harness.playback.release()
+        elif barrier == "session":
+            harness.sessions.finish_logical_close(harness.session_a)
+        else:
+            harness.sessions.finish_retirement(harness.session_a)
+
+        if barrier != completion_order[-1]:
+            assert activation_id in harness.orchestrator._cleanup_obligations
+
+    assert activation_id not in harness.orchestrator._cleanup_obligations
+
+    harness.playback.item_released.emit(playback)
+    harness.sessions.session_event.emit((harness.session_a, "runtime_retired"))
+    assert activation_id not in harness.orchestrator._cleanup_obligations
+    assert not harness.coordinator.begin_shutdown()
+    assert harness.chat.cancelled == [(activation_id, "app_shutting_down")]
+    assert harness.speech.invalidated == [(activation_id, "app_shutting_down")]
