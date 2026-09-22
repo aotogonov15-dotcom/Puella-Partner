@@ -49,6 +49,14 @@ class CharacterSwitchStage(str, Enum):
     COMMITTING_TARGET = "committing_target"
 
 
+class _CleanupDomainState(str, Enum):
+    """One-way lifecycle for one exact activation cleanup domain."""
+
+    REGISTERED = "registered"
+    PENDING = "pending"
+    COMPLETE = "complete"
+
+
 @dataclass(frozen=True, slots=True)
 class CharacterSwitchSnapshot:
     """Read-only test/diagnostic view of exact orchestration correlation."""
@@ -83,14 +91,26 @@ class _SpeechActivationOwner(Protocol):
 
 @dataclass(slots=True)
 class _CleanupObligation:
-    """Exact predecessor work retained until every independent barrier settles."""
+    """Exact activation work retained until every independent barrier settles."""
 
     attempt: ActivationAttempt
     session: CharacterSession | None = None
-    chat_pending: bool = True
-    speech_pending: bool = True
-    playback_pending: bool = True
+    chat_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
+    speech_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
+    playback_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
     close_requested: bool = False
+
+    @property
+    def chat_pending(self) -> bool:
+        return self.chat_state is _CleanupDomainState.PENDING
+
+    @property
+    def speech_pending(self) -> bool:
+        return self.speech_state is _CleanupDomainState.PENDING
+
+    @property
+    def playback_pending(self) -> bool:
+        return self.playback_state is _CleanupDomainState.PENDING
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,9 +119,9 @@ class _CleanupObligationState:
 
     obligation: _CleanupObligation
     session: CharacterSession | None
-    chat_pending: bool
-    speech_pending: bool
-    playback_pending: bool
+    chat_state: _CleanupDomainState
+    speech_state: _CleanupDomainState
+    playback_state: _CleanupDomainState
     close_requested: bool
 
 
@@ -155,6 +175,11 @@ class CharacterActivationOrchestrator(QObject):
         self._failed_attempt: ActivationAttempt | None = None
         self._current_activation = coordinator.current
         self._current_session = self._correlate_initial_current()
+        if self._current_activation is not None:
+            self._merge_cleanup_obligation(
+                self._current_activation,
+                session=self._current_session,
+            )
         self._stage_history: list[CharacterSwitchSnapshot] = []
         self._advancing = False
         self._advance_pending = False
@@ -268,20 +293,22 @@ class CharacterActivationOrchestrator(QObject):
         if source is not None:
             activation_id = source.activation_id
             obligation = self._cleanup_obligations.get(activation_id)
+            if (
+                obligation is None
+                and source is not self._coordinator.current
+                and source is not self._coordinator.desired
+            ):
+                return _AcceptanceCleanupRegistration(source, previous)
             previous[activation_id] = (
                 self._cleanup_obligation_state(obligation)
                 if obligation is not None
                 else None
             )
-            self._merge_cleanup_obligation(
+            obligation = self._merge_cleanup_obligation(
                 source,
                 session=source_session,
-                chat_pending=True,
-                speech_pending=True,
-                # Keep this conservative until speech invalidation returns.
-                # It is then closed monotonically when the exact queue owner is gone.
-                playback_pending=True,
             )
+            self._arm_cleanup_obligation(obligation)
 
         return _AcceptanceCleanupRegistration(source, previous)
 
@@ -297,9 +324,9 @@ class CharacterActivationOrchestrator(QObject):
                 continue
             obligation = state.obligation
             obligation.session = state.session
-            obligation.chat_pending = state.chat_pending
-            obligation.speech_pending = state.speech_pending
-            obligation.playback_pending = state.playback_pending
+            obligation.chat_state = state.chat_state
+            obligation.speech_state = state.speech_state
+            obligation.playback_state = state.playback_state
             obligation.close_requested = state.close_requested
             self._cleanup_obligations[activation_id] = obligation
 
@@ -310,9 +337,9 @@ class CharacterActivationOrchestrator(QObject):
         return _CleanupObligationState(
             obligation=obligation,
             session=obligation.session,
-            chat_pending=obligation.chat_pending,
-            speech_pending=obligation.speech_pending,
-            playback_pending=obligation.playback_pending,
+            chat_state=obligation.chat_state,
+            speech_state=obligation.speech_state,
+            playback_state=obligation.playback_state,
             close_requested=obligation.close_requested,
         )
 
@@ -321,9 +348,6 @@ class CharacterActivationOrchestrator(QObject):
         attempt: ActivationAttempt,
         *,
         session: CharacterSession | None = None,
-        chat_pending: bool = False,
-        speech_pending: bool = False,
-        playback_pending: bool = False,
         close_requested: bool = False,
     ) -> _CleanupObligation:
         activation_id = attempt.activation_id
@@ -332,9 +356,6 @@ class CharacterActivationOrchestrator(QObject):
             obligation = _CleanupObligation(
                 attempt=attempt,
                 session=session,
-                chat_pending=chat_pending,
-                speech_pending=speech_pending,
-                playback_pending=playback_pending,
                 close_requested=close_requested,
             )
             self._cleanup_obligations[activation_id] = obligation
@@ -345,11 +366,30 @@ class CharacterActivationOrchestrator(QObject):
             if obligation.session is not None and obligation.session is not session:
                 raise RuntimeError("one activation cannot own multiple CharacterSessions")
             obligation.session = session
-        obligation.chat_pending = obligation.chat_pending or chat_pending
-        obligation.speech_pending = obligation.speech_pending or speech_pending
-        obligation.playback_pending = obligation.playback_pending or playback_pending
         obligation.close_requested = obligation.close_requested or close_requested
         return obligation
+
+    @staticmethod
+    def _arm_cleanup_obligation(obligation: _CleanupObligation) -> None:
+        """Make every not-yet-armed domain authoritatively pending once."""
+
+        if obligation.chat_state is _CleanupDomainState.REGISTERED:
+            obligation.chat_state = _CleanupDomainState.PENDING
+        if obligation.speech_state is _CleanupDomainState.REGISTERED:
+            obligation.speech_state = _CleanupDomainState.PENDING
+        if obligation.playback_state is _CleanupDomainState.REGISTERED:
+            obligation.playback_state = _CleanupDomainState.PENDING
+
+    @staticmethod
+    def _complete_unarmed_domains(obligation: _CleanupObligation) -> None:
+        """Settle domains that cannot have crossed a work-start boundary."""
+
+        if obligation.chat_state is _CleanupDomainState.REGISTERED:
+            obligation.chat_state = _CleanupDomainState.COMPLETE
+        if obligation.speech_state is _CleanupDomainState.REGISTERED:
+            obligation.speech_state = _CleanupDomainState.COMPLETE
+        if obligation.playback_state is _CleanupDomainState.REGISTERED:
+            obligation.playback_state = _CleanupDomainState.COMPLETE
 
     def _request_advance(self) -> None:
         if self._advancing:
@@ -442,11 +482,11 @@ class CharacterActivationOrchestrator(QObject):
         *,
         reason: str,
     ) -> None:
-        if not obligation.chat_pending:
+        if obligation.chat_state is not _CleanupDomainState.PENDING:
             return
         # Commit the one-way fact before the callback boundary.  Re-entry then
         # observes the exact obligation as settled and cannot repeat the work.
-        obligation.chat_pending = False
+        obligation.chat_state = _CleanupDomainState.COMPLETE
         if self._chat_owner is not None:
             self._chat_owner.cancel_chat_requests_for_activation(
                 obligation.attempt.activation_id,
@@ -459,9 +499,9 @@ class CharacterActivationOrchestrator(QObject):
         *,
         reason: str,
     ) -> None:
-        if not obligation.speech_pending:
+        if obligation.speech_state is not _CleanupDomainState.PENDING:
             return
-        obligation.speech_pending = False
+        obligation.speech_state = _CleanupDomainState.COMPLETE
         if self._speech_owner is not None:
             self._speech_owner.invalidate_activation(
                 obligation.attempt.activation_id,
@@ -540,7 +580,10 @@ class CharacterActivationOrchestrator(QObject):
             )
             return False
         operation.target_session = session
-        self._merge_cleanup_obligation(operation.attempt, session=session)
+        obligation = self._merge_cleanup_obligation(
+            operation.attempt,
+            session=session,
+        )
         if operation.attempt.activation_id not in operation.cleanup_activation_ids:
             operation.cleanup_activation_ids += (operation.attempt.activation_id,)
         if not self._owns(operation):
@@ -554,6 +597,9 @@ class CharacterActivationOrchestrator(QObject):
                     operation.attempt.activation_id,
                 )
             self._close_stale_session(session)
+            if self._coordinator.shutdown_started:
+                self._settle_shutdown_obligation(obligation)
+                self._refresh_cleanup_obligations()
             self._request_advance()
             return False
         self._record_stage(operation)
@@ -666,6 +712,15 @@ class CharacterActivationOrchestrator(QObject):
         if not self._owns(operation) or self._coordinator.shutdown_started:
             return False
 
+        # Register the live target before commit publishes a callback-capable
+        # product boundary.  REGISTERED is deliberately distinct from COMPLETE:
+        # synchronous shutdown can arm and settle this exact responsibility.
+        self._merge_cleanup_obligation(
+            operation.attempt,
+            session=session,
+        )
+        if operation.attempt.activation_id not in operation.cleanup_activation_ids:
+            operation.cleanup_activation_ids += (operation.attempt.activation_id,)
         result = self._coordinator.commit(operation.attempt)
         if result.outcome is not ActivationCommitOutcome.COMMITTED:
             return False
@@ -696,7 +751,9 @@ class CharacterActivationOrchestrator(QObject):
             and self._coordinator.current is operation.attempt
             and self._coordinator.has_authority(operation.attempt)
         ):
-            self._cleanup_obligations.pop(operation.attempt.activation_id, None)
+            # A committed current activation remains registered for its later
+            # switch or shutdown cleanup.  Successful bind is not completion.
+            self._refresh_cleanup_obligations()
         return False
 
     def _report_failure(
@@ -708,6 +765,11 @@ class CharacterActivationOrchestrator(QObject):
             self._close_stale_session(operation.target_session)
             return
         session = self._cleanup_session(operation)
+        obligation = self._cleanup_obligations.get(
+            operation.attempt.activation_id
+        )
+        if obligation is not None:
+            self._complete_unarmed_domains(obligation)
         cleanup_status = self._cleanup_status(session)
         self._operation = None
         self._failed_attempt = operation.attempt
@@ -737,8 +799,14 @@ class CharacterActivationOrchestrator(QObject):
 
     def _report_committed_bind_failure(self, operation: _SwitchOperation) -> None:
         session = operation.target_session
-        if session is not None:
-            self._merge_cleanup_obligation(operation.attempt, session=session)
+        obligation = self._merge_cleanup_obligation(
+            operation.attempt,
+            session=session,
+        )
+        self._arm_cleanup_obligation(obligation)
+        self._settle_chat_cleanup(obligation, reason="activation_superseded")
+        self._settle_speech_cleanup(obligation, reason="activation_superseded")
+        self._refresh_cleanup_obligations()
         cleanup_status = self._cleanup_status(session)
         self._failed_attempt = operation.attempt
         self._failed_cleanup = (
@@ -901,25 +969,47 @@ class CharacterActivationOrchestrator(QObject):
         """Refresh physical facts and discard only exactly completed entries."""
 
         for obligation in tuple(self._cleanup_obligations.values()):
-            if obligation.playback_pending and not obligation.speech_pending:
-                obligation.playback_pending = self._activation_has_playback(
+            if (
+                obligation.playback_state is _CleanupDomainState.PENDING
+                and obligation.speech_state is _CleanupDomainState.COMPLETE
+                and not self._activation_has_playback(
                     obligation.attempt.activation_id
                 )
+            ):
+                obligation.playback_state = _CleanupDomainState.COMPLETE
         for activation_id, obligation in tuple(self._cleanup_obligations.items()):
             if (
                 self._cleanup_obligations.get(activation_id) is obligation
                 and not self._cleanup_obligation_pending(obligation)
             ):
-                del self._cleanup_obligations[activation_id]
+                self._prune_cleanup_obligation(activation_id, obligation)
+
+    def _prune_cleanup_obligation(
+        self,
+        activation_id: ActivationId,
+        obligation: _CleanupObligation,
+    ) -> None:
+        """Prune once and detach stale mutable references from cleanup routing."""
+
+        if self._cleanup_obligations.get(activation_id) is not obligation:
+            return
+        del self._cleanup_obligations[activation_id]
+        if self._current_activation is obligation.attempt:
+            self._current_activation = None
+            if self._current_session is obligation.session:
+                self._current_session = None
+        operation = self._operation
+        if operation is not None and operation.source is obligation.attempt:
+            operation.source = None
 
     def _cleanup_obligation_pending(
         self,
         obligation: _CleanupObligation,
     ) -> bool:
         return bool(
-            obligation.chat_pending
-            or obligation.speech_pending
-            or obligation.playback_pending
+            obligation.chat_state is not _CleanupDomainState.COMPLETE
+            or obligation.speech_state is not _CleanupDomainState.COMPLETE
+            or obligation.playback_state is not _CleanupDomainState.COMPLETE
             or self._session_requires_barrier(obligation.session)
         )
 
@@ -1015,55 +1105,24 @@ class CharacterActivationOrchestrator(QObject):
             return
         self._shutdown_cleanup_started = True
         self._refresh_cleanup_obligations()
-        operation = self._operation
-        failed = self._failed_cleanup
-        attempts: list[ActivationAttempt] = []
-        sessions: list[CharacterSession] = []
-        for attempt in (
-            operation.attempt if operation is not None else None,
-            operation.source if operation is not None else None,
-            self._current_activation,
-            self._failed_attempt,
-        ):
-            if attempt is not None and attempt not in attempts:
-                attempts.append(attempt)
-        for obligation in self._cleanup_obligations.values():
-            if obligation.attempt not in attempts:
-                attempts.append(obligation.attempt)
-            session = obligation.session
-            if session is not None and session not in sessions:
-                sessions.append(session)
-        for session in (
-            operation.target_session if operation is not None else None,
-            failed.target_session if failed is not None else None,
-            self._current_session,
-        ):
-            if session is not None and session not in sessions:
-                sessions.append(session)
+        obligations = tuple(self._cleanup_obligations.values())
+        sessions = [
+            obligation.session
+            for obligation in obligations
+            if obligation.session is not None
+        ]
         self._operation = None
         self._shutdown_sessions = sessions
-        for attempt in attempts:
-            obligation = self._cleanup_obligations.get(attempt.activation_id)
-            if obligation is not None:
-                self._settle_chat_cleanup(
-                    obligation,
-                    reason="app_shutting_down",
-                )
-                self._settle_speech_cleanup(
-                    obligation,
-                    reason="app_shutting_down",
-                )
-                continue
-            if self._chat_owner is not None:
-                self._chat_owner.cancel_chat_requests_for_activation(
-                    attempt.activation_id,
-                    reason="app_shutting_down",
-                )
-            if self._speech_owner is not None:
-                self._speech_owner.invalidate_activation(
-                    attempt.activation_id,
-                    reason="app_shutting_down",
-                )
+        for obligation in obligations:
+            self._settle_shutdown_obligation(obligation)
         self._refresh_cleanup_obligations()
         for session in sessions:
             self._close_stale_session(session)
+
+    def _settle_shutdown_obligation(
+        self,
+        obligation: _CleanupObligation,
+    ) -> None:
+        self._arm_cleanup_obligation(obligation)
+        self._settle_chat_cleanup(obligation, reason="app_shutting_down")
+        self._settle_speech_cleanup(obligation, reason="app_shutting_down")
