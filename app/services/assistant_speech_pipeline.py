@@ -153,6 +153,11 @@ class _SpeechChunkRecord:
     submission_token: TtsSubmissionToken | None = None
     request_id: str | None = None
     accepted_request: TtsAcceptedRequestIdentity | None = None
+    # False means the exact correlation indexes are prepared but generate()
+    # has not been entered.  Together with submission_resolved this
+    # distinguishes PREPARED/NOT_SENT, SENT, and RESOLVED without a parallel
+    # submission state machine.
+    submission_started: bool = False
     submission_resolved: bool = False
     output_path: Path | None = None
     reservation_key: str | None = None
@@ -1099,6 +1104,11 @@ class AssistantSpeechPipeline(QObject):
                 )
                 if self._generate_accepts_activation_context():
                     generate_kwargs["activation_context"] = context
+            # This is the local submission boundary.  Before it, revocation
+            # can authoritatively resolve the prepared indexes as never sent;
+            # after it, only TTS acceptance/terminal callbacks may resolve the
+            # submission responsibility.
+            record.submission_started = True
             self._tts_service.generate(
                 record.speech_text or "",
                 **generate_kwargs,
@@ -1879,11 +1889,15 @@ class AssistantSpeechPipeline(QObject):
         if interaction.status is not SpeechInteractionStatus.ACTIVE:
             return
         self._cancellation_generation += 1
+        for chunk in interaction.chunks:
+            if chunk.status is SpeechChunkStatus.GENERATING:
+                self._resolve_never_submitted(chunk)
         request_ids = tuple(
             chunk.request_id
             for chunk in interaction.chunks
             if chunk.request_id is not None
             and chunk.status is SpeechChunkStatus.GENERATING
+            and chunk.submission_started
         )
         playback_item_ids = tuple(
             chunk.playback_item_id
@@ -1959,6 +1973,20 @@ class AssistantSpeechPipeline(QObject):
                 )
             )
         self._try_reclaim_interaction(interaction)
+
+    @staticmethod
+    def _resolve_never_submitted(record: _SpeechChunkRecord) -> bool:
+        """Resolve exact prepared indexes when generate() can no longer run."""
+
+        if (
+            record.request_id is None
+            or record.submission_started
+            or record.submission_resolved
+            or record.accepted_request is not None
+        ):
+            return False
+        record.submission_resolved = True
+        return True
 
     def _claim_physical_tts_terminal(
         self,

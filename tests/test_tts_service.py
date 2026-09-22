@@ -5026,6 +5026,325 @@ def make_real_character_manager(
     return manager, profiles
 
 
+@pytest.mark.parametrize(
+    "handoff_source",
+    ["close", "supersession", "same_character_reactivate"],
+)
+def test_a4_receipt_handoff_survives_terminal_provenance_reclamation(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handoff_source: str,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    coordinator = CharacterActivationCoordinator()
+    plan = manager.resolve_activation(profiles["a"])
+    attempt = coordinator.reactivate(plan).attempt
+    assert attempt is not None
+    session = manager.reserve_session(plan)
+    assert manager.bind_work_admission(
+        session,
+        attempt,
+        coordinator.can_start_work,
+    )
+    assert manager.begin_session(session) is SessionBeginResult.STARTED
+    request_id = session.preload_attempt_id
+    assert request_id is not None
+    receipt = manager._preload_completion_receipts[session]
+
+    assert not receipt.terminal
+    assert receipt.request_id == request_id
+    assert receipt.character_session_id == session.character_session_id
+    assert service.live_request_count == 1
+    assert service.queued_request_count == 1
+    assert service.live_preload_provenance_count == 1
+
+    replacement: ActivationAttempt | None = None
+    if handoff_source != "close":
+        replacement = coordinator.reactivate(
+            manager.resolve_activation(
+                profiles[
+                    "a"
+                    if handoff_source == "same_character_reactivate"
+                    else "b"
+                ]
+            )
+        ).attempt
+        assert replacement is not None
+        assert replacement.activation_id != attempt.activation_id
+
+    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+    wait_for_signal_condition(
+        manager.session_event,
+        lambda: (
+            session.state is CharacterSessionState.CLOSED
+            and manager.runtime_retirement_complete(session)
+        ),
+    )
+    qapp.processEvents()
+
+    assert receipt.terminal
+    assert (
+        receipt.physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
+    assert manager._preload_completion_receipts[session] is receipt
+    assert session.preload_attempt_id is None
+    assert session.preload_attempt_phase is None
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._terminal_batches == []
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_TERMINAL
+    if replacement is not None:
+        assert replacement.admits_new_work
+
+
+@pytest.mark.parametrize(
+    ("terminal_source", "expected_state"),
+    [
+        ("allocation_failure", CharacterSessionState.FAILED),
+        ("ordinary_cancellation", CharacterSessionState.FAILED),
+        ("shutdown_cancellation", CharacterSessionState.FAILED),
+    ],
+)
+def test_a4_handed_receipt_terminalizes_before_session_notification(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_source: str,
+    expected_state: CharacterSessionState,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    session = manager.start_session(profiles["a"])
+    request_id = session.preload_attempt_id
+    assert request_id is not None
+    receipt = manager._preload_completion_receipts[session]
+    request = service._character_session_preload_request(
+        request_id=request_id,
+        character_session_id=session.character_session_id,
+    )
+    assert request is not None
+    assert not receipt.terminal
+    callback_receipt_states: list[TtsPreloadPhysicalState] = []
+    notifications: list[object] = []
+
+    if terminal_source == "allocation_failure":
+        service.preload_failed.connect(
+            lambda event: (
+                notifications.append(event),
+                callback_receipt_states.append(receipt.physical_state),
+            )
+        )
+        service._queue = deque(item for item in service._queue if item is not request)
+        service._emit_failure(
+            request,
+            "worker_start_failed",
+            "allocation failed before physical ownership",
+        )
+        notification_signal = service.preload_failed
+    else:
+        service.preload_cancelled.connect(
+            lambda event: (
+                notifications.append(event),
+                callback_receipt_states.append(receipt.physical_state),
+            )
+        )
+        notification_signal = service.preload_cancelled
+        if terminal_source == "shutdown_cancellation":
+            service.shutdown()
+        else:
+            service._queue = deque(
+                item for item in service._queue if item is not request
+            )
+            service._terminalize_frozen_cancellations(
+                (request,),
+                reason="ordinary_cancellation",
+            )
+
+    qapp.processEvents()
+
+    assert notifications
+    assert callback_receipt_states == [
+        TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    ]
+    assert receipt.terminal
+    assert manager._preload_completion_receipts[session] is receipt
+    assert session.state is expected_state
+    assert manager.runtime_retirement_complete(session)
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+
+    # Duplicate delivery cannot reopen the exact terminal Session or receipt.
+    notification_signal.emit(notifications[0])
+    assert receipt.terminal
+    assert session.state is expected_state
+    assert manager.runtime_retirement_complete(session)
+    assert service.live_request_count == 0
+    assert service.live_preload_provenance_count == 0
+
+
+def test_a4_deterministic_1000_mixed_receipt_lifecycles_stay_bounded(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    coordinator = CharacterActivationCoordinator()
+    receipts = []
+    delayed_generations: deque[tuple[int, object]] = deque()
+    maximum = {
+        "accepted": 0,
+        "queue": 0,
+        "provenance": 0,
+        "receipt_history": 0,
+    }
+
+    for index in range(1_000):
+        source = index % 10
+        character_id = "a" if index % 3 else "b"
+        attempt = coordinator.reactivate(
+            CharacterActivationPlan(
+                character_id=character_id,
+                display_name=character_id,
+                instructions=f"instructions-{index}",
+                voice_profile=None,
+                character_lora=None,
+            )
+        ).attempt
+        assert attempt is not None
+        request_id = f"a4-stress-{index}"
+        session_id = f"a4-session-{index}"
+        acceptance = service.preload_character_session(
+            request_id=request_id,
+            character_session_id=session_id,
+            activation_context=ActivationOwnedTtsRequestContext.capture(
+                attempt,
+                operation_id=request_id,
+                character_session_id=session_id,
+            ),
+        )
+        assert acceptance.accepted
+        assert acceptance.completion_receipt is not None
+        receipt = acceptance.completion_receipt
+        receipts.append(receipt)
+        request = service._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=session_id,
+        )
+        assert request is not None
+
+        maximum["accepted"] = max(maximum["accepted"], service.live_request_count)
+        maximum["queue"] = max(maximum["queue"], service.queued_request_count)
+        maximum["provenance"] = max(
+            maximum["provenance"],
+            service.live_preload_provenance_count,
+        )
+
+        if source in {0, 5}:
+            service._queue = deque(item for item in service._queue if item is not request)
+            service._emit_failure(
+                request,
+                "initialization_failed" if source == 0 else "provider_failed",
+                "deterministic pre-allocation failure",
+            )
+        elif source in {1, 6}:
+            service._queue = deque(item for item in service._queue if item is not request)
+            service._terminalize_frozen_cancellations(
+                (request,),
+                reason="shutdown" if source == 1 else "ordinary_cancellation",
+            )
+        elif source in {2, 7}:
+            replacement = coordinator.reactivate(
+                CharacterActivationPlan(
+                    character_id=character_id,
+                    display_name="same replacement",
+                    instructions="same replacement",
+                    voice_profile=None,
+                    character_lora=None,
+                )
+            ).attempt
+            assert replacement is not None
+            assert replacement.activation_id != attempt.activation_id
+            service._cancel_revoked_requests()
+        elif source in {3, 8}:
+            replacement = coordinator.reactivate(
+                CharacterActivationPlan(
+                    character_id="b" if character_id == "a" else "a",
+                    display_name="superseding replacement",
+                    instructions="superseding replacement",
+                    voice_profile=None,
+                    character_lora=None,
+                )
+            ).attempt
+            assert replacement is not None
+            service._cancel_revoked_requests()
+        else:
+            ownership = service._preload_physical_ownership[
+                (request_id, session_id)
+            ]
+            generation = index + 1
+            ownership.worker_generation = generation
+            ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+            service._sync_preload_receipt(ownership)
+            service._queue = deque(item for item in service._queue if item is not request)
+            service._terminalize_frozen_cancellations(
+                (request,),
+                reason="allocated_then_cancelled",
+            )
+            assert not receipt.terminal
+            delayed_generations.append((generation, receipt))
+            if len(delayed_generations) > 3:
+                settled_generation, settled_receipt = delayed_generations.popleft()
+                service._mark_preload_generation_physically_settled(
+                    settled_generation
+                )
+                assert settled_receipt.terminal
+
+        maximum["provenance"] = max(
+            maximum["provenance"],
+            service.live_preload_provenance_count,
+        )
+        maximum["receipt_history"] = max(
+            maximum["receipt_history"],
+            service.preload_receipt_history_count,
+        )
+        assert service.live_request_count == 0
+        assert service.queued_request_count == 0
+
+    while delayed_generations:
+        generation, receipt = delayed_generations.popleft()
+        service._mark_preload_generation_physically_settled(generation)
+        assert receipt.terminal
+
+    assert maximum == {
+        "accepted": 1,
+        "queue": 1,
+        "provenance": 4,
+        "receipt_history": service.preload_receipt_history_limit,
+    }
+    assert all(receipt.terminal for receipt in receipts)
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert (
+        service.preload_receipt_history_count
+        == service.preload_receipt_history_limit
+        == 256
+    )
+    assert service._terminal_batches == []
+
+
 def install_character_session_request_ids(
     monkeypatch: pytest.MonkeyPatch,
     *tokens: str,

@@ -562,6 +562,11 @@ class TtsPreloadCompletionReceipt:
     ) -> None:
         """Advance the service-owned fact without exposing consumer mutation."""
 
+        if self.terminal:
+            # A handed-off receipt is the consumer's exact terminal fact.  A
+            # stale service callback must never downgrade or replace it after
+            # the live provenance record has been reclaimed.
+            return
         self._physical_state = physical_state
         self._worker_generation = (
             worker_generation
@@ -1551,10 +1556,12 @@ class TtsService(QObject):
                 TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
             )
         if request.terminal_kind is not None:
-            self._mark_preload_without_physical_allocation(request)
-            settled_state = self._preload_physical_ownership[
-                (request_id, character_session_id)
-            ].physical_state
+            receipt = self._mark_preload_without_physical_allocation(request)
+            settled_state = (
+                receipt.physical_state
+                if receipt is not None
+                else TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+            )
             return TtsPreloadAcceptance(
                 request_id,
                 None,
@@ -1569,10 +1576,12 @@ class TtsService(QObject):
         if self._preload_request_id == request_id:
             self._preload_request_id = None
         self._set_preload_state(TtsPreloadState.NOT_STARTED)
-        self._mark_preload_without_physical_allocation(request)
-        settled_state = self._preload_physical_ownership[
-            (request_id, character_session_id)
-        ].physical_state
+        receipt = self._mark_preload_without_physical_allocation(request)
+        settled_state = (
+            receipt.physical_state
+            if receipt is not None
+            else TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+        )
         if not self._claim_terminal(request, "cancelled"):
             return TtsPreloadAcceptance(
                 request_id,
@@ -1711,18 +1720,16 @@ class TtsService(QObject):
                 or worker.capability_negotiation_request is not request
             )
         ):
-            self._mark_preload_without_physical_allocation(request)
-            ownership = self._preload_physical_ownership[
-                (request_id, character_session_id)
-            ]
+            receipt = self._mark_preload_without_physical_allocation(request)
+            if receipt is None:
+                return (
+                    TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+                    None,
+                    True,
+                )
             return (
-                ownership.physical_state,
-                (
-                    ownership.worker_generation
-                    if ownership.physical_state
-                    is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                    else None
-                ),
+                receipt.physical_state,
+                receipt.worker_generation,
                 True,
             )
         if ownership is None:
@@ -2002,19 +2009,30 @@ class TtsService(QObject):
     def _mark_preload_without_physical_allocation(
         self,
         request: _QueuedPreloadRequest,
-    ) -> None:
+    ) -> TtsPreloadCompletionReceipt | None:
         if request.lifecycle_owner_id is None:
-            return
-        ownership = self._ensure_preload_physical_ownership(
-            request_id=request.request_id,
-            lifecycle_owner_id=request.lifecycle_owner_id,
+            return None
+        key = (request.request_id, request.lifecycle_owner_id)
+        ownership = self._preload_physical_ownership.get(key)
+        if ownership is None:
+            # Terminal handoff may already have reclaimed the live record.
+            # Continue from the exact consumer-owned fact; never reconstruct
+            # live provenance solely to rediscover the same outcome.
+            receipt = self._preload_receipt_history.get(key)
+            if receipt is not None:
+                return receipt
+            ownership = self._ensure_preload_physical_ownership(
+                request_id=request.request_id,
+                lifecycle_owner_id=request.lifecycle_owner_id,
+            )
+        return self._mark_preload_ownership_without_physical_allocation(
+            ownership
         )
-        self._mark_preload_ownership_without_physical_allocation(ownership)
 
     def _mark_preload_ownership_without_physical_allocation(
         self,
         ownership: _PreloadPhysicalOwnershipRecord,
-    ) -> None:
+    ) -> TtsPreloadCompletionReceipt:
         """Record proven non-allocation without erasing physical provenance."""
 
         if (
@@ -2022,10 +2040,11 @@ class TtsService(QObject):
             or ownership.physical_state
             is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
         ):
-            return
+            return self._sync_preload_receipt(ownership)
         ownership.physical_state = TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
-        self._sync_preload_receipt(ownership)
+        receipt = self._sync_preload_receipt(ownership)
         self._maybe_reclaim_preload_physical_ownership(ownership)
+        return receipt
 
     def _mark_preload_generation_physically_settled(self, generation: int) -> None:
         for ownership in tuple(self._preload_physical_ownership.values()):
@@ -2037,6 +2056,24 @@ class TtsService(QObject):
                 ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
                 self._sync_preload_receipt(ownership)
                 self._maybe_reclaim_preload_physical_ownership(ownership)
+
+    def _terminalize_unallocated_preload_before_notification(
+        self,
+        request: _QueuedPreloadRequest,
+    ) -> None:
+        """Publish a proven no-worker outcome before its consumer callback."""
+
+        if request.lifecycle_owner_id is None:
+            return
+        ownership = self._preload_physical_ownership.get(
+            (request.request_id, request.lifecycle_owner_id)
+        )
+        if ownership is None or not ownership.receipt_handed_off:
+            # Pre-registration synchronous failures have no consumer-owned
+            # receipt yet and retain their existing return-time reconciliation.
+            return
+        if self._owned_preload_worker_generation(request) is None:
+            self._mark_preload_without_physical_allocation(request)
 
     def claim_character(
         self,
@@ -6245,6 +6282,7 @@ class TtsService(QObject):
             if isinstance(request, _QueuedPreloadRequest):
                 if not isinstance(failure, TtsPreloadFailure):
                     raise TypeError("preload failure notification type mismatch")
+                self._terminalize_unallocated_preload_before_notification(request)
                 self._record_preload_failure(failure)
                 self.preload_failed.emit(failure)
             elif isinstance(request, _QueuedCharacterClaimRequest):
@@ -6317,6 +6355,7 @@ class TtsService(QObject):
         request: _QueuedPreloadRequest,
         cancellation: TtsPreloadCancellation,
     ) -> None:
+        self._terminalize_unallocated_preload_before_notification(request)
         request.notification_state = _NotificationState.EMITTING
         try:
             self.preload_cancelled.emit(cancellation)

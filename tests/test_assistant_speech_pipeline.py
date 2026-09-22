@@ -9,14 +9,22 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
-from app.models.character_activation import ActivationId, CharacterActivationPlan
+from app.models.character_activation import (
+    ActivationCleanupStatus,
+    ActivationError,
+    ActivationId,
+    CharacterActivationPlan,
+)
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
     SpeechInteractionStatus,
 )
-from app.services.character_activation_coordinator import ActivationAttempt
+from app.services.character_activation_coordinator import (
+    ActivationAttempt,
+    CharacterActivationCoordinator,
+)
 from app.services.audio_playback_queue import (
     AudioPlaybackQueue,
     PlaybackQueueItem,
@@ -1730,6 +1738,259 @@ def test_a2_completed_speech_execution_indexes_reclaim_into_bounded_history(
     assert pipeline.live_request_index_count == 0
     assert pipeline.live_submission_index_count == 0
     assert pipeline.live_playback_index_count == 0
+
+
+@pytest.mark.parametrize(
+    "revocation_source",
+    ["supersession", "same_character_reactivate", "failure", "shutdown"],
+)
+def test_a4_never_submitted_speech_resolves_and_reclaims_exact_indexes(
+    qapp: QApplication,
+    revocation_source: str,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    initial = coordinator.reactivate(
+        CharacterActivationPlan(
+            character_id="a",
+            display_name="A",
+            instructions="instructions-a",
+            voice_profile=None,
+            character_lora=None,
+        )
+    ).attempt
+    assert initial is not None
+    tts = FakeTtsService()
+    queue = FakePlaybackQueue()
+    pipeline: AssistantSpeechPipeline
+    captured_records = []
+    replacement: list[ActivationAttempt] = []
+    revoked = False
+
+    def authorize(candidate: ActivationAttempt) -> bool:
+        nonlocal revoked
+        if not revoked and pipeline.live_submission_index_count == 1:
+            revoked = True
+            captured_records.append(next(iter(pipeline._submissions.values())))
+            if revocation_source == "failure":
+                assert coordinator.report_failure(
+                    initial,
+                    ActivationError(code="a4_failure", stage="speech_submit"),
+                    cleanup_status=ActivationCleanupStatus.COMPLETE,
+                )
+            elif revocation_source == "shutdown":
+                assert coordinator.begin_shutdown()
+                pipeline.shutdown()
+            else:
+                result = coordinator.reactivate(
+                    CharacterActivationPlan(
+                        character_id=(
+                            "a"
+                            if revocation_source == "same_character_reactivate"
+                            else "b"
+                        ),
+                        display_name="replacement",
+                        instructions="replacement",
+                        voice_profile=None,
+                        character_lora=None,
+                    )
+                )
+                assert result.attempt is not None
+                replacement.append(result.attempt)
+        return coordinator.can_start_work(candidate)
+
+    pipeline = AssistantSpeechPipeline(  # type: ignore[arg-type]
+        tts,
+        queue,
+        activation_authorized=authorize,
+    )
+    begin_owned(pipeline, initial, "never-submitted-old")
+    stream_sentences(pipeline, 1, "never-submitted-old")
+
+    assert revoked
+    assert len(captured_records) == 1
+    old_record = captured_records[0]
+    old_request_id = old_record.request_id
+    assert old_request_id is not None
+    assert not old_record.submission_started
+    assert old_record.submission_resolved
+    assert tts.requests == []
+    assert tts.pending == []
+    assert pipeline.interaction_status("never-submitted-old") is (
+        SpeechInteractionStatus.CANCELLED
+    )
+    assert pipeline.live_interaction_count == 0
+    assert pipeline.live_request_index_count == 0
+    assert pipeline.live_submission_index_count == 0
+    assert pipeline.live_playback_index_count == 0
+    assert pipeline._speech_requests == {}
+    assert not pipeline._physical_tts_requests
+
+    # A delayed callback for the locally resolved correlation is inert.  When
+    # the product lifecycle admits a replacement, its fresh ActivationId and
+    # interaction remain independent of that stale textual request ID.
+    tts.generation_failed.emit(TtsFailure(old_request_id, "late", "late callback"))
+    if revocation_source == "failure":
+        retry = coordinator.retry(initial).attempt
+        assert retry is not None
+        replacement.append(retry)
+    if replacement:
+        fresh = replacement[0]
+        assert fresh.activation_id != initial.activation_id
+        assert fresh.admits_new_work
+        begin_owned(pipeline, fresh, "never-submitted-fresh")
+        tts.generation_cancelled.emit(
+            TtsCancellation(old_request_id, "late cancellation")
+        )
+        assert (
+            pipeline.interaction_status("never-submitted-fresh")
+            is SpeechInteractionStatus.ACTIVE
+        )
+        pipeline.cancel_interaction("never-submitted-fresh")
+        assert pipeline.live_interaction_count == 0
+
+
+def test_a4_deterministic_1000_mixed_speech_lifecycles_reclaim_all_indexes(
+    qapp: QApplication,
+) -> None:
+    maximum = {
+        "interactions": 0,
+        "requests": 0,
+        "submissions": 0,
+        "physical_tts": 0,
+        "playback": 0,
+        "history": 0,
+    }
+    scenario_counts = {index: 0 for index in range(10)}
+
+    for index in range(1_000):
+        scenario = index % 10
+        scenario_counts[scenario] += 1
+        coordinator = CharacterActivationCoordinator()
+        attempt = coordinator.reactivate(
+            CharacterActivationPlan(
+                character_id="a",
+                display_name="A",
+                instructions=f"instructions-{index}",
+                voice_profile=None,
+                character_lora=None,
+            )
+        ).attempt
+        assert attempt is not None
+        tts = FakeTtsService()
+        queue = FakePlaybackQueue()
+        pipeline: AssistantSpeechPipeline
+        revoked_at_final_boundary = False
+
+        def authorize(candidate: ActivationAttempt) -> bool:
+            nonlocal revoked_at_final_boundary
+            if (
+                scenario < 4
+                and not revoked_at_final_boundary
+                and pipeline.live_submission_index_count == 1
+            ):
+                revoked_at_final_boundary = True
+                maximum["interactions"] = max(
+                    maximum["interactions"], pipeline.live_interaction_count
+                )
+                maximum["requests"] = max(
+                    maximum["requests"], pipeline.live_request_index_count
+                )
+                maximum["submissions"] = max(
+                    maximum["submissions"], pipeline.live_submission_index_count
+                )
+                if scenario == 0:
+                    coordinator.reactivate(
+                        CharacterActivationPlan(
+                            "b", "B", "supersession", None, None
+                        )
+                    )
+                elif scenario == 1:
+                    coordinator.reactivate(
+                        CharacterActivationPlan(
+                            "a", "A", "same-character", None, None
+                        )
+                    )
+                elif scenario == 2:
+                    assert coordinator.report_failure(
+                        attempt,
+                        ActivationError("stress_failure", "speech_submit"),
+                        cleanup_status=ActivationCleanupStatus.COMPLETE,
+                    )
+                else:
+                    assert coordinator.begin_shutdown()
+                    pipeline.shutdown()
+            return coordinator.can_start_work(candidate)
+
+        pipeline = AssistantSpeechPipeline(  # type: ignore[arg-type]
+            tts,
+            queue,
+            activation_authorized=authorize,
+        )
+        interaction_id = f"a4-mixed-{index}"
+        begin_owned(pipeline, attempt, interaction_id)
+        stream_sentences(pipeline, 1, interaction_id)
+
+        maximum["interactions"] = max(
+            maximum["interactions"], pipeline.live_interaction_count
+        )
+        maximum["requests"] = max(
+            maximum["requests"], pipeline.live_request_index_count
+        )
+        maximum["submissions"] = max(
+            maximum["submissions"], pipeline.live_submission_index_count
+        )
+        maximum["physical_tts"] = max(
+            maximum["physical_tts"], len(pipeline._physical_tts_requests)
+        )
+
+        if scenario < 4:
+            assert revoked_at_final_boundary
+            assert tts.requests == []
+        else:
+            request_id = request_ids(tts)[0]
+            if scenario in {4, 9}:
+                tts.succeed(request_id)
+                maximum["playback"] = max(
+                    maximum["playback"], pipeline.live_playback_index_count
+                )
+                queue.start()
+                queue.finish()
+            elif scenario == 5:
+                tts.fail(request_id, physically_complete=False)
+                assert pipeline.live_interaction_count == 1
+                assert len(pipeline._physical_tts_requests) == 1
+                tts.complete_physically(request_id)
+            elif scenario == 6:
+                pipeline.cancel_interaction(interaction_id)
+            elif scenario == 7:
+                coordinator.reactivate(
+                    CharacterActivationPlan("b", "B", "supersession", None, None)
+                )
+                pipeline.invalidate_activation(attempt.activation_id)
+            else:
+                pipeline.shutdown()
+
+        qapp.processEvents()
+        maximum["history"] = max(
+            maximum["history"], pipeline.interaction_history_count
+        )
+        assert pipeline.live_interaction_count == 0
+        assert pipeline.live_request_index_count == 0
+        assert pipeline.live_submission_index_count == 0
+        assert pipeline.live_playback_index_count == 0
+        assert pipeline._speech_requests == {}
+        assert not pipeline._physical_tts_requests
+        assert pipeline.interaction_history_count <= pipeline.interaction_history_limit
+
+    assert scenario_counts == {index: 100 for index in range(10)}
+    assert maximum == {
+        "interactions": 1,
+        "requests": 1,
+        "submissions": 1,
+        "physical_tts": 1,
+        "playback": 1,
+        "history": 1,
+    }
 
 
 def test_c4_speech_admission_requires_exact_immutable_chat_owner(
