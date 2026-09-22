@@ -41,6 +41,9 @@ from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
 )
+from app.services.character_activation_orchestrator import (
+    CharacterActivationOrchestrator,
+)
 from app.services.character_session_manager import (
     CharacterSessionManager,
     CloseRequestResult,
@@ -5026,6 +5029,426 @@ def make_real_character_manager(
     return manager, profiles
 
 
+def complete_unrelated_preload_receipts(
+    service: TtsService,
+    *,
+    prefix: str,
+    count: int,
+) -> list[object]:
+    """Fill diagnostic history with exact terminal receipts, without Qt timing."""
+
+    receipts: list[object] = []
+    for index in range(count):
+        ownership = service._ensure_preload_physical_ownership(
+            request_id=f"{prefix}-request-{index}",
+            lifecycle_owner_id=f"{prefix}-session-{index}",
+        )
+        receipt = service._handoff_preload_completion_receipt(ownership)
+        assert (
+            service._mark_preload_ownership_without_physical_allocation(ownership)
+            is receipt
+        )
+        receipts.append(receipt)
+    return receipts
+
+
+def test_a6_01_failure_reentry_history_eviction_keeps_exact_receipt(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    coordinator = CharacterActivationCoordinator()
+    orchestrator = CharacterActivationOrchestrator(coordinator, manager)
+    activation = orchestrator.activate(manager.resolve_activation(profiles["a"]))
+    assert activation.attempt is not None
+    session = manager.current_session
+    assert session is not None
+    assert orchestrator.cleanup_obligation_count == 1
+    request_id = session.preload_attempt_id
+    assert request_id is not None
+    receipt = manager._preload_completion_receipts[session]
+    request = service._character_session_preload_request(
+        request_id=request_id,
+        character_session_id=session.character_session_id,
+    )
+    assert request is not None
+    assert request.completion_receipt is receipt
+    callback_receipts: list[object] = []
+
+    def evict_diagnostic_history(failure: TtsPreloadFailure) -> None:
+        if failure.request_id != request_id:
+            return
+        assert receipt.terminal
+        callback_receipts.extend(
+            complete_unrelated_preload_receipts(
+                service,
+                prefix="a6-01-eviction",
+                count=service.preload_receipt_history_limit + 1,
+            )
+        )
+        assert (
+            request_id,
+            session.character_session_id,
+        ) not in service._preload_receipt_history
+        assert request.completion_receipt is receipt
+        assert manager._preload_completion_receipts[session] is receipt
+
+    service.preload_failed.connect(evict_diagnostic_history)
+    service._queue = deque(item for item in service._queue if item is not request)
+    service._emit_failure(
+        request,
+        "worker_start_failed",
+        "allocation failed before physical ownership",
+    )
+    qapp.processEvents()
+
+    assert len(callback_receipts) == service.preload_receipt_history_limit + 1
+    assert receipt.terminal
+    assert request.completion_receipt is receipt
+    assert manager._preload_completion_receipts[session] is receipt
+    assert session.state is CharacterSessionState.FAILED
+    assert manager.runtime_retirement_complete(session)
+    assert orchestrator.cleanup_obligation_count == 0
+    assert orchestrator._cleanup_obligations == {}
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._preload_physical_ownership == {}
+    assert service._output_obligations == {}
+    assert service.preload_receipt_history_count <= service.preload_receipt_history_limit
+
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._output_obligations == {}
+
+
+@pytest.mark.parametrize(
+    ("lifecycle_count", "reentry_count"),
+    [(257, 1), (1_028, 4), (2_056, 8)],
+)
+def test_a6_02_repeated_history_eviction_has_no_linear_residual_growth(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_count: int,
+    reentry_count: int,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    canonical_receipts: list[object] = []
+
+    for cycle in range(reentry_count):
+        request_id = f"a6-02-primary-{cycle}"
+        session_id = f"a6-02-primary-session-{cycle}"
+        acceptance = service.preload_character_session(
+            request_id=request_id,
+            character_session_id=session_id,
+        )
+        assert acceptance.accepted
+        assert acceptance.completion_receipt is not None
+        receipt = acceptance.completion_receipt
+        canonical_receipts.append(receipt)
+        request = service._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=session_id,
+        )
+        assert request is not None
+        assert request.completion_receipt is receipt
+
+        def evict_diagnostic_history(
+            failure: TtsPreloadFailure,
+            *,
+            owned_request_id: str = request_id,
+            owned_session_id: str = session_id,
+            owned_cycle: int = cycle,
+        ) -> None:
+            if failure.request_id != owned_request_id:
+                return
+            assert receipt.terminal
+            complete_unrelated_preload_receipts(
+                service,
+                prefix=f"a6-02-{owned_cycle}",
+                count=service.preload_receipt_history_limit,
+            )
+            assert (
+                owned_request_id,
+                owned_session_id,
+            ) not in service._preload_receipt_history
+
+        service.preload_failed.connect(evict_diagnostic_history)
+        service._queue = deque(item for item in service._queue if item is not request)
+        service._emit_failure(
+            request,
+            "worker_start_failed",
+            "allocation failed before physical ownership",
+        )
+        service.preload_failed.disconnect(evict_diagnostic_history)
+
+        assert request.completion_receipt is receipt
+        assert receipt.terminal
+        assert service.live_request_count == 0
+        assert service.queued_request_count == 0
+        assert service.live_preload_provenance_count == 0
+        assert service._preload_physical_ownership == {}
+        assert service._output_obligations == {}
+        assert (
+            service.preload_receipt_history_count
+            <= service.preload_receipt_history_limit
+        )
+
+    assert reentry_count * (service.preload_receipt_history_limit + 1) == (
+        lifecycle_count
+    )
+    assert all(receipt.terminal for receipt in canonical_receipts)
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._preload_physical_ownership == {}
+    assert service._output_obligations == {}
+    assert service.preload_receipt_history_count == service.preload_receipt_history_limit
+
+
+def test_a6_03_repeated_settlement_after_eviction_is_idempotent(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    acceptance = service.preload_character_session(
+        request_id="a6-03-primary",
+        character_session_id="a6-03-session",
+    )
+    assert acceptance.completion_receipt is not None
+    receipt = acceptance.completion_receipt
+    request = service._character_session_preload_request(
+        request_id=acceptance.request_id,
+        character_session_id="a6-03-session",
+    )
+    assert request is not None
+    failures: list[TtsPreloadFailure] = []
+
+    def evict_once(failure: TtsPreloadFailure) -> None:
+        failures.append(failure)
+        if len(failures) != 1:
+            return
+        complete_unrelated_preload_receipts(
+            service,
+            prefix="a6-03-eviction",
+            count=service.preload_receipt_history_limit,
+        )
+
+    service.preload_failed.connect(evict_once)
+    service._queue = deque(item for item in service._queue if item is not request)
+    service._emit_failure(
+        request,
+        "worker_start_failed",
+        "allocation failed before physical ownership",
+    )
+    terminal_state = receipt.physical_state
+    assert (receipt.request_id, receipt.character_session_id) not in (
+        service._preload_receipt_history
+    )
+
+    service._settle_request(request)
+    service._emit_claimed_failure(request, failures[0])
+    service._settle_request(request)
+
+    assert len(failures) == 2
+    assert request.completion_receipt is receipt
+    assert receipt.physical_state is terminal_state
+    assert receipt.terminal
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._preload_physical_ownership == {}
+    assert service._terminal_batches == []
+
+
+def test_a6_04_stale_evicted_settlement_cannot_bind_fresh_same_character(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    coordinator = CharacterActivationCoordinator()
+    plan = CharacterActivationPlan("b", "B", "instructions", None, None)
+    old_attempt = coordinator.reactivate(plan).attempt
+    assert old_attempt is not None
+    old_acceptance = service.preload_character_session(
+        request_id="a6-04-old",
+        character_session_id="a6-04-old-session",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            old_attempt,
+            operation_id="a6-04-old",
+            character_session_id="a6-04-old-session",
+        ),
+    )
+    assert old_acceptance.completion_receipt is not None
+    old_receipt = old_acceptance.completion_receipt
+    old_request = service._character_session_preload_request(
+        request_id="a6-04-old",
+        character_session_id="a6-04-old-session",
+    )
+    assert old_request is not None
+    old_failures: list[TtsPreloadFailure] = []
+
+    def evict_old(failure: TtsPreloadFailure) -> None:
+        old_failures.append(failure)
+        complete_unrelated_preload_receipts(
+            service,
+            prefix="a6-04-eviction",
+            count=service.preload_receipt_history_limit,
+        )
+
+    service.preload_failed.connect(evict_old)
+    service._queue = deque(item for item in service._queue if item is not old_request)
+    service._emit_failure(
+        old_request,
+        "worker_start_failed",
+        "old allocation failed",
+    )
+    service.preload_failed.disconnect(evict_old)
+    assert ("a6-04-old", "a6-04-old-session") not in (
+        service._preload_receipt_history
+    )
+
+    fresh_attempt = coordinator.reactivate(plan).attempt
+    assert fresh_attempt is not None
+    assert fresh_attempt.activation_id != old_attempt.activation_id
+    fresh_acceptance = service.preload_character_session(
+        request_id="a6-04-fresh",
+        character_session_id="a6-04-fresh-session",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            fresh_attempt,
+            operation_id="a6-04-fresh",
+            character_session_id="a6-04-fresh-session",
+        ),
+    )
+    assert fresh_acceptance.completion_receipt is not None
+    fresh_receipt = fresh_acceptance.completion_receipt
+    fresh_request = service._character_session_preload_request(
+        request_id="a6-04-fresh",
+        character_session_id="a6-04-fresh-session",
+    )
+    assert fresh_request is not None
+    fresh_ownership = service._preload_physical_ownership[
+        ("a6-04-fresh", "a6-04-fresh-session")
+    ]
+
+    service._settle_request(old_request)
+    service._emit_claimed_failure(old_request, old_failures[0])
+
+    assert old_request.completion_receipt is old_receipt
+    assert old_receipt.terminal
+    assert fresh_request.completion_receipt is fresh_receipt
+    assert not fresh_receipt.terminal
+    assert service._preload_physical_ownership[
+        ("a6-04-fresh", "a6-04-fresh-session")
+    ] is fresh_ownership
+    assert service.live_request_count == 1
+    assert service.queued_request_count == 1
+    assert service.live_preload_provenance_count == 1
+
+    service._queue = deque(
+        item for item in service._queue if item is not fresh_request
+    )
+    service._emit_failure(
+        fresh_request,
+        "worker_start_failed",
+        "fresh allocation failed",
+    )
+    assert fresh_receipt.terminal
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+
+
+def test_a6_05_allocated_receipt_stays_pending_until_physical_retirement(
+    qapp: QApplication,
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    acceptance = service.preload_character_session(
+        request_id="a6-05-allocated",
+        character_session_id="a6-05-session",
+    )
+    assert acceptance.completion_receipt is not None
+    receipt = acceptance.completion_receipt
+    request = service._character_session_preload_request(
+        request_id="a6-05-allocated",
+        character_session_id="a6-05-session",
+    )
+    assert request is not None
+    ownership = service._preload_physical_ownership[
+        ("a6-05-allocated", "a6-05-session")
+    ]
+    physical_generation = 605
+    ownership.worker_generation = physical_generation
+    ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    assert service._sync_preload_receipt(ownership) is receipt
+    callback_states: list[TtsPreloadPhysicalState] = []
+
+    def evict_during_failure(failure: TtsPreloadFailure) -> None:
+        assert failure.request_id == request.request_id
+        callback_states.append(receipt.physical_state)
+        complete_unrelated_preload_receipts(
+            service,
+            prefix="a6-05-eviction",
+            count=service.preload_receipt_history_limit + 1,
+        )
+        callback_states.append(receipt.physical_state)
+
+    service.preload_failed.connect(evict_during_failure)
+    service._queue = deque(item for item in service._queue if item is not request)
+    service._emit_failure(
+        request,
+        "worker_failed",
+        "allocated work still awaits physical retirement",
+    )
+
+    assert callback_states == [
+        TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+        TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+    ]
+    assert request.completion_receipt is receipt
+    assert not receipt.terminal
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 1
+    assert service._preload_physical_ownership[
+        ("a6-05-allocated", "a6-05-session")
+    ] is ownership
+
+    service._mark_preload_generation_physically_settled(physical_generation)
+
+    assert request.completion_receipt is receipt
+    assert receipt.terminal
+    assert receipt.physical_state is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+    assert service.live_preload_provenance_count == 0
+    assert service._preload_physical_ownership == {}
+    assert service.preload_receipt_history_count <= service.preload_receipt_history_limit
+
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._output_obligations == {}
+
+
 @pytest.mark.parametrize(
     "handoff_source",
     ["close", "supersession", "same_character_reactivate"],
@@ -5209,6 +5632,24 @@ def test_a4_deterministic_1000_mixed_receipt_lifecycles_stay_bounded(
         "provenance": 0,
         "receipt_history": 0,
     }
+    history_eviction_reentries: list[int] = []
+
+    def evict_during_terminal_notification(event: object) -> None:
+        request_id = getattr(event, "request_id", "")
+        if not request_id.startswith("a4-stress-"):
+            return
+        index = int(request_id.rsplit("-", 1)[1])
+        if index % 50:
+            return
+        history_eviction_reentries.append(index)
+        complete_unrelated_preload_receipts(
+            service,
+            prefix=f"a6-stress-eviction-{index}",
+            count=service.preload_receipt_history_limit,
+        )
+
+    service.preload_failed.connect(evict_during_terminal_notification)
+    service.preload_cancelled.connect(evict_during_terminal_notification)
 
     for index in range(1_000):
         source = index % 10
@@ -5333,6 +5774,7 @@ def test_a4_deterministic_1000_mixed_receipt_lifecycles_stay_bounded(
         "provenance": 4,
         "receipt_history": service.preload_receipt_history_limit,
     }
+    assert history_eviction_reentries == list(range(0, 1_000, 50))
     assert all(receipt.terminal for receipt in receipts)
     assert service.live_request_count == 0
     assert service.queued_request_count == 0

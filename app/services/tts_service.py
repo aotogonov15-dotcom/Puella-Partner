@@ -660,6 +660,7 @@ class _QueuedPreloadRequest:
     terminal_kind: str | None = None
     notification_state: _NotificationState = _NotificationState.PENDING
     cleanup_handed_off: bool = True
+    completion_receipt: TtsPreloadCompletionReceipt | None = None
 
     @property
     def kind(self) -> str:
@@ -2014,10 +2015,25 @@ class TtsService(QObject):
             return None
         key = (request.request_id, request.lifecycle_owner_id)
         ownership = self._preload_physical_ownership.get(key)
+        pinned_receipt = request.completion_receipt
+        if pinned_receipt is not None:
+            if (
+                pinned_receipt.request_id != request.request_id
+                or pinned_receipt.character_session_id != request.lifecycle_owner_id
+            ):
+                raise RuntimeError("preload completion receipt identity mismatch")
+            if ownership is None:
+                # Terminal notification may reenter long enough to evict this
+                # receipt from bounded diagnostic history. The accepted request
+                # still owns the canonical exact fact through settlement.
+                return pinned_receipt
+            if ownership.receipt is not pinned_receipt:
+                raise RuntimeError("preload completion receipt was replaced")
         if ownership is None:
             # Terminal handoff may already have reclaimed the live record.
-            # Continue from the exact consumer-owned fact; never reconstruct
-            # live provenance solely to rediscover the same outcome.
+            # Compatibility callers without an accepted-request pin may still
+            # observe a retained diagnostic receipt. Never reconstruct a live
+            # owner solely to rediscover that same outcome.
             receipt = self._preload_receipt_history.get(key)
             if receipt is not None:
                 return receipt
@@ -2025,9 +2041,10 @@ class TtsService(QObject):
                 request_id=request.request_id,
                 lifecycle_owner_id=request.lifecycle_owner_id,
             )
-        return self._mark_preload_ownership_without_physical_allocation(
-            ownership
-        )
+        receipt = self._mark_preload_ownership_without_physical_allocation(ownership)
+        if request.completion_receipt is None:
+            request.completion_receipt = receipt
+        return receipt
 
     def _mark_preload_ownership_without_physical_allocation(
         self,
@@ -4814,10 +4831,11 @@ class TtsService(QObject):
             isinstance(request, _QueuedPreloadRequest)
             and request.lifecycle_owner_id is not None
         ):
-            self._ensure_preload_physical_ownership(
+            ownership = self._ensure_preload_physical_ownership(
                 request_id=request.request_id,
                 lifecycle_owner_id=request.lifecycle_owner_id,
             )
+            request.completion_receipt = self._sync_preload_receipt(ownership)
 
     def _emit_generation_request_accepted(
         self,
