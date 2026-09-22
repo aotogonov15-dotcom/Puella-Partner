@@ -28,8 +28,14 @@ from app.services.character_activation_coordinator import (
     ActivationRequestOutcome,
     CharacterActivationCoordinator,
 )
-from app.services.activation_owned_chat import ActivationOwnedChatRequest
-from app.services.assistant_speech_pipeline import AssistantSpeechPipeline
+from app.services.activation_owned_chat import (
+    ActivationOwnedChatRequest,
+    ActivationOwnedChatRequestRegistry,
+)
+from app.services.assistant_speech_pipeline import (
+    AssistantSpeechPipeline,
+    SpeechInteractionStatus,
+)
 from app.services.audio_playback_queue import AudioPlaybackQueue
 from app.services.audio_player import AudioPlayer
 from app.services.character_activation_orchestrator import (
@@ -332,6 +338,39 @@ class FakeChatOwner:
     def deliver_late(self, activation: ActivationAttempt, value: str) -> None:
         if self.coordinator.has_authority(activation):
             self.visible_callbacks.append(value)
+
+
+class RegistryChatOwner:
+    """Small owner adapter that retains the real C-C3 request registry."""
+
+    def __init__(self, coordinator: CharacterActivationCoordinator) -> None:
+        self.registry = ActivationOwnedChatRequestRegistry(coordinator)
+        self.cancelled: list[tuple[object, str, tuple[str, ...]]] = []
+
+    def accept(
+        self,
+        activation: ActivationAttempt,
+        request_id: str,
+    ) -> ActivationOwnedChatRequest | None:
+        return self.registry.accept(activation, request_id=request_id)
+
+    def bind_chat_activation(self, activation: ActivationAttempt) -> bool:
+        return self.registry.can_accept(activation)
+
+    def cancel_chat_requests_for_activation(
+        self,
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        requests = self.registry.requests_for_activation(
+            activation_id  # type: ignore[arg-type]
+        )
+        request_ids = tuple(request.request_id for request in requests)
+        for request in requests:
+            assert self.registry.release(request)
+        self.cancelled.append((activation_id, reason, request_ids))
+        return request_ids
 
 
 class FakeSpeechOwner:
@@ -687,7 +726,7 @@ def test_c5_e_f_late_a_chat_and_speech_callbacks_are_cleanup_only() -> None:
     assert harness.speech.visible_callbacks == []
 
 
-def test_c5_g_failure_before_session_allocation_has_no_fake_cleanup() -> None:
+def test_c5_g_failure_before_session_allocation_settles_admitted_domains() -> None:
     harness = make_harness(a_text_only=True)
     harness.sessions.reserve_error = RuntimeError("reserve failed")
     result = harness.orchestrator.activate(make_plan("b"))
@@ -695,8 +734,15 @@ def test_c5_g_failure_before_session_allocation_has_no_fake_cleanup() -> None:
 
     snapshot = harness.coordinator.snapshot
     assert isinstance(snapshot, FailedSnapshot)
-    assert snapshot.cleanup_status is ActivationCleanupStatus.NOT_REQUIRED
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
     assert harness.sessions.sessions == []
+    activation_id = result.attempt.activation_id
+    assert [call for call in harness.chat.cancelled if call[0] == activation_id] == [
+        (activation_id, "activation_failed")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_id
+    ] == [(activation_id, "activation_failed")]
 
 
 def test_c5_h_failure_after_allocation_is_visible_before_cleanup_completes() -> None:
@@ -1506,14 +1552,21 @@ def test_c5f3_a_shutdown_during_acceptance_settles_exact_cleanup_obligation(
     accepted_b = harness.orchestrator.activate(make_plan("b"))
 
     activation_id = harness.activation_a.activation_id
+    target_activation_id = accepted_b.attempt.activation_id
     assert accepted_b.outcome is ActivationRequestOutcome.ACCEPTED
     assert shutdown_results == [True]
     assert harness.coordinator.shutdown_started
     assert harness.coordinator.current is None
     assert harness.sessions.reserve_calls == ["a"]
     assert harness.sessions.begin_calls == []
-    assert harness.chat.cancelled == [(activation_id, "app_shutting_down")]
-    assert harness.speech.invalidated == [(activation_id, "app_shutting_down")]
+    assert harness.chat.cancelled == [
+        (activation_id, "app_shutting_down"),
+        (target_activation_id, "app_shutting_down"),
+    ]
+    assert harness.speech.invalidated == [
+        (activation_id, "app_shutting_down"),
+        (target_activation_id, "app_shutting_down"),
+    ]
     obligation = harness.orchestrator._cleanup_obligations[activation_id]
     assert not obligation.chat_pending
     assert not obligation.speech_pending
@@ -1534,13 +1587,20 @@ def test_c5f3_a_shutdown_during_acceptance_settles_exact_cleanup_obligation(
             assert activation_id in harness.orchestrator._cleanup_obligations
 
     assert activation_id not in harness.orchestrator._cleanup_obligations
+    assert target_activation_id not in harness.orchestrator._cleanup_obligations
 
     harness.playback.item_released.emit(playback)
     harness.sessions.session_event.emit((harness.session_a, "runtime_retired"))
     assert activation_id not in harness.orchestrator._cleanup_obligations
     assert not harness.coordinator.begin_shutdown()
-    assert harness.chat.cancelled == [(activation_id, "app_shutting_down")]
-    assert harness.speech.invalidated == [(activation_id, "app_shutting_down")]
+    assert harness.chat.cancelled == [
+        (activation_id, "app_shutting_down"),
+        (target_activation_id, "app_shutting_down"),
+    ]
+    assert harness.speech.invalidated == [
+        (activation_id, "app_shutting_down"),
+        (target_activation_id, "app_shutting_down"),
+    ]
 
 
 def test_c5f4_a_d_e_bind_time_shutdown_owns_new_work_before_reentry() -> None:
@@ -2003,3 +2063,361 @@ def test_c5f5_f_retry_after_pruned_failure_has_fresh_exact_ownership() -> None:
     assert [call for call in harness.speech.invalidated if call[0] == old_id] == [
         (old_id, "activation_superseded")
     ]
+
+
+def test_c5f6_a_accept_publication_real_work_is_cleanup_covered_before_shutdown(
+    qapp: object,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    tts = SpeechAdmissionTts()
+    queue = SpeechAdmissionQueue()
+    speech = AssistantSpeechPipeline(
+        tts,  # type: ignore[arg-type]
+        queue,  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    invalidations: list[tuple[object, str]] = []
+    original_invalidate = speech.invalidate_activation
+
+    def invalidate(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        invalidations.append((activation_id, reason))
+        return original_invalidate(
+            activation_id,  # type: ignore[arg-type]
+            reason=reason,
+        )
+
+    speech.invalidate_activation = invalidate  # type: ignore[method-assign]
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+        playback_queue=queue,
+    )
+    coverage_seen: list[bool] = []
+
+    def start_work_then_shutdown(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        activation = coordinator.desired
+        if (
+            getattr(target, "character_id", None) != "b"
+            or activation is None
+            or coverage_seen
+        ):
+            return
+        obligation = orchestrator._cleanup_obligations.get(
+            activation.activation_id
+        )
+        coverage_seen.append(
+            obligation is not None
+            and obligation.chat_state.value == "registered"
+            and obligation.speech_state.value == "registered"
+        )
+        request = chat.accept(activation, "interaction-b")
+        assert request is not None
+        assert speech.begin_interaction(
+            "interaction-b",
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+        assert coordinator.begin_shutdown()
+
+    coordinator.state_changed.connect(start_work_then_shutdown)
+    accepted = orchestrator.activate(make_plan("b", text_only=True))
+
+    assert accepted.attempt is not None
+    activation_id = accepted.attempt.activation_id
+    assert coverage_seen == [True]
+    assert not accepted.attempt.admits_new_work
+    assert chat.cancelled == [
+        (activation_id, "app_shutting_down", ("interaction-b",))
+    ]
+    assert invalidations == [(activation_id, "app_shutting_down")]
+    assert (
+        speech.interaction_status("interaction-b")
+        is SpeechInteractionStatus.CANCELLED
+    )
+    assert activation_id not in orchestrator._cleanup_obligations
+
+
+def test_c5f6_b_real_work_during_begin_is_cleaned_on_missing_reference(
+    qapp: object,
+    tmp_path: Path,
+) -> None:
+    del qapp
+    missing_reference = tmp_path / "missing.wav"
+    coordinator = CharacterActivationCoordinator()
+    tts = RetirementControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    invalidations: list[tuple[object, str]] = []
+    original_invalidate = speech.invalidate_activation
+
+    def invalidate(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        invalidations.append((activation_id, reason))
+        return original_invalidate(
+            activation_id,  # type: ignore[arg-type]
+            reason=reason,
+        )
+
+    speech.invalidate_activation = invalidate  # type: ignore[method-assign]
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        manager,
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    started: list[str] = []
+
+    def start_real_work(_session: CharacterSession) -> None:
+        activation = coordinator.desired
+        if activation is None or started:
+            return
+        request = chat.accept(activation, "interaction-b")
+        assert request is not None
+        assert speech.begin_interaction(
+            "interaction-b",
+            chat_request=request,
+            reference_audio=missing_reference,
+        )
+        started.append("interaction-b")
+
+    manager.current_session_changed.connect(start_real_work)
+    accepted = orchestrator.activate(
+        make_plan("b", reference_audio=missing_reference)
+    )
+
+    assert accepted.attempt is not None
+    activation_id = accepted.attempt.activation_id
+    session = manager.current_session
+    assert session is not None
+    assert started == ["interaction-b"]
+    assert tts.preload_calls == []
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+    assert chat.cancelled == [
+        (activation_id, "activation_failed", ("interaction-b",))
+    ]
+    assert invalidations == [(activation_id, "activation_failed")]
+    assert (
+        speech.interaction_status("interaction-b")
+        is SpeechInteractionStatus.CANCELLED
+    )
+    assert activation_id not in orchestrator._cleanup_obligations
+    snapshot = coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["current_session_changed", "session_created", "base_preload_started"],
+)
+@pytest.mark.parametrize("same_character", [False, True])
+def test_c5f6_c_d_e_revocation_inside_begin_never_starts_stale_preload(
+    boundary: str,
+    same_character: bool,
+    tmp_path: Path,
+) -> None:
+    reference_b = tmp_path / "b.wav"
+    reference_c = tmp_path / "c.wav"
+    reference_b.write_bytes(b"b")
+    reference_c.write_bytes(b"c")
+    plan_b = make_plan("b", reference_audio=reference_b)
+    plan_c = make_plan("c", reference_audio=reference_c)
+    coordinator = CharacterActivationCoordinator()
+    tts = RetirementControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    orchestrator = CharacterActivationOrchestrator(coordinator, manager)
+    old_sessions: list[CharacterSession] = []
+    replacements: list[object] = []
+
+    def supersede(session: CharacterSession) -> None:
+        if replacements:
+            return
+        old_sessions.append(session)
+        replacements.append(
+            orchestrator.reactivate(plan_b)
+            if same_character
+            else orchestrator.activate(plan_c)
+        )
+
+    if boundary == "current_session_changed":
+        manager.current_session_changed.connect(supersede)
+    else:
+        manager.session_event.connect(
+            lambda event: (
+                supersede(manager.current_session)
+                if event.stage == boundary
+                and manager.current_session is not None
+                and not replacements
+                else None
+            )
+        )
+
+    stale = orchestrator.activate(plan_b)
+
+    assert stale.attempt is not None
+    assert len(old_sessions) == 1
+    old_session = old_sessions[0]
+    assert replacements
+    replacement = replacements[0]
+    assert getattr(replacement, "attempt") is not stale.attempt
+    assert not stale.attempt.admits_new_work
+    assert all(
+        call["character_session_id"] != old_session.character_session_id
+        for call in tts.preload_calls
+    )
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["current_session_changed", "session_created", "base_preload_started"],
+)
+def test_c5f6_g_shutdown_inside_begin_never_starts_stale_preload(
+    boundary: str,
+    tmp_path: Path,
+) -> None:
+    reference_b = tmp_path / "b.wav"
+    reference_b.write_bytes(b"b")
+    coordinator = CharacterActivationCoordinator()
+    tts = RetirementControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    orchestrator = CharacterActivationOrchestrator(coordinator, manager)
+    sessions: list[CharacterSession] = []
+
+    def shutdown(session: CharacterSession) -> None:
+        if sessions:
+            return
+        sessions.append(session)
+        assert coordinator.begin_shutdown()
+
+    if boundary == "current_session_changed":
+        manager.current_session_changed.connect(shutdown)
+    else:
+        manager.session_event.connect(
+            lambda event: (
+                shutdown(manager.current_session)
+                if event.stage == boundary
+                and manager.current_session is not None
+                and not sessions
+                else None
+            )
+        )
+
+    accepted = orchestrator.activate(
+        make_plan("b", reference_audio=reference_b)
+    )
+
+    assert accepted.attempt is not None
+    assert coordinator.shutdown_started
+    assert not accepted.attempt.admits_new_work
+    assert len(sessions) == 1
+    assert all(
+        call["character_session_id"] != sessions[0].character_session_id
+        for call in tts.preload_calls
+    )
+
+
+def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
+    qapp: object,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    sessions = FakeSessionManager()
+    chat = RegistryChatOwner(coordinator)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=coordinator.can_start_work,
+    )
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        sessions,  # type: ignore[arg-type]
+        chat_owner=chat,
+        speech_owner=speech,
+    )
+    attempts: list[ActivationAttempt] = []
+
+    for index in range(40):
+        result = orchestrator.reactivate(make_plan("b", text_only=True))
+        assert result.attempt is not None
+        attempt = result.attempt
+        attempts.append(attempt)
+        if len(attempts) > 1:
+            previous = attempts[-2]
+            assert chat.accept(previous, f"stale-{index}") is None
+            assert previous.activation_id not in orchestrator._cleanup_obligations
+        request_id = f"interaction-{index}"
+        request = chat.accept(attempt, request_id)
+        assert request is not None
+        assert speech.begin_interaction(
+            request_id,
+            chat_request=request,
+            reference_audio=Path("voice-b.wav"),
+        )
+        assert len(orchestrator._cleanup_obligations) == 1
+        assert orchestrator._cleanup_obligations.get(attempt.activation_id) is not None
+
+    assert len({attempt.activation_id for attempt in attempts}) == len(attempts)
+    assert all(not attempt.admits_new_work for attempt in attempts[:-1])
+    assert coordinator.begin_shutdown()
+    assert all(not attempt.admits_new_work for attempt in attempts)
+    assert len(chat.cancelled) == len(attempts)
+    assert all(len(cancelled[2]) == 1 for cancelled in chat.cancelled)
+    assert all(
+        speech.interaction_status(f"interaction-{index}")
+        is SpeechInteractionStatus.CANCELLED
+        for index in range(len(attempts))
+    )
+    assert orchestrator._cleanup_obligations == {}
+
+
+def test_c5f6_h_failure_callback_retry_gets_fresh_admission_and_keeps_old_cleanup() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    failed: list[ActivationAttempt] = []
+    retries: list[object] = []
+
+    def reject_first(activation: ActivationAttempt) -> bool:
+        if not failed:
+            failed.append(activation)
+            return False
+        return original_bind(activation)
+
+    def retry_from_failure(snapshot: object) -> None:
+        if isinstance(snapshot, FailedSnapshot) and not retries:
+            old = failed[0]
+            assert not old.admits_new_work
+            assert old.activation_id in harness.orchestrator._cleanup_obligations
+            retries.append(harness.orchestrator.retry(old))
+
+    harness.chat.bind_chat_activation = reject_first  # type: ignore[method-assign]
+    harness.coordinator.state_changed.connect(retry_from_failure)
+    original = harness.orchestrator.reactivate(make_plan("b", text_only=True))
+
+    assert original.attempt is failed[0]
+    assert len(retries) == 1
+    retry_attempt = getattr(retries[0], "attempt")
+    assert retry_attempt is not None
+    assert retry_attempt.activation_id != failed[0].activation_id
+    assert retry_attempt.admits_new_work
+    assert harness.coordinator.current is retry_attempt
+    assert failed[0].activation_id not in harness.orchestrator._cleanup_obligations
+    assert retry_attempt.activation_id in harness.orchestrator._cleanup_obligations

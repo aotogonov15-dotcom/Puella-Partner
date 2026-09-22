@@ -28,18 +28,29 @@ from app.models.character_activation import (
 
 
 class _ActivationAuthority:
-    """One-way authority cell retained by an immutable activation attempt."""
+    """One-way product authority and exact new-work admission cells."""
 
-    __slots__ = ("_valid",)
+    __slots__ = ("_admission_open", "_valid")
 
     def __init__(self) -> None:
         self._valid = True
+        self._admission_open = False
 
     @property
     def valid(self) -> bool:
         return self._valid
 
+    @property
+    def admission_open(self) -> bool:
+        return self._admission_open
+
+    def open_admission(self) -> None:
+        if not self._valid:
+            raise RuntimeError("invalid activation cannot admit new work")
+        self._admission_open = True
+
     def invalidate(self) -> None:
+        self._admission_open = False
         self._valid = False
 
 
@@ -59,6 +70,15 @@ class ActivationAttempt:
     @property
     def has_authority(self) -> bool:
         return self._authority.valid
+
+    @property
+    def admits_new_work(self) -> bool:
+        """Whether exact-attempt admission remains irreversibly open."""
+
+        return self._authority.admission_open
+
+    def _open_work_admission(self) -> None:
+        self._authority.open_admission()
 
     def _invalidate_authority(self) -> None:
         self._authority.invalidate()
@@ -122,6 +142,9 @@ class CharacterActivationCoordinator(QObject):
         self._snapshot_dispatch_pending = False
         self._shutdown_admission_closers: list[Callable[[], object]] = []
         self._shutdown_transition_active = False
+        self._work_admission_preparer: Callable[[ActivationAttempt], object] | None = (
+            None
+        )
 
     @property
     def shutdown_started(self) -> bool:
@@ -187,15 +210,20 @@ class CharacterActivationCoordinator(QObject):
             attempt is self._desired or attempt is self._current
         )
 
-    def can_start_activation(self, attempt: ActivationAttempt) -> bool:
-        """Authorize later lifecycle start work without starting it here."""
+    def can_start_work(self, attempt: ActivationAttempt) -> bool:
+        """Authorize new work only for this exact admitted product attempt."""
 
         return (
             not self._shutdown_started
-            and attempt is self._desired
+            and attempt.admits_new_work
             and self.has_authority(attempt)
             and self._failure is None
         )
+
+    def can_start_activation(self, attempt: ActivationAttempt) -> bool:
+        """Authorize later lifecycle start work without starting it here."""
+
+        return attempt is self._desired and self.can_start_work(attempt)
 
     def accept(
         self,
@@ -396,6 +424,23 @@ class CharacterActivationCoordinator(QObject):
         self._shutdown_admission_closers.append(close_admission)
         return True
 
+    def register_work_admission_preparer(
+        self,
+        prepare: Callable[[ActivationAttempt], object],
+    ) -> None:
+        """Install the sole callback-free cleanup-coverage preparation hook.
+
+        The hook runs for a fresh exact attempt before either work admission or
+        product authority can become observable.  It must not emit callbacks.
+        """
+
+        existing = self._work_admission_preparer
+        if existing == prepare:
+            return
+        if existing is not None:
+            raise RuntimeError("work admission preparer is already registered")
+        self._work_admission_preparer = prepare
+
     def _accept_new(
         self,
         plan: CharacterActivationPlan,
@@ -411,9 +456,13 @@ class CharacterActivationCoordinator(QObject):
                 display_name=self._current.plan.display_name,
             )
 
+        prepare = self._work_admission_preparer
+        if prepare is not None:
+            prepare(attempt)
         self._invalidate(self._desired)
         self._invalidate(self._current)
         self._current = None
+        attempt._open_work_admission()
         self._desired = attempt
         self._operation = ActivationOperation(target=target, stage=stage)
         self._failure = None

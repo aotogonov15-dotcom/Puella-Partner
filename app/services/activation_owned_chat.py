@@ -63,7 +63,7 @@ class ActivationOwnedChatRequestRegistry:
     def can_accept(self, activation: ActivationAttempt | None) -> bool:
         """Return whether new work may be accepted for this exact activation."""
 
-        return activation is not None and self._coordinator.has_authority(activation)
+        return activation is not None and self._coordinator.can_start_work(activation)
 
     def accept(
         self,
@@ -88,7 +88,7 @@ class ActivationOwnedChatRequestRegistry:
             self._requests.get(request.request_id) is request
             and request.activation_id == request.activation.activation_id
             and request.character_id == request.activation.plan.character_id
-            and self._coordinator.has_authority(request.activation)
+            and self._coordinator.can_start_work(request.activation)
         )
 
     def release(self, request: ActivationOwnedChatRequest) -> bool:

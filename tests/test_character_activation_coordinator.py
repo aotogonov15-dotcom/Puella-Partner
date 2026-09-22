@@ -737,3 +737,81 @@ def test_stale_cleanup_and_stage_updates_cannot_mutate_a_newer_attempt() -> None
     assert coordinator.operation is not None
     assert coordinator.operation.stage == "accepted"
     assert coordinator.failure is None
+
+
+def test_exact_work_admission_opens_only_after_prepublication_preparation() -> None:
+    coordinator = CharacterActivationCoordinator()
+    prepared: list[ActivationAttempt] = []
+    observations: list[tuple[bool, bool]] = []
+
+    def prepare(attempt: ActivationAttempt) -> None:
+        assert coordinator.desired is None
+        assert not attempt.admits_new_work
+        assert not coordinator.can_start_work(attempt)
+        prepared.append(attempt)
+
+    coordinator.register_work_admission_preparer(prepare)
+    coordinator.state_changed.connect(
+        lambda _snapshot: observations.append(
+            (
+                coordinator.desired is prepared[0],
+                coordinator.can_start_work(prepared[0]),
+            )
+        )
+    )
+
+    result = coordinator.accept(make_plan("b"))
+
+    assert result.attempt is prepared[0]
+    assert result.attempt.admits_new_work
+    assert observations == [(True, True)]
+
+
+def test_supersede_failure_and_shutdown_close_work_admission_before_callbacks() -> None:
+    coordinator = CharacterActivationCoordinator()
+    first = coordinator.accept(make_plan("a"))
+    assert first.attempt is not None
+    attempt_a = first.attempt
+    supersede_observations: list[bool] = []
+    coordinator.state_changed.connect(
+        lambda snapshot: (
+            supersede_observations.append(attempt_a.admits_new_work)
+            if getattr(getattr(snapshot, "target", None), "character_id", None)
+            == "b"
+            else None
+        )
+    )
+
+    second = coordinator.reactivate(make_plan("b"))
+    assert second.attempt is not None
+    attempt_b = second.attempt
+    assert supersede_observations == [False]
+
+    failure_observations: list[bool] = []
+    coordinator.state_changed.connect(
+        lambda snapshot: (
+            failure_observations.append(attempt_b.admits_new_work)
+            if isinstance(snapshot, FailedSnapshot)
+            else None
+        )
+    )
+    assert coordinator.report_failure(
+        attempt_b,
+        ActivationError(code="failed", stage="test"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+    assert failure_observations == [False]
+
+    retry = coordinator.retry(attempt_b)
+    assert retry.attempt is not None
+    retry_attempt = retry.attempt
+    shutdown_observations: list[bool] = []
+    coordinator.state_changed.connect(
+        lambda snapshot: (
+            shutdown_observations.append(retry_attempt.admits_new_work)
+            if isinstance(snapshot, ShuttingDownSnapshot)
+            else None
+        )
+    )
+    assert coordinator.begin_shutdown()
+    assert shutdown_observations == [False]

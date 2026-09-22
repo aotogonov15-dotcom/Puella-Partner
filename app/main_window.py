@@ -165,7 +165,7 @@ class MainWindow(QMainWindow):
                 tts_service,
                 self._audio_playback_queue,
                 timer=self._timer,
-                activation_authorized=self._activation_coordinator.has_authority,
+                activation_authorized=self._activation_coordinator.can_start_work,
                 parent=self,
             )
 

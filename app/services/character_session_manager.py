@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -48,6 +49,9 @@ from app.services.voice_profile_loader import (
     VoiceProfileError,
     VoiceProfileLoader,
 )
+
+if TYPE_CHECKING:
+    from app.services.character_activation_coordinator import ActivationAttempt
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,13 @@ class CharacterSessionManager(QObject):
         self._sessions: WeakValueDictionary[str, CharacterSession] = (
             WeakValueDictionary()
         )
+        self._work_admissions: WeakKeyDictionary[
+            CharacterSession,
+            tuple[
+                ActivationAttempt,
+                Callable[[ActivationAttempt], bool],
+            ],
+        ] = WeakKeyDictionary()
 
         tts_service.preload_succeeded.connect(self._on_preload_succeeded)
         tts_service.preload_failed.connect(self._on_preload_failed)
@@ -188,6 +199,24 @@ class CharacterSessionManager(QObject):
         self._current = session
         return session
 
+    def bind_work_admission(
+        self,
+        expected_session: CharacterSession,
+        activation: ActivationAttempt,
+        authorize: Callable[[ActivationAttempt], bool],
+    ) -> bool:
+        """Bind one reserved Session to its exact activation admission."""
+
+        if (
+            not self._owns_session(expected_session)
+            or expected_session is not self._current
+            or expected_session.initialization_begun
+            or expected_session.state is not CharacterSessionState.INITIALIZING
+        ):
+            return False
+        self._work_admissions[expected_session] = (activation, authorize)
+        return self._work_admission_open(expected_session)
+
     def begin_session(self, expected_session: CharacterSession) -> SessionBeginResult:
         """Begin callback-capable initialization for one reserved Session."""
 
@@ -200,13 +229,15 @@ class CharacterSessionManager(QObject):
             return SessionBeginResult.INVALID_STATE
         if expected_session.initialization_begun:
             return SessionBeginResult.ALREADY_STARTED
+        if not self._work_admission_open(expected_session):
+            return SessionBeginResult.STALE_TARGET
 
         expected_session.mark_initialization_begun()
         self.current_session_changed.emit(expected_session)
-        if not self._is_current_initializing(expected_session):
+        if not self._can_continue_initialization(expected_session):
             return SessionBeginResult.STARTED
         self._publish(expected_session, "session_created")
-        if not self._is_current_initializing(expected_session):
+        if not self._can_continue_initialization(expected_session):
             return SessionBeginResult.STARTED
 
         spec = expected_session.spec
@@ -237,7 +268,7 @@ class CharacterSessionManager(QObject):
         self._publish(expected_session, expected_session.progress_stage)
         if not self._owns_pending(
             expected_session, "pending_preload_request_id", request_id
-        ):
+        ) or not self._work_admission_open(expected_session):
             return SessionBeginResult.STARTED
         if not self._service_accepts_session_work():
             self._begin_service_unavailable_close(expected_session)
@@ -247,6 +278,11 @@ class CharacterSessionManager(QObject):
         expected_session.preload_attempt_phase = (
             CharacterPreloadAttemptPhase.SUBMITTING
         )
+        if not self._work_admission_open(expected_session):
+            expected_session.preload_attempt_phase = (
+                CharacterPreloadAttemptPhase.RESERVED
+            )
+            return SessionBeginResult.STARTED
         acceptance = self._tts_service.preload_character_session(
             request_id=request_id,
             character_session_id=expected_session.character_session_id,
@@ -495,6 +531,7 @@ class CharacterSessionManager(QObject):
         return bool(
             self._owns_session(expected_session)
             and expected_session is self._current
+            and self._work_admission_open(expected_session)
             and expected_session.state is CharacterSessionState.ACTIVE
             and expected_session.can_accept_speech
             and binding is not None
@@ -607,7 +644,7 @@ class CharacterSessionManager(QObject):
         session.runtime_generation = result.runtime_generation
         session.progress_stage = "base_preload_completed"
         self._publish(session, session.progress_stage)
-        if not self._is_current_initializing(session):
+        if not self._can_continue_initialization(session):
             return
         if not self._service_accepts_session_work():
             self._begin_service_unavailable_close(session)
@@ -619,7 +656,7 @@ class CharacterSessionManager(QObject):
         self._publish(session, session.progress_stage)
         if not self._owns_pending(
             session, "pending_claim_request_id", request_id
-        ):
+        ) or not self._work_admission_open(session):
             return
         lora = session.spec.character_lora
         character_voice = (
@@ -868,7 +905,7 @@ class CharacterSessionManager(QObject):
         session.pending_claim_request_id = None
         session.progress_stage = "character_claim_locked"
         self._publish(session, session.progress_stage)
-        if not self._is_current_initializing(session):
+        if not self._can_continue_initialization(session):
             return
         if not self._service_accepts_session_work():
             self._begin_service_unavailable_close(session)
@@ -880,7 +917,7 @@ class CharacterSessionManager(QObject):
         self._publish(session, session.progress_stage)
         if not self._owns_pending(
             session, "pending_prepare_request_id", request_id
-        ):
+        ) or not self._work_admission_open(session):
             return
         self._tts_service.prepare_voice(
             session.spec.neutral.reference_audio,
@@ -1252,6 +1289,22 @@ class CharacterSessionManager(QObject):
             and session.state is CharacterSessionState.INITIALIZING
         )
 
+    def _can_continue_initialization(self, session: CharacterSession) -> bool:
+        return self._is_current_initializing(session) and self._work_admission_open(
+            session
+        )
+
+    def _work_admission_open(self, session: CharacterSession) -> bool:
+        admission = self._work_admissions.get(session)
+        if admission is None:
+            # Legacy C-C2 callers have no product activation to correlate.
+            return True
+        activation, authorize = admission
+        try:
+            return bool(authorize(activation))
+        except Exception:
+            return False
+
     def _is_current_closing(self, session: CharacterSession) -> bool:
         return (
             session is self._current
@@ -1280,7 +1333,8 @@ class CharacterSessionManager(QObject):
         binding: PreparedVoiceBinding,
     ) -> bool:
         return (
-            self._service_accepts_session_work()
+            self._work_admission_open(session)
+            and self._service_accepts_session_work()
             and self._tts_service.worker_generation == session.worker_generation
             and self._tts_service.runtime_generation == session.runtime_generation
             and self._tts_service.character_session_id == session.character_session_id
