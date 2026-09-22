@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+import logging
 from typing import Protocol
 
 from PySide6.QtCore import QObject, Signal
@@ -38,6 +39,9 @@ from app.services.character_session_manager import (
     CloseRequestResult,
     SessionBeginResult,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class CharacterSwitchStage(str, Enum):
@@ -103,7 +107,10 @@ class _CleanupObligation:
     chat_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
     speech_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
     playback_state: _CleanupDomainState = _CleanupDomainState.REGISTERED
+    chat_in_flight: bool = False
+    speech_in_flight: bool = False
     close_requested: bool = False
+    close_in_flight: bool = False
 
     @property
     def chat_pending(self) -> bool:
@@ -232,6 +239,52 @@ class CharacterActivationOrchestrator(QObject):
     @property
     def cleanup_obligation_count(self) -> int:
         return len(self._cleanup_obligations)
+
+    @property
+    def shutdown_cleanup_complete(self) -> bool:
+        """Whether every exact obligation from the started shutdown has settled."""
+
+        return bool(
+            self._shutdown_cleanup_started
+            and not any(
+                self._cleanup_obligation_pending(obligation)
+                for obligation in self._cleanup_obligations.values()
+            )
+        )
+
+    def drive_shutdown_cleanup(self) -> bool:
+        """Idempotently re-drive retained exact shutdown cleanup ownership.
+
+        Product shutdown remains a one-time coordinator transition. This method
+        only progresses obligations already owned by this registry and never
+        reconstructs ownership from mutable coordinator pointers.
+        """
+
+        if not self._shutdown_cleanup_started:
+            return False
+
+        self._refresh_cleanup_obligations()
+        for obligation in tuple(self._cleanup_obligations.values()):
+            if (
+                self._cleanup_obligations.get(obligation.attempt.activation_id)
+                is not obligation
+            ):
+                continue
+            self._settle_shutdown_obligation(obligation)
+
+        self._refresh_cleanup_obligations()
+        for obligation in tuple(self._cleanup_obligations.values()):
+            if (
+                self._cleanup_obligations.get(obligation.attempt.activation_id)
+                is not obligation
+            ):
+                continue
+            self._close_stale_session(
+                obligation.session,
+                reason="app_shutting_down",
+            )
+        self._refresh_cleanup_obligations()
+        return self.shutdown_cleanup_complete
 
     def activate(self, plan: CharacterActivationPlan) -> ActivationRequestResult:
         """Accept the latest valid plan and start or retarget orchestration."""
@@ -496,6 +549,11 @@ class CharacterActivationOrchestrator(QObject):
                 return False
 
         self._refresh_cleanup_obligations()
+        if any(
+            obligation.chat_pending or obligation.speech_pending
+            for obligation in self._operation_cleanup_obligations(operation)
+        ):
+            return False
         return self._after_old_work_invalidated(operation)
 
     def _settle_chat_cleanup(
@@ -504,16 +562,27 @@ class CharacterActivationOrchestrator(QObject):
         *,
         reason: str,
     ) -> None:
-        if obligation.chat_state is not _CleanupDomainState.PENDING:
+        if (
+            obligation.chat_state is not _CleanupDomainState.PENDING
+            or obligation.chat_in_flight
+        ):
             return
-        # Commit the one-way fact before the callback boundary.  Re-entry then
-        # observes the exact obligation as settled and cannot repeat the work.
-        obligation.chat_state = _CleanupDomainState.COMPLETE
-        if self._chat_owner is not None:
-            self._chat_owner.cancel_chat_requests_for_activation(
+        obligation.chat_in_flight = True
+        try:
+            if self._chat_owner is not None:
+                self._chat_owner.cancel_chat_requests_for_activation(
+                    obligation.attempt.activation_id,
+                    reason=reason,
+                )
+        except Exception:
+            logger.exception(
+                "Exact Chat cleanup failed for activation %s",
                 obligation.attempt.activation_id,
-                reason=reason,
             )
+        else:
+            obligation.chat_state = _CleanupDomainState.COMPLETE
+        finally:
+            obligation.chat_in_flight = False
 
     def _settle_speech_cleanup(
         self,
@@ -521,14 +590,27 @@ class CharacterActivationOrchestrator(QObject):
         *,
         reason: str,
     ) -> None:
-        if obligation.speech_state is not _CleanupDomainState.PENDING:
+        if (
+            obligation.speech_state is not _CleanupDomainState.PENDING
+            or obligation.speech_in_flight
+        ):
             return
-        obligation.speech_state = _CleanupDomainState.COMPLETE
-        if self._speech_owner is not None:
-            self._speech_owner.invalidate_activation(
+        obligation.speech_in_flight = True
+        try:
+            if self._speech_owner is not None:
+                self._speech_owner.invalidate_activation(
+                    obligation.attempt.activation_id,
+                    reason=reason,
+                )
+        except Exception:
+            logger.exception(
+                "Exact Speech cleanup failed for activation %s",
                 obligation.attempt.activation_id,
-                reason=reason,
             )
+        else:
+            obligation.speech_state = _CleanupDomainState.COMPLETE
+        finally:
+            obligation.speech_in_flight = False
 
     def _after_old_work_invalidated(self, operation: _SwitchOperation) -> bool:
         if self._old_playback_responsibility_exists(operation):
@@ -550,12 +632,13 @@ class CharacterActivationOrchestrator(QObject):
                 continue
             if obligation.close_requested:
                 continue
-            obligation.close_requested = True
-            close_result = self._session_manager.close_session(
-                session,
-                "character_switch",
+            close_result = self._request_exact_session_close(
+                obligation,
+                reason="character_switch",
             )
             if not self._owns(operation):
+                return False
+            if close_result is None:
                 return False
             if close_result is CloseRequestResult.STALE_TARGET:
                 self._report_failure(
@@ -1189,6 +1272,9 @@ class CharacterActivationOrchestrator(QObject):
             obligation.chat_state is not _CleanupDomainState.COMPLETE
             or obligation.speech_state is not _CleanupDomainState.COMPLETE
             or obligation.playback_state is not _CleanupDomainState.COMPLETE
+            or obligation.chat_in_flight
+            or obligation.speech_in_flight
+            or obligation.close_in_flight
             or self._session_requires_barrier(obligation.session)
         )
 
@@ -1247,10 +1333,46 @@ class CharacterActivationOrchestrator(QObject):
             None,
         )
         if obligation is not None:
-            if obligation.close_requested:
-                return
+            self._request_exact_session_close(obligation, reason=reason)
+            return
+        try:
+            self._session_manager.close_session(session, reason)
+        except Exception:
+            logger.exception(
+                "Unregistered exact Session close failed for session %s",
+                session.character_session_id,
+            )
+
+    def _request_exact_session_close(
+        self,
+        obligation: _CleanupObligation,
+        *,
+        reason: str,
+    ) -> CloseRequestResult | None:
+        """Request one exact Session close, retaining ownership on failure."""
+
+        session = obligation.session
+        if (
+            session is None
+            or self._session_manager.is_session_terminal(session)
+            or obligation.close_requested
+            or obligation.close_in_flight
+        ):
+            return None
+        obligation.close_in_flight = True
+        try:
+            result = self._session_manager.close_session(session, reason)
+        except Exception:
+            logger.exception(
+                "Exact Session close failed for activation %s",
+                obligation.attempt.activation_id,
+            )
+            return None
+        else:
             obligation.close_requested = True
-        self._session_manager.close_session(session, reason)
+            return result
+        finally:
+            obligation.close_in_flight = False
 
     def _on_product_state_changed(self, _snapshot: object) -> None:
         if self._coordinator.shutdown_started:
@@ -1286,20 +1408,13 @@ class CharacterActivationOrchestrator(QObject):
         if self._shutdown_cleanup_started:
             return
         self._shutdown_cleanup_started = True
-        self._refresh_cleanup_obligations()
-        obligations = tuple(self._cleanup_obligations.values())
-        sessions = [
+        self._operation = None
+        self._shutdown_sessions = [
             obligation.session
-            for obligation in obligations
+            for obligation in self._cleanup_obligations.values()
             if obligation.session is not None
         ]
-        self._operation = None
-        self._shutdown_sessions = sessions
-        for obligation in obligations:
-            self._settle_shutdown_obligation(obligation)
-        self._refresh_cleanup_obligations()
-        for session in sessions:
-            self._close_stale_session(session)
+        self.drive_shutdown_cleanup()
 
     def _settle_shutdown_obligation(
         self,

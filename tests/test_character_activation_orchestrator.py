@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import pytest
 from PySide6.QtCore import QObject, QUrl, Signal
@@ -1613,7 +1614,7 @@ def test_c5f4_a_d_e_bind_time_shutdown_owns_new_work_before_reentry() -> None:
     assert session_b is not None
     assert harness.playback.current is None
 
-    chat_state_during_cancel: list[str] = []
+    chat_state_during_cancel: list[tuple[str, bool]] = []
     original_cancel = harness.chat.cancel_chat_requests_for_activation
 
     def observe_cancel(
@@ -1623,7 +1624,9 @@ def test_c5f4_a_d_e_bind_time_shutdown_owns_new_work_before_reentry() -> None:
     ) -> tuple[str, ...]:
         if activation_id == activation_b.activation_id:
             obligation = harness.orchestrator._cleanup_obligations[activation_id]
-            chat_state_during_cancel.append(obligation.chat_state.value)
+            chat_state_during_cancel.append(
+                (obligation.chat_state.value, obligation.chat_in_flight)
+            )
         return original_cancel(activation_id, reason=reason)
 
     def bind_then_shutdown(activation: ActivationAttempt) -> bool:
@@ -1643,7 +1646,7 @@ def test_c5f4_a_d_e_bind_time_shutdown_owns_new_work_before_reentry() -> None:
 
     activation_id = activation_b.activation_id
     obligation = harness.orchestrator._cleanup_obligations[activation_id]
-    assert chat_state_during_cancel == ["complete"]
+    assert chat_state_during_cancel == [("pending", True)]
     assert not obligation.chat_pending
     assert not obligation.speech_pending
     assert obligation.playback_pending
@@ -2805,3 +2808,417 @@ def test_f7_failure_notification_shutdown_reentry_cleans_exactly_once() -> None:
     ]
     assert speech.invalidated == [(activation_id, "app_shutting_down")]
     assert orchestrator._cleanup_obligations == {}
+
+
+class RetryCleanupScript:
+    """Deterministic raising owner used by the A13 retry contract tests."""
+
+    def __init__(
+        self,
+        failures: int | dict[object, int] = 0,
+        *,
+        before_outcome: Callable[[object, int], None] | None = None,
+    ) -> None:
+        self.failures = failures
+        self.before_outcome = before_outcome
+        self.calls: list[tuple[object, str]] = []
+        self.call_counts: dict[object, int] = {}
+        self.successes: list[object] = []
+        self.in_flight: set[object] = set()
+        self.maximum_in_flight = 0
+
+    def _failure_limit(self, activation_id: object) -> int:
+        if isinstance(self.failures, dict):
+            return self.failures.get(activation_id, 0)
+        return self.failures
+
+    def invoke(self, activation_id: object, reason: str) -> tuple[str, ...]:
+        assert activation_id not in self.in_flight
+        assert activation_id not in self.successes
+        self.in_flight.add(activation_id)
+        self.maximum_in_flight = max(self.maximum_in_flight, len(self.in_flight))
+        count = self.call_counts.get(activation_id, 0) + 1
+        self.call_counts[activation_id] = count
+        self.calls.append((activation_id, reason))
+        try:
+            if self.before_outcome is not None:
+                self.before_outcome(activation_id, count)
+            if count <= self._failure_limit(activation_id):
+                raise RuntimeError("transient exact cleanup failure")
+            self.successes.append(activation_id)
+            return ("settled",)
+        finally:
+            self.in_flight.remove(activation_id)
+
+    def chat_callback(
+        self,
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        return self.invoke(activation_id, reason)
+
+    def speech_callback(
+        self,
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        return self.invoke(activation_id, reason)
+
+
+def test_a13_01_chat_failure_stays_pending_until_exact_redrive() -> None:
+    harness = make_harness(a_text_only=True)
+    script = RetryCleanupScript(failures=1)
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert harness.coordinator.snapshot.state is ProductActivationState.SHUTTING_DOWN
+    assert obligation.chat_state.value == "pending"
+    assert not obligation.chat_in_flight
+    assert script.call_counts[activation_id] == 1
+    assert not harness.orchestrator.shutdown_cleanup_complete
+
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[activation_id] == 2
+    assert script.successes == [activation_id]
+    assert harness.orchestrator.cleanup_obligation_count == 0
+    assert harness.orchestrator.shutdown_cleanup_complete
+
+
+def test_a13_02_speech_failure_stays_pending_until_exact_redrive() -> None:
+    harness = make_harness(a_text_only=True)
+    script = RetryCleanupScript(failures=1)
+    harness.speech.invalidate_activation = script.speech_callback  # type: ignore[method-assign]
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert obligation.speech_state.value == "pending"
+    assert obligation.chat_state.value == "complete"
+    assert script.call_counts[activation_id] == 1
+    assert not harness.orchestrator.shutdown_cleanup_complete
+
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[activation_id] == 2
+    assert script.successes == [activation_id]
+    assert harness.orchestrator.shutdown_cleanup_complete
+
+
+def test_a13_03_reentrant_redrive_does_not_recurse_same_owner() -> None:
+    harness = make_harness(a_text_only=True)
+    observations: list[tuple[int, bool, bool]] = []
+
+    def reenter(activation_id: object, count: int) -> None:
+        if count != 1:
+            return
+        obligation = harness.orchestrator._cleanup_obligations[activation_id]  # type: ignore[index]
+        nested_complete = harness.orchestrator.drive_shutdown_cleanup()
+        observations.append((count, obligation.chat_in_flight, nested_complete))
+
+    script = RetryCleanupScript(failures=1, before_outcome=reenter)
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert observations == [(1, True, False)]
+    assert script.call_counts[activation_id] == 1
+    assert obligation.chat_state.value == "pending"
+    assert not obligation.chat_in_flight
+
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[activation_id] == 2
+    assert script.successes == [activation_id]
+
+
+def test_a13_04_successful_callback_nested_progress_completes_once() -> None:
+    harness = make_harness(a_text_only=True)
+    nested_results: list[bool] = []
+
+    def reenter(_activation_id: object, count: int) -> None:
+        if count == 1:
+            nested_results.append(harness.orchestrator.drive_shutdown_cleanup())
+
+    script = RetryCleanupScript(before_outcome=reenter)
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    assert nested_results == [False]
+    assert script.call_counts[activation_id] == 1
+    assert script.successes == [activation_id]
+    assert harness.orchestrator.shutdown_cleanup_complete
+    assert harness.orchestrator.cleanup_obligation_count == 0
+
+
+def test_a13_05_permanent_failures_remain_bounded_until_success() -> None:
+    harness = make_harness(a_text_only=True)
+    script = RetryCleanupScript(failures=4)
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+    activation_id = harness.activation_a.activation_id
+
+    assert harness.coordinator.begin_shutdown()
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    for expected_count in range(1, 5):
+        assert script.call_counts[activation_id] == expected_count
+        assert harness.orchestrator._cleanup_obligations == {
+            activation_id: obligation
+        }
+        assert obligation.chat_state.value == "pending"
+        assert not obligation.chat_in_flight
+        if expected_count < 4:
+            assert not harness.orchestrator.drive_shutdown_cleanup()
+
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[activation_id] == 5
+    assert script.successes == [activation_id]
+    assert harness.orchestrator.cleanup_obligation_count == 0
+
+
+def test_a13_06_completed_shutdown_redrives_are_strict_noops() -> None:
+    harness = make_harness(a_text_only=True)
+    script = RetryCleanupScript()
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    assert harness.coordinator.begin_shutdown()
+    activation_id = harness.activation_a.activation_id
+    completed_calls = tuple(script.calls)
+
+    for _ in range(25):
+        assert harness.orchestrator.drive_shutdown_cleanup()
+
+    assert script.calls == list(completed_calls)
+    assert script.call_counts[activation_id] == 1
+    assert harness.orchestrator.cleanup_obligation_count == 0
+    assert harness.orchestrator.shutdown_cleanup_complete
+
+
+def test_a13_07_mixed_domains_retry_without_collapsing_physical_barriers() -> None:
+    harness = make_harness()
+    chat = RetryCleanupScript(failures=1)
+    speech = RetryCleanupScript()
+    harness.chat.cancel_chat_requests_for_activation = chat.chat_callback  # type: ignore[method-assign]
+    harness.speech.invalidate_activation = speech.speech_callback  # type: ignore[method-assign]
+    original_close = harness.sessions.close_session
+    close_attempts = 0
+
+    def fail_close_once(
+        session: CharacterSession,
+        reason: str = "character_switch",
+    ) -> CloseRequestResult:
+        nonlocal close_attempts
+        close_attempts += 1
+        if close_attempts == 1:
+            raise RuntimeError("transient Session close failure")
+        return original_close(session, reason)
+
+    harness.sessions.close_session = fail_close_once  # type: ignore[method-assign]
+    harness.playback.play_for(harness.activation_a)
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert chat.call_counts[activation_id] == 1
+    assert speech.call_counts[activation_id] == 1
+    assert obligation.chat_state.value == "pending"
+    assert obligation.speech_state.value == "complete"
+    assert obligation.playback_state.value == "pending"
+    assert not obligation.close_requested
+    assert close_attempts == 1
+
+    assert not harness.orchestrator.drive_shutdown_cleanup()
+    assert chat.call_counts[activation_id] == 2
+    assert speech.call_counts[activation_id] == 1
+    assert close_attempts == 2
+    assert obligation.close_requested
+    assert obligation.playback_state.value == "pending"
+    assert not harness.orchestrator.shutdown_cleanup_complete
+
+    harness.playback.release()
+    assert activation_id in harness.orchestrator._cleanup_obligations
+    assert harness.session_a is not None
+    harness.sessions.finish_logical_close(harness.session_a)
+    assert activation_id in harness.orchestrator._cleanup_obligations
+    harness.sessions.finish_retirement(harness.session_a)
+
+    assert harness.orchestrator.cleanup_obligation_count == 0
+    assert harness.orchestrator.shutdown_cleanup_complete
+    assert chat.call_counts[activation_id] == 2
+    assert speech.call_counts[activation_id] == 1
+
+
+def test_a13_08_existing_supersession_obligation_is_reused_on_shutdown() -> None:
+    harness = make_harness(a_text_only=True)
+    old_id = harness.activation_a.activation_id
+    script = RetryCleanupScript(failures={old_id: 2})
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    accepted = harness.orchestrator.activate(make_plan("b", text_only=True))
+    assert accepted.attempt is not None
+    retained = harness.orchestrator._cleanup_obligations[old_id]
+    assert script.call_counts[old_id] == 1
+
+    assert harness.coordinator.begin_shutdown()
+
+    assert harness.orchestrator._cleanup_obligations[old_id] is retained
+    assert script.call_counts[old_id] == 2
+    assert not harness.orchestrator.shutdown_cleanup_complete
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[old_id] == 3
+    assert script.successes.count(old_id) == 1
+    assert harness.orchestrator.cleanup_obligation_count == 0
+
+
+def test_a13_09_old_retry_is_exact_with_fresh_same_character_activation() -> None:
+    harness = make_harness(a_text_only=True)
+    old_id = harness.activation_a.activation_id
+    owned: dict[object, set[str]] = {old_id: {"old"}}
+    calls: dict[object, int] = {}
+    fresh_id: object | None = None
+    fresh_seen_during_old_retry: list[set[str]] = []
+
+    def cancel_exact(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        del reason
+        calls[activation_id] = calls.get(activation_id, 0) + 1
+        if activation_id == old_id and calls[activation_id] <= 2:
+            if fresh_id is not None:
+                fresh_seen_during_old_retry.append(set(owned[fresh_id]))
+            raise RuntimeError("old exact cleanup retry")
+        removed = tuple(owned.pop(activation_id, ()))
+        return removed
+
+    harness.chat.cancel_chat_requests_for_activation = cancel_exact  # type: ignore[method-assign]
+    accepted = harness.orchestrator.reactivate(make_plan("a", text_only=True))
+    assert accepted.attempt is not None
+    fresh_id = accepted.attempt.activation_id
+    assert fresh_id != old_id
+    owned[fresh_id] = {"fresh"}
+
+    assert harness.coordinator.begin_shutdown()
+
+    assert fresh_seen_during_old_retry == [{"fresh"}]
+    assert fresh_id not in owned
+    assert owned[old_id] == {"old"}
+    assert not harness.orchestrator.shutdown_cleanup_complete
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert owned == {}
+    assert calls[old_id] == 3
+    assert calls[fresh_id] == 1
+
+
+def test_a13_10_coordinator_closer_suppression_does_not_lose_retry() -> None:
+    harness = make_harness(a_text_only=True)
+    script = RetryCleanupScript(failures=1)
+    harness.chat.cancel_chat_requests_for_activation = script.chat_callback  # type: ignore[method-assign]
+
+    def unrelated_failing_closer() -> None:
+        raise RuntimeError("C-C1 suppresses closer exceptions")
+
+    harness.coordinator.register_shutdown_admission_closer(
+        unrelated_failing_closer
+    )
+
+    assert harness.coordinator.begin_shutdown()
+
+    activation_id = harness.activation_a.activation_id
+    assert harness.coordinator.shutdown_started
+    assert script.call_counts[activation_id] == 1
+    assert activation_id in harness.orchestrator._cleanup_obligations
+    assert not harness.orchestrator.shutdown_cleanup_complete
+    assert harness.orchestrator.drive_shutdown_cleanup()
+    assert script.call_counts[activation_id] == 2
+    assert harness.orchestrator.shutdown_cleanup_complete
+
+
+def test_a13_retryable_shutdown_cleanup_1000_cycle_stress(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(50, logger="app.services.character_activation_orchestrator")
+
+    for cycle in range(1000):
+        voice_cycle = cycle % 10 == 0
+        harness = make_harness(a_text_only=not voice_cycle)
+        chat_failures = cycle % 4
+        speech_failures = (cycle // 4) % 3
+        chat: RetryCleanupScript
+
+        def reenter_once(_activation_id: object, count: int) -> None:
+            if count == 1 and cycle % 7 == 0:
+                harness.orchestrator.drive_shutdown_cleanup()
+
+        chat = RetryCleanupScript(
+            failures=chat_failures,
+            before_outcome=reenter_once,
+        )
+        speech = RetryCleanupScript(failures=speech_failures)
+        harness.chat.cancel_chat_requests_for_activation = chat.chat_callback  # type: ignore[method-assign]
+        harness.speech.invalidate_activation = speech.speech_callback  # type: ignore[method-assign]
+
+        if voice_cycle:
+            harness.playback.play_for(harness.activation_a)
+            if cycle % 30 == 0:
+                original_close = harness.sessions.close_session
+                close_attempts = 0
+
+                def fail_close_once(
+                    session: CharacterSession,
+                    reason: str = "character_switch",
+                ) -> CloseRequestResult:
+                    nonlocal close_attempts
+                    close_attempts += 1
+                    if close_attempts == 1:
+                        raise RuntimeError("stress Session close failure")
+                    return original_close(session, reason)
+
+                harness.sessions.close_session = fail_close_once  # type: ignore[method-assign]
+        elif cycle % 20 == 1:
+            harness.orchestrator.activate(make_plan("b", text_only=True))
+        elif cycle % 20 == 2:
+            harness.orchestrator.reactivate(make_plan("a", text_only=True))
+
+        assert harness.coordinator.begin_shutdown()
+        maximum_obligations = harness.orchestrator.cleanup_obligation_count
+        for _ in range(8):
+            maximum_obligations = max(
+                maximum_obligations,
+                harness.orchestrator.cleanup_obligation_count,
+            )
+            harness.orchestrator.drive_shutdown_cleanup()
+            if all(
+                obligation.chat_state.value == "complete"
+                and obligation.speech_state.value == "complete"
+                for obligation in harness.orchestrator._cleanup_obligations.values()
+            ):
+                break
+
+        if voice_cycle:
+            if harness.playback.current is not None:
+                harness.playback.release()
+            assert harness.session_a is not None
+            if not harness.sessions.is_session_terminal(harness.session_a):
+                harness.sessions.finish_logical_close(harness.session_a)
+            if not harness.sessions.runtime_retirement_complete(harness.session_a):
+                harness.sessions.finish_retirement(harness.session_a)
+
+        assert harness.orchestrator.drive_shutdown_cleanup()
+        calls_after_drain = (tuple(chat.calls), tuple(speech.calls))
+        for _ in range(3):
+            assert harness.orchestrator.drive_shutdown_cleanup()
+        assert (tuple(chat.calls), tuple(speech.calls)) == calls_after_drain
+        assert harness.orchestrator.cleanup_obligation_count == 0
+        assert harness.orchestrator._cleanup_obligations == {}
+        assert not chat.in_flight
+        assert not speech.in_flight
+        assert len(chat.successes) == len(set(chat.successes))
+        assert len(speech.successes) == len(set(speech.successes))
+        assert maximum_obligations <= 2
