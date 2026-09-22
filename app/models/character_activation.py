@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from threading import RLock
 from typing import TypeAlias
 from uuid import uuid4
 
@@ -32,6 +33,70 @@ class ActivationId:
     @classmethod
     def create(cls) -> ActivationId:
         return cls(uuid4().hex)
+
+
+class ExactActivationAdmission:
+    """One-way, thread-safe start boundary for one exact activation.
+
+    The capability deliberately contains no cleanup ownership.  A successful
+    ``try_commit_start`` only proves that this exact capability was still open
+    at that linearization point.  Closing it prevents every later start commit
+    while already-created work remains owned by its normal lifecycle owner.
+    """
+
+    __slots__ = ("_activation_id", "_lock", "_state")
+
+    def __init__(self, activation_id: ActivationId) -> None:
+        self._activation_id = activation_id
+        self._lock = RLock()
+        self._state = "prepared"
+
+    @property
+    def activation_id(self) -> ActivationId:
+        return self._activation_id
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._state == "open"
+
+    def open(self, activation_id: ActivationId) -> None:
+        """Open exactly once before the attempt becomes externally visible."""
+
+        with self._lock:
+            if activation_id != self._activation_id:
+                raise ValueError("activation admission identity mismatch")
+            if self._state != "prepared":
+                raise RuntimeError("activation admission cannot be reopened")
+            self._state = "open"
+
+    def close(self, activation_id: ActivationId) -> bool:
+        """Synchronously and irreversibly reject all future start commits."""
+
+        with self._lock:
+            if activation_id != self._activation_id:
+                return False
+            if self._state == "closed":
+                return False
+            self._state = "closed"
+            return True
+
+    def try_commit_start(
+        self,
+        activation_id: ActivationId,
+        operation_id: str,
+    ) -> bool:
+        """Linearize one named physical/provider start against ``close``.
+
+        Operation identities are validated but intentionally not retained: the
+        request owner already enforces at-most-once dispatch, and retaining
+        completed identities here would turn admission into historical state.
+        """
+
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            return False
+        with self._lock:
+            return activation_id == self._activation_id and self._state == "open"
 
 
 @dataclass(frozen=True, slots=True)

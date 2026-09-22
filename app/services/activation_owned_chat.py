@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from app.models.character_activation import ActivationId
+from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
@@ -43,6 +43,7 @@ class ActivationOwnedChatRequest:
     character_id: str = field(init=False)
     display_name: str = field(init=False)
     instructions: str = field(init=False, repr=False)
+    admission: ExactActivationAdmission = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -51,6 +52,7 @@ class ActivationOwnedChatRequest:
         object.__setattr__(self, "character_id", self.activation.plan.character_id)
         object.__setattr__(self, "display_name", self.activation.plan.display_name)
         object.__setattr__(self, "instructions", self.activation.plan.instructions)
+        object.__setattr__(self, "admission", self.activation.admission)
 
 
 class ActivationOwnedChatRequestRegistry:

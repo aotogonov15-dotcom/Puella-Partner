@@ -592,6 +592,8 @@ class MainWindow(QMainWindow):
             instructions=record.ownership.instructions,
             interaction_id=interaction_id,
             provider_entry_gate=self._provider_entry_gate,
+            provider_entry_admission=record.ownership.admission,
+            activation_id=record.ownership.activation_id,
             provider_start_authorized=lambda owned=record.ownership: (
                 self._chat_provider_start_authorized(owned)
             ),

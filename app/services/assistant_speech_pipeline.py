@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
+from inspect import Parameter, signature
 import logging
 from pathlib import Path
 from time import perf_counter
@@ -33,6 +34,7 @@ from app.services.speech_playback_ownership import (
 )
 from app.services.streaming_text_chunker import StreamingTextChunker, TextChunk
 from app.services.tts_service import (
+    ActivationOwnedTtsRequestContext,
     TtsCancellation,
     TtsAcceptedRequestIdentity,
     TtsFailure,
@@ -151,6 +153,7 @@ class _SpeechChunkRecord:
     submission_token: TtsSubmissionToken | None = None
     request_id: str | None = None
     accepted_request: TtsAcceptedRequestIdentity | None = None
+    submission_resolved: bool = False
     output_path: Path | None = None
     reservation_key: str | None = None
     playback_item_id: str | None = None
@@ -228,7 +231,9 @@ class _CancellationOperation:
     interaction_id: str
     request_ids: tuple[str, ...]
     playback_item_ids: tuple[str, ...]
-    ready_outputs: tuple[tuple[str, str], ...]
+    ready_outputs: tuple[
+        tuple[str, str, TtsAcceptedRequestIdentity | None], ...
+    ]
 
 
 class AssistantSpeechPipeline(QObject):
@@ -275,12 +280,30 @@ class AssistantSpeechPipeline(QObject):
         self._activation_authorized = activation_authorized
         self._current_interaction_id: str | None = None
         self._interactions: dict[str, _Interaction] = {}
+        # ``_requests`` is the bounded compatibility/diagnostic view. Runtime
+        # correlation uses ``_live_requests`` exclusively.
         self._requests: dict[str, _SpeechChunkRecord] = {}
+        self._live_requests: dict[str, _SpeechChunkRecord] = {}
         self._submissions: dict[TtsSubmissionToken, _SpeechChunkRecord] = {}
+        # Exact, bounded tombstones distinguish this pipeline's delayed
+        # terminal callback from another pipeline sharing the same service.
+        self._retired_submissions: OrderedDict[TtsSubmissionToken, None] = (
+            OrderedDict()
+        )
+        self._retired_submission_limit = 256
+        self._retired_request_identities: OrderedDict[
+            TtsAcceptedRequestIdentity, None
+        ] = OrderedDict()
+        self._cleaned_output_identities: OrderedDict[
+            TtsAcceptedRequestIdentity, None
+        ] = OrderedDict()
         self._playback_items: dict[str, _SpeechChunkRecord] = {}
         self._speech_requests: dict[str, _SpeechChunkRecord] = {}
         self._physical_tts_requests: set[TtsAcceptedRequestIdentity] = set()
-        self._invalidated_activation_ids: set[ActivationId] = set()
+        self._interaction_history: OrderedDict[
+            str, tuple[SpeechInteractionMetrics, tuple[SpeechChunkSnapshot, ...]]
+        ] = OrderedDict()
+        self._interaction_history_limit = 256
         self._begin_generation = 0
         self._latest_eligible_begin_generation = 0
         self._cancellation_generation = 0
@@ -320,6 +343,49 @@ class AssistantSpeechPipeline(QObject):
     @property
     def accepts_new_interactions(self) -> bool:
         return self._accepts_new_interactions
+
+    @property
+    def live_interaction_count(self) -> int:
+        return sum(
+            interaction_id not in self._interaction_history
+            for interaction_id in self._interactions
+        )
+
+    @property
+    def live_request_index_count(self) -> int:
+        return len(self._live_requests)
+
+    @property
+    def live_submission_index_count(self) -> int:
+        return len(self._submissions)
+
+    @property
+    def retired_submission_count(self) -> int:
+        return len(self._retired_submissions)
+
+    @property
+    def retired_submission_limit(self) -> int:
+        return self._retired_submission_limit
+
+    @property
+    def retired_request_identity_count(self) -> int:
+        return len(self._retired_request_identities)
+
+    @property
+    def cleaned_output_identity_count(self) -> int:
+        return len(self._cleaned_output_identities)
+
+    @property
+    def live_playback_index_count(self) -> int:
+        return len(self._playback_items)
+
+    @property
+    def interaction_history_count(self) -> int:
+        return len(self._interaction_history)
+
+    @property
+    def interaction_history_limit(self) -> int:
+        return self._interaction_history_limit
 
     def is_quiescent(self) -> bool:
         """Whether shutdown admission is closed and all pipeline work settled."""
@@ -376,14 +442,18 @@ class AssistantSpeechPipeline(QObject):
         self, interaction_id: str
     ) -> SpeechInteractionStatus | None:
         interaction = self._interactions.get(interaction_id)
-        return interaction.status if interaction is not None else None
+        if interaction is not None:
+            return interaction.status
+        historical = self._interaction_history.get(interaction_id)
+        return historical[0].status if historical is not None else None
 
     def interaction_metrics(
         self, interaction_id: str
     ) -> SpeechInteractionMetrics | None:
         interaction = self._interactions.get(interaction_id)
         if interaction is None:
-            return None
+            historical = self._interaction_history.get(interaction_id)
+            return historical[0] if historical is not None else None
         return SpeechInteractionMetrics(
             interaction_id=interaction.interaction_id,
             status=interaction.status,
@@ -401,7 +471,8 @@ class AssistantSpeechPipeline(QObject):
     ) -> tuple[SpeechChunkSnapshot, ...]:
         interaction = self._interactions.get(interaction_id)
         if interaction is None:
-            return ()
+            historical = self._interaction_history.get(interaction_id)
+            return historical[1] if historical is not None else ()
         return tuple(chunk.snapshot() for chunk in interaction.chunks)
 
     @tracks_quiescence
@@ -548,6 +619,7 @@ class AssistantSpeechPipeline(QObject):
             outcome=SpeechInteractionStatus.TEXT_ONLY.value,
             code=reason,
         )
+        self._try_reclaim_interaction(interaction)
 
     @tracks_quiescence
     def feed_delta(self, interaction_id: str, raw_delta: str) -> None:
@@ -661,9 +733,8 @@ class AssistantSpeechPipeline(QObject):
         *,
         reason: str = "activation_superseded",
     ) -> tuple[str, ...]:
-        """Permanently remove audible authority from one exact activation."""
+        """Cancel live speech for one activation after product admission closes."""
 
-        self._invalidated_activation_ids.add(activation_id)
         targets = tuple(
             interaction
             for interaction in self._interactions.values()
@@ -742,8 +813,10 @@ class AssistantSpeechPipeline(QObject):
         ownership: SpeechInteractionOwnership,
     ) -> bool:
         return (
-            ownership.activation_id not in self._invalidated_activation_ids
-            and ownership.activation_id == ownership.activation.activation_id
+            ownership.activation_id == ownership.activation.activation_id
+            and ownership.admission is ownership.activation.admission
+            and ownership.admission.activation_id == ownership.activation_id
+            and ownership.admission.is_open
             and ownership.interaction_id == ownership.chat_request.request_id
             and ownership.activation is ownership.chat_request.activation
             and ownership.activation.has_authority
@@ -994,6 +1067,7 @@ class AssistantSpeechPipeline(QObject):
             # Establish correlation before generate(), which may synchronously emit.
             self._speech_requests[speech_request_id] = record
             self._requests[request_id] = record
+            self._live_requests[request_id] = record
             self._submissions[submission_token] = record
             log_chat_timing(
                 "speech_chunk_request",
@@ -1011,21 +1085,24 @@ class AssistantSpeechPipeline(QObject):
                     notify=False,
                 )
                 return
+            generate_kwargs: dict[str, object] = {
+                "reference_audio": interaction.voice.reference_audio,
+                "settings": interaction.voice.settings,
+                "request_id": request_id,
+            }
             if self._uses_submission_binding:
-                self._tts_service.generate(
-                    record.speech_text or "",
-                    reference_audio=interaction.voice.reference_audio,
-                    settings=interaction.voice.settings,
-                    request_id=request_id,
-                    submission_token=submission_token,
+                generate_kwargs["submission_token"] = submission_token
+            if interaction.ownership is not None:
+                context = ActivationOwnedTtsRequestContext.capture(
+                    interaction.ownership.activation,
+                    operation_id=request_id,
                 )
-            else:
-                self._tts_service.generate(
-                    record.speech_text or "",
-                    reference_audio=interaction.voice.reference_audio,
-                    settings=interaction.voice.settings,
-                    request_id=request_id,
-                )
+                if self._generate_accepts_activation_context():
+                    generate_kwargs["activation_context"] = context
+            self._tts_service.generate(
+                record.speech_text or "",
+                **generate_kwargs,
+            )
 
         if (
             interaction.status is SpeechInteractionStatus.ACTIVE
@@ -1039,6 +1116,19 @@ class AssistantSpeechPipeline(QObject):
                 notify=False,
             )
 
+    def _generate_accepts_activation_context(self) -> bool:
+        """Keep old test/service adapters explicit without weakening production."""
+
+        generate = self._tts_service.generate
+        try:
+            parameters = signature(generate).parameters
+        except (TypeError, ValueError):
+            return False
+        return "activation_context" in parameters or any(
+            parameter.kind is Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
     @tracks_quiescence
     def _on_generation_submission_accepted(
         self,
@@ -1050,16 +1140,22 @@ class AssistantSpeechPipeline(QObject):
         if record is None:
             return
         self._bind_accepted_request(record, event.accepted_request)
+        interaction = self._interactions.get(record.interaction_id)
+        if interaction is not None:
+            self._try_reclaim_interaction(interaction)
 
     @tracks_quiescence
     def _on_generation_request_accepted(
         self,
         identity: TtsAcceptedRequestIdentity,
     ) -> None:
-        record = self._requests.get(identity.request_id)
+        record = self._live_requests.get(identity.request_id)
         if record is None:
             return
         self._bind_accepted_request(record, identity)
+        interaction = self._interactions.get(record.interaction_id)
+        if interaction is not None:
+            self._try_reclaim_interaction(interaction)
 
     def _bind_accepted_request(
         self,
@@ -1068,6 +1164,7 @@ class AssistantSpeechPipeline(QObject):
     ) -> None:
         if record.request_id != identity.request_id:
             return
+        record.submission_resolved = True
         if record.accepted_request is None:
             record.accepted_request = identity
             self._physical_tts_requests.add(identity)
@@ -1084,12 +1181,22 @@ class AssistantSpeechPipeline(QObject):
             result.submission_token,
         )
         if record is None:
-            if not self._uses_submission_binding:
-                self._tts_service.discard_generated_output(
+            # Submission tokens are private source-pipeline identities. An
+            # unknown token belongs to another pipeline; a retired local token
+            # is a delayed callback whose exact output still needs cleanup.
+            identity = result.accepted_request
+            if (
+                result.submission_token is None
+                or result.submission_token in self._retired_submissions
+                or identity in self._retired_request_identities
+            ):
+                self._discard_exact_output(
                     result.request_id,
-                    reservation_key=result.reservation_key,
+                    result.reservation_key,
+                    identity,
                 )
             return
+        record.submission_resolved = True
         identity = result.accepted_request
         if record.accepted_request is None:
             # Compatibility for simple service fakes; production establishes
@@ -1097,9 +1204,10 @@ class AssistantSpeechPipeline(QObject):
             record.accepted_request = identity
             self._physical_tts_requests.add(identity)
         elif record.accepted_request != identity:
-            self._tts_service.discard_generated_output(
+            self._discard_exact_output(
                 result.request_id,
-                reservation_key=result.reservation_key,
+                result.reservation_key,
+                identity,
             )
             return
         normalized_output = result.output_path.expanduser().resolve(strict=False)
@@ -1131,9 +1239,10 @@ class AssistantSpeechPipeline(QObject):
                     "inconsistent duplicate TTS successを破棄しました。",
                     notify=False,
                 )
-            self._tts_service.discard_generated_output(
+            self._discard_exact_output(
                 result.request_id,
-                reservation_key=result.reservation_key,
+                result.reservation_key,
+                identity,
             )
             return
 
@@ -1158,9 +1267,10 @@ class AssistantSpeechPipeline(QObject):
                     "late TTS successの所有権は失効しています。",
                     notify=False,
                 )
-            self._tts_service.discard_generated_output(
+            self._discard_exact_output(
                 result.request_id,
-                reservation_key=result.reservation_key,
+                result.reservation_key,
+                identity,
             )
             return
         if (
@@ -1188,9 +1298,10 @@ class AssistantSpeechPipeline(QObject):
                     "音声serviceの終了中に生成が完了したため再生を取り消しました。",
                     notify=False,
                 )
-            self._tts_service.discard_generated_output(
+            self._discard_exact_output(
                 result.request_id,
-                reservation_key=result.reservation_key,
+                result.reservation_key,
+                identity,
             )
             return
         if (
@@ -1214,9 +1325,10 @@ class AssistantSpeechPipeline(QObject):
                     "late TTS successの所有権は失効しています。",
                     notify=False,
                 )
-            self._tts_service.discard_generated_output(
+            self._discard_exact_output(
                 result.request_id,
-                reservation_key=result.reservation_key,
+                result.reservation_key,
+                identity,
             )
             return
 
@@ -1308,9 +1420,10 @@ class AssistantSpeechPipeline(QObject):
                     reservation_owns_failure
                     and record.reservation_key is not None
                 ):
-                    self._tts_service.discard_generated_output(
+                    self._discard_exact_output(
                         record.request_id,
-                        reservation_key=record.reservation_key,
+                        record.reservation_key,
+                        record.accepted_request,
                     )
                 if reservation_owns_failure:
                     record.status = SpeechChunkStatus.FAILED
@@ -1446,7 +1559,10 @@ class AssistantSpeechPipeline(QObject):
             failure.request_id,
             failure.submission_token,
         )
-        if record is None or record.status is not SpeechChunkStatus.GENERATING:
+        if record is None:
+            return
+        record.submission_resolved = True
+        if record.status is not SpeechChunkStatus.GENERATING:
             return
         if failure.accepted_request is None:
             if record.accepted_request is not None:
@@ -1488,7 +1604,10 @@ class AssistantSpeechPipeline(QObject):
             cancellation.request_id,
             cancellation.submission_token,
         )
-        if record is None or record.status is not SpeechChunkStatus.GENERATING:
+        if record is None:
+            return
+        record.submission_resolved = True
+        if record.status is not SpeechChunkStatus.GENERATING:
             return
         if cancellation.accepted_request is None:
             if record.accepted_request is not None:
@@ -1521,16 +1640,50 @@ class AssistantSpeechPipeline(QObject):
             return self._submissions.get(submission_token)
         if self._uses_submission_binding:
             return None
-        return self._requests.get(request_id)
+        return self._live_requests.get(request_id)
+
+    def _discard_exact_output(
+        self,
+        request_id: str,
+        reservation_key: str,
+        identity: TtsAcceptedRequestIdentity | None,
+    ) -> bool:
+        """Hand off cleanup once for one immutable accepted output identity."""
+
+        if identity is not None and identity in self._cleaned_output_identities:
+            return False
+        discarded = self._tts_service.discard_generated_output(
+            request_id,
+            reservation_key=reservation_key,
+        )
+        if identity is not None:
+            self._cleaned_output_identities[identity] = None
+            self._cleaned_output_identities.move_to_end(identity)
+            while (
+                len(self._cleaned_output_identities)
+                > self._retired_submission_limit
+            ):
+                self._cleaned_output_identities.popitem(last=False)
+        return discarded
 
     @tracks_quiescence
     def _on_request_physically_completed(
         self,
         identity: TtsAcceptedRequestIdentity,
     ) -> None:
-        self._refill_after_physical_terminal(
-            self._claim_physical_tts_terminal(identity)
+        record = next(
+            (
+                candidate
+                for candidate in self._live_requests.values()
+                if candidate.accepted_request == identity
+            ),
+            None,
         )
+        self._refill_after_physical_terminal(self._claim_physical_tts_terminal(identity))
+        if record is not None:
+            interaction = self._interactions.get(record.interaction_id)
+            if interaction is not None:
+                self._try_reclaim_interaction(interaction)
 
     @tracks_quiescence
     def _on_playback_started(self, event: PlaybackQueueStarted) -> None:
@@ -1663,6 +1816,9 @@ class AssistantSpeechPipeline(QObject):
         ):
             return
         self._release_record_output(record, event.item.path)
+        interaction = self._interactions.get(record.interaction_id)
+        if interaction is not None:
+            self._try_reclaim_interaction(interaction)
 
     @staticmethod
     def _playback_event_matches(
@@ -1735,7 +1891,11 @@ class AssistantSpeechPipeline(QObject):
             if chunk.playback_item_id is not None and not chunk.output_released
         )
         ready_outputs = tuple(
-            (chunk.request_id, chunk.reservation_key)
+            (
+                chunk.request_id,
+                chunk.reservation_key,
+                chunk.accepted_request,
+            )
             for chunk in interaction.chunks
             if chunk.status is SpeechChunkStatus.READY
             and chunk.request_id is not None
@@ -1774,10 +1934,11 @@ class AssistantSpeechPipeline(QObject):
 
         if operation.request_ids:
             self._tts_service.cancel_pending(operation.request_ids)
-        for request_id, reservation_key in operation.ready_outputs:
-            self._tts_service.discard_generated_output(
+        for request_id, reservation_key, accepted_request in operation.ready_outputs:
+            self._discard_exact_output(
                 request_id,
-                reservation_key=reservation_key,
+                reservation_key,
+                accepted_request,
             )
         if operation.playback_item_ids:
             self._playback_queue.cancel_items(operation.playback_item_ids)
@@ -1797,6 +1958,7 @@ class AssistantSpeechPipeline(QObject):
                     chunk_index,
                 )
             )
+        self._try_reclaim_interaction(interaction)
 
     def _claim_physical_tts_terminal(
         self,
@@ -1860,3 +2022,97 @@ class AssistantSpeechPipeline(QObject):
                 ),
             )
             self.interaction_completed.emit(interaction.interaction_id)
+            self._try_reclaim_interaction(interaction)
+
+    def _try_reclaim_interaction(self, interaction: _Interaction) -> bool:
+        """Move only fully settled correctness state into bounded diagnostics."""
+
+        if interaction.status is SpeechInteractionStatus.ACTIVE:
+            return False
+        for record in interaction.chunks:
+            if record.enqueue_reservation is not None or record.outstanding_accounted:
+                return False
+            if record.request_id is not None and not record.submission_resolved:
+                return False
+            if (
+                record.accepted_request is not None
+                and record.accepted_request in self._physical_tts_requests
+            ):
+                return False
+            if record.status in {
+                SpeechChunkStatus.GENERATING,
+                SpeechChunkStatus.READY,
+                SpeechChunkStatus.QUEUED,
+                SpeechChunkStatus.PLAYING,
+            }:
+                return False
+            if record.playback_item_id is not None and not record.output_released:
+                return False
+
+        metrics = SpeechInteractionMetrics(
+            interaction_id=interaction.interaction_id,
+            status=interaction.status,
+            terminal_reason=interaction.terminal_reason,
+            user_submitted_at=interaction.user_submitted_at,
+            first_playback_started_at=interaction.first_playback_started_at,
+            user_submit_to_first_playback_ms=(
+                interaction.user_submit_to_first_playback_ms
+            ),
+            final_playback_completed_at=interaction.final_playback_completed_at,
+        )
+        snapshots = tuple(record.snapshot() for record in interaction.chunks)
+        self._interaction_history[interaction.interaction_id] = (metrics, snapshots)
+        self._interaction_history.move_to_end(interaction.interaction_id)
+        while len(self._interaction_history) > self._interaction_history_limit:
+            evicted_id, _evicted = self._interaction_history.popitem(last=False)
+            evicted = self._interactions.get(evicted_id)
+            if (
+                evicted is not None
+                and evicted.status is not SpeechInteractionStatus.ACTIVE
+            ):
+                del self._interactions[evicted_id]
+            for request_id, record in tuple(self._requests.items()):
+                if record.interaction_id == evicted_id:
+                    del self._requests[request_id]
+
+        for record in interaction.chunks:
+            if record.accepted_request is not None:
+                self._retired_request_identities[record.accepted_request] = None
+                self._retired_request_identities.move_to_end(
+                    record.accepted_request
+                )
+                while (
+                    len(self._retired_request_identities)
+                    > self._retired_submission_limit
+                ):
+                    self._retired_request_identities.popitem(last=False)
+            if (
+                record.request_id is not None
+                and self._live_requests.get(record.request_id) is record
+            ):
+                del self._live_requests[record.request_id]
+            if (
+                record.submission_token is not None
+                and self._submissions.get(record.submission_token) is record
+            ):
+                del self._submissions[record.submission_token]
+                self._retired_submissions[record.submission_token] = None
+                self._retired_submissions.move_to_end(record.submission_token)
+                while (
+                    len(self._retired_submissions)
+                    > self._retired_submission_limit
+                ):
+                    self._retired_submissions.popitem(last=False)
+            if (
+                record.speech_request_id is not None
+                and self._speech_requests.get(record.speech_request_id) is record
+            ):
+                del self._speech_requests[record.speech_request_id]
+            if (
+                record.playback_item_id is not None
+                and self._playback_items.get(record.playback_item_id) is record
+            ):
+                del self._playback_items[record.playback_item_id]
+        # Keep the bounded object as a compatibility diagnostic view. All
+        # correctness indexes above are gone, so stale callbacks cannot find it.
+        return True

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
+from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.services.openai_chat_service import (
     OpenAIChatService,
@@ -73,10 +74,18 @@ class ChatWorkerControl:
     def __init__(
         self,
         provider_entry_gate: ChatProviderEntryGate | None = None,
+        provider_entry_admission: ExactActivationAdmission | None = None,
+        activation_id: ActivationId | None = None,
+        provider_operation_id: str | None = None,
     ) -> None:
         self._stop_requested = Event()
         self._state_lock = RLock()
         self._provider_entry_gate = provider_entry_gate or ChatProviderEntryGate()
+        if (provider_entry_admission is None) != (activation_id is None):
+            raise ValueError("exact provider admission requires an ActivationId")
+        self._provider_entry_admission = provider_entry_admission
+        self._activation_id = activation_id
+        self._provider_operation_id = provider_operation_id
         self._run_started = False
         self._provider_entry_committed = False
         self._terminal_kind: ChatWorkerTerminalKind | None = None
@@ -124,8 +133,24 @@ class ChatWorkerControl:
                 nonlocal committed_by_this_call
                 committed_by_this_call = self._commit_provider_entry()
 
+            def authorize_exact_start() -> bool:
+                try:
+                    if not bool(authorization()):
+                        return False
+                except Exception:
+                    return False
+                admission = self._provider_entry_admission
+                activation_id = self._activation_id
+                if admission is None or activation_id is None:
+                    # Explicit compatibility adapter for non-activation workers.
+                    return True
+                return admission.try_commit_start(
+                    activation_id,
+                    self._provider_operation_id or "chat-provider-entry",
+                )
+
             if not self._provider_entry_gate.commit(
-                authorization,
+                authorize_exact_start,
                 commit_this_call,
             ):
                 return False
@@ -188,6 +213,8 @@ class ChatWorker(QRunnable):
         interaction_id: str | None = None,
         control: ChatWorkerControl | None = None,
         provider_entry_gate: ChatProviderEntryGate | None = None,
+        provider_entry_admission: ExactActivationAdmission | None = None,
+        activation_id: ActivationId | None = None,
         provider_start_authorized: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
@@ -200,7 +227,12 @@ class ChatWorker(QRunnable):
             raise ValueError(
                 "provider_entry_gate must be supplied through ChatWorkerControl"
             )
-        self.control = control or ChatWorkerControl(provider_entry_gate)
+        self.control = control or ChatWorkerControl(
+            provider_entry_gate,
+            provider_entry_admission=provider_entry_admission,
+            activation_id=activation_id,
+            provider_operation_id=self.interaction_id,
+        )
         self._provider_start_authorized = provider_start_authorized or (lambda: True)
         self.signals = ChatWorkerSignals()
 

@@ -22,6 +22,7 @@ from app.models.character_session import (
     ResolvedCharacterLora,
 )
 from app.services.tts_service import (
+    ActivationOwnedTtsRequestContext,
     EXPLICIT_CHARACTER_SESSION_MODE,
     EXPLICIT_CHARACTER_SESSION_PROTOCOL_VERSION,
     PreparedVoiceBinding,
@@ -31,6 +32,7 @@ from app.services.tts_service import (
     TtsCharacterClaimResult,
     TtsCharacterVoice,
     TtsPreloadCancellation,
+    TtsPreloadCompletionReceipt,
     TtsPreloadFailure,
     TtsPreloadPhysicalState,
     TtsPreloadResult,
@@ -109,7 +111,7 @@ class CharacterSessionManager(QObject):
             CharacterSession,
             tuple[
                 ActivationAttempt,
-                Callable[[ActivationAttempt], bool],
+                Callable[[ActivationAttempt], bool] | None,
             ],
         ] = WeakKeyDictionary()
         self._failure_handoffs: WeakKeyDictionary[
@@ -120,6 +122,9 @@ class CharacterSessionManager(QObject):
             ],
         ] = WeakKeyDictionary()
         self._failure_handed_off: WeakSet[CharacterSession] = WeakSet()
+        self._preload_completion_receipts: WeakKeyDictionary[
+            CharacterSession, TtsPreloadCompletionReceipt
+        ] = WeakKeyDictionary()
 
         tts_service.preload_succeeded.connect(self._on_preload_succeeded)
         tts_service.preload_failed.connect(self._on_preload_failed)
@@ -211,7 +216,7 @@ class CharacterSessionManager(QObject):
         self,
         expected_session: CharacterSession,
         activation: ActivationAttempt,
-        authorize: Callable[[ActivationAttempt], bool],
+        authorize: Callable[[ActivationAttempt], bool] | None = None,
     ) -> bool:
         """Bind one reserved Session to its exact activation admission."""
 
@@ -321,8 +326,18 @@ class CharacterSessionManager(QObject):
         }
         admission = self._work_admissions.get(expected_session)
         if admission is not None:
-            preload_kwargs["work_admission"] = admission[0]
+            preload_kwargs["activation_context"] = (
+                ActivationOwnedTtsRequestContext.capture(
+                    admission[0],
+                    operation_id=request_id,
+                    character_session_id=expected_session.character_session_id,
+                )
+            )
         acceptance = self._tts_service.preload_character_session(**preload_kwargs)
+        if acceptance.completion_receipt is not None:
+            self._preload_completion_receipts[expected_session] = (
+                acceptance.completion_receipt
+            )
         if (
             acceptance.request_id == request_id
             and acceptance.physical_state
@@ -348,11 +363,9 @@ class CharacterSessionManager(QObject):
             return SessionBeginResult.STARTED
         worker_generation = acceptance.worker_generation
         if worker_generation is None:
-            worker_generation = (
-                self._tts_service.character_session_preload_worker_generation(
-                    request_id=request_id,
-                    character_session_id=expected_session.character_session_id,
-                )
+            worker_generation = self._preload_worker_generation(
+                expected_session,
+                request_id,
             )
         if worker_generation is not None:
             if expected_session.worker_generation not in {
@@ -446,11 +459,9 @@ class CharacterSessionManager(QObject):
             and session.preload_attempt_phase
             is not CharacterPreloadAttemptPhase.RESERVED
         ):
-            worker_generation = (
-                self._tts_service.character_session_preload_worker_generation(
-                    request_id=session.preload_attempt_id,
-                    character_session_id=session.character_session_id,
-                )
+            worker_generation = self._preload_worker_generation(
+                session,
+                session.preload_attempt_id,
             )
             if worker_generation is not None:
                 session.worker_generation = worker_generation
@@ -627,11 +638,9 @@ class CharacterSessionManager(QObject):
         ):
             worker_generation = result.worker_generation
             if worker_generation is None:
-                worker_generation = (
-                    self._tts_service.character_session_preload_worker_generation(
-                        request_id=result.request_id,
-                        character_session_id=session.character_session_id,
-                    )
+                worker_generation = self._preload_worker_generation(
+                    session,
+                    result.request_id,
                 )
             if worker_generation is not None:
                 session.worker_generation = worker_generation
@@ -648,10 +657,7 @@ class CharacterSessionManager(QObject):
                         message="explicit character session preload responseが不正です。",
                     ),
                 )
-            elif self._tts_service.character_session_preload_retirement_complete(
-                request_id=result.request_id,
-                character_session_id=session.character_session_id,
-            ):
+            elif self._preload_retirement_complete(session, result.request_id):
                 session.preload_attempt_id = None
                 session.preload_attempt_phase = None
                 self._fail_without_runtime(
@@ -710,6 +716,7 @@ class CharacterSessionManager(QObject):
             character_voice,
             worker_generation=result.worker_generation,
             request_id=request_id,
+            activation_context=self._activation_context(session, request_id),
         )
 
     def _on_preload_failed(self, failure: TtsPreloadFailure) -> None:
@@ -753,11 +760,9 @@ class CharacterSessionManager(QObject):
         )
         worker_generation = failure.worker_generation
         if worker_generation is None:
-            worker_generation = (
-                self._tts_service.character_session_preload_worker_generation(
-                    request_id=failure.request_id,
-                    character_session_id=session.character_session_id,
-                )
+            worker_generation = self._preload_worker_generation(
+                session,
+                failure.request_id,
             )
         if worker_generation is not None:
             session.worker_generation = worker_generation
@@ -766,10 +771,7 @@ class CharacterSessionManager(QObject):
         if session.worker_generation is not None:
             self._fail_after_runtime(session, recorded)
             return
-        if self._tts_service.character_session_preload_retirement_complete(
-            request_id=failure.request_id,
-            character_session_id=session.character_session_id,
-        ):
+        if self._preload_retirement_complete(session, failure.request_id):
             session.preload_attempt_id = None
             session.preload_attempt_phase = None
             self._fail_without_runtime(
@@ -794,11 +796,9 @@ class CharacterSessionManager(QObject):
             current.pending_preload_request_id = None
             worker_generation = event.worker_generation
             if worker_generation is None:
-                worker_generation = (
-                    self._tts_service.character_session_preload_worker_generation(
-                        request_id=event.request_id,
-                        character_session_id=current.character_session_id,
-                    )
+                worker_generation = self._preload_worker_generation(
+                    current,
+                    event.request_id,
                 )
             if worker_generation is not None:
                 if current.worker_generation not in {
@@ -816,10 +816,7 @@ class CharacterSessionManager(QObject):
                     CharacterPreloadAttemptPhase.MATERIALIZED
                 )
                 return
-            if not self._tts_service.character_session_preload_retirement_complete(
-                request_id=event.request_id,
-                character_session_id=current.character_session_id,
-            ):
+            if not self._preload_retirement_complete(current, event.request_id):
                 return
             current.preload_attempt_id = None
             current.preload_attempt_phase = None
@@ -841,11 +838,9 @@ class CharacterSessionManager(QObject):
             )
             worker_generation = event.worker_generation
             if worker_generation is None:
-                worker_generation = (
-                    self._tts_service.character_session_preload_worker_generation(
-                        request_id=event.request_id,
-                        character_session_id=session.character_session_id,
-                    )
+                worker_generation = self._preload_worker_generation(
+                    session,
+                    event.request_id,
                 )
             if worker_generation is not None:
                 session.worker_generation = worker_generation
@@ -854,10 +849,7 @@ class CharacterSessionManager(QObject):
                 )
             if session.worker_generation is not None:
                 self._fail_after_runtime(session, failure)
-            elif self._tts_service.character_session_preload_retirement_complete(
-                request_id=event.request_id,
-                character_session_id=session.character_session_id,
-            ):
+            elif self._preload_retirement_complete(session, event.request_id):
                 session.preload_attempt_id = None
                 session.preload_attempt_phase = None
                 self._fail_without_runtime(
@@ -963,6 +955,7 @@ class CharacterSessionManager(QObject):
             runtime_generation=session.runtime_generation,
             worker_generation=session.worker_generation,
             retirement_required_on_cancel=True,
+            activation_context=self._activation_context(session, request_id),
         )
 
     def _on_claim_failed(self, failure: TtsCharacterClaimFailure) -> None:
@@ -1336,10 +1329,62 @@ class CharacterSessionManager(QObject):
             # Legacy C-C2 callers have no product activation to correlate.
             return True
         activation, authorize = admission
+        if not activation.admits_new_work:
+            return False
+        if authorize is None:
+            return True
         try:
             return bool(authorize(activation))
         except Exception:
             return False
+
+    def _activation_context(
+        self,
+        session: CharacterSession,
+        request_id: str,
+    ) -> ActivationOwnedTtsRequestContext | None:
+        admission = self._work_admissions.get(session)
+        if admission is None:
+            return None
+        return ActivationOwnedTtsRequestContext.capture(
+            admission[0],
+            operation_id=request_id,
+            character_session_id=session.character_session_id,
+        )
+
+    def _preload_worker_generation(
+        self,
+        session: CharacterSession,
+        request_id: str,
+    ) -> int | None:
+        receipt = self._preload_completion_receipts.get(session)
+        if (
+            receipt is not None
+            and receipt.request_id == request_id
+            and receipt.character_session_id == session.character_session_id
+        ):
+            return receipt.worker_generation
+        return self._tts_service.character_session_preload_worker_generation(
+            request_id=request_id,
+            character_session_id=session.character_session_id,
+        )
+
+    def _preload_retirement_complete(
+        self,
+        session: CharacterSession,
+        request_id: str,
+    ) -> bool:
+        receipt = self._preload_completion_receipts.get(session)
+        if (
+            receipt is not None
+            and receipt.request_id == request_id
+            and receipt.character_session_id == session.character_session_id
+        ):
+            return receipt.terminal
+        return self._tts_service.character_session_preload_retirement_complete(
+            request_id=request_id,
+            character_session_id=session.character_session_id,
+        )
 
     def _is_current_closing(self, session: CharacterSession) -> bool:
         return (
@@ -1622,7 +1667,9 @@ class CharacterSessionManager(QObject):
             handed_off = bool(handoff(activation, session, failure))
         except Exception:
             handed_off = False
-        if handed_off or not authorize(activation):
+        if handed_off or not activation.admits_new_work or (
+            authorize is not None and not authorize(activation)
+        ):
             self._failure_handed_off.add(session)
             return True
         return False

@@ -8,6 +8,7 @@ correlation across callback re-entry.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
@@ -186,7 +187,10 @@ class CharacterActivationOrchestrator(QObject):
                 self._current_activation,
                 session=self._current_session,
             )
-        self._stage_history: list[CharacterSwitchSnapshot] = []
+        self._stage_history_limit = 512
+        self._stage_history: deque[CharacterSwitchSnapshot] = deque(
+            maxlen=self._stage_history_limit
+        )
         self._advancing = False
         self._advance_pending = False
         self._stage_admission_open = True
@@ -220,6 +224,14 @@ class CharacterActivationOrchestrator(QObject):
     @property
     def stage_history(self) -> tuple[CharacterSwitchSnapshot, ...]:
         return tuple(self._stage_history)
+
+    @property
+    def stage_history_limit(self) -> int:
+        return self._stage_history_limit
+
+    @property
+    def cleanup_obligation_count(self) -> int:
+        return len(self._cleanup_obligations)
 
     def activate(self, plan: CharacterActivationPlan) -> ActivationRequestResult:
         """Accept the latest valid plan and start or retarget orchestration."""
@@ -604,7 +616,6 @@ class CharacterActivationOrchestrator(QObject):
                 admitted = bind_admission(
                     session,
                     operation.attempt,
-                    self._coordinator.can_start_work,
                 )
             except Exception as exc:
                 self._report_failure(

@@ -7,7 +7,7 @@ import logging
 import ntpath
 import os
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
+from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.services.owned_wav_registry import (
     DEFAULT_CLEANUP_RETRY_DELAYS_MS,
     OwnedWavFact,
@@ -141,6 +142,58 @@ class TtsAcceptedRequestIdentity:
 @dataclass(frozen=True, eq=False)
 class TtsSubmissionToken:
     """Opaque identity for one exact caller invocation of generate()."""
+
+
+@dataclass(frozen=True)
+class ActivationOwnedTtsRequestContext:
+    """Immutable exact-attempt ownership captured by activation TTS work."""
+
+    activation_id: ActivationId
+    admission: ExactActivationAdmission
+    operation_id: str
+    character_session_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.admission.activation_id != self.activation_id:
+            raise ValueError("TTS activation context capability mismatch")
+        if not isinstance(self.operation_id, str) or not self.operation_id.strip():
+            raise ValueError("TTS activation operation_id must not be empty")
+        if self.character_session_id is not None and (
+            not isinstance(self.character_session_id, str)
+            or not self.character_session_id.strip()
+        ):
+            raise ValueError("TTS character_session_id must not be empty")
+
+    @classmethod
+    def capture(
+        cls,
+        activation: object,
+        *,
+        operation_id: str,
+        character_session_id: str | None = None,
+    ) -> ActivationOwnedTtsRequestContext:
+        activation_id = getattr(activation, "activation_id", None)
+        admission = getattr(activation, "admission", None)
+        if not isinstance(activation_id, ActivationId) or not isinstance(
+            admission, ExactActivationAdmission
+        ):
+            raise TypeError("activation-owned TTS work requires exact admission")
+        return cls(
+            activation_id,
+            admission,
+            operation_id,
+            character_session_id,
+        )
+
+    @property
+    def is_open(self) -> bool:
+        return self.admission.is_open
+
+    def try_commit(self, boundary: str) -> bool:
+        return self.admission.try_commit_start(
+            self.activation_id,
+            f"{self.operation_id}:{boundary}",
+        )
 
 
 @dataclass(frozen=True)
@@ -463,12 +516,67 @@ class TtsPreloadPhysicalState(str, Enum):
     CONCLUSIVELY_UNALLOCATED = "conclusively_unallocated"
 
 
+class TtsPreloadCompletionReceipt:
+    """Consumer-owned exact physical fact after live provenance handoff."""
+
+    __slots__ = (
+        "_request_id",
+        "_character_session_id",
+        "_physical_state",
+        "_worker_generation",
+    )
+
+    def __init__(self, request_id: str, character_session_id: str) -> None:
+        self._request_id = request_id
+        self._character_session_id = character_session_id
+        self._physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+        self._worker_generation: int | None = None
+
+    @property
+    def request_id(self) -> str:
+        return self._request_id
+
+    @property
+    def character_session_id(self) -> str:
+        return self._character_session_id
+
+    @property
+    def physical_state(self) -> TtsPreloadPhysicalState:
+        return self._physical_state
+
+    @property
+    def worker_generation(self) -> int | None:
+        return self._worker_generation
+
+    @property
+    def terminal(self) -> bool:
+        return self._physical_state in {
+            TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
+            TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
+        }
+
+    def _synchronize(
+        self,
+        physical_state: TtsPreloadPhysicalState,
+        worker_generation: int | None,
+    ) -> None:
+        """Advance the service-owned fact without exposing consumer mutation."""
+
+        self._physical_state = physical_state
+        self._worker_generation = (
+            worker_generation
+            if physical_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+            else None
+        )
+
+
 @dataclass(frozen=True)
 class TtsPreloadAcceptance:
     request_id: str
     worker_generation: int | None
     accepted: bool
     physical_state: TtsPreloadPhysicalState
+    completion_receipt: TtsPreloadCompletionReceipt | None = None
 
 
 @dataclass(frozen=True)
@@ -515,6 +623,7 @@ class _QueuedGenerationRequest:
     is_first_request: bool
     worker_startup_required: bool
     submission_token: TtsSubmissionToken | None
+    activation_context: ActivationOwnedTtsRequestContext | None = None
     runtime_generation: str | None = None
     character_session_id: str | None = None
     required_worker_generation: int | None = None
@@ -539,6 +648,7 @@ class _QueuedPreloadRequest:
     character_session_mode: str | None = None
     lifecycle_owner_id: str | None = None
     work_admission: object | None = None
+    activation_context: ActivationOwnedTtsRequestContext | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -557,6 +667,7 @@ class _QueuedPrepareVoiceRequest:
     reference: VoiceReferenceSnapshot
     reference_epoch: int
     speculative: bool
+    activation_context: ActivationOwnedTtsRequestContext | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -581,6 +692,7 @@ class _QueuedCharacterClaimRequest:
     runtime_generation: str
     required_worker_generation: int
     character_voice: TtsCharacterVoice
+    activation_context: ActivationOwnedTtsRequestContext | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -631,6 +743,7 @@ class _WorkerGenerationRecord:
     stdout_buffer: bytes = b""
     stderr_tail: str = ""
     active_request: _QueuedRequest | None = None
+    startup_request: _QueuedRequest | None = None
     readiness_state: TtsPreloadState = TtsPreloadState.NOT_STARTED
     readiness_request_id: str | None = None
     protocol_version: int | None = None
@@ -672,6 +785,8 @@ class _PreloadPhysicalOwnershipRecord:
     physical_state: TtsPreloadPhysicalState = (
         TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
     )
+    receipt: TtsPreloadCompletionReceipt | None = None
+    receipt_handed_off: bool = False
 
 
 @dataclass(eq=False)
@@ -820,6 +935,12 @@ class TtsService(QObject):
         self._preload_physical_ownership: dict[
             tuple[str, str], _PreloadPhysicalOwnershipRecord
         ] = {}
+        # Compatibility-only diagnostic lookup. Correctness lives either in
+        # the live record above or in the consumer-owned receipt.
+        self._preload_receipt_history: OrderedDict[
+            tuple[str, str], TtsPreloadCompletionReceipt
+        ] = OrderedDict()
+        self._preload_receipt_history_limit = 256
         self._acceptance_sequence = 0
         self._acceptance_notification_depth = 0
         self._draining_post_acceptance_notifications = False
@@ -1019,6 +1140,28 @@ class TtsService(QObject):
     def accepts_new_requests(self) -> bool:
         return self._accepts_new_requests
 
+    @property
+    def live_request_count(self) -> int:
+        """Correctness-critical accepted requests not yet fully settled."""
+
+        return len(self._accepted_requests)
+
+    @property
+    def queued_request_count(self) -> int:
+        return len(self._queue)
+
+    @property
+    def live_preload_provenance_count(self) -> int:
+        return len(self._preload_physical_ownership)
+
+    @property
+    def preload_receipt_history_count(self) -> int:
+        return len(self._preload_receipt_history)
+
+    @property
+    def preload_receipt_history_limit(self) -> int:
+        return self._preload_receipt_history_limit
+
     def close_admission(self) -> None:
         """Close normal admission and publish the one-way logical barrier."""
 
@@ -1108,6 +1251,7 @@ class TtsService(QObject):
         character_session_mode: str | None = None,
         lifecycle_owner_id: str | None = None,
         work_admission: object | None = None,
+        activation_context: ActivationOwnedTtsRequestContext | None = None,
     ) -> str:
         """Queue model/runtime initialization without generating audio."""
 
@@ -1124,6 +1268,19 @@ class TtsService(QObject):
             )
         if work_admission is not None and lifecycle_owner_id is None:
             raise ValueError("work_admission requires an explicit lifecycle owner")
+        if activation_context is None and work_admission is not None:
+            # Narrow compatibility adapter for the C-C2/C-C4 call surface.
+            activation_context = ActivationOwnedTtsRequestContext.capture(
+                work_admission,
+                operation_id=request_id,
+                character_session_id=lifecycle_owner_id,
+            )
+        if activation_context is not None and (
+            lifecycle_owner_id is None
+            or activation_context.operation_id != request_id
+            or activation_context.character_session_id != lifecycle_owner_id
+        ):
+            raise ValueError("preload activation context correlation mismatch")
         resolved_reference = (
             Path(reference_audio).expanduser().resolve(strict=False)
             if reference_audio is not None
@@ -1136,6 +1293,7 @@ class TtsService(QObject):
                 character_session_mode=character_session_mode,
                 lifecycle_owner_id=lifecycle_owner_id,
                 work_admission=work_admission,
+                activation_context=activation_context,
             )
             self._emit_failure(
                 request,
@@ -1162,6 +1320,7 @@ class TtsService(QObject):
                 and item.character_session_mode == character_session_mode
                 and item.lifecycle_owner_id == lifecycle_owner_id
                 and item.work_admission is work_admission
+                and item.activation_context == activation_context
                 for item in self._accepted_requests.values()
             )
         ):
@@ -1185,8 +1344,17 @@ class TtsService(QObject):
             character_session_mode=character_session_mode,
             lifecycle_owner_id=lifecycle_owner_id,
             work_admission=work_admission,
+            activation_context=activation_context,
         )
         self._preload_request_id = request_id
+
+        if not self._request_admission_open(request):
+            self._emit_failure(
+                request,
+                "activation_admission_closed",
+                "activation admissionが終了しています。",
+            )
+            return request_id
 
         if (
             request.reference_audio is not None
@@ -1205,6 +1373,7 @@ class TtsService(QObject):
                 character_session_mode=character_session_mode,
                 lifecycle_owner_id=lifecycle_owner_id,
                 work_admission=work_admission,
+                activation_context=activation_context,
             )
             self._emit_failure(
                 request,
@@ -1233,6 +1402,12 @@ class TtsService(QObject):
         # Queue ownership must be established before the synchronous state
         # notification can reenter shutdown().
         self._register_request(request)
+        if not self._request_admission_open(request):
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            return request_id
         self._queue.append(request)
         worker = self._current_worker
         if (
@@ -1248,7 +1423,7 @@ class TtsService(QObject):
             if self._assign_preload_physical_ownership(worker, request):
                 worker.capability_negotiation_request = request
         self._set_preload_state(TtsPreloadState.LOADING)
-        self._cancel_revoked_preload_requests()
+        self._cancel_revoked_requests()
         if self._closing or not self._accepts_new_requests:
             return request_id
         self._dispatch_next()
@@ -1260,6 +1435,7 @@ class TtsService(QObject):
         request_id: str,
         character_session_id: str,
         work_admission: object | None = None,
+        activation_context: ActivationOwnedTtsRequestContext | None = None,
     ) -> TtsPreloadAcceptance:
         """Accept an explicit preload and expose its physical worker owner."""
 
@@ -1272,6 +1448,7 @@ class TtsService(QObject):
             character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
             lifecycle_owner_id=character_session_id,
             work_admission=work_admission,
+            activation_context=activation_context,
         )
         if accepted_request_id != request_id:
             self._preload_physical_ownership.pop(
@@ -1316,11 +1493,13 @@ class TtsService(QObject):
             # ever making this exact submission eligible for allocation.
             self._mark_preload_ownership_without_physical_allocation(ownership)
             physical_state = ownership.physical_state
+        completion_receipt = self._handoff_preload_completion_receipt(ownership)
         return TtsPreloadAcceptance(
             request_id=accepted_request_id,
             worker_generation=worker_generation,
             accepted=accepted,
             physical_state=physical_state,
+            completion_receipt=completion_receipt,
         )
 
     def retire_character_session_preload(
@@ -1478,6 +1657,12 @@ class TtsService(QObject):
         ownership = self._preload_physical_ownership.get(
             (request_id, character_session_id)
         )
+        if ownership is None:
+            receipt = self._preload_receipt_history.get(
+                (request_id, character_session_id)
+            )
+            if receipt is not None:
+                return receipt.physical_state, receipt.worker_generation, True
         worker = self._current_worker
         if (
             worker is not None
@@ -1499,6 +1684,7 @@ class TtsService(QObject):
                 ownership.physical_state = (
                     TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
                 )
+                self._sync_preload_receipt(ownership)
                 return ownership.physical_state, worker.generation, True
             if worker.lifecycle is _WorkerLifecycle.RETIRED:
                 if ownership is None:
@@ -1508,6 +1694,8 @@ class TtsService(QObject):
                     )
                 ownership.worker_generation = worker.generation
                 ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+                self._sync_preload_receipt(ownership)
+                self._maybe_reclaim_preload_physical_ownership(ownership)
                 return ownership.physical_state, None, True
         request = self._character_session_preload_request(
             request_id=request_id,
@@ -1562,9 +1750,55 @@ class TtsService(QObject):
             ownership = _PreloadPhysicalOwnershipRecord(
                 request_id=request_id,
                 lifecycle_owner_id=lifecycle_owner_id,
+                receipt=TtsPreloadCompletionReceipt(
+                    request_id=request_id,
+                    character_session_id=lifecycle_owner_id,
+                ),
             )
             self._preload_physical_ownership[key] = ownership
         return ownership
+
+    @staticmethod
+    def _sync_preload_receipt(
+        ownership: _PreloadPhysicalOwnershipRecord,
+    ) -> TtsPreloadCompletionReceipt:
+        receipt = ownership.receipt
+        if receipt is None:  # compatibility for records made before handoff setup
+            receipt = TtsPreloadCompletionReceipt(
+                ownership.request_id,
+                ownership.lifecycle_owner_id,
+            )
+            ownership.receipt = receipt
+        receipt._synchronize(
+            ownership.physical_state,
+            ownership.worker_generation,
+        )
+        return receipt
+
+    def _handoff_preload_completion_receipt(
+        self,
+        ownership: _PreloadPhysicalOwnershipRecord,
+    ) -> TtsPreloadCompletionReceipt:
+        ownership.receipt_handed_off = True
+        receipt = self._sync_preload_receipt(ownership)
+        self._maybe_reclaim_preload_physical_ownership(ownership)
+        return receipt
+
+    def _maybe_reclaim_preload_physical_ownership(
+        self,
+        ownership: _PreloadPhysicalOwnershipRecord,
+    ) -> None:
+        receipt = self._sync_preload_receipt(ownership)
+        if not ownership.receipt_handed_off or not receipt.terminal:
+            return
+        key = (ownership.request_id, ownership.lifecycle_owner_id)
+        if self._preload_physical_ownership.get(key) is not ownership:
+            return
+        del self._preload_physical_ownership[key]
+        self._preload_receipt_history[key] = receipt
+        self._preload_receipt_history.move_to_end(key)
+        while len(self._preload_receipt_history) > self._preload_receipt_history_limit:
+            self._preload_receipt_history.popitem(last=False)
 
     def _assign_preload_physical_ownership(
         self,
@@ -1588,6 +1822,7 @@ class TtsService(QObject):
         )
         ownership.worker_generation = worker.generation
         ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+        self._sync_preload_receipt(ownership)
         return True
 
     def _associate_worker_lifecycle(
@@ -1664,9 +1899,9 @@ class TtsService(QObject):
     ) -> bool:
         """Return whether queued work may use this physical generation."""
 
+        if not self._request_admission_open(request):
+            return False
         if isinstance(request, _QueuedPreloadRequest):
-            if not self._preload_work_admission_open(request):
-                return False
             owner_id = request.lifecycle_owner_id
             owner = worker.lifecycle_owner
             if owner_id is None:
@@ -1687,27 +1922,66 @@ class TtsService(QObject):
         )
 
     @staticmethod
+    def _request_allocation_eligible(request: _QueuedRequest) -> bool:
+        """Whether this request may justify allocating a fresh worker."""
+
+        if not TtsService._request_admission_open(request):
+            return False
+        if isinstance(request, _QueuedPreloadRequest):
+            return True
+        # Explicit Session work is correlated to an already allocated worker
+        # generation and may never manufacture a replacement Runtime.
+        return getattr(request, "character_session_id", None) is None
+
+    @staticmethod
     def _preload_work_admission_open(request: _QueuedPreloadRequest) -> bool:
         """Inspect the exact attempt guard without consulting product pointers."""
 
-        admission = request.work_admission
-        if admission is None:
-            return True
-        try:
-            return bool(getattr(admission, "admits_new_work"))
-        except Exception:
-            return False
+        return TtsService._request_admission_open(request)
+
+    @staticmethod
+    def _validate_activation_context(
+        request: _QueuedRequest,
+        *,
+        character_session_id: str | None,
+    ) -> None:
+        context = request.activation_context
+        if context is None:
+            # Explicit legacy adapter: C-C2 callers without product activation.
+            return
+        if (
+            context.operation_id != request.request_id
+            or context.character_session_id != character_session_id
+        ):
+            raise ValueError("TTS activation context correlation mismatch")
+
+    @staticmethod
+    def _request_admission_open(request: _QueuedRequest) -> bool:
+        context = request.activation_context
+        return context is None or context.is_open
+
+    @staticmethod
+    def _try_commit_request_start(
+        request: _QueuedRequest,
+        boundary: str,
+    ) -> bool:
+        context = request.activation_context
+        return context is None or context.try_commit(boundary)
 
     def _cancel_revoked_preload_requests(self) -> None:
-        """Terminalize queued exact preloads before any new physical dispatch."""
+        """Compatibility name for universal exact-attempt queue reclamation."""
+
+        self._cancel_revoked_requests()
+
+    def _cancel_revoked_requests(self) -> None:
+        """Remove every revoked activation-owned request exactly once."""
 
         while True:
             request = next(
                 (
                     queued
                     for queued in self._queue
-                    if isinstance(queued, _QueuedPreloadRequest)
-                    and not self._preload_work_admission_open(queued)
+                    if not self._request_admission_open(queued)
                 ),
                 None,
             )
@@ -1716,14 +1990,14 @@ class TtsService(QObject):
             self._queue = deque(
                 queued for queued in self._queue if queued is not request
             )
-            self._emit_preload_cancelled(
-                request,
-                TtsPreloadCancellation(
-                    request_id=request.request_id,
+            batch = self._begin_terminal_batch("activation_revoked", (request,))
+            try:
+                self._terminalize_frozen_cancellations(
+                    (request,),
                     reason="activation_admission_closed",
-                    worker_generation=self._owned_preload_worker_generation(request),
-                ),
-            )
+                )
+            finally:
+                self._finish_terminal_batch(batch)
 
     def _mark_preload_without_physical_allocation(
         self,
@@ -1737,8 +2011,8 @@ class TtsService(QObject):
         )
         self._mark_preload_ownership_without_physical_allocation(ownership)
 
-    @staticmethod
     def _mark_preload_ownership_without_physical_allocation(
+        self,
         ownership: _PreloadPhysicalOwnershipRecord,
     ) -> None:
         """Record proven non-allocation without erasing physical provenance."""
@@ -1750,15 +2024,19 @@ class TtsService(QObject):
         ):
             return
         ownership.physical_state = TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+        self._sync_preload_receipt(ownership)
+        self._maybe_reclaim_preload_physical_ownership(ownership)
 
     def _mark_preload_generation_physically_settled(self, generation: int) -> None:
-        for ownership in self._preload_physical_ownership.values():
+        for ownership in tuple(self._preload_physical_ownership.values()):
             if (
                 ownership.worker_generation == generation
                 and ownership.physical_state
                 is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
             ):
                 ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+                self._sync_preload_receipt(ownership)
+                self._maybe_reclaim_preload_physical_ownership(ownership)
 
     def claim_character(
         self,
@@ -1768,6 +2046,7 @@ class TtsService(QObject):
         *,
         worker_generation: int,
         request_id: str | None = None,
+        activation_context: ActivationOwnedTtsRequestContext | None = None,
     ) -> str:
         """Queue one explicit immutable character claim for the current Runtime."""
 
@@ -1783,12 +2062,26 @@ class TtsService(QObject):
             runtime_generation=runtime_generation,
             required_worker_generation=worker_generation,
             character_voice=character_voice,
+            activation_context=activation_context,
+        )
+        self._validate_activation_context(
+            request,
+            character_session_id=character_session_id,
         )
         if self._closing or not self._accepts_new_requests:
             self._emit_failure(
                 request,
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
+            )
+            return request_id
+        if not self._request_admission_open(request):
+            self._emit_failure(
+                request,
+                "activation_admission_closed",
+                "activation admissionが終了しています。",
+                stage="claim",
+                retirement_required=False,
             )
             return request_id
         if _REQUEST_ID_RE.fullmatch(request_id) is None:
@@ -1844,6 +2137,12 @@ class TtsService(QObject):
             return request_id
 
         self._register_request(request)
+        if not self._request_admission_open(request):
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            return request_id
         self._queue.append(request)
         self._dispatch_next()
         return request_id
@@ -1859,6 +2158,7 @@ class TtsService(QObject):
         runtime_generation: str | None = None,
         worker_generation: int | None = None,
         retirement_required_on_cancel: bool = False,
+        activation_context: ActivationOwnedTtsRequestContext | None = None,
     ) -> str:
         """Queue reference preparation without allocating a WAV.
 
@@ -1877,12 +2177,24 @@ class TtsService(QObject):
             character_session_id=character_session_id,
             required_worker_generation=worker_generation,
             retirement_required_on_cancel=retirement_required_on_cancel,
+            activation_context=activation_context,
+        )
+        self._validate_activation_context(
+            request,
+            character_session_id=character_session_id,
         )
         if self._closing or not self._accepts_new_requests:
             self._emit_failure(
                 request,
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
+            )
+            return request_id
+        if not self._request_admission_open(request):
+            self._emit_failure(
+                request,
+                "activation_admission_closed",
+                "activation admissionが終了しています。",
             )
             return request_id
         if _REQUEST_ID_RE.fullmatch(request_id) is None:
@@ -1977,6 +2289,12 @@ class TtsService(QObject):
             return request_id
 
         self._register_request(request)
+        if not self._request_admission_open(request):
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            return request_id
         self._queue.append(request)
         logger.info(
             "Prepared voice requested (worker_generation=%s, request_id=%s)",
@@ -1998,6 +2316,7 @@ class TtsService(QObject):
         character_session_id: str | None = None,
         runtime_generation: str | None = None,
         worker_generation: int | None = None,
+        activation_context: ActivationOwnedTtsRequestContext | None = None,
     ) -> str:
         """Queue one generation request and return its unique request ID."""
 
@@ -2031,9 +2350,14 @@ class TtsService(QObject):
             is_first_request=request_sequence == 1,
             worker_startup_required=self.worker_startup_required,
             submission_token=submission_token,
+            activation_context=activation_context,
             runtime_generation=runtime_generation,
             character_session_id=character_session_id,
             required_worker_generation=worker_generation,
+        )
+        self._validate_activation_context(
+            request,
+            character_session_id=character_session_id,
         )
 
         if self._closing or not self._accepts_new_requests:
@@ -2041,6 +2365,13 @@ class TtsService(QObject):
                 request,
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
+            )
+            return request_id
+        if not self._request_admission_open(request):
+            self._emit_failure(
+                request,
+                "activation_admission_closed",
+                "activation admissionが終了しています。",
             )
             return request_id
         if _REQUEST_ID_RE.fullmatch(request_id) is None:
@@ -2191,6 +2522,7 @@ class TtsService(QObject):
             is_first_request=request.is_first_request,
             worker_startup_required=request.worker_startup_required,
             submission_token=request.submission_token,
+            activation_context=request.activation_context,
             runtime_generation=request.runtime_generation,
             character_session_id=request.character_session_id,
             required_worker_generation=request.required_worker_generation,
@@ -2202,6 +2534,12 @@ class TtsService(QObject):
         )
 
         self._register_request(request)
+        if not self._request_admission_open(request):
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            return request_id
         self._enqueue_generation_request(request)
         self._emit_generation_request_accepted(request)
         self._dispatch_next()
@@ -2858,6 +3196,11 @@ class TtsService(QObject):
         )
         if request is None:
             return
+        if not self._try_commit_request_start(request, "queue-selection"):
+            self._cancel_revoked_requests()
+            if self._queue:
+                self._dispatch_next()
+            return
         self._queue = deque(queued for queued in self._queue if queued is not request)
         request.lifecycle = _RequestLifecycle.DISPATCHED
         request.dispatched_generation = worker.generation
@@ -2916,8 +3259,26 @@ class TtsService(QObject):
         # Capability/binding invalidation can synchronously reenter product
         # lifecycle code.  Revalidate the exact attempt at the final boundary
         # before a generation is allocated or a physical process is started.
-        self._cancel_revoked_preload_requests()
+        self._cancel_revoked_requests()
         if self._closing or not self._accepts_new_requests or not self._queue:
+            return
+        eligible_requests = tuple(
+            request
+            for request in self._queue
+            if self._request_allocation_eligible(request)
+        )
+        startup_request = next(
+            (
+                request
+                for request in eligible_requests
+                if isinstance(request, _QueuedPreloadRequest)
+            ),
+            eligible_requests[0] if eligible_requests else None,
+        )
+        if startup_request is None:
+            return
+        if not self._try_commit_request_start(startup_request, "worker-allocation"):
+            self._cancel_revoked_requests()
             return
         if self._current_worker is not None and not self._external_process:
             retired_process = self._process
@@ -2927,6 +3288,7 @@ class TtsService(QObject):
         worker = _WorkerGenerationRecord(
             generation=self._worker_generation,
             process=self._process,
+            startup_request=startup_request,
         )
         self._current_worker = worker
         worker.start_timer = self._make_timer(
@@ -2938,27 +3300,36 @@ class TtsService(QObject):
         worker.shutdown_timer = self._make_timer(
             lambda owned_worker=worker: self._on_shutdown_timeout(owned_worker)
         )
-        worker.capability_negotiation_request = next(
-            (
-                request
-                for request in self._queue
-                if isinstance(request, _QueuedPreloadRequest)
-                and request.terminal_kind is None
-            ),
-            None,
-        )
-        if worker.capability_negotiation_request is not None:
-            if not self._assign_preload_physical_ownership(
-                worker,
-                worker.capability_negotiation_request,
-            ):
-                raise RuntimeError("new worker rejected its initial lifecycle owner")
         self._connect_process(worker)
 
         process = worker.process
         process.setProgram(str(self._python_executable))
         process.setArguments(self._worker_arguments)
         process.setWorkingDirectory(str(self._tts_root))
+        if not self._try_commit_request_start(startup_request, "process-start"):
+            worker.lifecycle = _WorkerLifecycle.RETIRED
+            worker.startup_request = None
+            self._dispose_worker_timers(worker)
+            # Allocation committed, but no process crossed its start boundary.
+            # Resolve any handed-off preload receipt before reclaiming the
+            # revoked logical request; no physical retirement callback can
+            # arrive for a process that was never started.
+            self._mark_preload_generation_physically_settled(worker.generation)
+            self._cancel_revoked_requests()
+            if self._queue:
+                self._dispatch_next()
+            return
+        if isinstance(startup_request, _QueuedPreloadRequest):
+            worker.capability_negotiation_request = startup_request
+            if not self._assign_preload_physical_ownership(worker, startup_request):
+                worker.lifecycle = _WorkerLifecycle.RETIRED
+                worker.startup_request = None
+                self._dispose_worker_timers(worker)
+                self._terminalize_frozen_cancellations(
+                    (startup_request,),
+                    reason="worker_allocation_rejected",
+                )
+                return
         worker.start_timer.start(self._start_timeout_ms)
         process.start()
         self._emit_preload_worker_materialized(worker)
@@ -3052,6 +3423,13 @@ class TtsService(QObject):
                 request,
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
+            )
+            return False
+        if not self._request_admission_open(request):
+            self._emit_failure(
+                request,
+                "activation_admission_closed",
+                "activation admissionが終了しています。",
             )
             return False
         if not self._explicit_session_is_current(
@@ -3513,6 +3891,9 @@ class TtsService(QObject):
             worker.start_timer.stop()
         worker.lifecycle = _WorkerLifecycle.RUNNING
         self.process_started.emit()
+        worker.startup_request = None
+        # The notification above may synchronously revoke the exact attempt.
+        self._cancel_revoked_requests()
         if self._closing:
             if self._active is None:
                 self._send_shutdown_request()
@@ -3525,6 +3906,15 @@ class TtsService(QObject):
         request = self._active
         worker = self._current_worker
         if request is None or worker is None:
+            return
+
+        if not self._request_admission_open(request):
+            self._active = None
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            self._dispatch_next()
             return
 
         if isinstance(request, _QueuedPreloadRequest):
@@ -3717,6 +4107,16 @@ class TtsService(QObject):
                 return
             obligation.worker_generation = worker.generation
             obligation.writer_active = True
+
+        # Final exact start commit: keep the following write callback-free.
+        if not self._try_commit_request_start(request, "wire-send"):
+            self._active = None
+            self._terminalize_frozen_cancellations(
+                (request,),
+                reason="activation_admission_closed",
+            )
+            self._dispatch_next()
+            return
 
         if worker.process.write(encoded) < 0:
             self._protocol_failure("TTS workerへrequestを書き込めませんでした。")

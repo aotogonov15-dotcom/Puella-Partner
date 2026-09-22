@@ -21,7 +21,11 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import QApplication
 
-from app.models.character_activation import CharacterActivationPlan
+from app.models.character_activation import (
+    ActivationCleanupStatus,
+    ActivationError,
+    CharacterActivationPlan,
+)
 from app.models.character_profile import CharacterProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
@@ -50,6 +54,7 @@ from app.services.owned_wav_registry import (
     OwnershipBoundaryError,
 )
 from app.services.tts_service import (
+    ActivationOwnedTtsRequestContext,
     CHARACTER_SESSIONS_CAPABILITY,
     REQUIRED_CHARACTER_SESSION_CAPABILITIES,
     CancelPendingResult,
@@ -77,6 +82,8 @@ from app.services.tts_service import (
     TtsRuntimeRetired,
     TtsService,
     VoiceReferenceSnapshot,
+    _QueuedCharacterClaimRequest,
+    _QueuedPrepareVoiceRequest,
 )
 from app.services.voice_profile_loader import VoiceProfileLoader
 
@@ -615,6 +622,336 @@ def test_generate_after_preload_reuses_process_and_marks_first_request_warm(
     generation_request = json.loads(request_lines[1].removeprefix("REQUEST:"))
     assert "reference_audio" not in preload_request
     assert generation_request["reference_audio"] == str(reference_audio)
+
+
+@pytest.mark.parametrize(
+    "revocation_source",
+    ["failure", "supersession", "same_character_reactivate", "shutdown"],
+)
+def test_a2_all_activation_owned_queue_types_share_exact_revocation(
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation_source: str,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.reactivate(
+        CharacterActivationPlan(
+            character_id="a",
+            display_name="A",
+            instructions="instructions-a",
+            voice_profile=None,
+            character_lora=None,
+        )
+    ).attempt
+    assert attempt is not None
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    cancellations: list[tuple[str, str]] = []
+    service.preload_cancelled.connect(
+        lambda event: cancellations.append(("preload", event.request_id))
+    )
+    service.prepare_cancelled.connect(
+        lambda event: cancellations.append(("prepare", event.request_id))
+    )
+    service.generation_cancelled.connect(
+        lambda event: cancellations.append(("generation", event.request_id))
+    )
+    service.character_claim_cancelled.connect(
+        lambda event: cancellations.append(("claim", event.request_id))
+    )
+
+    preload_context = ActivationOwnedTtsRequestContext.capture(
+        attempt,
+        operation_id="queued-preload",
+        character_session_id="queued-session",
+    )
+    preload = service.preload_character_session(
+        request_id="queued-preload",
+        character_session_id="queued-session",
+        activation_context=preload_context,
+    )
+    prepare = _QueuedPrepareVoiceRequest(
+        request_id="queued-prepare",
+        reference=VoiceReferenceSnapshot.create(reference_audio),
+        reference_epoch=0,
+        speculative=False,
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="queued-prepare",
+        ),
+    )
+    service._register_request(prepare)
+    service._queue.append(prepare)
+    service.generate(
+        "queued generation",
+        reference_audio,
+        request_id="queued-generation",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="queued-generation",
+        ),
+    )
+    claim = _QueuedCharacterClaimRequest(
+        request_id="queued-claim",
+        character_session_id="queued-session",
+        runtime_generation="1" * 32,
+        required_worker_generation=1,
+        character_voice=TtsCharacterVoice.base(),
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="queued-claim",
+            character_session_id="queued-session",
+        ),
+    )
+    service._register_request(claim)
+    service._queue.append(claim)
+    assert [request.request_id for request in service._queue] == [
+        "queued-preload",
+        "queued-prepare",
+        "queued-generation",
+        "queued-claim",
+    ]
+    assert service.live_request_count == 4
+
+    if revocation_source == "failure":
+        assert coordinator.report_failure(
+            attempt,
+            ActivationError(code="race", stage="queue_wait"),
+            cleanup_status=ActivationCleanupStatus.COMPLETE,
+        )
+    elif revocation_source == "shutdown":
+        assert coordinator.begin_shutdown()
+    else:
+        replacement = coordinator.reactivate(
+            CharacterActivationPlan(
+                character_id=(
+                    "a"
+                    if revocation_source == "same_character_reactivate"
+                    else "b"
+                ),
+                display_name="replacement",
+                instructions="replacement",
+                voice_profile=None,
+                character_lora=None,
+            )
+        ).attempt
+        assert replacement is not None
+        assert replacement.activation_id != attempt.activation_id
+        assert replacement.admission is not attempt.admission
+
+    service._cancel_revoked_requests()
+    service._cancel_revoked_requests()
+
+    assert not attempt.admits_new_work
+    assert service.queued_request_count == 0
+    assert service.live_request_count == 0
+    assert service.worker_generation == 0
+    assert service._current_worker is None
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert sorted(cancellations) == [
+        ("claim", "queued-claim"),
+        ("generation", "queued-generation"),
+        ("preload", "queued-preload"),
+        ("prepare", "queued-prepare"),
+    ]
+    assert preload.completion_receipt is not None
+    assert preload.completion_receipt.terminal
+    assert (
+        preload.completion_receipt.physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
+
+
+def test_a2_revocation_between_worker_allocation_and_process_start_never_spawns(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "instructions", None, None)
+    ).attempt
+    assert attempt is not None
+    original_connect = service._connect_process
+
+    def revoke_after_allocation(worker) -> None:
+        original_connect(worker)
+        assert attempt.admission.close(attempt.activation_id)
+
+    monkeypatch.setattr(service, "_connect_process", revoke_after_allocation)
+    acceptance = service.preload_character_session(
+        request_id="allocation-won-process-denied",
+        character_session_id="allocation-session",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="allocation-won-process-denied",
+            character_session_id="allocation-session",
+        ),
+    )
+
+    assert service.worker_generation == 1
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert not service.is_running
+    assert service.queued_request_count == 0
+    assert service.live_request_count == 0
+    assert acceptance.completion_receipt is not None
+    assert acceptance.completion_receipt.terminal
+    assert (
+        acceptance.completion_receipt.physical_state
+        is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
+    )
+
+
+def test_a2_process_started_reentry_revocation_blocks_preload_wire_send(
+    qapp: QApplication,
+    service_factory,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "instructions", None, None)
+    ).attempt
+    assert attempt is not None
+    stderr: list[str] = []
+    cancellations: list[TtsPreloadCancellation] = []
+    service.stderr_received.connect(stderr.append)
+    service.preload_cancelled.connect(cancellations.append)
+    service.process_started.connect(
+        lambda: attempt.admission.close(attempt.activation_id)
+    )
+
+    acceptance = service.preload_character_session(
+        request_id="process-start-reentry",
+        character_session_id="process-start-session",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="process-start-reentry",
+            character_session_id="process-start-session",
+        ),
+    )
+    wait_for_signal_condition(
+        service.preload_cancelled,
+        lambda: len(cancellations) == 1,
+    )
+    qapp.processEvents()
+
+    assert [event.request_id for event in cancellations] == [
+        "process-start-reentry"
+    ]
+    assert dispatched_request_counts(stderr)["process-start-reentry"] == 0
+    assert service.queued_request_count == 0
+    assert service.live_request_count == 0
+    assert acceptance.completion_receipt is not None
+    assert not acceptance.completion_receipt.terminal
+
+
+def test_a2_generation_revoked_after_writer_reservation_never_crosses_wire(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "instructions", None, None)
+    ).attempt
+    assert attempt is not None
+    stderr: list[str] = []
+    cancellations: list[TtsCancellation] = []
+    service.stderr_received.connect(stderr.append)
+    service.generation_cancelled.connect(cancellations.append)
+    registry = service.owned_wavs
+    original_mark_writing = registry.mark_writing_reservation
+
+    def revoke_at_final_boundary(reservation_key: str):
+        acknowledgement = original_mark_writing(reservation_key)
+        attempt.admission.close(attempt.activation_id)
+        return acknowledgement
+
+    monkeypatch.setattr(
+        registry,
+        "mark_writing_reservation",
+        revoke_at_final_boundary,
+    )
+    service.generate(
+        "final boundary",
+        reference_audio,
+        request_id="pre-wire-revoked",
+        activation_context=ActivationOwnedTtsRequestContext.capture(
+            attempt,
+            operation_id="pre-wire-revoked",
+        ),
+    )
+    wait_for_signal_condition(
+        service.generation_cancelled,
+        lambda: len(cancellations) == 1,
+    )
+    qapp.processEvents()
+
+    assert [event.request_id for event in cancellations] == ["pre-wire-revoked"]
+    assert dispatched_request_counts(stderr)["pre-wire-revoked"] == 0
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.owned_wavs.get("pre-wire-revoked").delete_confirmed
+
+
+def test_a2_preload_completion_receipts_bound_live_provenance_history(
+    service_factory,
+) -> None:
+    service = service_factory()
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "instructions", None, None)
+    ).attempt
+    assert attempt is not None
+    assert attempt.admission.close(attempt.activation_id)
+    receipts = []
+
+    for index in range(300):
+        request_id = f"receipt-{index}"
+        session_id = f"receipt-session-{index}"
+        acceptance = service.preload_character_session(
+            request_id=request_id,
+            character_session_id=session_id,
+            activation_context=ActivationOwnedTtsRequestContext.capture(
+                attempt,
+                operation_id=request_id,
+                character_session_id=session_id,
+            ),
+        )
+        assert not acceptance.accepted
+        assert acceptance.completion_receipt is not None
+        assert acceptance.completion_receipt.terminal
+        receipts.append(acceptance.completion_receipt)
+
+    assert service.live_preload_provenance_count == 0
+    assert (
+        service.preload_receipt_history_count
+        == service.preload_receipt_history_limit
+        == 256
+    )
+    assert all(receipt.terminal for receipt in receipts)
+    oldest_state, oldest_generation, oldest_matched = (
+        service._character_session_preload_physical_outcome(
+            request_id="receipt-0",
+            character_session_id="receipt-session-0",
+        )
+    )
+    assert not oldest_matched
+    assert oldest_generation is None
+    assert oldest_state is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    newest_state, newest_generation, newest_matched = (
+        service._character_session_preload_physical_outcome(
+            request_id="receipt-299",
+            character_session_id="receipt-session-299",
+        )
+    )
+    assert newest_matched
+    assert newest_generation is None
+    assert newest_state is TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED
 
 
 @pytest.mark.parametrize(

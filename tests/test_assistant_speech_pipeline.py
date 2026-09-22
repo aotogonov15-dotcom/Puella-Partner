@@ -319,7 +319,7 @@ def physical_request_ids(pipeline: AssistantSpeechPipeline) -> set[str]:
 
 
 def make_activation(name: str) -> ActivationAttempt:
-    return ActivationAttempt(
+    activation = ActivationAttempt(
         ActivationId(name),
         CharacterActivationPlan(
             character_id=name,
@@ -329,6 +329,8 @@ def make_activation(name: str) -> ActivationAttempt:
             character_lora=None,
         ),
     )
+    activation._open_work_admission()
+    return activation
 
 
 def begin_owned(
@@ -1640,6 +1642,94 @@ def test_c4_a_late_tts_success_after_activation_loss_is_cleanup_only(
     assert pipeline.interaction_status("interaction-b") is SpeechInteractionStatus.ACTIVE
     assert queue.enqueued == []
     assert tts.discarded[-1] == (old_request_id, result.reservation_key)
+
+
+def test_a2_completed_speech_execution_indexes_reclaim_into_bounded_history(
+    qapp: QApplication,
+) -> None:
+    pipeline, tts, queue = make_pipeline()
+    maximum_live_interactions = 0
+    maximum_live_requests = 0
+    maximum_live_submissions = 0
+    maximum_live_playback = 0
+
+    for index in range(300):
+        interaction_id = f"bounded-{index}"
+        begin(pipeline, interaction_id)
+        stream_sentences(pipeline, 1, interaction_id)
+        maximum_live_interactions = max(
+            maximum_live_interactions,
+            pipeline.live_interaction_count,
+        )
+        maximum_live_requests = max(
+            maximum_live_requests,
+            pipeline.live_request_index_count,
+        )
+        maximum_live_submissions = max(
+            maximum_live_submissions,
+            pipeline.live_submission_index_count,
+        )
+        request_id = request_ids(tts)[-1]
+        tts.succeed(request_id)
+        maximum_live_playback = max(
+            maximum_live_playback,
+            pipeline.live_playback_index_count,
+        )
+        queue.start()
+        queue.finish()
+
+    qapp.processEvents()
+
+    assert pipeline.live_interaction_count == 0
+    assert pipeline.live_request_index_count == 0
+    assert pipeline.live_submission_index_count == 0
+    assert pipeline.live_playback_index_count == 0
+    assert (
+        maximum_live_interactions,
+        maximum_live_requests,
+        maximum_live_submissions,
+        maximum_live_playback,
+    ) == (1, 1, 1, 1)
+    assert pipeline._speech_requests == {}
+    assert not pipeline._physical_tts_requests
+    assert (
+        pipeline.interaction_history_count
+        == pipeline.interaction_history_limit
+        == 256
+    )
+    assert len(pipeline._interactions) == pipeline.interaction_history_limit
+    assert len(pipeline._requests) == pipeline.interaction_history_limit
+    assert (
+        pipeline.retired_request_identity_count
+        == pipeline.retired_submission_limit
+        == 256
+    )
+    assert pipeline.interaction_status("bounded-0") is None
+    assert (
+        pipeline.interaction_status("bounded-299")
+        is SpeechInteractionStatus.COMPLETED
+    )
+
+    stale_result = TtsGenerationResult(
+        "stale-reclaimed",
+        Path("stale-reclaimed.wav"),
+        1,
+        0.1,
+        "stale-reclaimed-key",
+    )
+    tts.generation_succeeded.emit(stale_result)
+    tts.generation_failed.emit(
+        TtsFailure("stale-reclaimed", "late", "late callback")
+    )
+
+    assert tts.discarded[-1] == (
+        "stale-reclaimed",
+        "stale-reclaimed-key",
+    )
+    assert pipeline.live_interaction_count == 0
+    assert pipeline.live_request_index_count == 0
+    assert pipeline.live_submission_index_count == 0
+    assert pipeline.live_playback_index_count == 0
 
 
 def test_c4_speech_admission_requires_exact_immutable_chat_owner(

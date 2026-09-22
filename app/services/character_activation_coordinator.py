@@ -19,6 +19,7 @@ from app.models.character_activation import (
     ActivationTarget,
     CharacterActivationPlan,
     CharacterDisplay,
+    ExactActivationAdmission,
     FailedSnapshot,
     NoCharacterSnapshot,
     ProductActivationSnapshot,
@@ -28,29 +29,18 @@ from app.models.character_activation import (
 
 
 class _ActivationAuthority:
-    """One-way product authority and exact new-work admission cells."""
+    """One-way product authority, separate from work admission."""
 
-    __slots__ = ("_admission_open", "_valid")
+    __slots__ = ("_valid",)
 
     def __init__(self) -> None:
         self._valid = True
-        self._admission_open = False
 
     @property
     def valid(self) -> bool:
         return self._valid
 
-    @property
-    def admission_open(self) -> bool:
-        return self._admission_open
-
-    def open_admission(self) -> None:
-        if not self._valid:
-            raise RuntimeError("invalid activation cannot admit new work")
-        self._admission_open = True
-
     def invalidate(self) -> None:
-        self._admission_open = False
         self._valid = False
 
 
@@ -66,6 +56,14 @@ class ActivationAttempt:
         repr=False,
         compare=False,
     )
+    admission: ExactActivationAdmission = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "admission",
+            ExactActivationAdmission(self.activation_id),
+        )
 
     @property
     def has_authority(self) -> bool:
@@ -75,12 +73,17 @@ class ActivationAttempt:
     def admits_new_work(self) -> bool:
         """Whether exact-attempt admission remains irreversibly open."""
 
-        return self._authority.admission_open
+        return self.admission.is_open
 
     def _open_work_admission(self) -> None:
-        self._authority.open_admission()
+        if not self._authority.valid:
+            raise RuntimeError("invalid activation cannot admit new work")
+        self.admission.open(self.activation_id)
 
     def _invalidate_authority(self) -> None:
+        # Admission closure is the first irreversible fact.  Cancellation and
+        # callback-capable cleanup always happen after this method returns.
+        self.admission.close(self.activation_id)
         self._authority.invalidate()
 
 

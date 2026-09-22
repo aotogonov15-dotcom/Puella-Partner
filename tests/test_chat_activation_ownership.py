@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Callable
 
@@ -10,7 +10,11 @@ from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
-from app.models.character_activation import CharacterActivationPlan
+from app.models.character_activation import (
+    ActivationCleanupStatus,
+    ActivationError,
+    CharacterActivationPlan,
+)
 from app.models.chat_submission import ChatSubmission
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.activation_owned_chat import ActivationOwnedChatSubmission
@@ -22,6 +26,7 @@ from app.services.openai_chat_service import OpenAIChatService
 from app.workers.chat_worker import (
     ChatProviderEntryGate,
     ChatWorker,
+    ChatWorkerControl,
     ChatWorkerTerminalKind,
 )
 from app.workers.chat_worker_runner import ChatWorkerRunner
@@ -1139,3 +1144,134 @@ def test_f2_f_provider_entry_wins_then_shutdown_stops_active_work_safely(
     assert len(responses.stream_calls) == 1
     assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED
     assert runner.all_executions_completed()
+
+
+@pytest.mark.parametrize(
+    "revocation_source",
+    ["failure", "supersession", "same_character_reactivate"],
+)
+def test_a2_exact_revocation_after_authorization_observation_denies_provider_entry(
+    revocation_source: str,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = make_active(coordinator, "a")
+    observed = Event()
+    resume = Event()
+    results: list[bool] = []
+    control = ChatWorkerControl(
+        provider_entry_admission=attempt.admission,
+        activation_id=attempt.activation_id,
+        provider_operation_id=f"race-{revocation_source}",
+    )
+
+    def authorization() -> bool:
+        observed.set()
+        assert resume.wait(2.0)
+        return True
+
+    thread = Thread(
+        target=lambda: results.append(control.begin_provider_entry(authorization))
+    )
+    thread.start()
+    assert observed.wait(2.0)
+
+    if revocation_source == "failure":
+        assert coordinator.report_failure(
+            attempt,
+            ActivationError(code="race", stage="provider_entry"),
+            cleanup_status=ActivationCleanupStatus.COMPLETE,
+        )
+    else:
+        replacement = coordinator.reactivate(
+            make_plan("a" if revocation_source == "same_character_reactivate" else "b")
+        ).attempt
+        assert replacement is not None
+        assert replacement.activation_id != attempt.activation_id
+        assert replacement.admission is not attempt.admission
+        assert replacement.admits_new_work
+
+    assert not attempt.admits_new_work
+    resume.set()
+    thread.join(2.0)
+
+    assert not thread.is_alive()
+    assert results == [False]
+    assert not control.provider_entry_committed
+
+
+def test_a2_provider_entry_commit_wins_before_exact_failure_revocation() -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = make_active(coordinator, "a")
+    control = ChatWorkerControl(
+        provider_entry_admission=attempt.admission,
+        activation_id=attempt.activation_id,
+        provider_operation_id="provider-wins",
+    )
+
+    assert control.begin_provider_entry(lambda: True)
+    assert control.provider_entry_committed
+    assert coordinator.report_failure(
+        attempt,
+        ActivationError(code="after_start", stage="provider_entry"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+    assert not attempt.admits_new_work
+    assert control.request_stop()
+    assert control.request_stop()
+
+    assert control.provider_entry_committed
+    assert control.terminal_kind is ChatWorkerTerminalKind.CANCELLED
+    assert (
+        control.claim_terminal(ChatWorkerTerminalKind.SUCCESS)
+        is ChatWorkerTerminalKind.CANCELLED
+    )
+
+
+@pytest.mark.parametrize("_iteration", range(32))
+def test_a2_stop_global_close_and_exact_close_have_one_deadlock_free_order(
+    _iteration: int,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    attempt = make_active(coordinator, "a")
+    gate = ChatProviderEntryGate()
+    observed = Event()
+    resume = Event()
+    entry_results: list[bool] = []
+    control = ChatWorkerControl(
+        gate,
+        provider_entry_admission=attempt.admission,
+        activation_id=attempt.activation_id,
+        provider_operation_id=f"deadlock-{_iteration}",
+    )
+
+    def authorization() -> bool:
+        observed.set()
+        assert resume.wait(2.0)
+        return True
+
+    entry = Thread(
+        target=lambda: entry_results.append(
+            control.begin_provider_entry(authorization)
+        )
+    )
+    entry.start()
+    assert observed.wait(2.0)
+
+    stops: list[bool] = []
+    closes: list[bool] = []
+    stop = Thread(target=lambda: stops.append(control.request_stop()))
+    close_global = Thread(target=lambda: closes.append(gate.close()))
+    stop.start()
+    close_global.start()
+    assert attempt.admission.close(attempt.activation_id)
+    resume.set()
+
+    for thread in (entry, stop, close_global):
+        thread.join(2.0)
+        assert not thread.is_alive()
+
+    assert entry_results == [False]
+    assert stops == [True]
+    assert closes == [True]
+    assert not control.provider_entry_committed
+    assert control.terminal_kind is ChatWorkerTerminalKind.CANCELLED

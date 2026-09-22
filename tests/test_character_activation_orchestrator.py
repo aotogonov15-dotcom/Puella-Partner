@@ -2355,8 +2355,17 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
         speech_owner=speech,
     )
     attempts: list[ActivationAttempt] = []
+    iteration_count = 1_000
+    maximum_cleanup_obligations = 0
+    maximum_live_speech_interactions = 0
+    maximum_live_chat_requests = 0
+    injected_failures = {
+        "initialization_failed": 0,
+        "bind_failed": 0,
+        "provider_failed": 0,
+    }
 
-    for index in range(40):
+    for index in range(iteration_count):
         result = orchestrator.reactivate(make_plan("b", text_only=True))
         assert result.attempt is not None
         attempt = result.attempt
@@ -2373,8 +2382,35 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
         )
-        assert len(orchestrator._cleanup_obligations) == 1
+        maximum_cleanup_obligations = max(
+            maximum_cleanup_obligations,
+            orchestrator.cleanup_obligation_count,
+        )
+        maximum_live_speech_interactions = max(
+            maximum_live_speech_interactions,
+            speech.live_interaction_count,
+        )
+        maximum_live_chat_requests = max(
+            maximum_live_chat_requests,
+            len(chat.registry._requests),
+        )
+        assert orchestrator.cleanup_obligation_count == 1
         assert orchestrator._cleanup_obligations.get(attempt.activation_id) is not None
+
+        failure_kind = {
+            4: "initialization_failed",
+            5: "bind_failed",
+            6: "provider_failed",
+        }.get(index % 10)
+        if failure_kind is not None:
+            injected_failures[failure_kind] += 1
+            assert coordinator.report_failure(
+                attempt,
+                ActivationError(code=failure_kind, stage="stress"),
+                cleanup_status=ActivationCleanupStatus.PENDING,
+            )
+            assert orchestrator.cleanup_obligation_count == 0
+            assert not attempt.admits_new_work
 
     assert len({attempt.activation_id for attempt in attempts}) == len(attempts)
     assert all(not attempt.admits_new_work for attempt in attempts[:-1])
@@ -2385,8 +2421,26 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
     assert all(
         speech.interaction_status(f"interaction-{index}")
         is SpeechInteractionStatus.CANCELLED
-        for index in range(len(attempts))
+        for index in range(iteration_count - speech.interaction_history_limit, iteration_count)
     )
+    assert speech.interaction_status("interaction-0") is None
+    assert maximum_cleanup_obligations == 1
+    assert maximum_live_speech_interactions == 1
+    assert maximum_live_chat_requests == 1
+    assert injected_failures == {
+        "initialization_failed": 100,
+        "bind_failed": 100,
+        "provider_failed": 100,
+    }
+    assert speech.live_interaction_count == 0
+    assert speech.live_request_index_count == 0
+    assert speech.live_submission_index_count == 0
+    assert speech.live_playback_index_count == 0
+    assert speech.interaction_history_count == speech.interaction_history_limit == 256
+    assert len(speech._interactions) == speech.interaction_history_limit
+    assert len(orchestrator.stage_history) <= orchestrator.stage_history_limit == 512
+    assert len(chat.registry._requests) == 0
+    assert not hasattr(speech, "_invalidated_activation_ids")
     assert orchestrator._cleanup_obligations == {}
 
 
