@@ -86,6 +86,7 @@ from app.services.tts_service import (
     TtsService,
     VoiceReferenceSnapshot,
     _WorkerGenerationRecord,
+    _WorkerGenerationTransition,
     _WorkerLifecycle,
     _QueuedCharacterClaimRequest,
     _QueuedPrepareVoiceRequest,
@@ -5877,6 +5878,9 @@ def test_a9_06_retired_enum_does_not_terminalize_before_finalization(
         request_id=request_id,
         character_session_id=session_id,
     )
+    # This synthetic record has no process transition to publish the service's
+    # separate authoritative worker-finalization fact.
+    worker.authoritatively_finalized = True
 
 
 def test_a9_08_unknown_historical_identity_is_pure_and_conservative(
@@ -12110,3 +12114,358 @@ def test_exact_lifecycle_reuses_transition_across_retirement_causes(
     assert transition.retirement_cohort is cohort
     wait_for_signal_condition(service.runtime_retired, lambda: len(retired) == 1)
     assert retired[0].reason == "character_switch"
+
+
+A11_STALE_CALLBACKS = (
+    "started",
+    "success",
+    "failure",
+    "finished",
+    "start_timeout",
+    "generation_timeout",
+    "shutdown_timeout",
+    "forced_stop_timeout",
+    "forced_stop_continuation",
+    "materialization",
+    "process_error",
+    "stderr",
+)
+
+
+def deliver_a11_stale_callback(
+    service: TtsService,
+    worker: _WorkerGenerationRecord,
+    callback: str,
+) -> None:
+    if callback == "started":
+        service._on_process_started(worker)
+    elif callback == "success":
+        service._handle_response(
+            {"id": "a11-old-response", "ok": True, "ready": True},
+            worker,
+        )
+    elif callback == "failure":
+        service._handle_response(
+            {
+                "id": "a11-old-response",
+                "ok": False,
+                "error": {"code": "old_failure", "message": "stale"},
+            },
+            worker,
+        )
+    elif callback == "finished":
+        service._on_process_finished(
+            worker,
+            0,
+            QProcess.ExitStatus.NormalExit,
+        )
+    elif callback == "start_timeout":
+        service._on_start_timeout(worker)
+    elif callback == "generation_timeout":
+        service._on_generation_timeout(worker)
+    elif callback == "shutdown_timeout":
+        service._on_shutdown_timeout(worker)
+    elif callback == "forced_stop_timeout":
+        service._kill_process(_WorkerGenerationTransition(worker=worker))
+    elif callback == "forced_stop_continuation":
+        service._begin_forced_stop(_WorkerGenerationTransition(worker=worker))
+    elif callback == "materialization":
+        service._emit_preload_worker_materialized(worker)
+    elif callback == "process_error":
+        service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+    elif callback == "stderr":
+        service._drain_stderr(worker)
+    else:
+        raise AssertionError(f"unknown A11 callback: {callback}")
+
+
+def finalize_a11_synthetic_worker(
+    service: TtsService,
+    generation: int,
+) -> _WorkerGenerationRecord:
+    worker = _WorkerGenerationRecord(
+        generation=generation,
+        process=service._process,
+    )
+    service._worker_generation = generation
+    service._current_worker = worker
+    transition = service._enter_generation_transition(
+        worker,
+        acquire_initiator=True,
+    )
+    assert transition is not None
+    transition.process_finalized = True
+    transition.residual_processing_complete = True
+    transition.initiator_depth -= 1
+    service._try_complete_generation_transition(transition)
+    assert worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert worker.authoritatively_finalized
+    assert service._generation_transition is None
+    return worker
+
+
+@pytest.mark.parametrize("history_limit", [0, 256], ids=["history-0", "history-256"])
+@pytest.mark.parametrize("callback", A11_STALE_CALLBACKS)
+def test_a11_01_finalized_callback_is_dead_during_fresh_same_character_loading(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    callback: str,
+    history_limit: int,
+) -> None:
+    install_character_session_request_ids(
+        monkeypatch,
+        "a11-old-b",
+        "a11-old-b-claim",
+        "a11-old-b-prepare",
+        "a11-fresh-b",
+        "a11-fresh-b-claim",
+        "a11-fresh-b-prepare",
+    )
+    service = service_factory(shutdown_timeout_ms=200)
+    service._preload_receipt_history_limit = history_limit
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    runtime_losses: list[TtsRuntimeLost] = []
+    materializations: list[TtsPreloadWorkerMaterialized] = []
+    service.runtime_lost.connect(runtime_losses.append)
+    service.preload_worker_materialized.connect(materializations.append)
+
+    old_session = manager.start_session(profiles["b"])
+    wait_for_session_state(manager, old_session, CharacterSessionState.ACTIVE)
+    old_worker = service._current_worker
+    assert old_worker is not None
+    old_generation = old_worker.generation
+    old_receipt = manager._preload_completion_receipts[old_session]
+    assert manager.close_current()
+    wait_for_session_state(manager, old_session, CharacterSessionState.CLOSED)
+
+    assert old_worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert old_worker.authoritatively_finalized
+    assert old_receipt.terminal
+    assert service.live_preload_provenance_count == 0
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    loss_count = len(runtime_losses)
+    materialization_count = len(materializations)
+
+    original_run_dispatch = service._run_dispatch
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    fresh_session = manager.start_session(profiles["b"])
+    assert fresh_session.state is CharacterSessionState.INITIALIZING
+    assert service._current_worker is old_worker
+    assert service._worker_generation == old_generation
+
+    deliver_a11_stale_callback(service, old_worker, callback)
+
+    assert old_worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert old_worker.authoritatively_finalized
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert len(runtime_losses) == loss_count
+    assert len(materializations) == materialization_count
+    assert fresh_session.state is CharacterSessionState.INITIALIZING
+
+    monkeypatch.setattr(service, "_run_dispatch", original_run_dispatch)
+    original_run_dispatch()
+    wait_for_session_state(manager, fresh_session, CharacterSessionState.ACTIVE)
+    assert fresh_session.spec.character_id == old_session.spec.character_id == "b"
+    assert fresh_session.character_session_id != old_session.character_session_id
+    assert fresh_session.worker_generation == old_generation + 1
+    assert service._current_worker is not old_worker
+    assert manager.can_accept_speech
+
+    assert manager.close_current()
+    wait_for_session_state(manager, fresh_session, CharacterSessionState.CLOSED)
+    service.shutdown()
+    wait_for_signal_condition(service.shutdown_finished, service.is_quiescent)
+
+
+@pytest.mark.parametrize("callback", A11_STALE_CALLBACKS)
+def test_a11_02_finalized_callback_before_replacement_cannot_allocate(
+    service_factory,
+    callback: str,
+) -> None:
+    service = service_factory()
+    worker = finalize_a11_synthetic_worker(service, 1)
+    process_started = 0
+
+    def observe_started() -> None:
+        nonlocal process_started
+        process_started += 1
+
+    service.process_started.connect(observe_started)
+    deliver_a11_stale_callback(service, worker, callback)
+
+    assert service._current_worker is worker
+    assert service._worker_generation == 1
+    assert worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert worker.authoritatively_finalized
+    assert process_started == 0
+    assert service._process.state() == QProcess.ProcessState.NotRunning
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+
+
+@pytest.mark.parametrize("callback", A11_STALE_CALLBACKS)
+def test_a11_03_old_callback_cannot_mutate_allocated_fresh_generation(
+    service_factory,
+    callback: str,
+) -> None:
+    service = service_factory()
+    old_worker = finalize_a11_synthetic_worker(service, 1)
+    fresh_worker = _WorkerGenerationRecord(
+        generation=2,
+        process=service._process,
+        lifecycle=_WorkerLifecycle.STARTING,
+        character_session_id="a11-fresh-session",
+        runtime_generation="a11-fresh-runtime",
+    )
+    service._worker_generation = fresh_worker.generation
+    service._current_worker = fresh_worker
+    snapshot = (
+        fresh_worker.lifecycle,
+        fresh_worker.character_session_id,
+        fresh_worker.runtime_generation,
+        service._worker_generation,
+    )
+
+    deliver_a11_stale_callback(service, old_worker, callback)
+
+    assert (
+        fresh_worker.lifecycle,
+        fresh_worker.character_session_id,
+        fresh_worker.runtime_generation,
+        service._worker_generation,
+    ) == snapshot
+    assert old_worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert old_worker.authoritatively_finalized
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+
+    transition = service._enter_generation_transition(
+        fresh_worker,
+        acquire_initiator=True,
+    )
+    assert transition is not None
+    transition.process_finalized = True
+    transition.residual_processing_complete = True
+    transition.initiator_depth -= 1
+    service._try_complete_generation_transition(transition)
+
+
+def test_a11_04_retired_but_not_finalized_allows_required_finalizer(
+    service_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    request_id = "a11-negative-control"
+    session_id = "a11-negative-session"
+    acceptance = service.preload_character_session(
+        request_id=request_id,
+        character_session_id=session_id,
+    )
+    assert acceptance.completion_receipt is not None
+    receipt = acceptance.completion_receipt
+    request = service._character_session_preload_request(
+        request_id=request_id,
+        character_session_id=session_id,
+    )
+    assert request is not None
+    generation = 11
+    ownership = service._preload_physical_ownership[(request_id, session_id)]
+    ownership.worker_generation = generation
+    ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+    service._sync_preload_receipt(ownership)
+    worker = _WorkerGenerationRecord(
+        generation=generation,
+        process=service._process,
+        lifecycle=_WorkerLifecycle.RETIRED,
+        preload_cleanup_request_id=request_id,
+        preload_cleanup_owner_id=session_id,
+    )
+    service._worker_generation = generation
+    service._current_worker = worker
+    service._queue = deque(item for item in service._queue if item is not request)
+    service._terminalize_frozen_cancellations(
+        (request,),
+        reason="a11_retired_before_finalization",
+    )
+
+    assert not worker.authoritatively_finalized
+    assert not receipt.terminal
+    service._on_process_finished(worker, 0, QProcess.ExitStatus.NormalExit)
+
+    assert worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert worker.authoritatively_finalized
+    assert receipt.terminal
+    assert receipt.physical_state is TtsPreloadPhysicalState.PHYSICALLY_SETTLED
+    assert service.live_preload_provenance_count == 0
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+
+
+def test_a11_05_repeated_finished_after_finalization_is_idempotent(
+    service_factory,
+) -> None:
+    service = service_factory()
+    runtime_losses: list[TtsRuntimeLost] = []
+    service.runtime_lost.connect(runtime_losses.append)
+    worker = finalize_a11_synthetic_worker(service, 1)
+    loss_count = len(runtime_losses)
+
+    for _ in range(100):
+        service._on_process_finished(worker, 1, QProcess.ExitStatus.CrashExit)
+
+    assert len(runtime_losses) == loss_count
+    assert worker.lifecycle is _WorkerLifecycle.RETIRED
+    assert worker.authoritatively_finalized
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+
+
+def test_a11_06_two_thousand_finalized_lifecycles_reject_stale_callbacks(
+    service_factory,
+) -> None:
+    service = service_factory()
+    runtime_losses: list[TtsRuntimeLost] = []
+    process_starts = 0
+    service.runtime_lost.connect(runtime_losses.append)
+
+    def observe_started() -> None:
+        nonlocal process_starts
+        process_starts += 1
+
+    service.process_started.connect(observe_started)
+    for generation in range(1, 2_001):
+        worker = finalize_a11_synthetic_worker(service, generation)
+        worker.character_session_id = "same-character-b"
+        for callback in A11_STALE_CALLBACKS:
+            deliver_a11_stale_callback(service, worker, callback)
+        assert worker.lifecycle is _WorkerLifecycle.RETIRED
+        assert worker.authoritatively_finalized
+        assert service._generation_transition is None
+        assert not service._forced_stopping
+
+    assert service._worker_generation == 2_000
+    assert process_starts == 0
+    assert runtime_losses == []
+    assert service._generation_transition is None
+    assert not service._forced_stopping
+    assert service.live_request_count == 0
+    assert service.queued_request_count == 0
+    assert service.live_preload_provenance_count == 0
+    assert service._output_obligations == {}
+    assert service._terminal_batches == []
+    assert service.preload_receipt_history_count == 0
+    assert service.preload_receipt_history_count <= service.preload_receipt_history_limit
+
+    service.shutdown()
+    assert service.is_quiescent()

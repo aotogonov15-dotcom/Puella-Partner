@@ -746,6 +746,7 @@ class _WorkerGenerationRecord:
     generation: int
     process: QProcess
     lifecycle: _WorkerLifecycle = _WorkerLifecycle.STARTING
+    authoritatively_finalized: bool = False
     stdout_buffer: bytes = b""
     stderr_tail: str = ""
     active_request: _QueuedRequest | None = None
@@ -1418,7 +1419,7 @@ class TtsService(QObject):
         worker = self._current_worker
         if (
             worker is not None
-            and self._owns_worker(worker)
+            and self._matches_worker_identity(worker)
             and worker.lifecycle in {
                 _WorkerLifecycle.STARTING,
                 _WorkerLifecycle.RUNNING,
@@ -1694,7 +1695,7 @@ class TtsService(QObject):
         worker = self._current_worker
         if (
             worker is not None
-            and self._owns_worker(worker)
+            and self._matches_worker_identity(worker)
             and worker.preload_cleanup_request_id == request_id
             and worker.preload_cleanup_owner_id == character_session_id
         ):
@@ -1847,7 +1848,7 @@ class TtsService(QObject):
         if character_session_id is None:
             return worker.lifecycle_owner is None
         if (
-            not self._owns_worker(worker)
+            not self._matches_worker_identity(worker)
             or worker.lifecycle
             not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
             or self._generation_transition is not None
@@ -1891,7 +1892,7 @@ class TtsService(QObject):
 
         owner = worker.lifecycle_owner
         return bool(
-            self._owns_worker(worker)
+            self._matches_worker_identity(worker)
             and owner is not None
             and owner.worker_generation == worker_generation == worker.generation
             and owner.character_session_id == character_session_id
@@ -2738,7 +2739,7 @@ class TtsService(QObject):
         if transition is not None and transition.generation == worker_generation:
             worker = transition.worker
             if (
-                not self._owns_worker(worker)
+                not self._matches_worker_identity(worker)
                 or not self._retirement_target_matches(
                     worker,
                     worker_generation=worker_generation,
@@ -2781,7 +2782,7 @@ class TtsService(QObject):
         worker = self._current_worker
         if (
             worker is None
-            or not self._owns_worker(worker)
+            or not self._matches_worker_identity(worker)
             or worker.generation != worker_generation
             or not self._retirement_target_matches(
                 worker,
@@ -3280,6 +3281,7 @@ class TtsService(QObject):
             and state == QProcess.ProcessState.Running
         ) or (
             worker.lifecycle == _WorkerLifecycle.RETIRED
+            and worker.authoritatively_finalized
             and state == QProcess.ProcessState.NotRunning
         )
 
@@ -3356,6 +3358,7 @@ class TtsService(QObject):
         process.setWorkingDirectory(str(self._tts_root))
         if not self._try_commit_request_start(startup_request, "process-start"):
             worker.lifecycle = _WorkerLifecycle.RETIRED
+            worker.authoritatively_finalized = True
             worker.startup_request = None
             self._dispose_worker_timers(worker)
             # Allocation committed, but no process crossed its start boundary.
@@ -3371,6 +3374,7 @@ class TtsService(QObject):
             worker.capability_negotiation_request = startup_request
             if not self._assign_preload_physical_ownership(worker, startup_request):
                 worker.lifecycle = _WorkerLifecycle.RETIRED
+                worker.authoritatively_finalized = True
                 worker.startup_request = None
                 self._dispose_worker_timers(worker)
                 self._terminalize_frozen_cancellations(
@@ -3408,11 +3412,24 @@ class TtsService(QObject):
             )
         )
 
-    def _owns_worker(self, worker: _WorkerGenerationRecord) -> bool:
+    def _matches_worker_identity(self, worker: _WorkerGenerationRecord) -> bool:
+        """Return whether *worker* is the exact current generation record."""
+
         return (
             worker is self._current_worker
             and worker.process is self._process
             and worker.generation == self._worker_generation
+        )
+
+    def _worker_callback_may_mutate(
+        self,
+        worker: _WorkerGenerationRecord,
+    ) -> bool:
+        """Return whether an exact worker callback still has mutation authority."""
+
+        return (
+            self._matches_worker_identity(worker)
+            and not worker.authoritatively_finalized
         )
 
     def _owns_current_runtime(
@@ -3421,7 +3438,7 @@ class TtsService(QObject):
     ) -> bool:
         return (
             worker is not None
-            and self._owns_worker(worker)
+            and self._matches_worker_identity(worker)
             and worker.lifecycle is _WorkerLifecycle.RUNNING
             and worker.process.state() == QProcess.ProcessState.Running
             and self._generation_transition is None
@@ -3509,7 +3526,7 @@ class TtsService(QObject):
         self,
         worker: _WorkerGenerationRecord | None,
     ) -> _QueuedPreloadRequest | None:
-        if worker is None or not self._owns_worker(worker):
+        if worker is None or not self._matches_worker_identity(worker):
             return None
         request = worker.capability_negotiation_request
         if request is None:
@@ -3550,7 +3567,7 @@ class TtsService(QObject):
         worker = self._current_worker
         if (
             worker is None
-            or not self._owns_worker(worker)
+            or not self._matches_worker_identity(worker)
             or worker.lifecycle
             not in {
                 _WorkerLifecycle.STARTING,
@@ -3580,7 +3597,7 @@ class TtsService(QObject):
         if (
             request is None
             or request.lifecycle_owner_id is None
-            or not self._owns_worker(worker)
+            or not self._worker_callback_may_mutate(worker)
             or worker.lifecycle
             not in {_WorkerLifecycle.STARTING, _WorkerLifecycle.RUNNING}
         ):
@@ -3637,7 +3654,7 @@ class TtsService(QObject):
             return None
         if (
             worker is None
-            or not self._owns_worker(worker)
+            or not self._matches_worker_identity(worker)
             or worker.generation != binding.worker_generation
             or worker.runtime_generation != binding.runtime_generation
             or worker.character_session_id != binding.character_session_id
@@ -3933,7 +3950,10 @@ class TtsService(QObject):
         return binding
 
     def _on_process_started(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if (
+            not self._worker_callback_may_mutate(worker)
+            or worker.lifecycle is not _WorkerLifecycle.STARTING
+        ):
             return
         if worker.start_timer is not None:
             worker.start_timer.stop()
@@ -4173,7 +4193,7 @@ class TtsService(QObject):
             worker.request_timer.start(timeout_ms)
 
     def _read_stdout(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             logger.info(
                 "Ignored response bytes from stale TTS worker generation %s",
                 worker.generation,
@@ -4231,7 +4251,7 @@ class TtsService(QObject):
         response: dict[str, Any],
         worker: _WorkerGenerationRecord,
     ) -> bool:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             logger.info(
                 "Ignored parsed response from stale TTS worker generation %s",
                 worker.generation,
@@ -4990,7 +5010,7 @@ class TtsService(QObject):
         """Fence the exact generation for a failure that makes it unusable."""
 
         worker = self._current_worker
-        if worker is None or not self._owns_worker(worker):
+        if worker is None or not self._matches_worker_identity(worker):
             return None
         retirement_owner_id = (
             request.character_session_id
@@ -5049,7 +5069,7 @@ class TtsService(QObject):
         correlated = bool(
             request.character_session_id is not None
             and worker is not None
-            and self._owns_worker(worker)
+            and self._matches_worker_identity(worker)
             and request.required_worker_generation == worker.generation
             and request.runtime_generation == worker.runtime_generation
             and request.character_session_id == worker.character_session_id
@@ -5325,7 +5345,7 @@ class TtsService(QObject):
             self._begin_forced_stop()
 
     def _drain_stderr(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         raw = bytes(worker.process.readAllStandardError())
         if not raw:
@@ -5337,7 +5357,7 @@ class TtsService(QObject):
         self.stderr_received.emit(text)
 
     def _on_start_timeout(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         self._fail_and_force_stop(
             "process_start_timeout",
@@ -5345,7 +5365,7 @@ class TtsService(QObject):
         )
 
     def _on_generation_timeout(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         if isinstance(self._active, _QueuedPreloadRequest):
             self._fail_and_force_stop(
@@ -5371,7 +5391,7 @@ class TtsService(QObject):
         )
 
     def _on_shutdown_timeout(self, worker: _WorkerGenerationRecord) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         self._begin_forced_stop()
 
@@ -5380,7 +5400,7 @@ class TtsService(QObject):
         worker: _WorkerGenerationRecord,
         error: QProcess.ProcessError,
     ) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         if error == QProcess.ProcessError.FailedToStart:
             if worker.start_timer is not None:
@@ -5418,7 +5438,7 @@ class TtsService(QObject):
         exit_code: int,
         exit_status: QProcess.ExitStatus,
     ) -> None:
-        if not self._owns_worker(worker):
+        if not self._worker_callback_may_mutate(worker):
             return
         process = worker.process
         failure_code = "unexpected_eof" if exit_code == 0 else "worker_crashed"
@@ -6243,7 +6263,8 @@ class TtsService(QObject):
                 reason=reason,
                 worker_generation=(
                     worker.generation
-                    if worker is not None and self._owns_worker(worker)
+                    if worker is not None
+                    and self._matches_worker_identity(worker)
                     else request.dispatched_generation
                 ),
                 runtime_generation=request.runtime_generation,
@@ -6436,6 +6457,8 @@ class TtsService(QObject):
 
         if (failure_code is None) != (failure_message is None):
             raise ValueError("failure code and message must be provided together")
+        if worker.authoritatively_finalized:
+            return None
         transition = self._generation_transition
         if transition is None:
             process_was_running = (
@@ -6530,6 +6553,10 @@ class TtsService(QObject):
         # The exact owner remains attached through logical terminality and is
         # released only at authoritative physical retirement.
         transition.worker.lifecycle_owner = None
+        # This exact record owns the monotonic callback-death fact. Publish it
+        # before reclaiming the live transition so a reentrant late callback
+        # cannot recreate retirement or forced-stop state.
+        transition.worker.authoritatively_finalized = True
         self._generation_transition = None
         runtime_loss_event = transition.runtime_loss
         retirement = self._runtime_retirement
@@ -6609,7 +6636,11 @@ class TtsService(QObject):
             if transition is not None:
                 transition.reason = "forced_stop"
                 self._invalidate_prepared_voice_binding("worker became unusable")
-        if transition is None:
+        if (
+            transition is None
+            or transition.worker.authoritatively_finalized
+            or self._generation_transition is not transition
+        ):
             return
 
         self._forced_stopping = True
@@ -6695,6 +6726,7 @@ class TtsService(QObject):
             return True
         return (
             worker.lifecycle is _WorkerLifecycle.RETIRED
+            and worker.authoritatively_finalized
             and not any(
                 timer is not None and timer.isActive()
                 for timer in (
