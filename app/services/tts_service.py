@@ -787,11 +787,11 @@ class _PreloadPhysicalOwnershipRecord:
 
     request_id: str
     lifecycle_owner_id: str
+    receipt: TtsPreloadCompletionReceipt
     worker_generation: int | None = None
     physical_state: TtsPreloadPhysicalState = (
         TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
     )
-    receipt: TtsPreloadCompletionReceipt | None = None
     receipt_handed_off: bool = False
 
 
@@ -1445,10 +1445,6 @@ class TtsService(QObject):
     ) -> TtsPreloadAcceptance:
         """Accept an explicit preload and expose its physical worker owner."""
 
-        ownership = self._ensure_preload_physical_ownership(
-            request_id=request_id,
-            lifecycle_owner_id=character_session_id,
-        )
         accepted_request_id = self.preload(
             request_id=request_id,
             character_session_mode=EXPLICIT_CHARACTER_SESSION_MODE,
@@ -1456,15 +1452,6 @@ class TtsService(QObject):
             work_admission=work_admission,
             activation_context=activation_context,
         )
-        if accepted_request_id != request_id:
-            self._preload_physical_ownership.pop(
-                (request_id, character_session_id),
-                None,
-            )
-            ownership = self._ensure_preload_physical_ownership(
-                request_id=accepted_request_id,
-                lifecycle_owner_id=character_session_id,
-            )
         registered_request = self._character_session_preload_request(
             request_id=accepted_request_id,
             character_session_id=character_session_id,
@@ -1497,9 +1484,26 @@ class TtsService(QObject):
         ):
             # A callback-capable pre-registration rejection returned without
             # ever making this exact submission eligible for allocation.
-            self._mark_preload_ownership_without_physical_allocation(ownership)
-            physical_state = ownership.physical_state
-        completion_receipt = self._handoff_preload_completion_receipt(ownership)
+            ownership = self._preload_physical_ownership.get(
+                (accepted_request_id, character_session_id)
+            )
+            if ownership is not None:
+                self._mark_preload_ownership_without_physical_allocation(ownership)
+                physical_state = ownership.physical_state
+        ownership = self._preload_physical_ownership.get(
+            (accepted_request_id, character_session_id)
+        )
+        completion_receipt = (
+            self._handoff_preload_completion_receipt(ownership)
+            if ownership is not None
+            else (
+                registered_request.completion_receipt
+                if registered_request is not None
+                else self._preload_receipt_history.get(
+                    (accepted_request_id, character_session_id)
+                )
+            )
+        )
         return TtsPreloadAcceptance(
             request_id=accepted_request_id,
             worker_generation=worker_generation,
@@ -1662,17 +1666,31 @@ class TtsService(QObject):
         request_id: str,
         character_session_id: str,
     ) -> tuple[TtsPreloadPhysicalState, int | None, bool]:
-        """Return authoritative physical state independent of logical terminality."""
+        """Observe exact physical state without creating or advancing ownership."""
 
-        ownership = self._preload_physical_ownership.get(
-            (request_id, character_session_id)
-        )
-        if ownership is None:
-            receipt = self._preload_receipt_history.get(
-                (request_id, character_session_id)
+        key = (request_id, character_session_id)
+        ownership = self._preload_physical_ownership.get(key)
+        if ownership is not None:
+            return (
+                ownership.physical_state,
+                (
+                    ownership.worker_generation
+                    if ownership.physical_state
+                    is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                    else None
+                ),
+                True,
             )
-            if receipt is not None:
-                return receipt.physical_state, receipt.worker_generation, True
+        receipt = self._preload_receipt_history.get(key)
+        if receipt is not None:
+            return receipt.physical_state, receipt.worker_generation, True
+        request = self._character_session_preload_request(
+            request_id=request_id,
+            character_session_id=character_session_id,
+        )
+        if request is not None and request.completion_receipt is not None:
+            receipt = request.completion_receipt
+            return receipt.physical_state, receipt.worker_generation, True
         worker = self._current_worker
         if (
             worker is not None
@@ -1685,66 +1703,16 @@ class TtsService(QObject):
                 _WorkerLifecycle.RUNNING,
                 _WorkerLifecycle.RETIRING,
             }:
-                if ownership is None:
-                    ownership = self._ensure_preload_physical_ownership(
-                        request_id=request_id,
-                        lifecycle_owner_id=character_session_id,
-                    )
-                ownership.worker_generation = worker.generation
-                ownership.physical_state = (
-                    TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                )
-                self._sync_preload_receipt(ownership)
-                return ownership.physical_state, worker.generation, True
-            if worker.lifecycle is _WorkerLifecycle.RETIRED:
-                if ownership is None:
-                    ownership = self._ensure_preload_physical_ownership(
-                        request_id=request_id,
-                        lifecycle_owner_id=character_session_id,
-                    )
-                ownership.worker_generation = worker.generation
-                ownership.physical_state = TtsPreloadPhysicalState.PHYSICALLY_SETTLED
-                self._sync_preload_receipt(ownership)
-                self._maybe_reclaim_preload_physical_ownership(ownership)
-                return ownership.physical_state, None, True
-        request = self._character_session_preload_request(
-            request_id=request_id,
-            character_session_id=character_session_id,
-        )
-        if (
-            request is not None
-            and request.terminal_kind is not None
-            and request not in self._queue
-            and (worker is None or worker.active_request is not request)
-            and (
-                worker is None
-                or worker.capability_negotiation_request is not request
-            )
-        ):
-            receipt = self._mark_preload_without_physical_allocation(request)
-            if receipt is None:
+                # Exact live worker correlation is observable even if a caller
+                # reaches this compatibility path before request registration.
+                # A retained RETIRED enum is deliberately not completion proof:
+                # finalization records that fact in live provenance/receipt.
                 return (
-                    TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
-                    None,
+                    TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING,
+                    worker.generation,
                     True,
                 )
-            return (
-                receipt.physical_state,
-                receipt.worker_generation,
-                True,
-            )
-        if ownership is None:
-            return TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING, None, False
-        return (
-            ownership.physical_state,
-            (
-                ownership.worker_generation
-                if ownership.physical_state
-                is TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                else None
-            ),
-            True,
-        )
+        return TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING, None, False
 
     def _ensure_preload_physical_ownership(
         self,
@@ -1766,17 +1734,51 @@ class TtsService(QObject):
             self._preload_physical_ownership[key] = ownership
         return ownership
 
+    def _initialize_preload_physical_ownership(
+        self,
+        request: _QueuedPreloadRequest,
+    ) -> _PreloadPhysicalOwnershipRecord | None:
+        """Create and pin canonical state for one genuinely new submission."""
+
+        lifecycle_owner_id = request.lifecycle_owner_id
+        if lifecycle_owner_id is None:
+            return None
+        key = (request.request_id, lifecycle_owner_id)
+        ownership = self._preload_physical_ownership.get(key)
+        if ownership is None:
+            if request.terminal_kind is not None:
+                return None
+            pinned_receipt = request.completion_receipt
+            if pinned_receipt is None:
+                ownership = self._ensure_preload_physical_ownership(
+                    request_id=request.request_id,
+                    lifecycle_owner_id=lifecycle_owner_id,
+                )
+            else:
+                if (
+                    pinned_receipt.request_id != request.request_id
+                    or pinned_receipt.character_session_id != lifecycle_owner_id
+                ):
+                    raise RuntimeError("preload completion receipt identity mismatch")
+                if pinned_receipt.terminal:
+                    return None
+                ownership = _PreloadPhysicalOwnershipRecord(
+                    request_id=request.request_id,
+                    lifecycle_owner_id=lifecycle_owner_id,
+                    receipt=pinned_receipt,
+                )
+                self._preload_physical_ownership[key] = ownership
+        if request.completion_receipt is None:
+            request.completion_receipt = ownership.receipt
+        elif request.completion_receipt is not ownership.receipt:
+            raise RuntimeError("preload completion receipt was replaced")
+        return ownership
+
     @staticmethod
     def _sync_preload_receipt(
         ownership: _PreloadPhysicalOwnershipRecord,
     ) -> TtsPreloadCompletionReceipt:
         receipt = ownership.receipt
-        if receipt is None:  # compatibility for records made before handoff setup
-            receipt = TtsPreloadCompletionReceipt(
-                ownership.request_id,
-                ownership.lifecycle_owner_id,
-            )
-            ownership.receipt = receipt
         receipt._synchronize(
             ownership.physical_state,
             ownership.worker_generation,
@@ -1824,10 +1826,9 @@ class TtsService(QObject):
         worker.preload_cleanup_owner_id = request.lifecycle_owner_id
         if request.lifecycle_owner_id is None:
             return True
-        ownership = self._ensure_preload_physical_ownership(
-            request_id=request.request_id,
-            lifecycle_owner_id=request.lifecycle_owner_id,
-        )
+        ownership = self._initialize_preload_physical_ownership(request)
+        if ownership is None:
+            return False
         ownership.worker_generation = worker.generation
         ownership.physical_state = TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
         self._sync_preload_receipt(ownership)
@@ -2030,17 +2031,10 @@ class TtsService(QObject):
             if ownership.receipt is not pinned_receipt:
                 raise RuntimeError("preload completion receipt was replaced")
         if ownership is None:
-            # Terminal handoff may already have reclaimed the live record.
-            # Compatibility callers without an accepted-request pin may still
-            # observe a retained diagnostic receipt. Never reconstruct a live
-            # owner solely to rediscover that same outcome.
-            receipt = self._preload_receipt_history.get(key)
-            if receipt is not None:
-                return receipt
-            ownership = self._ensure_preload_physical_ownership(
-                request_id=request.request_id,
-                lifecycle_owner_id=request.lifecycle_owner_id,
-            )
+            # Repeated/stale settlement after authoritative reclamation has no
+            # live service state to advance. The request-owned canonical receipt
+            # (handled above) is the only correctness fact allowed to survive.
+            return None
         receipt = self._mark_preload_ownership_without_physical_allocation(ownership)
         if request.completion_receipt is None:
             request.completion_receipt = receipt
@@ -4831,11 +4825,9 @@ class TtsService(QObject):
             isinstance(request, _QueuedPreloadRequest)
             and request.lifecycle_owner_id is not None
         ):
-            ownership = self._ensure_preload_physical_ownership(
-                request_id=request.request_id,
-                lifecycle_owner_id=request.lifecycle_owner_id,
-            )
-            request.completion_receipt = self._sync_preload_receipt(ownership)
+            ownership = self._initialize_preload_physical_ownership(request)
+            if ownership is not None:
+                self._sync_preload_receipt(ownership)
 
     def _emit_generation_request_accepted(
         self,
@@ -4903,14 +4895,15 @@ class TtsService(QObject):
             physical_generation = self._owned_preload_worker_generation(request)
             if physical_generation is not None:
                 if request.lifecycle_owner_id is not None:
-                    ownership = self._ensure_preload_physical_ownership(
-                        request_id=request.request_id,
-                        lifecycle_owner_id=request.lifecycle_owner_id,
+                    ownership = self._preload_physical_ownership.get(
+                        (request.request_id, request.lifecycle_owner_id)
                     )
-                    ownership.worker_generation = physical_generation
-                    ownership.physical_state = (
-                        TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
-                    )
+                    if ownership is not None:
+                        ownership.worker_generation = physical_generation
+                        ownership.physical_state = (
+                            TtsPreloadPhysicalState.PHYSICAL_WORK_PENDING
+                        )
+                        self._sync_preload_receipt(ownership)
             else:
                 self._mark_preload_without_physical_allocation(request)
         if not self._request_terminal_work_complete(request):
@@ -6204,6 +6197,14 @@ class TtsService(QObject):
         | TtsCharacterClaimFailure
         | None
     ):
+        if (
+            isinstance(request, _QueuedPreloadRequest)
+            and request.terminal_kind is None
+        ):
+            # Pre-registration validation failures are still exact submission
+            # lifecycles. Establish their canonical receipt before any callback
+            # can observe terminality; later settlement must never invent one.
+            self._initialize_preload_physical_ownership(request)
         if not self._claim_terminal(request, "failed"):
             return None
         if isinstance(request, _QueuedPreloadRequest):
@@ -6364,6 +6365,8 @@ class TtsService(QObject):
         request: _QueuedPreloadRequest,
         cancellation: TtsPreloadCancellation,
     ) -> None:
+        if request.terminal_kind is None:
+            self._initialize_preload_physical_ownership(request)
         if not self._claim_terminal(request, "cancelled"):
             return
         self._emit_claimed_preload_cancelled(request, cancellation)
