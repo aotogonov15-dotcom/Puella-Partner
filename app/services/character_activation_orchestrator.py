@@ -770,13 +770,16 @@ class CharacterActivationOrchestrator(QObject):
         )
         if obligation is not None:
             self._complete_unarmed_domains(obligation)
-        cleanup_status = self._cleanup_status(session)
+        # Unarmed domains are authoritative completion facts.  Prune them
+        # before publishing failure so synchronous failure subscribers cannot
+        # rediscover the attempt through a stale execution-layer pointer.
+        self._refresh_cleanup_obligations()
+        cleanup_status = self._failure_cleanup_status(operation, session)
         self._operation = None
         self._failed_attempt = operation.attempt
         self._failed_cleanup = (
             operation
-            if session is not None
-            and cleanup_status is not ActivationCleanupStatus.COMPLETE
+            if cleanup_status is ActivationCleanupStatus.PENDING
             else None
         )
         reported = self._coordinator.report_failure(
@@ -786,6 +789,7 @@ class CharacterActivationOrchestrator(QObject):
         )
         if not reported:
             self._close_stale_session(session)
+            self._refresh_cleanup_obligations()
             return
         if (
             session is not None
@@ -795,6 +799,7 @@ class CharacterActivationOrchestrator(QObject):
                 session,
                 "session_initialization_failed",
             )
+        self._refresh_cleanup_obligations()
         self._finish_failed_cleanup_if_ready(operation)
 
     def _report_committed_bind_failure(self, operation: _SwitchOperation) -> None:
@@ -804,17 +809,16 @@ class CharacterActivationOrchestrator(QObject):
             session=session,
         )
         self._arm_cleanup_obligation(obligation)
-        self._settle_chat_cleanup(obligation, reason="activation_superseded")
-        self._settle_speech_cleanup(obligation, reason="activation_superseded")
-        self._refresh_cleanup_obligations()
-        cleanup_status = self._cleanup_status(session)
+
+        # Revoke both product and execution-layer authority before invoking
+        # cleanup owners.  report_failure commits its authority transition
+        # before its callback-capable snapshot publication.
         self._failed_attempt = operation.attempt
-        self._failed_cleanup = (
-            operation
-            if session is not None
-            and cleanup_status is not ActivationCleanupStatus.COMPLETE
-            else None
-        )
+        self._failed_cleanup = operation
+        if self._current_activation is operation.attempt:
+            self._current_activation = None
+            if self._current_session is session:
+                self._current_session = None
         reported = self._coordinator.report_failure(
             operation.attempt,
             ActivationError(
@@ -822,35 +826,54 @@ class CharacterActivationOrchestrator(QObject):
                 stage=CharacterSwitchStage.COMMITTING_TARGET.value,
                 message="chat owner rejected the committed activation",
             ),
-            cleanup_status=cleanup_status,
+            cleanup_status=ActivationCleanupStatus.PENDING,
         )
-        if reported:
-            self._current_activation = None
-            self._current_session = None
-            if session is not None and not self._session_manager.is_session_terminal(
-                session
-            ):
-                self._close_stale_session(
-                    session,
-                    "session_initialization_failed",
-                )
-            self._finish_failed_cleanup_if_ready(operation)
+        if not reported:
+            self._refresh_cleanup_obligations()
+            return
+
+        # Every cleanup call can synchronously reenter activation or shutdown.
+        # Reacquire the exact obligation after each boundary; never recreate it
+        # from current/desired/predecessor pointers once pruning has won.
+        current = self._cleanup_obligations.get(operation.attempt.activation_id)
+        if current is obligation:
+            self._settle_chat_cleanup(current, reason="activation_superseded")
+        self._refresh_cleanup_obligations()
+
+        current = self._cleanup_obligations.get(operation.attempt.activation_id)
+        if current is obligation:
+            self._settle_speech_cleanup(current, reason="activation_superseded")
+        self._refresh_cleanup_obligations()
+
+        if session is not None and not self._session_manager.is_session_terminal(
+            session
+        ):
+            self._close_stale_session(
+                session,
+                "session_initialization_failed",
+            )
+        self._refresh_cleanup_obligations()
+        self._finish_failed_cleanup_if_ready(operation)
 
     def _finish_failed_cleanup_if_ready(self, operation: _SwitchOperation) -> None:
+        # Finalization is also the authoritative refresh point for synchronous
+        # failures whose obligation became all-COMPLETE before this helper ran.
+        self._refresh_cleanup_obligations()
         if self._failed_cleanup is not operation:
             return
-        self._refresh_cleanup_obligations()
         if any(
             self._cleanup_obligation_pending(obligation)
             for obligation in self._operation_cleanup_obligations(operation)
         ):
             return
+        # Detach completed failure cleanup authority before the callback-capable
+        # product update, so retry/reactivate cannot resurrect this attempt.
+        self._failed_cleanup = None
         self._coordinator.update_cleanup_status(
             operation.attempt,
             ActivationCleanupStatus.COMPLETE,
         )
-        if self._failed_cleanup is operation:
-            self._failed_cleanup = None
+        self._refresh_cleanup_obligations()
 
     def _set_stage(
         self,
@@ -933,6 +956,20 @@ class CharacterActivationOrchestrator(QObject):
         if not self._session_requires_barrier(session):
             return ActivationCleanupStatus.COMPLETE
         return ActivationCleanupStatus.PENDING
+
+    def _failure_cleanup_status(
+        self,
+        operation: _SwitchOperation,
+        session: CharacterSession | None,
+    ) -> ActivationCleanupStatus:
+        """Report the exact registry obligation, not only Session state."""
+
+        if any(
+            self._cleanup_obligation_pending(obligation)
+            for obligation in self._operation_cleanup_obligations(operation)
+        ):
+            return ActivationCleanupStatus.PENDING
+        return self._cleanup_status(session)
 
     def _cleanup_session(
         self,
@@ -1090,6 +1127,9 @@ class CharacterActivationOrchestrator(QObject):
 
     def _on_playback_progress(self, *_args: object) -> None:
         self._refresh_cleanup_obligations()
+        failed = self._failed_cleanup
+        if failed is not None:
+            self._finish_failed_cleanup_if_ready(failed)
         self._request_advance()
 
     def _close_stage_admission(self) -> None:

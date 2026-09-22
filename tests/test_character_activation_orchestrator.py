@@ -1726,3 +1726,280 @@ def test_c5f4_f_nested_supersession_then_bind_time_shutdown_is_exact_once() -> N
     harness.sessions.finish_logical_close(session_c)
     harness.sessions.finish_retirement(session_c)
     assert harness.orchestrator._cleanup_obligations == {}
+
+
+def test_c5f5_a_bind_failure_reentry_cannot_recreate_completed_b_cleanup() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    original_invalidate = harness.speech.invalidate_activation
+    binding_failed = False
+    activation_b: list[ActivationAttempt] = []
+    accepted_c: list[object] = []
+    authority_during_reentry: list[tuple[bool, bool, bool]] = []
+
+    def reject_b_bind(activation: ActivationAttempt) -> bool:
+        nonlocal binding_failed
+        if activation.plan.character_id != "b":
+            return original_bind(activation)
+        activation_b.append(activation)
+        binding_failed = True
+        return False
+
+    def invalidate_then_activate_c(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        result = original_invalidate(activation_id, reason=reason)
+        if binding_failed and not accepted_c:
+            failed = activation_b[0]
+            authority_during_reentry.append(
+                (
+                    failed.has_authority,
+                    harness.coordinator.current is failed,
+                    harness.orchestrator._current_activation is failed,
+                )
+            )
+            accepted_c.append(
+                harness.orchestrator.activate(make_plan("c", text_only=True))
+            )
+        return result
+
+    harness.chat.bind_chat_activation = reject_b_bind  # type: ignore[method-assign]
+    harness.speech.invalidate_activation = (  # type: ignore[method-assign]
+        invalidate_then_activate_c
+    )
+    accepted_b = harness.orchestrator.activate(make_plan("b", text_only=True))
+
+    assert accepted_b.attempt is activation_b[0]
+    activation_b_id = activation_b[0].activation_id
+    assert authority_during_reentry == [(False, False, False)]
+    assert len(accepted_c) == 1
+    assert harness.coordinator.current is getattr(accepted_c[0], "attempt")
+    assert [call for call in harness.chat.cancelled if call[0] == activation_b_id] == [
+        (activation_b_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_b_id
+    ] == [(activation_b_id, "activation_superseded")]
+    assert activation_b_id not in harness.orchestrator._cleanup_obligations
+
+    assert harness.coordinator.begin_shutdown()
+    harness.playback.item_released.emit(
+        FakePlaybackItem("stale-b", FakeArtifact(activation_b_id))
+    )
+    harness.sessions.session_event.emit((None, "stale-b"))
+    assert activation_b_id not in harness.orchestrator._cleanup_obligations
+    assert [call for call in harness.chat.cancelled if call[0] == activation_b_id] == [
+        (activation_b_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_b_id
+    ] == [(activation_b_id, "activation_superseded")]
+
+
+def test_c5f5_b_completed_real_initialization_failure_prunes_immediately(
+    tmp_path: Path,
+) -> None:
+    missing_reference = tmp_path / "missing.wav"
+    tts = RetirementControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    coordinator = CharacterActivationCoordinator()
+    orchestrator = CharacterActivationOrchestrator(coordinator, manager)
+
+    result = orchestrator.activate(
+        make_plan("b", reference_audio=missing_reference)
+    )
+
+    assert result.attempt is not None
+    activation_id = result.attempt.activation_id
+    session_b = manager.current_session
+    assert session_b is not None
+    assert tts.preload_calls == []
+    assert manager.is_session_terminal(session_b)
+    assert manager.runtime_retirement_complete(session_b)
+    snapshot = coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
+    assert activation_id not in orchestrator._cleanup_obligations
+
+    orchestrator._refresh_cleanup_obligations()
+    assert coordinator.begin_shutdown()
+    orchestrator._refresh_cleanup_obligations()
+    assert activation_id not in orchestrator._cleanup_obligations
+
+
+def test_c5f5_c_synchronous_bind_failure_cleanup_prunes_in_failure_flow() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    failed_b: list[ActivationAttempt] = []
+
+    def reject_first_b(activation: ActivationAttempt) -> bool:
+        if activation.plan.character_id == "b" and not failed_b:
+            failed_b.append(activation)
+            return False
+        return original_bind(activation)
+
+    harness.chat.bind_chat_activation = reject_first_b  # type: ignore[method-assign]
+    result = harness.orchestrator.activate(make_plan("b", text_only=True))
+
+    assert result.attempt is failed_b[0]
+    activation_id = failed_b[0].activation_id
+    snapshot = harness.coordinator.snapshot
+    assert isinstance(snapshot, FailedSnapshot)
+    assert snapshot.cleanup_status is ActivationCleanupStatus.COMPLETE
+    assert activation_id not in harness.orchestrator._cleanup_obligations
+    assert harness.orchestrator._failed_cleanup is None
+    assert [call for call in harness.chat.cancelled if call[0] == activation_id] == [
+        (activation_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_id
+    ] == [(activation_id, "activation_superseded")]
+
+
+def test_c5f5_d_bind_failure_keeps_only_playback_pending_across_reentry() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    original_invalidate = harness.speech.invalidate_activation
+    failed_b: list[ActivationAttempt] = []
+    accepted_c: list[object] = []
+
+    def reject_b_with_playback(activation: ActivationAttempt) -> bool:
+        if activation.plan.character_id != "b":
+            return original_bind(activation)
+        failed_b.append(activation)
+        harness.playback.play_for(activation)
+        return False
+
+    def invalidate_then_activate_c(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        result = original_invalidate(activation_id, reason=reason)
+        if failed_b and activation_id == failed_b[0].activation_id and not accepted_c:
+            accepted_c.append(
+                harness.orchestrator.activate(make_plan("c", text_only=True))
+            )
+        return result
+
+    harness.chat.bind_chat_activation = (  # type: ignore[method-assign]
+        reject_b_with_playback
+    )
+    harness.speech.invalidate_activation = (  # type: ignore[method-assign]
+        invalidate_then_activate_c
+    )
+    harness.orchestrator.activate(make_plan("b", text_only=True))
+
+    activation_id = failed_b[0].activation_id
+    obligation = harness.orchestrator._cleanup_obligations[activation_id]
+    assert not obligation.chat_pending
+    assert not obligation.speech_pending
+    assert obligation.playback_pending
+    assert harness.orchestrator.operation is not None
+    assert (
+        harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+    assert [call for call in harness.chat.cancelled if call[0] == activation_id] == [
+        (activation_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_id
+    ] == [(activation_id, "activation_superseded")]
+
+    harness.playback.release()
+    assert activation_id not in harness.orchestrator._cleanup_obligations
+    assert harness.coordinator.current is getattr(accepted_c[0], "attempt")
+
+
+def test_c5f5_e_shutdown_reentry_keeps_final_playback_barrier_exact_once() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    original_invalidate = harness.speech.invalidate_activation
+    failed_b: list[ActivationAttempt] = []
+    shutdown_results: list[bool] = []
+
+    def reject_b_with_playback(activation: ActivationAttempt) -> bool:
+        if activation.plan.character_id != "b":
+            return original_bind(activation)
+        failed_b.append(activation)
+        harness.playback.play_for(activation)
+        return False
+
+    def invalidate_then_shutdown(
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        result = original_invalidate(activation_id, reason=reason)
+        if failed_b and activation_id == failed_b[0].activation_id:
+            shutdown_results.append(harness.coordinator.begin_shutdown())
+        return result
+
+    harness.chat.bind_chat_activation = (  # type: ignore[method-assign]
+        reject_b_with_playback
+    )
+    harness.speech.invalidate_activation = (  # type: ignore[method-assign]
+        invalidate_then_shutdown
+    )
+    harness.orchestrator.activate(make_plan("b", text_only=True))
+
+    activation_id = failed_b[0].activation_id
+    assert shutdown_results == [True]
+    assert activation_id in harness.orchestrator._cleanup_obligations
+    assert [call for call in harness.chat.cancelled if call[0] == activation_id] == [
+        (activation_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_id
+    ] == [(activation_id, "activation_superseded")]
+
+    harness.playback.release()
+    assert activation_id not in harness.orchestrator._cleanup_obligations
+    assert harness.orchestrator._failed_cleanup is None
+    assert [call for call in harness.chat.cancelled if call[0] == activation_id] == [
+        (activation_id, "activation_superseded")
+    ]
+    assert [
+        call for call in harness.speech.invalidated if call[0] == activation_id
+    ] == [(activation_id, "activation_superseded")]
+
+
+def test_c5f5_f_retry_after_pruned_failure_has_fresh_exact_ownership() -> None:
+    harness = make_harness(a_text_only=True)
+    original_bind = harness.chat.bind_chat_activation
+    failed_b: list[ActivationAttempt] = []
+
+    def reject_first_b(activation: ActivationAttempt) -> bool:
+        if activation.plan.character_id == "b" and not failed_b:
+            failed_b.append(activation)
+            return False
+        return original_bind(activation)
+
+    harness.chat.bind_chat_activation = reject_first_b  # type: ignore[method-assign]
+    failed_result = harness.orchestrator.activate(make_plan("b", text_only=True))
+    assert failed_result.attempt is failed_b[0]
+    old_id = failed_b[0].activation_id
+    assert old_id not in harness.orchestrator._cleanup_obligations
+
+    retry = harness.orchestrator.retry(failed_b[0])
+    assert retry.attempt is not None
+    assert retry.attempt is not failed_b[0]
+    assert retry.attempt.activation_id != old_id
+    assert harness.coordinator.current is retry.attempt
+    assert retry.attempt.activation_id in harness.orchestrator._cleanup_obligations
+
+    harness.playback.item_released.emit(
+        FakePlaybackItem("stale-b", FakeArtifact(old_id))
+    )
+    harness.sessions.session_event.emit((None, "stale-b"))
+    assert old_id not in harness.orchestrator._cleanup_obligations
+    assert retry.attempt.activation_id in harness.orchestrator._cleanup_obligations
+    assert [call for call in harness.chat.cancelled if call[0] == old_id] == [
+        (old_id, "activation_superseded")
+    ]
+    assert [call for call in harness.speech.invalidated if call[0] == old_id] == [
+        (old_id, "activation_superseded")
+    ]
