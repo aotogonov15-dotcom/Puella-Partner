@@ -1108,3 +1108,322 @@ def test_c5f1_j_shutdown_during_readiness_callback_prevents_commit() -> None:
     assert harness.coordinator.shutdown_started
     assert harness.coordinator.current is None
     assert harness.chat.bound == []
+
+
+def test_c5f2_a_real_c2_c4_accept_reentry_retains_a_playback_barrier(
+    qapp: object,
+    tmp_path: Path,
+) -> None:
+    reference_a = tmp_path / "a.wav"
+    reference_c = tmp_path / "c.wav"
+    playback_path = tmp_path / "owned-a.wav"
+    reference_a.write_bytes(b"a")
+    reference_c.write_bytes(b"c")
+    playback_path.write_bytes(b"wav")
+
+    tts = IntegratedControlledTts()
+    manager = CharacterSessionManager(tts)  # type: ignore[arg-type]
+    plan_a = make_plan("a", reference_audio=reference_a)
+    session_a = manager.reserve_session(plan_a)
+    assert manager.begin_session(session_a) is SessionBeginResult.STARTED
+    session_a.state = CharacterSessionState.ACTIVE
+    coordinator = CharacterActivationCoordinator()
+    accepted_a = coordinator.accept(plan_a)
+    assert accepted_a.attempt is not None
+    assert coordinator.commit(accepted_a.attempt).outcome.value == "committed"
+
+    backend = HeldReleaseMediaPlayer()
+    player = AudioPlayer(
+        media_player=backend,  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+        backend_destroyed_connector=(
+            lambda owned, callback: owned.releaseCompleted.connect(callback)
+        ),
+    )
+    queue = AudioPlaybackQueue(player)
+    pipeline = AssistantSpeechPipeline(
+        tts,  # type: ignore[arg-type]
+        queue,
+        activation_authorized=coordinator.has_authority,
+    )
+    orchestrator = CharacterActivationOrchestrator(
+        coordinator,
+        manager,
+        chat_owner=FakeChatOwner(coordinator),
+        speech_owner=pipeline,
+        playback_queue=queue,
+    )
+    chat_request = ActivationOwnedChatRequest("interaction-a", accepted_a.attempt)
+    artifact = AudioArtifactOwnership(
+        SpeechRequestOwnership(
+            SpeechInteractionOwnership(chat_request),
+            "speech-a",
+        ),
+        TtsAcceptedRequestIdentity("tts-a", "reservation-a"),
+        playback_path,
+    )
+    queue.enqueue(
+        playback_path,
+        item_id="item-a",
+        artifact_ownership=artifact,
+        start_authorized=lambda: True,
+    )
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert queue.current is not None
+    queue.cancel_items(("item-a",))
+    assert queue.current is not None
+
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(
+                orchestrator.activate(
+                    make_plan("c", reference_audio=reference_c)
+                )
+            )
+
+    coordinator.state_changed.connect(accept_c)
+    accepted_b = orchestrator.activate(make_plan("b"))
+
+    assert accepted_b.attempt is not None and not accepted_b.attempt.has_authority
+    assert len(accepted_c) == 1
+    assert manager.current_session is session_a
+    assert len(tts.preload_calls) == 1
+    assert queue.current is not None
+
+    backend.finish_release()
+    assert manager.current_session is session_a
+    assert len(tts.preload_calls) == 1
+    assert session_a.state is CharacterSessionState.CLOSING
+    tts.finish_retirement(session_a)
+    assert manager.current_session is not session_a
+    assert manager.current_session.spec.character_id == "c"
+    assert len(tts.preload_calls) == 2
+
+
+def test_c5f2_b_retired_runtime_does_not_hide_playback_during_accept_reentry(
+) -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    assert harness.session_a is not None
+    harness.session_a.begin_closing()
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.finish_retirement(harness.session_a)
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(accept_c)
+    harness.orchestrator.activate(make_plan("b"))
+
+    assert len(accepted_c) == 1
+    assert harness.sessions.reserve_calls == ["a"]
+    assert (
+        harness.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+    harness.playback.release()
+    assert harness.sessions.reserve_calls == ["a", "c"]
+
+
+def test_c5f2_c_active_a_session_is_exact_cleanup_target_after_reentry() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(accept_c)
+    harness.orchestrator.activate(make_plan("b"))
+
+    assert harness.sessions.close_calls == []
+    harness.playback.release()
+    assert harness.session_a is not None
+    assert harness.sessions.close_calls == [
+        (harness.session_a.character_session_id, "character_switch")
+    ]
+    assert harness.sessions.reserve_calls == ["a"]
+    retire_old_a(harness)
+    assert harness.sessions.reserve_calls == ["a", "c"]
+
+
+def test_c5f2_d_nested_text_only_c_waits_inherited_cleanup() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(
+                harness.orchestrator.activate(make_plan("c", text_only=True))
+            )
+
+    harness.coordinator.state_changed.connect(accept_c)
+    harness.orchestrator.activate(make_plan("b"))
+
+    assert harness.coordinator.current is None
+    assert harness.sessions.reserve_calls == ["a"]
+    harness.playback.release()
+    assert harness.coordinator.current is None
+    retire_old_a(harness)
+    result_c = accepted_c[0]
+    assert getattr(result_c, "attempt") is harness.coordinator.current
+    assert harness.coordinator.snapshot.state is ProductActivationState.TEXT_ONLY
+    assert harness.sessions.reserve_calls == ["a"]
+
+
+def test_c5f2_e_allocated_b_session_survives_reactivation_reentry() -> None:
+    harness = make_harness(a_text_only=True)
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+    session_b = harness.sessions.current_session
+    assert accepted_b.attempt is not None and session_b is not None
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(accept_c)
+    replacement_b = harness.orchestrator.reactivate(make_plan("b"))
+
+    assert replacement_b.attempt is not None
+    assert not replacement_b.attempt.has_authority
+    assert harness.sessions.close_calls[-1][0] == session_b.character_session_id
+    assert harness.sessions.reserve_calls == ["b"]
+    harness.sessions.finish_logical_close(session_b)
+    harness.sessions.finish_retirement(session_b)
+    assert harness.sessions.reserve_calls == ["b", "c"]
+
+
+def test_c5f2_f_retry_reentry_preserves_failed_b_cleanup() -> None:
+    harness = make_harness(a_text_only=True)
+    failed_b = harness.orchestrator.activate(make_plan("b"))
+    failed_session = harness.sessions.current_session
+    assert failed_b.attempt is not None and failed_session is not None
+    harness.sessions.fail_initialization(failed_session)
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(accept_c)
+    retry = harness.orchestrator.retry(failed_b.attempt)
+
+    assert retry.attempt is not None and not retry.attempt.has_authority
+    assert harness.sessions.current_session is failed_session
+    assert harness.sessions.reserve_calls == ["b"]
+    harness.sessions.finish_retirement(failed_session)
+    assert harness.sessions.current_session is not failed_session
+    assert harness.sessions.current_session.spec.character_id == "c"
+    assert harness.sessions.reserve_calls == ["b", "c"]
+
+
+def test_c5f2_g_cleanup_completion_inside_accept_callback_is_pruned() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    assert harness.session_a is not None
+    harness.session_a.begin_closing()
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.finish_retirement(harness.session_a)
+    accepted_c: list[object] = []
+
+    def release_and_accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            harness.playback.release()
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(release_and_accept_c)
+    harness.orchestrator.activate(make_plan("b"))
+
+    assert harness.sessions.reserve_calls == ["a", "c"]
+    assert (
+        harness.activation_a.activation_id
+        not in harness.orchestrator._cleanup_obligations
+    )
+
+
+def test_c5f2_h_b_c_d_nested_accepts_retain_a_obligation_once() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    assert harness.session_a is not None
+    harness.session_a.begin_closing()
+    harness.sessions.finish_logical_close(harness.session_a)
+    harness.sessions.finish_retirement(harness.session_a)
+    accepted: dict[str, object] = {}
+
+    def accept_next(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        character_id = getattr(target, "character_id", None)
+        if character_id == "b" and "c" not in accepted:
+            accepted["c"] = harness.orchestrator.activate(make_plan("c"))
+        elif character_id == "c" and "d" not in accepted:
+            accepted["d"] = harness.orchestrator.activate(make_plan("d"))
+
+    harness.coordinator.state_changed.connect(accept_next)
+    accepted["b"] = harness.orchestrator.activate(make_plan("b"))
+
+    assert set(accepted) == {"b", "c", "d"}
+    assert harness.coordinator.desired is getattr(accepted["d"], "attempt")
+    assert harness.sessions.reserve_calls == ["a"]
+    assert list(harness.orchestrator._cleanup_obligations).count(
+        harness.activation_a.activation_id
+    ) == 1
+    harness.playback.release()
+    assert harness.sessions.reserve_calls == ["a", "d"]
+
+
+def test_c5f2_i_no_op_during_accept_reentry_is_side_effect_free() -> None:
+    harness = make_harness()
+    harness.playback.play_for(harness.activation_a)
+    duplicate: list[object] = []
+
+    def select_b_again(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not duplicate:
+            duplicate.append(harness.orchestrator.activate(make_plan("b")))
+
+    harness.coordinator.state_changed.connect(select_b_again)
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+
+    assert getattr(duplicate[0], "outcome") is ActivationRequestOutcome.NO_OP
+    assert harness.coordinator.desired is accepted_b.attempt
+    assert harness.chat.cancelled == [
+        (harness.activation_a.activation_id, "activation_superseded")
+    ]
+    assert harness.speech.invalidated == [
+        (harness.activation_a.activation_id, "activation_superseded")
+    ]
+    assert harness.sessions.reserve_calls == ["a"]
+
+
+def test_c5f2_j_accepted_b_superseded_in_callback_starts_no_b_work() -> None:
+    harness = make_harness(a_text_only=True)
+    accepted_c: list[object] = []
+
+    def accept_c(snapshot: object) -> None:
+        target = getattr(snapshot, "target", None)
+        if getattr(target, "character_id", None) == "b" and not accepted_c:
+            accepted_c.append(harness.orchestrator.activate(make_plan("c")))
+
+    harness.coordinator.state_changed.connect(accept_c)
+    accepted_b = harness.orchestrator.activate(make_plan("b"))
+
+    assert accepted_b.outcome is ActivationRequestOutcome.ACCEPTED
+    assert accepted_b.attempt is not None and not accepted_b.attempt.has_authority
+    assert harness.sessions.reserve_calls == ["c"]
+    assert harness.sessions.begin_calls == [
+        harness.sessions.current_session.character_session_id
+    ]

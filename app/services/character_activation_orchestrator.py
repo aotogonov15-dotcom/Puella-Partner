@@ -93,17 +93,31 @@ class _CleanupObligation:
     close_requested: bool = False
 
 
-@dataclass(slots=True)
-class _Predecessor:
+@dataclass(frozen=True, slots=True)
+class _CleanupObligationState:
+    """Rollback state for a pre-accept cleanup registration."""
+
+    obligation: _CleanupObligation
+    session: CharacterSession | None
+    chat_pending: bool
+    speech_pending: bool
+    playback_pending: bool
+    close_requested: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _AcceptanceCleanupRegistration:
+    """Pre-accept ownership changes that are reversible for a non-accept."""
+
     source: ActivationAttempt | None
-    cleanup_obligations: tuple[_CleanupObligation, ...]
+    previous: dict[ActivationId, _CleanupObligationState | None]
 
 
 @dataclass(slots=True)
 class _SwitchOperation:
     attempt: ActivationAttempt
     source: ActivationAttempt | None
-    cleanup_obligations: list[_CleanupObligation]
+    cleanup_activation_ids: tuple[ActivationId, ...]
     stage: CharacterSwitchStage = CharacterSwitchStage.STOPPING_OLD_WORK
     target_session: CharacterSession | None = None
 
@@ -135,6 +149,7 @@ class CharacterActivationOrchestrator(QObject):
         self._chat_owner = chat_owner
         self._speech_owner = speech_owner
         self._playback_queue = playback_queue
+        self._cleanup_obligations: dict[ActivationId, _CleanupObligation] = {}
         self._operation: _SwitchOperation | None = None
         self._failed_cleanup: _SwitchOperation | None = None
         self._failed_attempt: ActivationAttempt | None = None
@@ -173,51 +188,54 @@ class CharacterActivationOrchestrator(QObject):
     def activate(self, plan: CharacterActivationPlan) -> ActivationRequestResult:
         """Accept the latest valid plan and start or retarget orchestration."""
 
-        predecessor = self._capture_predecessor()
+        registration = self._register_pre_accept_cleanup()
         result = self._coordinator.accept(
             plan,
             stage=CharacterSwitchStage.STOPPING_OLD_WORK.value,
         )
-        return self._start_accepted(result, predecessor)
+        return self._start_accepted(result, registration)
 
     def reactivate(self, plan: CharacterActivationPlan) -> ActivationRequestResult:
         """Explicitly replace even the same current target with a fresh attempt."""
 
-        predecessor = self._capture_predecessor()
+        registration = self._register_pre_accept_cleanup()
         result = self._coordinator.reactivate(
             plan,
             stage=CharacterSwitchStage.STOPPING_OLD_WORK.value,
         )
-        return self._start_accepted(result, predecessor)
+        return self._start_accepted(result, registration)
 
     def retry(self, failed_attempt: ActivationAttempt) -> ActivationRequestResult:
         """Retry a visible failure with a fresh activation and Runtime barrier."""
 
-        predecessor = self._capture_predecessor()
+        registration = self._register_pre_accept_cleanup()
         result = self._coordinator.retry(
             failed_attempt,
             stage=CharacterSwitchStage.STOPPING_OLD_WORK.value,
         )
-        return self._start_accepted(result, predecessor)
+        return self._start_accepted(result, registration)
 
     def _start_accepted(
         self,
         result: ActivationRequestResult,
-        predecessor: _Predecessor,
+        registration: _AcceptanceCleanupRegistration,
     ) -> ActivationRequestResult:
         attempt = result.attempt
+        if result.outcome is not ActivationRequestOutcome.ACCEPTED:
+            self._rollback_cleanup_registration(registration)
+            return result
         if (
-            result.outcome is not ActivationRequestOutcome.ACCEPTED
-            or attempt is None
+            attempt is None
             or not self._stage_admission_open
             or not self._coordinator.can_start_activation(attempt)
         ):
             return result
 
+        self._refresh_cleanup_obligations()
         operation = _SwitchOperation(
             attempt=attempt,
-            source=predecessor.source,
-            cleanup_obligations=list(predecessor.cleanup_obligations),
+            source=registration.source,
+            cleanup_activation_ids=tuple(self._cleanup_obligations),
         )
         self._operation = operation
         self._failed_cleanup = None
@@ -226,7 +244,10 @@ class CharacterActivationOrchestrator(QObject):
         self._request_advance()
         return result
 
-    def _capture_predecessor(self) -> _Predecessor:
+    def _register_pre_accept_cleanup(self) -> _AcceptanceCleanupRegistration:
+        """Publish exact predecessor ownership before acceptance can re-enter."""
+
+        self._refresh_cleanup_obligations()
         existing = self._operation
         failed = self._failed_cleanup
         source = (
@@ -234,74 +255,7 @@ class CharacterActivationOrchestrator(QObject):
             or self._coordinator.current
             or self._failed_attempt
         )
-        obligations: dict[ActivationId, _CleanupObligation] = {}
-
-        def merge(
-            attempt: ActivationAttempt,
-            *,
-            session: CharacterSession | None = None,
-            chat_pending: bool = False,
-            speech_pending: bool = False,
-            playback_pending: bool = False,
-            close_requested: bool = False,
-        ) -> None:
-            activation_id = attempt.activation_id
-            obligation = obligations.get(activation_id)
-            if obligation is None:
-                obligations[activation_id] = _CleanupObligation(
-                    attempt=attempt,
-                    session=session,
-                    chat_pending=chat_pending,
-                    speech_pending=speech_pending,
-                    playback_pending=playback_pending,
-                    close_requested=close_requested,
-                )
-                return
-            if session is not None:
-                if obligation.session is not None and obligation.session is not session:
-                    raise RuntimeError(
-                        "one activation cannot own multiple CharacterSessions"
-                    )
-                obligation.session = session
-            obligation.chat_pending = obligation.chat_pending or chat_pending
-            obligation.speech_pending = obligation.speech_pending or speech_pending
-            obligation.playback_pending = (
-                obligation.playback_pending or playback_pending
-            )
-            obligation.close_requested = (
-                obligation.close_requested or close_requested
-            )
-
-        for prior in (existing, failed):
-            if prior is None:
-                continue
-            for inherited in prior.cleanup_obligations:
-                session = (
-                    inherited.session
-                    if self._session_requires_barrier(inherited.session)
-                    else None
-                )
-                playback_pending = inherited.playback_pending
-                if not any(
-                    (
-                        inherited.chat_pending,
-                        inherited.speech_pending,
-                        playback_pending,
-                        session is not None,
-                    )
-                ):
-                    continue
-                merge(
-                    inherited.attempt,
-                    session=session,
-                    chat_pending=inherited.chat_pending,
-                    speech_pending=inherited.speech_pending,
-                    playback_pending=playback_pending,
-                    close_requested=(
-                        inherited.close_requested and session is not None
-                    ),
-                )
-
+        previous: dict[ActivationId, _CleanupObligationState | None] = {}
         source_session: CharacterSession | None = None
         if existing is not None and source is existing.attempt:
             source_session = existing.target_session
@@ -312,7 +266,14 @@ class CharacterActivationOrchestrator(QObject):
         if not self._session_requires_barrier(source_session):
             source_session = None
         if source is not None:
-            merge(
+            activation_id = source.activation_id
+            obligation = self._cleanup_obligations.get(activation_id)
+            previous[activation_id] = (
+                self._cleanup_obligation_state(obligation)
+                if obligation is not None
+                else None
+            )
+            self._merge_cleanup_obligation(
                 source,
                 session=source_session,
                 chat_pending=True,
@@ -322,7 +283,73 @@ class CharacterActivationOrchestrator(QObject):
                 playback_pending=True,
             )
 
-        return _Predecessor(source, tuple(obligations.values()))
+        return _AcceptanceCleanupRegistration(source, previous)
+
+    def _rollback_cleanup_registration(
+        self,
+        registration: _AcceptanceCleanupRegistration,
+    ) -> None:
+        """Undo provisional ownership when acceptance has no callback boundary."""
+
+        for activation_id, state in registration.previous.items():
+            if state is None:
+                self._cleanup_obligations.pop(activation_id, None)
+                continue
+            obligation = state.obligation
+            obligation.session = state.session
+            obligation.chat_pending = state.chat_pending
+            obligation.speech_pending = state.speech_pending
+            obligation.playback_pending = state.playback_pending
+            obligation.close_requested = state.close_requested
+            self._cleanup_obligations[activation_id] = obligation
+
+    @staticmethod
+    def _cleanup_obligation_state(
+        obligation: _CleanupObligation,
+    ) -> _CleanupObligationState:
+        return _CleanupObligationState(
+            obligation=obligation,
+            session=obligation.session,
+            chat_pending=obligation.chat_pending,
+            speech_pending=obligation.speech_pending,
+            playback_pending=obligation.playback_pending,
+            close_requested=obligation.close_requested,
+        )
+
+    def _merge_cleanup_obligation(
+        self,
+        attempt: ActivationAttempt,
+        *,
+        session: CharacterSession | None = None,
+        chat_pending: bool = False,
+        speech_pending: bool = False,
+        playback_pending: bool = False,
+        close_requested: bool = False,
+    ) -> _CleanupObligation:
+        activation_id = attempt.activation_id
+        obligation = self._cleanup_obligations.get(activation_id)
+        if obligation is None:
+            obligation = _CleanupObligation(
+                attempt=attempt,
+                session=session,
+                chat_pending=chat_pending,
+                speech_pending=speech_pending,
+                playback_pending=playback_pending,
+                close_requested=close_requested,
+            )
+            self._cleanup_obligations[activation_id] = obligation
+            return obligation
+        if obligation.attempt is not attempt:
+            raise RuntimeError("one ActivationId cannot identify multiple attempts")
+        if session is not None:
+            if obligation.session is not None and obligation.session is not session:
+                raise RuntimeError("one activation cannot own multiple CharacterSessions")
+            obligation.session = session
+        obligation.chat_pending = obligation.chat_pending or chat_pending
+        obligation.speech_pending = obligation.speech_pending or speech_pending
+        obligation.playback_pending = obligation.playback_pending or playback_pending
+        obligation.close_requested = obligation.close_requested or close_requested
+        return obligation
 
     def _request_advance(self) -> None:
         if self._advancing:
@@ -338,6 +365,17 @@ class CharacterActivationOrchestrator(QObject):
         finally:
             self._advancing = False
             self._advance_pending = False
+
+    def _operation_cleanup_obligations(
+        self,
+        operation: _SwitchOperation,
+    ) -> tuple[_CleanupObligation, ...]:
+        return tuple(
+            obligation
+            for activation_id in operation.cleanup_activation_ids
+            if (obligation := self._cleanup_obligations.get(activation_id))
+            is not None
+        )
 
     def _advance_once(self) -> bool:
         operation = self._operation
@@ -359,7 +397,7 @@ class CharacterActivationOrchestrator(QObject):
                 and not self._session_manager.is_session_terminal(
                     obligation.session
                 )
-                for obligation in operation.cleanup_obligations
+                for obligation in self._operation_cleanup_obligations(operation)
             ):
                 return False
             return self._set_stage(
@@ -372,7 +410,7 @@ class CharacterActivationOrchestrator(QObject):
                 and not self._session_manager.runtime_retirement_complete(
                     obligation.session
                 )
-                for obligation in operation.cleanup_obligations
+                for obligation in self._operation_cleanup_obligations(operation)
             ):
                 return False
             return self._after_old_runtime_retired(operation)
@@ -387,7 +425,7 @@ class CharacterActivationOrchestrator(QObject):
         return False
 
     def _stop_old_work(self, operation: _SwitchOperation) -> bool:
-        for obligation in operation.cleanup_obligations:
+        for obligation in self._operation_cleanup_obligations(operation):
             activation_id = obligation.attempt.activation_id
             if obligation.chat_pending:
                 # Commit the one-way fact before the callback boundary.  A
@@ -410,7 +448,7 @@ class CharacterActivationOrchestrator(QObject):
                     if not self._owns(operation):
                         return False
 
-        self._refresh_playback_obligations(operation)
+        self._refresh_cleanup_obligations()
         return self._after_old_work_invalidated(operation)
 
     def _after_old_work_invalidated(self, operation: _SwitchOperation) -> bool:
@@ -427,7 +465,7 @@ class CharacterActivationOrchestrator(QObject):
                 operation,
                 CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE,
             )
-        for obligation in operation.cleanup_obligations:
+        for obligation in self._operation_cleanup_obligations(operation):
             session = obligation.session
             if session is None or self._session_manager.is_session_terminal(session):
                 continue
@@ -457,6 +495,7 @@ class CharacterActivationOrchestrator(QObject):
         )
 
     def _after_old_runtime_retired(self, operation: _SwitchOperation) -> bool:
+        self._refresh_cleanup_obligations()
         if operation.attempt.plan.is_text_only:
             return self._set_stage(operation, CharacterSwitchStage.COMMITTING_TARGET)
         return self._set_stage(
@@ -483,10 +522,23 @@ class CharacterActivationOrchestrator(QObject):
                 ),
             )
             return False
-        if not self._owns(operation):
-            self._close_stale_session(session)
-            return False
         operation.target_session = session
+        self._merge_cleanup_obligation(operation.attempt, session=session)
+        if operation.attempt.activation_id not in operation.cleanup_activation_ids:
+            operation.cleanup_activation_ids += (operation.attempt.activation_id,)
+        if not self._owns(operation):
+            current = self._operation
+            if (
+                current is not None
+                and operation.attempt.activation_id
+                not in current.cleanup_activation_ids
+            ):
+                current.cleanup_activation_ids += (
+                    operation.attempt.activation_id,
+                )
+            self._close_stale_session(session)
+            self._request_advance()
+            return False
         self._record_stage(operation)
         return self._set_stage(
             operation,
@@ -611,6 +663,7 @@ class CharacterActivationOrchestrator(QObject):
         self._current_session = session
         self._failed_attempt = None
         self._operation = None
+        bound = True
         if self._chat_owner is not None:
             bound = self._chat_owner.bind_chat_activation(operation.attempt)
             if (
@@ -620,6 +673,13 @@ class CharacterActivationOrchestrator(QObject):
                 and not self._coordinator.shutdown_started
             ):
                 self._report_committed_bind_failure(operation)
+                return False
+        if (
+            bound
+            and self._coordinator.current is operation.attempt
+            and self._coordinator.has_authority(operation.attempt)
+        ):
+            self._cleanup_obligations.pop(operation.attempt.activation_id, None)
         return False
 
     def _report_failure(
@@ -652,7 +712,7 @@ class CharacterActivationOrchestrator(QObject):
             session is not None
             and not self._session_manager.is_session_terminal(session)
         ):
-            self._session_manager.close_session(
+            self._close_stale_session(
                 session,
                 "session_initialization_failed",
             )
@@ -660,6 +720,8 @@ class CharacterActivationOrchestrator(QObject):
 
     def _report_committed_bind_failure(self, operation: _SwitchOperation) -> None:
         session = operation.target_session
+        if session is not None:
+            self._merge_cleanup_obligation(operation.attempt, session=session)
         cleanup_status = self._cleanup_status(session)
         self._failed_attempt = operation.attempt
         self._failed_cleanup = (
@@ -683,7 +745,7 @@ class CharacterActivationOrchestrator(QObject):
             if session is not None and not self._session_manager.is_session_terminal(
                 session
             ):
-                self._session_manager.close_session(
+                self._close_stale_session(
                     session,
                     "session_initialization_failed",
                 )
@@ -692,8 +754,11 @@ class CharacterActivationOrchestrator(QObject):
     def _finish_failed_cleanup_if_ready(self, operation: _SwitchOperation) -> None:
         if self._failed_cleanup is not operation:
             return
-        session = self._cleanup_session(operation)
-        if session is None or self._session_requires_barrier(session):
+        self._refresh_cleanup_obligations()
+        if any(
+            self._cleanup_obligation_pending(obligation)
+            for obligation in self._operation_cleanup_obligations(operation)
+        ):
             return
         self._coordinator.update_cleanup_status(
             operation.attempt,
@@ -722,13 +787,13 @@ class CharacterActivationOrchestrator(QObject):
             self._stage_history.append(snapshot)
         self.stage_changed.emit(snapshot)
 
-    @staticmethod
-    def _snapshot(operation: _SwitchOperation) -> CharacterSwitchSnapshot:
+    def _snapshot(self, operation: _SwitchOperation) -> CharacterSwitchSnapshot:
         old = next(
             (
                 obligation
-                for obligation in operation.cleanup_obligations
-                if obligation.session is not None
+                for obligation in self._operation_cleanup_obligations(operation)
+                if obligation.attempt is not operation.attempt
+                and obligation.session is not None
             ),
             None,
         )
@@ -790,7 +855,8 @@ class CharacterActivationOrchestrator(QObject):
     ) -> CharacterSession | None:
         if self._session_requires_barrier(operation.target_session):
             return operation.target_session
-        for obligation in operation.cleanup_obligations:
+        obligations = self._operation_cleanup_obligations(operation)
+        for obligation in obligations:
             if self._session_requires_barrier(obligation.session):
                 return obligation.session
         if operation.target_session is not None:
@@ -798,7 +864,7 @@ class CharacterActivationOrchestrator(QObject):
         return next(
             (
                 obligation.session
-                for obligation in operation.cleanup_obligations
+                for obligation in obligations
                 if obligation.session is not None
             ),
             None,
@@ -808,21 +874,37 @@ class CharacterActivationOrchestrator(QObject):
         self,
         operation: _SwitchOperation,
     ) -> bool:
-        self._refresh_playback_obligations(operation)
+        self._refresh_cleanup_obligations()
         return any(
             obligation.playback_pending
-            for obligation in operation.cleanup_obligations
+            for obligation in self._operation_cleanup_obligations(operation)
         )
 
-    def _refresh_playback_obligations(
-        self,
-        operation: _SwitchOperation,
-    ) -> None:
-        for obligation in operation.cleanup_obligations:
+    def _refresh_cleanup_obligations(self) -> None:
+        """Refresh physical facts and discard only exactly completed entries."""
+
+        for obligation in tuple(self._cleanup_obligations.values()):
             if obligation.playback_pending and not obligation.speech_pending:
                 obligation.playback_pending = self._activation_has_playback(
                     obligation.attempt.activation_id
                 )
+        for activation_id, obligation in tuple(self._cleanup_obligations.items()):
+            if (
+                self._cleanup_obligations.get(activation_id) is obligation
+                and not self._cleanup_obligation_pending(obligation)
+            ):
+                del self._cleanup_obligations[activation_id]
+
+    def _cleanup_obligation_pending(
+        self,
+        obligation: _CleanupObligation,
+    ) -> bool:
+        return bool(
+            obligation.chat_pending
+            or obligation.speech_pending
+            or obligation.playback_pending
+            or self._session_requires_barrier(obligation.session)
+        )
 
     def _activation_has_playback(self, activation_id: ActivationId) -> bool:
         queue = self._playback_queue
@@ -863,25 +945,44 @@ class CharacterActivationOrchestrator(QObject):
             raise ValueError("current activation and CharacterSession do not match")
         return session
 
-    def _close_stale_session(self, session: CharacterSession | None) -> None:
+    def _close_stale_session(
+        self,
+        session: CharacterSession | None,
+        reason: str = "character_switch",
+    ) -> None:
         if session is None or self._session_manager.is_session_terminal(session):
             return
-        self._session_manager.close_session(session, "character_switch")
+        obligation = next(
+            (
+                candidate
+                for candidate in self._cleanup_obligations.values()
+                if candidate.session is session
+            ),
+            None,
+        )
+        if obligation is not None:
+            if obligation.close_requested:
+                return
+            obligation.close_requested = True
+        self._session_manager.close_session(session, reason)
 
     def _on_product_state_changed(self, _snapshot: object) -> None:
         if self._coordinator.shutdown_started:
             self._close_stage_admission()
 
     def _on_session_event(self, _event: object) -> None:
+        self._refresh_cleanup_obligations()
         failed = self._failed_cleanup
         if failed is not None:
             self._finish_failed_cleanup_if_ready(failed)
         self._request_advance()
 
     def _on_current_session_changed(self, _session: object) -> None:
+        self._refresh_cleanup_obligations()
         self._request_advance()
 
     def _on_playback_progress(self, *_args: object) -> None:
+        self._refresh_cleanup_obligations()
         self._request_advance()
 
     def _close_stage_admission(self) -> None:
@@ -896,6 +997,7 @@ class CharacterActivationOrchestrator(QObject):
         if self._shutdown_cleanup_started:
             return
         self._shutdown_cleanup_started = True
+        self._refresh_cleanup_obligations()
         operation = self._operation
         failed = self._failed_cleanup
         attempts: list[ActivationAttempt] = []
@@ -904,18 +1006,16 @@ class CharacterActivationOrchestrator(QObject):
             operation.attempt if operation is not None else None,
             operation.source if operation is not None else None,
             self._current_activation,
+            self._failed_attempt,
         ):
             if attempt is not None and attempt not in attempts:
                 attempts.append(attempt)
-        for prior in (operation, failed):
-            if prior is None:
-                continue
-            for obligation in prior.cleanup_obligations:
-                if obligation.attempt not in attempts:
-                    attempts.append(obligation.attempt)
-                session = obligation.session
-                if session is not None and session not in sessions:
-                    sessions.append(session)
+        for obligation in self._cleanup_obligations.values():
+            if obligation.attempt not in attempts:
+                attempts.append(obligation.attempt)
+            session = obligation.session
+            if session is not None and session not in sessions:
+                sessions.append(session)
         for session in (
             operation.target_session if operation is not None else None,
             failed.target_session if failed is not None else None,
