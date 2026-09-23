@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from pathlib import Path
+from threading import RLock
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
@@ -225,6 +226,35 @@ class ActivationOwnedTtsRequestContext:
             self.activation_id,
             f"{self.operation_id}:{boundary}",
         )
+
+
+class _LegacyStartAuthority:
+    """One-way start permission for one accepted, non-activation request."""
+
+    __slots__ = ("request_id", "acceptance_order", "_lock", "_open")
+
+    def __init__(self, request_id: str, acceptance_order: int) -> None:
+        self.request_id = request_id
+        self.acceptance_order = acceptance_order
+        self._lock = RLock()
+        self._open = True
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._open
+
+    def close(self) -> None:
+        with self._lock:
+            self._open = False
+
+    def try_commit(self, request_id: str, acceptance_order: int) -> bool:
+        with self._lock:
+            return (
+                self._open
+                and self.request_id == request_id
+                and self.acceptance_order == acceptance_order
+            )
 
 
 @dataclass(frozen=True)
@@ -660,6 +690,7 @@ class _QueuedGenerationRequest:
     worker_startup_required: bool
     submission_token: TtsSubmissionToken | None
     activation_context: ActivationOwnedTtsRequestContext | None = None
+    legacy_start_authority: _LegacyStartAuthority | None = None
     runtime_generation: str | None = None
     character_session_id: str | None = None
     required_worker_generation: int | None = None
@@ -685,6 +716,7 @@ class _QueuedPreloadRequest:
     lifecycle_owner_id: str | None = None
     work_admission: object | None = None
     activation_context: ActivationOwnedTtsRequestContext | None = None
+    legacy_start_authority: _LegacyStartAuthority | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -705,6 +737,7 @@ class _QueuedPrepareVoiceRequest:
     reference_epoch: int
     speculative: bool
     activation_context: ActivationOwnedTtsRequestContext | None = None
+    legacy_start_authority: _LegacyStartAuthority | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -730,6 +763,7 @@ class _QueuedCharacterClaimRequest:
     required_worker_generation: int
     character_voice: TtsCharacterVoice
     activation_context: ActivationOwnedTtsRequestContext | None = None
+    legacy_start_authority: _LegacyStartAuthority | None = None
     acceptance_order: int = 0
     lifecycle: _RequestLifecycle = _RequestLifecycle.PENDING
     dispatched_generation: int | None = None
@@ -786,6 +820,7 @@ class _WorkerGenerationRecord:
     process: QProcess
     lifecycle: _WorkerLifecycle = _WorkerLifecycle.STARTING
     authoritatively_finalized: bool = False
+    process_start_committed: bool = False
     stdout_buffer: bytes = b""
     stderr_tail: str = ""
     active_request: _QueuedRequest | None = None
@@ -1214,6 +1249,12 @@ class TtsService(QObject):
         if not self._accepts_new_requests:
             return
         self._accepts_new_requests = False
+        # Close each accepted legacy capability before a synchronous observer
+        # can reenter the pending worker-start continuation.
+        for request in tuple(self._accepted_requests.values()):
+            authority = request.legacy_start_authority
+            if authority is not None:
+                authority.close()
         self.admission_closed.emit()
 
     @property
@@ -2020,16 +2061,33 @@ class TtsService(QObject):
 
     @staticmethod
     def _request_admission_open(request: _QueuedRequest) -> bool:
+        if request.terminal_kind is not None:
+            return False
         context = request.activation_context
-        return context is None or context.is_open
+        if context is not None:
+            return context.is_open
+        authority = request.legacy_start_authority
+        if authority is not None:
+            return authority.is_open
+        # Validation before acceptance has no start authority yet. Such a
+        # request cannot pass _try_commit_request_start.
+        return request.acceptance_order == 0 and request.terminal_kind is None
 
     @staticmethod
     def _try_commit_request_start(
         request: _QueuedRequest,
         boundary: str,
     ) -> bool:
+        if request.acceptance_order == 0 or request.terminal_kind is not None:
+            return False
         context = request.activation_context
-        return context is None or context.try_commit(boundary)
+        if context is not None:
+            return context.try_commit(boundary)
+        authority = request.legacy_start_authority
+        return bool(
+            authority is not None
+            and authority.try_commit(request.request_id, request.acceptance_order)
+        )
 
     def _cancel_revoked_preload_requests(self) -> None:
         """Compatibility name for universal exact-attempt queue reclamation."""
@@ -3419,35 +3477,65 @@ class TtsService(QObject):
         process.setProgram(str(self._python_executable))
         process.setArguments(self._worker_arguments)
         process.setWorkingDirectory(str(self._tts_root))
-        if not self._try_commit_request_start(startup_request, "process-start"):
-            worker.lifecycle = _WorkerLifecycle.RETIRED
-            worker.authoritatively_finalized = True
-            worker.startup_request = None
-            self._dispose_worker_timers(worker)
-            # Allocation committed, but no process crossed its start boundary.
-            # Resolve any handed-off preload receipt before reclaiming the
-            # revoked logical request; no physical retirement callback can
-            # arrive for a process that was never started.
-            self._mark_preload_generation_physically_settled(worker.generation)
+        if not self._try_commit_request_start(startup_request, "process-start-preparation"):
+            self._finalize_denied_worker_start(worker)
             self._cancel_revoked_requests()
-            if self._queue:
+            if self._queue and not self._closing:
                 self._dispatch_next()
             return
         if isinstance(startup_request, _QueuedPreloadRequest):
             worker.capability_negotiation_request = startup_request
             if not self._assign_preload_physical_ownership(worker, startup_request):
-                worker.lifecycle = _WorkerLifecycle.RETIRED
-                worker.authoritatively_finalized = True
-                worker.startup_request = None
-                self._dispose_worker_timers(worker)
+                self._finalize_denied_worker_start(worker)
                 self._terminalize_frozen_cancellations(
                     (startup_request,),
                     reason="worker_allocation_rejected",
                 )
                 return
         worker.start_timer.start(self._start_timeout_ms)
+        # This is the physical start commit. Exact authority close and this
+        # decision are ordered by the capability lock; no callback-capable
+        # work occurs between the commit and invoking QProcess.start. A close
+        # after the commit owns the worker through its normal start/stop path.
+        if not self._try_commit_request_start(startup_request, "process-start"):
+            self._finalize_denied_worker_start(worker)
+            self._cancel_revoked_requests()
+            if self._queue and not self._closing:
+                self._dispatch_next()
+            return
+        worker.process_start_committed = True
         process.start()
         self._emit_preload_worker_materialized(worker)
+
+    def _finalize_denied_worker_start(self, worker: _WorkerGenerationRecord) -> None:
+        """Retire an allocated generation that never crossed process start."""
+
+        if not self._matches_worker_identity(worker) or worker.authoritatively_finalized:
+            return
+        if worker.process_start_committed:
+            raise RuntimeError("committed worker cannot be finalized as denied")
+        owner = worker.lifecycle_owner
+        worker.lifecycle = _WorkerLifecycle.RETIRED
+        worker.authoritatively_finalized = True
+        worker.startup_request = None
+        worker.capability_negotiation_request = None
+        worker.lifecycle_owner = None
+        self._dispose_worker_timers(worker)
+        self._mark_preload_generation_physically_settled(worker.generation)
+        if owner is not None:
+            # An explicit Session may have adopted the allocated generation.
+            # Publish that exact ownership's terminal fact, without inventing
+            # a QProcess.finished callback for a process that never existed.
+            with self._lifecycle_notification_barrier():
+                self.runtime_lost.emit(
+                    TtsRuntimeLost(
+                        worker_generation=worker.generation,
+                        runtime_generation=owner.runtime_generation,
+                        character_session_id=owner.character_session_id,
+                        reason="process_start_denied",
+                    )
+                )
+        self._maybe_finish_shutdown()
 
     def _connect_process(self, worker: _WorkerGenerationRecord) -> None:
         process = worker.process
@@ -4902,6 +4990,12 @@ class TtsService(QObject):
     def _register_request(self, request: _QueuedRequest) -> None:
         self._acceptance_sequence += 1
         request.acceptance_order = self._acceptance_sequence
+        if request.activation_context is None:
+            request.legacy_start_authority = _LegacyStartAuthority(
+                request.request_id, request.acceptance_order
+            )
+            if self._closing or not self._accepts_new_requests:
+                request.legacy_start_authority.close()
         request.lifecycle = _RequestLifecycle.PENDING
         self._accepted_requests[request.acceptance_order] = request
         if (
@@ -6415,6 +6509,9 @@ class TtsService(QObject):
             return False
         request.terminal_kind = kind
         request.lifecycle = _RequestLifecycle.TERMINAL
+        authority = request.legacy_start_authority
+        if authority is not None:
+            authority.close()
         return True
 
     def _emit_generation_cancelled(
