@@ -211,6 +211,7 @@ class _Interaction:
     user_submit_to_first_playback_ms: float | None = None
     last_playback_completed_at: float | None = None
     final_playback_completed_at: float | None = None
+    cancellation: _CancellationOperation | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -230,15 +231,24 @@ class _EnqueueReservation:
     playback_item_id: str
 
 
-@dataclass(frozen=True)
+@dataclass
 class _CancellationOperation:
     operation_id: int
     interaction_id: str
     request_ids: tuple[str, ...]
     playback_item_ids: tuple[str, ...]
-    ready_outputs: tuple[
-        tuple[str, str, TtsAcceptedRequestIdentity | None], ...
-    ]
+    ready_outputs: deque[tuple[str, str, TtsAcceptedRequestIdentity | None]]
+    status: SpeechInteractionStatus
+    code: str
+    message: str
+    chunk_index: int | None
+    notify: bool
+    pending_cancelled: bool = False
+    playback_cancelled: bool = False
+    logical_complete: bool = False
+    terminal_logged: bool = False
+    failure_emitted: bool = False
+    in_flight: bool = False
 
 
 class AssistantSpeechPipeline(QObject):
@@ -401,6 +411,7 @@ class AssistantSpeechPipeline(QObject):
             and (tracker is None or not tracker.activity_in_progress)
             and not any(
                 interaction.status is SpeechInteractionStatus.ACTIVE
+                or interaction.cancellation is not None
                 for interaction in self._interactions.values()
             )
             and not self._physical_tts_requests
@@ -423,8 +434,6 @@ class AssistantSpeechPipeline(QObject):
     def shutdown(self) -> None:
         """Close new-work admission and cancel live pipeline responsibilities."""
 
-        if self._closing:
-            return
         # Commit admission closure and invalidate every in-progress begin before
         # cancellation crosses an external callback boundary.
         self._closing = True
@@ -433,15 +442,20 @@ class AssistantSpeechPipeline(QObject):
             interaction
             for interaction in self._interactions.values()
             if interaction.status is SpeechInteractionStatus.ACTIVE
+            or interaction.cancellation is not None
         )
         for interaction in active:
-            self._stop_interaction(
-                interaction,
-                SpeechInteractionStatus.CANCELLED,
-                "pipeline_shutting_down",
-                "音声pipelineは終了処理中です。",
-                notify=False,
-            )
+            if interaction.cancellation is not None:
+                if not interaction.cancellation.in_flight:
+                    self._resume_cancellation(interaction)
+            else:
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    "pipeline_shutting_down",
+                    "音声pipelineは終了処理中です。",
+                    notify=False,
+                )
 
     def interaction_status(
         self, interaction_id: str
@@ -721,7 +735,12 @@ class AssistantSpeechPipeline(QObject):
     @tracks_quiescence
     def cancel_interaction(self, interaction_id: str) -> None:
         interaction = self._interactions.get(interaction_id)
-        if interaction is None or interaction.status is not SpeechInteractionStatus.ACTIVE:
+        if interaction is None:
+            return
+        if interaction.cancellation is not None:
+            self._resume_cancellation(interaction)
+            return
+        if interaction.status is not SpeechInteractionStatus.ACTIVE:
             return
         self._stop_interaction(
             interaction,
@@ -743,18 +762,24 @@ class AssistantSpeechPipeline(QObject):
         targets = tuple(
             interaction
             for interaction in self._interactions.values()
-            if interaction.status is SpeechInteractionStatus.ACTIVE
+            if (
+                interaction.status is SpeechInteractionStatus.ACTIVE
+                or interaction.cancellation is not None
+            )
             and interaction.ownership is not None
             and interaction.ownership.activation_id == activation_id
         )
         for interaction in targets:
-            self._stop_interaction(
-                interaction,
-                SpeechInteractionStatus.CANCELLED,
-                reason,
-                "activation authorityを失ったため音声を停止しました。",
-                notify=False,
-            )
+            if interaction.cancellation is not None:
+                self._resume_cancellation(interaction)
+            else:
+                self._stop_interaction(
+                    interaction,
+                    SpeechInteractionStatus.CANCELLED,
+                    reason,
+                    "activation authorityを失ったため音声を停止しました。",
+                    notify=False,
+                )
         return tuple(interaction.interaction_id for interaction in targets)
 
     @tracks_quiescence
@@ -765,7 +790,10 @@ class AssistantSpeechPipeline(QObject):
             dict.fromkeys(
                 interaction.ownership.activation_id
                 for interaction in self._interactions.values()
-                if interaction.status is SpeechInteractionStatus.ACTIVE
+                if (
+                    interaction.status is SpeechInteractionStatus.ACTIVE
+                    or interaction.cancellation is not None
+                )
                 and interaction.ownership is not None
                 and not self._ownership_has_activation_authority(
                     interaction.ownership
@@ -1666,7 +1694,7 @@ class AssistantSpeechPipeline(QObject):
             request_id,
             reservation_key=reservation_key,
         )
-        if identity is not None:
+        if discarded and identity is not None:
             self._cleaned_output_identities[identity] = None
             self._cleaned_output_identities.move_to_end(identity)
             while (
@@ -1920,8 +1948,14 @@ class AssistantSpeechPipeline(QObject):
             interaction.interaction_id,
             request_ids,
             playback_item_ids,
-            ready_outputs,
+            deque(ready_outputs),
+            status,
+            code,
+            message,
+            chunk_index,
+            notify,
         )
+        interaction.cancellation = operation
 
         # Close every logical gate and freeze every target before crossing a
         # service or signal boundary that may synchronously start new work.
@@ -1946,33 +1980,71 @@ class AssistantSpeechPipeline(QObject):
                 chunk.status = SpeechChunkStatus.CANCELLED
             self._settle_outstanding(interaction, chunk)
 
-        if operation.request_ids:
-            self._tts_service.cancel_pending(operation.request_ids)
-        for request_id, reservation_key, accepted_request in operation.ready_outputs:
-            self._discard_exact_output(
-                request_id,
-                reservation_key,
-                accepted_request,
-            )
-        if operation.playback_item_ids:
-            self._playback_queue.cancel_items(operation.playback_item_ids)
-        log_chat_timing(
-            "speech_interaction_terminal",
-            interaction_id=operation.interaction_id,
-            outcome=status.value,
-            code=code,
-            chunk_index=chunk_index,
-        )
-        if notify and status is SpeechInteractionStatus.FAILED:
-            self.speech_failed.emit(
-                SpeechFailure(
-                    operation.interaction_id,
-                    code,
-                    message,
-                    chunk_index,
+        self._resume_cancellation(interaction)
+
+    def _resume_cancellation(self, interaction: _Interaction) -> None:
+        """Settle the frozen exact targets, retaining unfinished work on failure."""
+
+        operation = interaction.cancellation
+        if operation is None:
+            return
+        if operation.in_flight:
+            raise RuntimeError("speech cancellation is already in flight")
+        operation.in_flight = True
+        try:
+            if not operation.pending_cancelled:
+                if operation.request_ids:
+                    self._tts_service.cancel_pending(operation.request_ids)
+                operation.pending_cancelled = True
+            while operation.ready_outputs:
+                request_id, reservation_key, accepted_request = (
+                    operation.ready_outputs[0]
                 )
-            )
-        self._try_reclaim_interaction(interaction)
+                if (
+                    accepted_request is None
+                    or accepted_request not in self._cleaned_output_identities
+                ):
+                    if not self._discard_exact_output(
+                        request_id,
+                        reservation_key,
+                        accepted_request,
+                    ):
+                        raise RuntimeError(
+                            f"generated output discard was not accepted: {request_id}"
+                        )
+                operation.ready_outputs.popleft()
+            if not operation.playback_cancelled:
+                if operation.playback_item_ids:
+                    self._playback_queue.cancel_items(operation.playback_item_ids)
+                operation.playback_cancelled = True
+            operation.logical_complete = True
+            if not operation.terminal_logged:
+                log_chat_timing(
+                    "speech_interaction_terminal",
+                    interaction_id=operation.interaction_id,
+                    outcome=operation.status.value,
+                    code=operation.code,
+                    chunk_index=operation.chunk_index,
+                )
+                operation.terminal_logged = True
+            if (
+                operation.notify
+                and operation.status is SpeechInteractionStatus.FAILED
+                and not operation.failure_emitted
+            ):
+                self.speech_failed.emit(
+                    SpeechFailure(
+                        operation.interaction_id,
+                        operation.code,
+                        operation.message,
+                        operation.chunk_index,
+                    )
+                )
+                operation.failure_emitted = True
+            self._try_reclaim_interaction(interaction)
+            interaction.cancellation = None
+        finally:
+            operation.in_flight = False
 
     @staticmethod
     def _resolve_never_submitted(record: _SpeechChunkRecord) -> bool:
@@ -2056,6 +2128,11 @@ class AssistantSpeechPipeline(QObject):
         """Move only fully settled correctness state into bounded diagnostics."""
 
         if interaction.status is SpeechInteractionStatus.ACTIVE:
+            return False
+        if (
+            interaction.cancellation is not None
+            and not interaction.cancellation.logical_complete
+        ):
             return False
         for record in interaction.chunks:
             if record.enqueue_reservation is not None or record.outstanding_accounted:

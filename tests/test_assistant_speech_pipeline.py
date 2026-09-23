@@ -1132,6 +1132,234 @@ def test_tts_failure_cancels_pending_discards_ready_and_keeps_text_independent(
     assert (ids[2], f"reservation-{ids[2]}") in tts.discarded
 
 
+def test_a15_s1_pending_cancel_retries_after_logical_invalidation(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    stream_sentences(pipeline, 1, "old")
+    request_id = request_ids(tts)[0]
+    original = tts.cancel_pending
+    calls: list[tuple[str, ...]] = []
+
+    def fail_once(ids: tuple[str, ...]) -> CancelPendingResult:
+        calls.append(ids)
+        if len(calls) == 1:
+            raise RuntimeError("cancel handoff failed")
+        return original(ids)
+
+    monkeypatch.setattr(tts, "cancel_pending", fail_once)
+    with pytest.raises(RuntimeError, match="cancel handoff failed"):
+        pipeline.invalidate_activation(activation.activation_id)
+    interaction = pipeline._interactions["old"]
+    assert interaction.status is SpeechInteractionStatus.CANCELLED
+    assert interaction.cancellation is not None
+    assert request_id in tts.pending
+    assert pipeline._cancellation_generation == 1
+
+    assert pipeline.invalidate_activation(activation.activation_id) == ("old",)
+    assert calls == [(request_id,), (request_id,)]
+    assert interaction.cancellation is None
+    assert pipeline._cancellation_generation == 1
+    assert request_id not in tts.pending
+
+
+def test_a15_s2_ready_discard_retries_exact_output(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    stream_sentences(pipeline, 2, "old")
+    first, ready = request_ids(tts)
+    tts.succeed(ready)
+    original = tts.discard_generated_output
+    calls: list[str] = []
+
+    def fail_once(request_id: str, *, reservation_key: str) -> bool:
+        calls.append(request_id)
+        if len(calls) == 1:
+            raise RuntimeError("discard handoff failed")
+        return original(request_id, reservation_key=reservation_key)
+
+    monkeypatch.setattr(tts, "discard_generated_output", fail_once)
+    with pytest.raises(RuntimeError, match="discard handoff failed"):
+        pipeline.invalidate_activation(activation.activation_id)
+    assert pipeline._interactions["old"].cancellation is not None
+    assert tts.discarded == []
+    assert first not in tts.pending
+
+    pipeline.invalidate_activation(activation.activation_id)
+    assert calls == [ready, ready]
+    assert tts.discarded == [(ready, f"reservation-{ready}")]
+    assert pipeline._interactions["old"].cancellation is None
+
+
+def test_a15_s3_playback_cancel_retry_keeps_physical_release_independent(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=1)
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    stream_sentences(pipeline, 1, "old")
+    tts.succeed(request_ids(tts)[0])
+    item = queue.enqueued[0]
+    calls: list[tuple[str, ...]] = []
+
+    def fail_once(ids: tuple[str, ...]) -> tuple[PlaybackQueueItem, ...]:
+        calls.append(ids)
+        if len(calls) == 1:
+            raise RuntimeError("playback cancel failed")
+        # Acceptance can precede a delayed physical release notification.
+        queue.enqueued.remove(item)
+        return (item,)
+
+    monkeypatch.setattr(queue, "cancel_items", fail_once)
+    with pytest.raises(RuntimeError, match="playback cancel failed"):
+        pipeline.invalidate_activation(activation.activation_id)
+    assert pipeline._interactions["old"].cancellation is not None
+    pipeline.invalidate_activation(activation.activation_id)
+    assert calls == [(item.item_id,), (item.item_id,)]
+    assert pipeline._interactions["old"].cancellation is None
+    assert pipeline._interactions["old"].chunks[0].output_released is False
+    assert tts.released == []
+    queue.item_released.emit(PlaybackQueueReleased(item, None))
+    assert pipeline._interactions["old"].chunks[0].output_released is True
+
+
+def test_a15_s4_partial_substeps_resume_without_duplicate_success(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, queue = make_pipeline(ahead_chunks=3)
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    stream_sentences(pipeline, 3, "old")
+    playing, pending, ready = request_ids(tts)
+    tts.succeed(playing)
+    tts.succeed(ready)
+    item_id = queue.enqueued[0].item_id
+    original_cancel = tts.cancel_pending
+    original_discard = tts.discard_generated_output
+    cancel_calls: list[tuple[str, ...]] = []
+    discard_calls = 0
+
+    def counted_cancel(ids: tuple[str, ...]) -> CancelPendingResult:
+        cancel_calls.append(ids)
+        return original_cancel(ids)
+
+    def fail_discard(request_id: str, *, reservation_key: str) -> bool:
+        nonlocal discard_calls
+        discard_calls += 1
+        if discard_calls == 1:
+            raise RuntimeError("discard failed")
+        return original_discard(request_id, reservation_key=reservation_key)
+
+    monkeypatch.setattr(tts, "cancel_pending", counted_cancel)
+    monkeypatch.setattr(tts, "discard_generated_output", fail_discard)
+    with pytest.raises(RuntimeError, match="discard failed"):
+        pipeline.invalidate_activation(activation.activation_id)
+    assert cancel_calls == [(pending,)]
+    assert queue.cancel_calls == []
+    pipeline.invalidate_activation(activation.activation_id)
+    assert cancel_calls == [(pending,)]
+    assert discard_calls == 2
+    assert tts.discarded == [(ready, f"reservation-{ready}")]
+    assert queue.cancel_calls == [(item_id,)]
+    assert pipeline._cancellation_generation == 1
+
+
+def test_a15_s5_reentry_keeps_partial_speech_resumable(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    stream_sentences(pipeline, 1, "old")
+    original = tts.cancel_pending
+    nested: list[str] = []
+    calls = 0
+
+    def reenter_then_fail(ids: tuple[str, ...]) -> CancelPendingResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with pytest.raises(RuntimeError, match="already in flight"):
+                pipeline.invalidate_activation(activation.activation_id)
+            nested.append("guarded")
+            raise RuntimeError("outer failure")
+        return original(ids)
+
+    monkeypatch.setattr(tts, "cancel_pending", reenter_then_fail)
+    with pytest.raises(RuntimeError, match="outer failure"):
+        pipeline.invalidate_activation(activation.activation_id)
+    assert nested == ["guarded"]
+    assert calls == 1
+    pipeline.invalidate_activation(activation.activation_id)
+    assert calls == 2
+    assert pipeline._interactions["old"].cancellation is None
+
+
+def test_a15_s6_old_retry_does_not_touch_fresh_same_character_activation(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
+    old = make_activation("same-character")
+    fresh = ActivationAttempt(ActivationId("fresh-activation"), old.plan)
+    fresh._open_work_admission()
+    begin_owned(pipeline, old, "old")
+    stream_sentences(pipeline, 1, "old")
+    old_request = request_ids(tts)[0]
+    original = tts.cancel_pending
+    calls: list[tuple[str, ...]] = []
+
+    def fail_old_once(ids: tuple[str, ...]) -> CancelPendingResult:
+        calls.append(ids)
+        if len(calls) == 1:
+            raise RuntimeError("old cancel failed")
+        return original(ids)
+
+    monkeypatch.setattr(tts, "cancel_pending", fail_old_once)
+    with pytest.raises(RuntimeError, match="old cancel failed"):
+        pipeline.invalidate_activation(old.activation_id)
+    begin_owned(pipeline, fresh, "fresh")
+    stream_sentences(pipeline, 1, "fresh")
+    fresh_request = next(request for request in tts.pending if request != old_request)
+    pipeline.invalidate_activation(old.activation_id)
+    assert calls == [(old_request,), (old_request,)]
+    assert fresh_request in tts.pending
+    assert pipeline.interaction_status("fresh") is SpeechInteractionStatus.ACTIVE
+    assert pipeline.current_interaction_id == "fresh"
+
+
+def test_a15_reclamation_failure_keeps_completed_substeps_retryable(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline, _tts, _queue = make_pipeline()
+    activation = make_activation("old")
+    begin_owned(pipeline, activation, "old")
+    original = pipeline._try_reclaim_interaction
+    calls = 0
+
+    def fail_once(interaction) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("index settlement failed")
+        return original(interaction)
+
+    monkeypatch.setattr(pipeline, "_try_reclaim_interaction", fail_once)
+    with pytest.raises(RuntimeError, match="index settlement failed"):
+        pipeline.invalidate_activation(activation.activation_id)
+    operation = pipeline._interactions["old"].cancellation
+    assert operation is not None and operation.logical_complete
+    assert pipeline._cancellation_generation == 1
+    pipeline.invalidate_activation(activation.activation_id)
+    assert calls == 2
+    assert pipeline._interactions["old"].cancellation is None
+    assert pipeline._cancellation_generation == 1
+
+
 def test_playback_failure_stops_remaining_speech_and_releases_outputs(
     qapp: QApplication,
 ) -> None:

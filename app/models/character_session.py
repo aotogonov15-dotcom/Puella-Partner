@@ -84,6 +84,9 @@ class CharacterSession:
         "__weakref__",
         "_initialization_begun",
         "_runtime_retirement_complete",
+        "_retirement_handoff_complete",
+        "_retirement_handoff_in_flight",
+        "_targeted_close_in_flight",
         "_terminal_after_retirement",
         "failure",
         "neutral_binding",
@@ -114,6 +117,9 @@ class CharacterSession:
         self.failure: CharacterSessionFailure | None = None
         self._initialization_begun = False
         self._runtime_retirement_complete = False
+        self._retirement_handoff_complete = False
+        self._retirement_handoff_in_flight = False
+        self._targeted_close_in_flight = False
         self._terminal_after_retirement: CharacterSessionState | None = None
 
     @property
@@ -134,6 +140,15 @@ class CharacterSession:
         """
 
         return self._runtime_retirement_complete
+
+    @property
+    def retirement_handoff_complete(self) -> bool:
+        """Whether exact Runtime retirement has an independent owner."""
+
+        return self._retirement_handoff_complete
+
+    def mark_retirement_handed_off(self) -> None:
+        self._retirement_handoff_complete = True
 
     @property
     def can_accept_speech(self) -> bool:
@@ -201,6 +216,7 @@ class CharacterSession:
         self.preload_attempt_id = None
         self.preload_attempt_phase = None
         self._runtime_retirement_complete = True
+        self._retirement_handoff_complete = True
 
     def finish_terminalization(self) -> None:
         """Finish the logical Session lifecycle without claiming physical cleanup."""

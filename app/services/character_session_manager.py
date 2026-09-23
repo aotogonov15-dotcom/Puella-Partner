@@ -393,7 +393,7 @@ class CharacterSessionManager(QObject):
             and worker_generation is not None
             and not self._tts_service.is_closing
         ):
-            self._tts_service.retire_runtime(
+            if self._tts_service.retire_runtime(
                 (
                     "session_initialization_failed"
                     if expected_session.failure is not None
@@ -401,7 +401,8 @@ class CharacterSessionManager(QObject):
                 ),
                 worker_generation=worker_generation,
                 character_session_id=expected_session.character_session_id,
-            )
+            ):
+                expected_session.mark_retirement_handed_off()
         return SessionBeginResult.STARTED
 
     def start_session(self, profile: CharacterProfile) -> CharacterSession:
@@ -429,10 +430,24 @@ class CharacterSessionManager(QObject):
     ) -> CloseRequestResult:
         """Request close for an exact target; acceptance is not completion."""
 
-        result, _legacy_accepted = self._request_session_close(
+        if (
+            self._owns_session(expected_session)
+            and expected_session is self._current
+            and expected_session.state is CharacterSessionState.CLOSING
+            and expected_session._retirement_handoff_in_flight
+            and not expected_session._targeted_close_in_flight
+            and not expected_session.retirement_handoff_complete
+        ):
+            raise RuntimeError("Session retirement handoff is still in flight")
+        result, accepted = self._request_session_close(
             expected_session,
             reason,
         )
+        if not accepted and result in {
+            CloseRequestResult.ACCEPTED,
+            CloseRequestResult.ALREADY_CLOSING,
+        }:
+            raise RuntimeError("Session retirement handoff was not accepted")
         return result
 
     def _request_session_close(
@@ -449,33 +464,59 @@ class CharacterSessionManager(QObject):
             return CloseRequestResult.ALREADY_TERMINAL, True
         if expected_session is not self._current:
             return CloseRequestResult.STALE_TARGET, False
-        if expected_session.state is CharacterSessionState.CLOSING:
-            return CloseRequestResult.ALREADY_CLOSING, True
         session = expected_session
-        worker_generation = session.worker_generation
-        if (
-            worker_generation is None
-            and session.preload_attempt_id is not None
-            and session.preload_attempt_phase
-            is not CharacterPreloadAttemptPhase.RESERVED
-        ):
-            worker_generation = self._preload_worker_generation(
-                session,
-                session.preload_attempt_id,
-            )
-            if worker_generation is not None:
-                session.worker_generation = worker_generation
-                session.preload_attempt_phase = (
-                    CharacterPreloadAttemptPhase.MATERIALIZED
+        first_request = session.state is not CharacterSessionState.CLOSING
+        if not first_request:
+            if (
+                session.retirement_handoff_complete
+                or session._retirement_handoff_in_flight
+            ):
+                return CloseRequestResult.ALREADY_CLOSING, True
+        else:
+            worker_generation = session.worker_generation
+            if (
+                worker_generation is None
+                and session.preload_attempt_id is not None
+                and session.preload_attempt_phase
+                is not CharacterPreloadAttemptPhase.RESERVED
+            ):
+                worker_generation = self._preload_worker_generation(
+                    session,
+                    session.preload_attempt_id,
                 )
-        if worker_generation is not None and not self._tts_service.is_closing:
-            self._tts_service.prepare_runtime_retirement(
-                reason,
-                worker_generation=worker_generation,
-                character_session_id=session.character_session_id,
-            )
-        session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
-        self._publish(session, "session_closing")
+                if worker_generation is not None:
+                    session.worker_generation = worker_generation
+                    session.preload_attempt_phase = (
+                        CharacterPreloadAttemptPhase.MATERIALIZED
+                    )
+            if worker_generation is not None and not self._tts_service.is_closing:
+                self._tts_service.prepare_runtime_retirement(
+                    reason,
+                    worker_generation=worker_generation,
+                    character_session_id=session.character_session_id,
+                )
+            session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
+        session._retirement_handoff_in_flight = True
+        session._targeted_close_in_flight = True
+        try:
+            return self._finish_close_request(session, reason, first_request)
+        finally:
+            session._retirement_handoff_in_flight = False
+            session._targeted_close_in_flight = False
+
+    def _finish_close_request(
+        self,
+        session: CharacterSession,
+        reason: str,
+        first_request: bool,
+    ) -> tuple[CloseRequestResult, bool]:
+        if first_request:
+            self._publish(session, "session_closing")
+        result = (
+            CloseRequestResult.ACCEPTED
+            if first_request
+            else CloseRequestResult.ALREADY_CLOSING
+        )
         if (
             session is not self._current
             or session.state
@@ -484,7 +525,7 @@ class CharacterSessionManager(QObject):
                 CharacterSessionState.FAILED,
             }
         ):
-            return CloseRequestResult.ACCEPTED, True
+            return result, True
         if session.state is not CharacterSessionState.CLOSING:
             return CloseRequestResult.STALE_TARGET, False
         if session.worker_generation is None:
@@ -496,7 +537,7 @@ class CharacterSessionManager(QObject):
             ):
                 session.finish_retirement()
                 self._publish(session, "session_closed")
-                return CloseRequestResult.ACCEPTED, True
+                return result, True
             retirement = self._tts_service.retire_character_session_preload(
                 reason,
                 request_id=attempt_id,
@@ -510,19 +551,25 @@ class CharacterSessionManager(QObject):
                     CharacterSessionState.FAILED,
                 }
             ):
-                return CloseRequestResult.ACCEPTED, True
+                return result, True
             if session.state is not CharacterSessionState.CLOSING:
                 return CloseRequestResult.STALE_TARGET, False
             if retirement.worker_generation is None:
                 if retirement.accepted:
-                    return CloseRequestResult.ACCEPTED, True
+                    session.mark_retirement_handed_off()
+                    return result, True
                 if retirement.physical_state in {
                     TtsPreloadPhysicalState.PHYSICALLY_SETTLED,
                     TtsPreloadPhysicalState.CONCLUSIVELY_UNALLOCATED,
                 }:
                     session.finish_retirement()
                     self._publish(session, "session_closed")
-                return CloseRequestResult.ACCEPTED, True
+                    return result, True
+                if session.preload_attempt_phase is CharacterPreloadAttemptPhase.SUBMITTING:
+                    # The accepting preload call is still on the stack. Its
+                    # exact completion/failure callback owns the reconciliation.
+                    return result, True
+                return result, False
             session.worker_generation = retirement.worker_generation
             session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
         retirement_accepted = self._tts_service.retire_runtime(
@@ -530,7 +577,10 @@ class CharacterSessionManager(QObject):
             worker_generation=session.worker_generation,
             character_session_id=session.character_session_id,
         )
-        return CloseRequestResult.ACCEPTED, retirement_accepted
+        if not retirement_accepted and not session.runtime_retirement_complete:
+            return result, False
+        session.mark_retirement_handed_off()
+        return result, True
 
     def close_current(self, reason: str = "character_switch") -> bool:
         """Legacy wrapper retaining request-acceptance bool semantics."""
@@ -907,7 +957,7 @@ class CharacterSessionManager(QObject):
             CharacterSessionState.CLOSED,
             CharacterSessionState.FAILED,
         } and not self._tts_service.is_closing:
-            self._tts_service.retire_runtime(
+            if self._tts_service.retire_runtime(
                 (
                     "session_initialization_failed"
                     if session.failure is not None
@@ -915,7 +965,8 @@ class CharacterSessionManager(QObject):
                 ),
                 worker_generation=event.worker_generation,
                 character_session_id=session.character_session_id,
-            )
+            ):
+                session.mark_retirement_handed_off()
 
     def _on_claim_succeeded(self, result: TtsCharacterClaimResult) -> None:
         session = self._matching_initializing(
@@ -1170,11 +1221,12 @@ class CharacterSessionManager(QObject):
                 session.finish_retirement()
                 self._publish(session, "worker_retired")
             elif not self._tts_service.is_closing:
-                self._tts_service.retire_runtime(
+                if self._tts_service.retire_runtime(
                     "worker_failure",
                     worker_generation=event.worker_generation,
                     character_session_id=session.character_session_id,
-                )
+                ):
+                    session.mark_retirement_handed_off()
             return
         session.runtime_generation = None
         if (
@@ -1218,11 +1270,12 @@ class CharacterSessionManager(QObject):
             ):
                 return
         if not event.physical_retirement_complete:
-            self._tts_service.retire_runtime(
+            if self._tts_service.retire_runtime(
                 "worker_failure",
                 worker_generation=event.worker_generation,
                 character_session_id=session.character_session_id,
-            )
+            ):
+                session.mark_retirement_handed_off()
             return
         if session.runtime_retirement_complete:
             return
@@ -1271,10 +1324,14 @@ class CharacterSessionManager(QObject):
         self._publish(session, "session_closing")
         if not self._is_current_closing(session):
             return
+        # This exact scheduled continuation already owns the handoff attempt.
+        # A reentrant targeted close must not preempt it and change the TTS
+        # terminal event being published by the current service callback.
+        session._retirement_handoff_in_flight = True
         QTimer.singleShot(
             0,
             lambda owned_session=session, invalidation=event: (
-                self._retire_after_binding_invalidation(
+                self._finish_binding_invalidation_retirement(
                     owned_session,
                     invalidation,
                 )
@@ -1428,6 +1485,22 @@ class CharacterSessionManager(QObject):
         *,
         retire_if_service_open: bool = True,
     ) -> None:
+        was_in_flight = session._retirement_handoff_in_flight
+        session._retirement_handoff_in_flight = True
+        try:
+            self._begin_service_unavailable_close_impl(
+                session,
+                retire_if_service_open=retire_if_service_open,
+            )
+        finally:
+            session._retirement_handoff_in_flight = was_in_flight
+
+    def _begin_service_unavailable_close_impl(
+        self,
+        session: CharacterSession,
+        *,
+        retire_if_service_open: bool = True,
+    ) -> None:
         if session is not self._current or session.state not in {
             CharacterSessionState.INITIALIZING,
             CharacterSessionState.ACTIVE,
@@ -1458,11 +1531,12 @@ class CharacterSessionManager(QObject):
             return
         if self._tts_service.is_closing or not retire_if_service_open:
             return
-        self._tts_service.retire_runtime(
+        if self._tts_service.retire_runtime(
             "session_initialization_failed" if was_initializing else "worker_failure",
             worker_generation=session.worker_generation,
             character_session_id=session.character_session_id,
-        )
+        ):
+            session.mark_retirement_handed_off()
 
     def _retire_accepted_preload_after_reentrant_close(
         self,
@@ -1483,11 +1557,12 @@ class CharacterSessionManager(QObject):
             else "character_switch"
         )
         if session.worker_generation is not None:
-            self._tts_service.retire_runtime(
+            if self._tts_service.retire_runtime(
                 reason,
                 worker_generation=session.worker_generation,
                 character_session_id=session.character_session_id,
-            )
+            ):
+                session.mark_retirement_handed_off()
             return
         attempt_id = session.preload_attempt_id
         retirement = self._tts_service.retire_character_session_preload(
@@ -1501,16 +1576,19 @@ class CharacterSessionManager(QObject):
         ):
             return
         if retirement.worker_generation is None:
+            if retirement.accepted:
+                session.mark_retirement_handed_off()
             return
         if session.worker_generation not in {None, retirement.worker_generation}:
             return
         session.worker_generation = retirement.worker_generation
         session.preload_attempt_phase = CharacterPreloadAttemptPhase.MATERIALIZED
-        self._tts_service.retire_runtime(
+        if self._tts_service.retire_runtime(
             reason,
             worker_generation=retirement.worker_generation,
             character_session_id=session.character_session_id,
-        )
+        ):
+            session.mark_retirement_handed_off()
 
     def _retire_after_binding_invalidation(
         self,
@@ -1525,11 +1603,23 @@ class CharacterSessionManager(QObject):
             or self._tts_service.is_closing
         ):
             return
-        self._tts_service.retire_runtime(
+        accepted = self._tts_service.retire_runtime(
             "worker_failure",
             worker_generation=event.worker_generation,
             character_session_id=event.character_session_id,
         )
+        if accepted:
+            session.mark_retirement_handed_off()
+
+    def _finish_binding_invalidation_retirement(
+        self,
+        session: CharacterSession,
+        event: TtsPreparedVoiceBindingInvalidated,
+    ) -> None:
+        try:
+            self._retire_after_binding_invalidation(session, event)
+        finally:
+            session._retirement_handoff_in_flight = False
 
     def _reconcile_conclusively_unallocated_submission(
         self,
@@ -1627,11 +1717,12 @@ class CharacterSessionManager(QObject):
             # not allocate one.  Correlated materialization/loss/retirement
             # evidence remains responsible for completing this Session.
             return
-        self._tts_service.retire_runtime(
+        if self._tts_service.retire_runtime(
             "session_initialization_failed",
             worker_generation=worker_generation,
             character_session_id=session.character_session_id,
-        )
+        ):
+            session.mark_retirement_handed_off()
 
     def _publish(self, session: CharacterSession, stage: str) -> None:
         if session.failure is not None and not self._handoff_failure_before_publish(

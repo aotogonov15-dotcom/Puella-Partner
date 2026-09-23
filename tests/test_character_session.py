@@ -565,6 +565,195 @@ def test_close_result_and_physical_completion_are_separate_and_targeted(
     assert len(tts.retire_calls) == 1
 
 
+def test_a15_se1_retirement_handoff_failure_resumes_exact_closing_session(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    original = tts.retire_runtime
+    calls: list[tuple[int, str]] = []
+
+    def fail_once(reason: str, **kwargs: object) -> bool:
+        calls.append((int(kwargs["worker_generation"]), str(kwargs["character_session_id"])))
+        if len(calls) == 1:
+            raise RuntimeError("handoff failed")
+        return original(reason, **kwargs)
+
+    monkeypatch.setattr(tts, "retire_runtime", fail_once)
+    with pytest.raises(RuntimeError, match="handoff failed"):
+        manager.close_session(session)
+    assert session.state is CharacterSessionState.CLOSING
+    assert not session.retirement_handoff_complete
+    assert not session.runtime_retirement_complete
+    assert tts.retire_calls == []
+
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert calls == [(1, session.character_session_id)] * 2
+    assert len(tts.retire_calls) == 1
+    assert session.retirement_handoff_complete
+    assert not session.runtime_retirement_complete
+    assert not manager.is_session_terminal(session)
+    tts.runtime_retired.emit(TtsRuntimeRetired(1, session.character_session_id, "character_switch"))
+    assert manager.is_session_terminal(session)
+    assert manager.runtime_retirement_complete(session)
+
+
+def test_a15_se2_repeated_retirement_failure_is_bounded_and_exact(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    original = tts.retire_runtime
+    calls: list[tuple[int, str]] = []
+
+    def fail_three(reason: str, **kwargs: object) -> bool:
+        calls.append((int(kwargs["worker_generation"]), str(kwargs["character_session_id"])))
+        if len(calls) <= 3:
+            raise RuntimeError("transient")
+        return original(reason, **kwargs)
+
+    monkeypatch.setattr(tts, "retire_runtime", fail_three)
+    for attempt in range(3):
+        with pytest.raises(RuntimeError, match="transient"):
+            manager.close_session(session)
+        assert len(calls) == attempt + 1
+        assert len(manager._sessions) == 1
+        assert not session.retirement_handoff_complete
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert calls == [(1, session.character_session_id)] * 4
+    assert len(tts.retire_calls) == 1
+    assert len(manager._sessions) == 1
+
+
+def test_a15_false_retirement_acceptance_preserves_legacy_bool_and_target_retry(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    original = tts.retire_runtime
+    calls = 0
+
+    def refuse_once(reason: str, **kwargs: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False
+        return original(reason, **kwargs)
+
+    monkeypatch.setattr(tts, "retire_runtime", refuse_once)
+    assert manager.close_current() is False
+    assert session.state is CharacterSessionState.CLOSING
+    assert not session.retirement_handoff_complete
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert calls == 2
+    assert session.retirement_handoff_complete
+    assert len(tts.retire_calls) == 1
+
+
+def test_a15_targeted_close_waits_for_other_in_flight_handoff(
+    qapp, tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    session.begin_closing()
+    session._retirement_handoff_in_flight = True
+    with pytest.raises(RuntimeError, match="still in flight"):
+        manager.close_session(session)
+    assert tts.retire_calls == []
+    assert not session.retirement_handoff_complete
+    session._retirement_handoff_in_flight = False
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert session.retirement_handoff_complete
+    assert len(tts.retire_calls) == 1
+
+
+def test_a15_targeted_close_rejects_false_retirement_acceptance(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    original = tts.retire_runtime
+    attempts = 0
+
+    def refuse_once(reason: str, **kwargs: object) -> bool:
+        nonlocal attempts
+        attempts += 1
+        return False if attempts == 1 else original(reason, **kwargs)
+
+    monkeypatch.setattr(tts, "retire_runtime", refuse_once)
+    with pytest.raises(RuntimeError, match="not accepted"):
+        manager.close_session(session)
+    assert session.state is CharacterSessionState.CLOSING
+    assert not session.retirement_handoff_complete
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert attempts == 2
+    assert len(tts.retire_calls) == 1
+
+
+def test_a15_se3_accepted_handoff_is_not_resubmitted_before_physical_retirement(
+    qapp, tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+    assert session.retirement_handoff_complete
+    for _ in range(5):
+        assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert len(tts.retire_calls) == 1
+    assert not session.runtime_retirement_complete
+    assert not manager.is_session_terminal(session)
+
+
+def test_a15_se4_reentry_during_failed_handoff_remains_retryable(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    session = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, session)
+    original = tts.retire_runtime
+    nested: list[CloseRequestResult] = []
+    calls = 0
+
+    def reenter_then_fail(reason: str, **kwargs: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            nested.append(manager.close_session(session))
+            raise RuntimeError("outer handoff failed")
+        return original(reason, **kwargs)
+
+    monkeypatch.setattr(tts, "retire_runtime", reenter_then_fail)
+    with pytest.raises(RuntimeError, match="outer handoff failed"):
+        manager.close_session(session)
+    assert nested == [CloseRequestResult.ALREADY_CLOSING]
+    assert calls == 1
+    assert not session.retirement_handoff_complete
+    assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
+    assert calls == 2
+    assert len(tts.retire_calls) == 1
+
+
+def test_a15_se5_old_close_cannot_alias_fresh_same_character_session(
+    qapp, tmp_path: Path,
+) -> None:
+    tts, manager = make_manager_environment(tmp_path)
+    old = manager.start_session(make_profile("a", "voice-a"))
+    activate_session(tts, old)
+    assert manager.close_session(old) is CloseRequestResult.ACCEPTED
+    tts.runtime_retired.emit(TtsRuntimeRetired(1, old.character_session_id, "character_switch"))
+    fresh = manager.start_session(make_profile("a", "voice-a"))
+    assert fresh.character_session_id != old.character_session_id
+    assert manager.close_session(old) is CloseRequestResult.ALREADY_TERMINAL
+    assert fresh.state is CharacterSessionState.INITIALIZING
+    assert len(tts.retire_calls) == 1
+
+
 def test_reentrant_targeted_close_terminalizes_and_retires_exactly_once(
     qapp,
     tmp_path: Path,
