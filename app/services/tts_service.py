@@ -5474,6 +5474,9 @@ class TtsService(QObject):
                 transition.residual_processing_complete = True
                 transition.process_finalized = True
                 worker.lifecycle = _WorkerLifecycle.RETIRED
+                # FailedToStart is the physical stop boundary even when a
+                # Session close already requested forced termination.
+                self._forced_stopping = False
             finally:
                 transition.initiator_depth -= 1
                 self._try_complete_generation_transition(transition)
@@ -6621,6 +6624,21 @@ class TtsService(QObject):
                 worker_generation=retirement.worker_generation,
                 character_session_id=retirement.character_session_id,
                 reason=retirement.reason,
+            )
+        if retirement_event is not None:
+            # One finalized generation has one successful physical completion,
+            # even if a competing failure path also recorded a loss.
+            runtime_loss_event = None
+        elif runtime_loss_event is None and transition.lifecycle_owner is not None:
+            # FailedToStart has no QProcess.finished callback. The frozen
+            # lifecycle owner is the last exact source of the Session/Runtime
+            # identity before this finalized transition is reclaimed.
+            owner = transition.lifecycle_owner
+            runtime_loss_event = TtsRuntimeLost(
+                worker_generation=transition.generation,
+                runtime_generation=owner.runtime_generation,
+                character_session_id=owner.character_session_id,
+                reason=transition.failure_code or transition.reason or "worker_lost",
             )
         if runtime_loss_event is not None or retirement_event is not None:
             with self._lifecycle_notification_barrier():

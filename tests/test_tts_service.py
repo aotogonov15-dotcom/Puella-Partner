@@ -12563,3 +12563,251 @@ def test_a11_06_two_thousand_finalized_lifecycles_reject_stale_callbacks(
 
     service.shutdown()
     assert service.is_quiescent()
+
+
+def make_c6f1_failed_start(
+    service: TtsService,
+    manager: CharacterSessionManager,
+    profile: CharacterProfile,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Allocate an exact preload worker, then hold QProcess at startup."""
+
+    process = service._process
+    process_state = [QProcess.ProcessState.NotRunning]
+    monkeypatch.setattr(
+        process,
+        "start",
+        lambda: process_state.__setitem__(0, QProcess.ProcessState.Starting),
+    )
+    monkeypatch.setattr(process, "state", lambda: process_state[0])
+    session = manager.start_session(profile)
+    service._run_dispatch()
+    worker = service._current_worker
+    assert worker is not None
+    assert worker.lifecycle_owner is not None
+    assert worker.lifecycle_owner.character_session_id == session.character_session_id
+    assert session.worker_generation == worker.generation
+    assert not session.runtime_retirement_complete
+    return session, worker, process_state
+
+
+@pytest.mark.parametrize(
+    "timing",
+    ["shutdown_close_then_failure", "failure_then_close", "shutdown_then_failure"],
+    ids=["F1-01", "F1-02", "F1-03"],
+)
+def test_c6f1_failed_start_publishes_exact_session_completion(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timing: str,
+) -> None:
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    completions: list[TtsRuntimeLost | TtsRuntimeRetired] = []
+    service.runtime_lost.connect(completions.append)
+    service.runtime_retired.connect(completions.append)
+    session, worker, process_state = make_c6f1_failed_start(
+        service, manager, profiles["a"], monkeypatch
+    )
+    try:
+        if timing == "shutdown_close_then_failure":
+            service.shutdown()
+            manager.close_current()
+            assert session.state is CharacterSessionState.CLOSING
+            assert not session.runtime_retirement_complete
+        elif timing == "shutdown_then_failure":
+            service.shutdown()
+        process_state[0] = QProcess.ProcessState.NotRunning
+        service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        assert worker.authoritatively_finalized
+        if timing == "failure_then_close":
+            manager.close_session(session)
+            service.shutdown()
+        assert len(completions) == 1
+        assert completions[0].worker_generation == worker.generation
+        assert completions[0].character_session_id == session.character_session_id
+        assert manager.runtime_retirement_complete(session)
+        assert manager.is_session_terminal(session)
+    finally:
+        delattr(service._process, "start")
+        delattr(service._process, "state")
+
+
+def test_c6f1_failure_completion_reentry_is_exact_and_once(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    completions: list[TtsRuntimeLost | TtsRuntimeRetired] = []
+    observed: list[tuple[bool, str, int]] = []
+    session_holder: list[object] = []
+
+    def reenter(event: TtsRuntimeLost | TtsRuntimeRetired) -> None:
+        completions.append(event)
+        session = session_holder[0]
+        observed.append(
+            (
+                service._current_worker.authoritatively_finalized,  # type: ignore[union-attr]
+                event.character_session_id,
+                event.worker_generation,
+            )
+        )
+        manager.close_session(session)  # type: ignore[arg-type]
+        service.shutdown()
+
+    service.runtime_lost.connect(reenter)
+    service.runtime_retired.connect(reenter)
+    session, worker, process_state = make_c6f1_failed_start(
+        service, manager, profiles["a"], monkeypatch
+    )
+    session_holder.append(session)
+    try:
+        process_state[0] = QProcess.ProcessState.NotRunning
+        service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        assert observed == [(True, session.character_session_id, worker.generation)]
+        assert len(completions) == 1
+        assert manager.runtime_retirement_complete(session)
+    finally:
+        delattr(service._process, "start")
+        delattr(service._process, "state")
+
+
+def test_c6f1_f1_05_f1_06_old_failed_worker_is_dead_to_fresh_session(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    completions: list[TtsRuntimeLost | TtsRuntimeRetired] = []
+    service.runtime_lost.connect(completions.append)
+    service.runtime_retired.connect(completions.append)
+    old, worker, process_state = make_c6f1_failed_start(
+        service, manager, profiles["a"], monkeypatch
+    )
+    try:
+        process_state[0] = QProcess.ProcessState.NotRunning
+        service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        assert manager.runtime_retirement_complete(old)
+        assert worker.authoritatively_finalized
+        fresh = manager.reserve_session(manager.resolve_activation(profiles["a"]))
+        assert fresh.character_session_id != old.character_session_id
+        assert fresh.state is CharacterSessionState.INITIALIZING
+        assert not manager.runtime_retirement_complete(fresh)
+        completion_count = len(completions)
+        for callback in A11_STALE_CALLBACKS:
+            deliver_a11_stale_callback(service, worker, callback)
+        assert len(completions) == completion_count == 1
+        assert worker.authoritatively_finalized
+        assert service._generation_transition is None
+        assert fresh.state is CharacterSessionState.INITIALIZING
+        assert not manager.runtime_retirement_complete(fresh)
+        assert manager.close_session(fresh) is CloseRequestResult.ACCEPTED
+        assert manager.runtime_retirement_complete(fresh)
+    finally:
+        delattr(service._process, "start")
+        delattr(service._process, "state")
+
+
+def test_c6f1_1000_exact_failed_start_lifecycles(
+    qapp: QApplication,
+    service_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counts: Counter[str] = Counter()
+    previous_worker: _WorkerGenerationRecord | None = None
+    for batch in range(100):
+        process = QProcess()
+        state = [QProcess.ProcessState.NotRunning]
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                process,
+                "start",
+                lambda: state.__setitem__(0, QProcess.ProcessState.Starting),
+            )
+            patch.setattr(process, "state", lambda: state[0])
+            service = service_factory(process=process)
+            batch_dir = tmp_path / f"batch-{batch}"
+            batch_dir.mkdir()
+            manager, profiles = make_real_character_manager(service, batch_dir)
+            for offset in range(10):
+                scenario = (
+                    "failure_then_close",
+                    "close_then_failure",
+                    "failure_reentry",
+                    "duplicate_error",
+                    "stale_callbacks",
+                    "fresh_same_character",
+                    "close_then_failure",
+                    "failure_then_close",
+                    "duplicate_error",
+                    "shutdown_before_failure"
+                    if batch % 2 == 0
+                    else "shutdown_in_notification",
+                )[offset]
+                counts[scenario] += 1
+                state[0] = QProcess.ProcessState.NotRunning
+                session = manager.start_session(profiles["a"])
+                service._run_dispatch()
+                worker = service._current_worker
+                assert worker is not None
+                assert worker.lifecycle_owner is not None
+                assert worker.lifecycle_owner.character_session_id == session.character_session_id
+                assert session.worker_generation == worker.generation
+                if previous_worker is not None:
+                    assert previous_worker.authoritatively_finalized
+                previous_worker = worker
+                completions: list[TtsRuntimeLost | TtsRuntimeRetired] = []
+
+                def observe(event: TtsRuntimeLost | TtsRuntimeRetired) -> None:
+                    assert worker.authoritatively_finalized
+                    completions.append(event)
+                    if scenario in {"failure_reentry", "shutdown_in_notification"}:
+                        manager.close_current()
+                    if scenario == "shutdown_in_notification":
+                        service.shutdown()
+
+                service.runtime_lost.connect(observe)
+                service.runtime_retired.connect(observe)
+                if scenario == "close_then_failure":
+                    assert manager.close_session(session) is CloseRequestResult.ACCEPTED
+                    assert not manager.runtime_retirement_complete(session)
+                if scenario == "shutdown_before_failure":
+                    service.shutdown()
+                    assert not manager.runtime_retirement_complete(session)
+                state[0] = QProcess.ProcessState.NotRunning
+                service._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+                if scenario in {"failure_then_close", "fresh_same_character"}:
+                    manager.close_session(session)
+                if scenario in {"duplicate_error", "stale_callbacks"}:
+                    service._on_process_error(
+                        worker, QProcess.ProcessError.FailedToStart
+                    )
+                if scenario == "stale_callbacks":
+                    for callback in A11_STALE_CALLBACKS:
+                        deliver_a11_stale_callback(service, worker, callback)
+                assert len(completions) == 1
+                assert completions[0].worker_generation == worker.generation
+                assert completions[0].character_session_id == session.character_session_id
+                assert worker.authoritatively_finalized
+                assert manager.runtime_retirement_complete(session)
+                assert manager.is_session_terminal(session)
+                assert service._generation_transition is None
+                assert service._runtime_retirement is None
+                assert not service._forced_stopping
+                service.runtime_lost.disconnect(observe)
+                service.runtime_retired.disconnect(observe)
+            wait_until(qapp, service.is_quiescent, timeout=2)
+        service.shutdown_and_wait()
+    assert sum(counts.values()) == 1_000
+    assert counts["shutdown_before_failure"] == 50
+    assert counts["shutdown_in_notification"] == 50

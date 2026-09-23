@@ -3029,6 +3029,101 @@ def test_c6_1000_coordinated_shutdown_lifecycles(qapp: QApplication) -> None:
         assert not harness.tts.accepts_new_requests
 
 
+@pytest.mark.parametrize("playback_delayed", [False, True])
+def test_c6f1_failed_start_during_real_coordinated_shutdown_completes_session(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    playback_delayed: bool,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "c6f1-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+    )
+    manager, profile = make_character_manager(tts, tmp_path)
+    process = tts._process
+    process_state = [QProcess.ProcessState.NotRunning]
+    monkeypatch.setattr(
+        process,
+        "start",
+        lambda: process_state.__setitem__(0, QProcess.ProcessState.Starting),
+    )
+    monkeypatch.setattr(process, "state", lambda: process_state[0])
+    session = manager.start_session(profile)
+    tts._run_dispatch()
+    worker = tts._current_worker
+    assert worker is not None
+    assert session.worker_generation == worker.generation
+
+    class ExactSessionActivation(FakeActivationShutdown):
+        def drive_shutdown_cleanup(self) -> bool:
+            self.drive_calls += 1
+            manager.close_current()
+            self.shutdown_cleanup_complete = (
+                manager.is_session_terminal(session)
+                and manager.runtime_retirement_complete(session)
+            )
+            return self.shutdown_cleanup_complete
+
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner(
+        "player",
+        "accepts_new_playback",
+        order,
+        quiescent=not playback_delayed,
+        complete_on_shutdown=not playback_delayed,
+    )
+    coordinator = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    activation = ExactSessionActivation()
+    coordinator.bind_activation_orchestrator(  # type: ignore[arg-type]
+        activation, session_manager=manager
+    )
+    completions: list[TtsRuntimeLost | TtsRuntimeRetired] = []
+    tts.runtime_lost.connect(completions.append)
+    tts.runtime_retired.connect(completions.append)
+    try:
+        coordinator.request_close()
+        scheduler.run_all()
+        assert coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+        assert not manager.runtime_retirement_complete(session)
+        assert app.quit_calls == 0
+
+        process_state[0] = QProcess.ProcessState.NotRunning
+        tts._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        scheduler.run_all()
+        assert len(completions) == 1
+        assert completions[0].character_session_id == session.character_session_id
+        assert manager.runtime_retirement_complete(session)
+        if playback_delayed:
+            assert coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+            assert "player" in coordinator.blocking_owners
+            assert app.quit_calls == 0
+            player.complete()
+            scheduler.run_all()
+        assert coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+        assert app.quit_calls == 1
+    finally:
+        delattr(process, "start")
+        delattr(process, "state")
+
+
 @pytest.mark.parametrize("close_during_failure", [False, True])
 def test_c6_close_event_after_provider_failure(
     qapp: QApplication,
