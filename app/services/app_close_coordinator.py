@@ -113,6 +113,7 @@ class AppCloseCoordinator(QObject):
         self._initializing_shutdown = False
         self._reevaluation_scheduled = False
         self._reevaluating = False
+        self._progress_in_flight = False
         self._reevaluation_deferred = False
         self._registry_close_in_progress = False
         self._quit_scheduled = False
@@ -242,9 +243,20 @@ class AppCloseCoordinator(QObject):
         if self._state is AppCloseState.QUIT_REQUESTED:
             return
         if self._state is not AppCloseState.RUNNING:
-            self._retry_shutdown_maintenance()
-            self._retry_failed_shutdown_steps()
-            self.schedule_reevaluation()
+            if self._progress_in_flight:
+                # An active reevaluation will read the authoritative result.
+                # Maintenance/retry frames need one later reevaluation.
+                if not self._reevaluating:
+                    self._reevaluation_deferred = True
+                return
+            self._progress_in_flight = True
+            try:
+                self._retry_shutdown_maintenance()
+                self._retry_failed_shutdown_steps()
+            finally:
+                self._progress_in_flight = False
+                self._reevaluation_deferred = False
+                self.schedule_reevaluation()
             return
 
         self._initializing_shutdown = True
@@ -278,7 +290,7 @@ class AppCloseCoordinator(QObject):
             # The current reevaluation reads their result, so feeding those
             # notifications back would create a zero-tick retry loop.
             return
-        if self._initializing_shutdown or self._reevaluating:
+        if self._initializing_shutdown or self._progress_in_flight:
             self._reevaluation_deferred = True
             return
         if self._reevaluation_scheduled:
@@ -383,19 +395,21 @@ class AppCloseCoordinator(QObject):
         self._reevaluation_scheduled = False
         if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
             return
-        if self._initializing_shutdown or self._reevaluating:
+        if self._initializing_shutdown or self._progress_in_flight:
             self._reevaluation_deferred = True
             return
 
+        self._progress_in_flight = True
         self._reevaluating = True
         try:
             self._reevaluate()
         finally:
             self._reevaluating = False
-        if self._reevaluation_deferred:
-            self._reevaluation_deferred = False
-            self.schedule_reevaluation()
-        self._schedule_retry_if_needed()
+            self._progress_in_flight = False
+            if self._reevaluation_deferred:
+                self._reevaluation_deferred = False
+                self.schedule_reevaluation()
+            self._schedule_retry_if_needed()
 
     def _schedule_retry_if_needed(self) -> None:
         if self._state is AppCloseState.QUIT_REQUESTED:
@@ -448,30 +462,40 @@ class AppCloseCoordinator(QObject):
         if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
             self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
             return
-        errors_before = len(self._shutdown_errors)
-        obligations_before = getattr(
-            self._activation_orchestrator, "cleanup_obligation_count", None
-        )
-        if (
-            self._owner_retry_needed(
-                self._tts_service, "shutdown_maintenance_retry_needed"
-            )
-            or "tts_maintenance" in self._shutdown_errors
-        ):
-            self._retry_shutdown_maintenance()
-        self._retry_failed_shutdown_steps()
-        if len(self._shutdown_errors) < errors_before or (
-            obligations_before is not None
-            and getattr(
+        if self._progress_in_flight:
+            # The timer has fired; the outer frame will queue an evaluation,
+            # which restores a delayed retry if obligations still remain.
+            self._reevaluation_deferred = True
+            return
+        self._progress_in_flight = True
+        try:
+            errors_before = len(self._shutdown_errors)
+            obligations_before = getattr(
                 self._activation_orchestrator, "cleanup_obligation_count", None
-            ) < obligations_before
-        ):
-            self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
-        else:
-            self._retry_delay_ms = min(
-                MAX_SHUTDOWN_RETRY_MS, self._retry_delay_ms * 2
             )
-        self.schedule_reevaluation()
+            if (
+                self._owner_retry_needed(
+                    self._tts_service, "shutdown_maintenance_retry_needed"
+                )
+                or "tts_maintenance" in self._shutdown_errors
+            ):
+                self._retry_shutdown_maintenance()
+            self._retry_failed_shutdown_steps()
+            if len(self._shutdown_errors) < errors_before or (
+                obligations_before is not None
+                and getattr(
+                    self._activation_orchestrator, "cleanup_obligation_count", None
+                ) < obligations_before
+            ):
+                self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
+            else:
+                self._retry_delay_ms = min(
+                    MAX_SHUTDOWN_RETRY_MS, self._retry_delay_ms * 2
+                )
+        finally:
+            self._progress_in_flight = False
+            self._reevaluation_deferred = False
+            self.schedule_reevaluation()
 
     def _reevaluate(self) -> None:
         self._drive_activation_cleanup()

@@ -1202,6 +1202,16 @@ def test_real_player_release_and_qobject_destruction_delay_global_quit(
     wait_until(lambda: queue.current is not None)
     coordinator.request_close()
 
+    original_retry_release = coordinator._retry_player_pending_releases
+
+    def reclose_during_release_progress() -> None:
+        coordinator.request_close()
+        original_retry_release()
+
+    coordinator._retry_player_pending_releases = (  # type: ignore[method-assign]
+        reclose_during_release_progress
+    )
+
     assert app.quit_calls == 0
     assert coordinator.state is AppCloseState.DRAINING
     assert player.has_pending_release()
@@ -1215,6 +1225,7 @@ def test_real_player_release_and_qobject_destruction_delay_global_quit(
     assert player.is_quiescent()
     assert tts.is_quiescent()
     assert tts.owned_wav_registry_closed
+    assert not coordinator._progress_in_flight
 
 
 def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
@@ -3176,6 +3187,7 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
     original = getattr(owner, name)
 
     def fail_once(*args: object, **kwargs: object) -> object:
+        close.request_close()
         observations.append(
             (
                 close.shutdown_state,
@@ -3354,6 +3366,371 @@ def test_c6f2_1000_mixed_retry_shutdown_lifecycles(qapp: QApplication) -> None:
     assert attempts > 300
 
 
+@pytest.mark.parametrize("from_delayed_retry", [False, True])
+def test_c6f3_maintenance_reclose_is_coalesced(
+    qapp: QApplication,
+    from_delayed_retry: bool,
+) -> None:
+    harness = make_harness(
+        qapp,
+        blocked_owner="player",
+        registry_exists=from_delayed_retry,
+    )
+    if from_delayed_retry:
+        harness.tts.registry_safe = False
+        harness.tts.maintenance_pending = True
+        harness.tts.maintenance_fault = True
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+
+    depth = maximum_depth = calls = 0
+    original = harness.tts.retry_shutdown_maintenance
+
+    def reentering_maintenance() -> None:
+        nonlocal depth, maximum_depth, calls
+        depth += 1
+        maximum_depth = max(maximum_depth, depth)
+        calls += 1
+        try:
+            if calls <= 25:
+                harness.coordinator.request_close()
+            original()
+        finally:
+            depth -= 1
+
+    harness.tts.retry_shutdown_maintenance = (  # type: ignore[method-assign]
+        reentering_maintenance
+    )
+    if from_delayed_retry:
+        harness.tts.maintenance_fault = False
+        harness.scheduler.fire_retry()
+    else:
+        harness.coordinator.request_close()
+
+    assert maximum_depth == 1
+    assert calls == 1
+    assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+    assert harness.app.quit_calls == 0
+    harness.scheduler.run_all()
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.window.close_calls == 1
+    assert harness.scheduler.max_retry_pending <= 1
+    if from_delayed_retry:
+        assert harness.scheduler.retry_events_scheduled == 1
+
+
+def test_c6f3_many_reentrant_close_requests_do_not_repeat_maintenance(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, blocked_owner="player")
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    calls = 0
+    original = harness.tts.retry_shutdown_maintenance
+
+    def storm() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            for _ in range(120):
+                harness.coordinator.request_close()
+        original()
+
+    harness.tts.retry_shutdown_maintenance = storm  # type: ignore[method-assign]
+    harness.coordinator.request_close()
+    assert calls == 1
+    assert len(harness.scheduler.soon) <= 1
+    harness.scheduler.run_all()
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.window.close_calls == 1
+    assert harness.app.quit_calls == 1
+
+
+def test_c6f3_reentry_during_progress_does_not_claim_inflight_complete(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    activation = FakeActivationShutdown(delayed=True)
+    harness.coordinator.bind_activation_orchestrator(activation)  # type: ignore[arg-type]
+    harness.coordinator.request_close()
+    observations: list[tuple[AppShutdownState, int]] = []
+    original = activation.drive_shutdown_cleanup
+
+    def notify_and_reclose() -> bool:
+        activation.stage_changed.emit(None)
+        harness.coordinator.request_close()
+        observations.append(
+            (harness.coordinator.shutdown_state, harness.tts.maintenance_retry_calls)
+        )
+        return original()
+
+    activation.drive_shutdown_cleanup = notify_and_reclose  # type: ignore[method-assign]
+    harness.scheduler.run_next()
+    assert observations == [(AppShutdownState.SHUTTING_DOWN, 0)]
+    assert activation.drive_calls == 1
+    assert len(harness.scheduler.soon) <= 1
+    activation.complete()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.window.close_calls == 1
+
+
+def test_c6f3_notification_storm_during_maintenance_has_one_future_pass(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, blocked_owner="player")
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    original = harness.tts.retry_shutdown_maintenance
+
+    def notify_and_release() -> None:
+        for _ in range(120):
+            harness.player.quiescence_changed.emit()
+            harness.tts.quiescence_changed.emit()
+        harness.player.complete()
+        original()
+
+    harness.tts.retry_shutdown_maintenance = notify_and_release  # type: ignore[method-assign]
+    harness.coordinator.request_close()
+    assert len(harness.scheduler.soon) == 1
+    assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.window.close_calls == 1
+    assert harness.app.quit_calls == 1
+
+
+def test_c6f3_reentry_with_failed_cleanup_keeps_delayed_retry(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp)
+    activation = FakeActivationShutdown(failures=1)
+    harness.coordinator.bind_activation_orchestrator(activation)  # type: ignore[arg-type]
+    original = activation.drive_shutdown_cleanup
+    observations: list[tuple[AppShutdownState, bool]] = []
+
+    def fail_once_after_reclose() -> bool:
+        if not observations:
+            harness.coordinator.request_close()
+            observations.append(
+                (harness.coordinator.shutdown_state, activation.shutdown_cleanup_complete)
+            )
+        return original()
+
+    activation.drive_shutdown_cleanup = (  # type: ignore[method-assign]
+        fail_once_after_reclose
+    )
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert observations == [(AppShutdownState.SHUTTING_DOWN, False)]
+    assert activation.drive_calls == 1
+    assert harness.coordinator._retry_scheduled
+    assert harness.scheduler.max_retry_pending == 1
+    assert harness.app.quit_calls == 0
+
+    harness.scheduler.fire_retry()
+    harness.scheduler.run_all()
+    assert activation.drive_calls == 2
+    assert activation.shutdown_cleanup_complete
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.window.close_calls == 1
+
+
+def test_c6f3_final_transition_reentry_and_stale_notifications(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, blocked_owner="player")
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+
+    def reclose_at_final_barrier(state: AppCloseState) -> None:
+        if state is AppCloseState.QUIESCENT:
+            harness.window.close_requested.emit()
+            harness.tts.quiescence_changed.emit()
+
+    harness.coordinator.state_changed.connect(reclose_at_final_barrier)
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.app.quit_calls == 1
+    assert harness.window.close_calls == 1
+    assert harness.window.authorize_calls == 1
+
+    harness.window.close_requested.emit()
+    harness.player.quiescence_changed.emit()
+    harness.tts.quiescence_changed.emit()
+    harness.coordinator.schedule_reevaluation()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.app.quit_calls == 1
+    assert harness.window.close_calls == 1
+    assert not harness.coordinator._retry_scheduled
+    assert not harness.coordinator._progress_in_flight
+
+
+def test_c6f3_progress_guard_clears_after_exception(
+    qapp: QApplication,
+) -> None:
+    harness = make_harness(qapp, blocked_owner="player")
+    harness.coordinator.request_close()
+    original = harness.coordinator._reevaluate
+
+    def fail_progress() -> None:
+        harness.coordinator.schedule_reevaluation()
+        raise RuntimeError("injected progress exception")
+
+    harness.coordinator._reevaluate = fail_progress  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="injected progress exception"):
+        harness.scheduler.run_next()
+    assert not harness.coordinator._progress_in_flight
+    assert len(harness.scheduler.soon) == 1
+
+    harness.coordinator._reevaluate = original  # type: ignore[method-assign]
+    harness.scheduler.run_all()
+    harness.player.complete()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.window.close_calls == 1
+
+
+def test_c6f3_1000_mixed_reentrant_shutdown_lifecycles(
+    qapp: QApplication,
+) -> None:
+    maximum_depth = 0
+    maximum_pending_retry = 0
+    for cycle in range(1000):
+        mode = cycle % 10
+        harness = make_harness(
+            qapp,
+            blocked_owner="player" if mode in {3, 8} else None,
+            registry_exists=mode in {1, 7},
+        )
+        activation = FakeActivationShutdown(
+            failures=2 if mode == 5 else (1 if mode == 4 else 0),
+            delayed=mode == 6,
+        )
+        harness.coordinator.bind_activation_orchestrator(  # type: ignore[arg-type]
+            activation
+        )
+        if mode in {4, 5, 6}:
+            original_drive = activation.drive_shutdown_cleanup
+
+            def reclose_during_cleanup() -> bool:
+                if activation.drive_calls == 0:
+                    activation.stage_changed.emit(None)
+                    harness.coordinator.request_close()
+                return original_drive()
+
+            activation.drive_shutdown_cleanup = (  # type: ignore[method-assign]
+                reclose_during_cleanup
+            )
+        if mode == 8:
+            harness.coordinator.state_changed.connect(
+                lambda state: harness.window.close_requested.emit()
+                if state is AppCloseState.QUIESCENT
+                else None
+            )
+        if mode == 1:
+            harness.tts.registry_safe = False
+            harness.tts.maintenance_pending = True
+            harness.tts.maintenance_fault = True
+        if mode == 7:
+            harness.tts.registry_safe = True
+            harness.tts.registry_close_exception = RuntimeError("transient close")
+
+        depth = maintenance_calls = 0
+        original_maintenance = harness.tts.retry_shutdown_maintenance
+        original_reevaluate = harness.coordinator._reevaluate
+
+        def counted_reevaluation() -> None:
+            nonlocal depth, maximum_depth
+            depth += 1
+            maximum_depth = max(maximum_depth, depth)
+            try:
+                original_reevaluate()
+            finally:
+                depth -= 1
+
+        harness.coordinator._reevaluate = counted_reevaluation  # type: ignore[method-assign]
+
+        def reentering_maintenance() -> None:
+            nonlocal depth, maximum_depth, maintenance_calls
+            depth += 1
+            maximum_depth = max(maximum_depth, depth)
+            maintenance_calls += 1
+            try:
+                if maintenance_calls == 1:
+                    for _ in range(120 if mode == 2 else 1):
+                        harness.window.close_requested.emit()
+                original_maintenance()
+            finally:
+                depth -= 1
+
+        harness.tts.retry_shutdown_maintenance = (  # type: ignore[method-assign]
+            reentering_maintenance
+        )
+        harness.coordinator.request_close()
+        harness.scheduler.run_all()
+        if mode == 1:
+            harness.tts.maintenance_fault = False
+        elif mode == 6:
+            activation.complete()
+        elif mode == 7:
+            harness.tts.registry_close_exception = None
+        elif mode in {3, 8}:
+            harness.coordinator.request_close()
+            harness.player.complete()
+        else:
+            harness.coordinator.request_close()
+        harness.scheduler.run_all()
+
+        for _ in range(8):
+            if harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT:
+                break
+            assert harness.coordinator._retry_scheduled, (cycle, mode)
+            harness.scheduler.fire_retry()
+            harness.scheduler.run_all()
+        assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT, (
+            cycle,
+            mode,
+        )
+        assert activation.shutdown_cleanup_complete
+        assert harness.coordinator.blocking_owners == ()
+        assert not harness.coordinator._progress_in_flight
+        assert not harness.coordinator._reevaluation_deferred
+        assert not harness.coordinator._retry_scheduled
+        assert harness.window.close_calls == 1
+        assert harness.app.quit_calls == 1
+        if mode == 9:
+            harness.window.close_requested.emit()
+            harness.tts.quiescence_changed.emit()
+            harness.scheduler.run_all()
+            assert harness.window.close_calls == 1
+        assert not harness.window.accepts_new_interactions
+        assert not harness.pipeline.accepts_new_interactions
+        assert not harness.queue.accepts_new_items
+        assert not harness.player.accepts_new_playback
+        assert not harness.tts.accepts_new_requests
+        maximum_pending_retry = max(
+            maximum_pending_retry, harness.scheduler.max_retry_pending
+        )
+        if any(
+            callback.__name__ == "_run_scheduled_retry"
+            for _, callback in harness.scheduler.later
+        ):
+            harness.scheduler.fire_retry()
+            harness.scheduler.run_all()
+            assert harness.window.close_calls == 1
+
+    assert maximum_depth == 1
+    assert maximum_pending_retry <= 1
+
+
 @pytest.mark.parametrize("playback_delayed", [False, True])
 def test_c6f1_failed_start_during_real_coordinated_shutdown_completes_session(
     qapp: QApplication,
@@ -3385,6 +3762,8 @@ def test_c6f1_failed_start_during_real_coordinated_shutdown_completes_session(
     class ExactSessionActivation(FakeActivationShutdown):
         def drive_shutdown_cleanup(self) -> bool:
             self.drive_calls += 1
+            if self.drive_calls == 1:
+                coordinator.request_close()
             manager.close_current()
             self.shutdown_cleanup_complete = (
                 manager.is_session_terminal(session)
