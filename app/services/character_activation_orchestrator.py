@@ -640,6 +640,8 @@ class CharacterActivationOrchestrator(QObject):
                 return False
             if close_result is None:
                 return False
+            if close_result is CloseRequestResult.IN_PROGRESS:
+                return False
             if close_result is CloseRequestResult.STALE_TARGET:
                 self._report_failure(
                     operation,
@@ -1369,7 +1371,11 @@ class CharacterActivationOrchestrator(QObject):
             )
             return None
         else:
-            obligation.close_requested = True
+            obligation.close_requested = result in {
+                CloseRequestResult.ACCEPTED,
+                CloseRequestResult.ALREADY_CLOSING,
+                CloseRequestResult.ALREADY_TERMINAL,
+            }
             return result
         finally:
             obligation.close_in_flight = False

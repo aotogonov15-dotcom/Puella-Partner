@@ -661,8 +661,7 @@ def test_a15_targeted_close_waits_for_other_in_flight_handoff(
     activate_session(tts, session)
     session.begin_closing()
     session._retirement_handoff_in_flight = True
-    with pytest.raises(RuntimeError, match="still in flight"):
-        manager.close_session(session)
+    assert manager.close_session(session) is CloseRequestResult.IN_PROGRESS
     assert tts.retire_calls == []
     assert not session.retirement_handoff_complete
     session._retirement_handoff_in_flight = False
@@ -731,7 +730,7 @@ def test_a15_se4_reentry_during_failed_handoff_remains_retryable(
     monkeypatch.setattr(tts, "retire_runtime", reenter_then_fail)
     with pytest.raises(RuntimeError, match="outer handoff failed"):
         manager.close_session(session)
-    assert nested == [CloseRequestResult.ALREADY_CLOSING]
+    assert nested == [CloseRequestResult.IN_PROGRESS]
     assert calls == 1
     assert not session.retirement_handoff_complete
     assert manager.close_session(session) is CloseRequestResult.ALREADY_CLOSING
@@ -770,7 +769,7 @@ def test_reentrant_targeted_close_terminalizes_and_retires_exactly_once(
 
     assert manager.close_session(session) is CloseRequestResult.ACCEPTED
 
-    assert nested_results == [CloseRequestResult.ALREADY_CLOSING]
+    assert nested_results == [CloseRequestResult.IN_PROGRESS]
     assert session.state is CharacterSessionState.CLOSING
     assert len(tts.retire_calls) == 1
     tts.runtime_retired.emit(
@@ -1374,7 +1373,7 @@ def test_service_close_still_closing_after_callback_continues_retirement_once(
 
     tts.shutdown_started.emit()
 
-    assert nested_results == [True]
+    assert nested_results == [False]
     assert manager.current_session is session
     assert session.state is CharacterSessionState.CLOSING
     assert len(tts.retire_calls) == 1
@@ -1637,7 +1636,7 @@ def test_close_current_reentry_while_same_session_is_closing_retires_once(
 
     assert manager.close_current()
 
-    assert nested_snapshots == [(CharacterSessionState.CLOSING, 0, True)]
+    assert nested_snapshots == [(CharacterSessionState.CLOSING, 0, False)]
     assert session.state is CharacterSessionState.CLOSING
     assert len(tts.retire_calls) == 1
     assert stages.count("session_closing") == 1

@@ -79,6 +79,7 @@ class CloseRequestResult(str, Enum):
 
     ACCEPTED = "accepted"
     ALREADY_CLOSING = "already_closing"
+    IN_PROGRESS = "in_progress"
     ALREADY_TERMINAL = "already_terminal"
     STALE_TARGET = "stale_target"
 
@@ -430,15 +431,6 @@ class CharacterSessionManager(QObject):
     ) -> CloseRequestResult:
         """Request close for an exact target; acceptance is not completion."""
 
-        if (
-            self._owns_session(expected_session)
-            and expected_session is self._current
-            and expected_session.state is CharacterSessionState.CLOSING
-            and expected_session._retirement_handoff_in_flight
-            and not expected_session._targeted_close_in_flight
-            and not expected_session.retirement_handoff_complete
-        ):
-            raise RuntimeError("Session retirement handoff is still in flight")
         result, accepted = self._request_session_close(
             expected_session,
             reason,
@@ -467,11 +459,10 @@ class CharacterSessionManager(QObject):
         session = expected_session
         first_request = session.state is not CharacterSessionState.CLOSING
         if not first_request:
-            if (
-                session.retirement_handoff_complete
-                or session._retirement_handoff_in_flight
-            ):
+            if session.retirement_handoff_complete:
                 return CloseRequestResult.ALREADY_CLOSING, True
+            if session._retirement_handoff_in_flight:
+                return CloseRequestResult.IN_PROGRESS, False
         else:
             worker_generation = session.worker_generation
             if (

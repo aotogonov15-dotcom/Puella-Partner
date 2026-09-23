@@ -139,6 +139,37 @@ class TtsAcceptedRequestIdentity:
     reservation_key: str
 
 
+class TtsOutputCleanupState(Enum):
+    UNRESOLVED = "unresolved"
+    ACCEPTED = "accepted"
+    COMPLETED = "completed"
+
+
+class TtsOutputCleanupReceipt:
+    """Exact output fact retained by a consumer after TTS reclaims its record."""
+
+    __slots__ = ("_identity", "_state")
+
+    def __init__(self, identity: TtsAcceptedRequestIdentity) -> None:
+        self._identity = identity
+        self._state = TtsOutputCleanupState.UNRESOLVED
+
+    @property
+    def identity(self) -> TtsAcceptedRequestIdentity:
+        return self._identity
+
+    @property
+    def state(self) -> TtsOutputCleanupState:
+        return self._state
+
+    def _accept(self) -> None:
+        if self._state is TtsOutputCleanupState.UNRESOLVED:
+            self._state = TtsOutputCleanupState.ACCEPTED
+
+    def _complete(self) -> None:
+        self._state = TtsOutputCleanupState.COMPLETED
+
+
 @dataclass(frozen=True, eq=False)
 class TtsSubmissionToken:
     """Opaque identity for one exact caller invocation of generate()."""
@@ -735,6 +766,14 @@ class _OutputObligation:
     physical_completion_emitted: bool = False
     retry_attempt: int = 0
     retry_token: object | None = None
+    cleanup_receipt: TtsOutputCleanupReceipt = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.cleanup_receipt = TtsOutputCleanupReceipt(
+            TtsAcceptedRequestIdentity(self.request_id, self.reservation_key)
+        )
+        if OwnedWavFact.CLEANUP_REQUESTED in self.accepted_facts:
+            self.cleanup_receipt._accept()
 
     @property
     def pending_facts(self) -> frozenset[OwnedWavFact]:
@@ -3002,6 +3041,16 @@ class TtsService(QObject):
         obligation.observed_facts.add(OwnedWavFact.CLEANUP_REQUESTED)
         self._retry_output_obligation(obligation)
         return OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts
+
+    def output_cleanup_receipt(
+        self, identity: TtsAcceptedRequestIdentity
+    ) -> TtsOutputCleanupReceipt | None:
+        """Observe a live exact output without registering new ownership."""
+
+        obligation = self._output_obligations.get(identity.reservation_key)
+        if obligation is None or obligation.request_id != identity.request_id:
+            return None
+        return obligation.cleanup_receipt
 
     def retry_cleanup_handoffs(self) -> None:
         """Retry terminal requests whose cleanup owner was not established."""
@@ -5917,6 +5966,7 @@ class TtsService(QObject):
         obligation.accepted_facts.update(ack.accepted_facts)
         obligation.persisted_facts.update(ack.persisted_facts)
         if OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts:
+            obligation.cleanup_receipt._accept()
             for request in tuple(self._accepted_requests.values()):
                 if (
                     isinstance(request, _QueuedGenerationRequest)
@@ -6023,6 +6073,7 @@ class TtsService(QObject):
         ):
             return
         obligation.retry_token = None
+        obligation.cleanup_receipt._complete()
         self._output_obligations.pop(obligation.reservation_key, None)
 
     def _mark_generation_logically_terminal(

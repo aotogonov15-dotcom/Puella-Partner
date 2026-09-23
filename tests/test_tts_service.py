@@ -70,6 +70,7 @@ from app.services.tts_service import (
     TtsCharacterVoice,
     TtsFailure,
     TtsGenerationResult,
+    TtsOutputCleanupState,
     TtsPreloadAcceptance,
     TtsPreloadCancellation,
     TtsPreloadFailure,
@@ -3680,6 +3681,99 @@ def test_discard_obligation_outlives_success_request_until_boundary_recovers(
     assert registry.get("A").delete_confirmed
     assert service._output_obligations == {}
     registry.reserve("replacement")
+
+
+def test_a17_s3_s4_exact_output_receipt_survives_tts_reclamation(
+    qapp: QApplication,
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    blocked: set[str] = set()
+    block_cleanup_boundaries(registry, monkeypatch, blocked)
+    results: list[TtsGenerationResult] = []
+    receipts = []
+    initial: list[bool] = []
+
+    def on_success(result: TtsGenerationResult) -> None:
+        results.append(result)
+        receipt = service.output_cleanup_receipt(result.accepted_request)
+        assert receipt is not None
+        receipts.append(receipt)
+        if result.request_id == "A":
+            blocked.add("A")
+            initial.append(
+                service.discard_generated_output(
+                    result.request_id, reservation_key=result.reservation_key
+                )
+            )
+
+    service.generation_succeeded.connect(on_success)
+    service.generate("first output", reference_audio, request_id="A")
+    wait_until(qapp, lambda: len(results) == 1)
+    first = results[0]
+    receipt_a = receipts[0]
+    assert initial == [False]
+    assert receipt_a.state is TtsOutputCleanupState.UNRESOLVED
+    assert service.output_cleanup_receipt(first.accepted_request) is receipt_a
+
+    blocked.clear()
+    service.retry_cleanup_handoffs()
+    assert receipt_a.state is TtsOutputCleanupState.COMPLETED
+    assert service.output_cleanup_receipt(first.accepted_request) is None
+    assert first.reservation_key not in service._output_obligations
+
+    service.generate("second output", reference_audio, request_id="B")
+    wait_until(qapp, lambda: len(results) == 2)
+    second = results[1]
+    receipt_b = receipts[1]
+    assert receipt_b.state is TtsOutputCleanupState.UNRESOLVED
+    queue = RecordingPlaybackQueue()
+    speech = AssistantSpeechPipeline(service, queue)  # type: ignore[arg-type]
+    discard_calls: list[str] = []
+    original_discard = service.discard_generated_output
+
+    def counted_discard(request_id: str, *, reservation_key: str) -> bool:
+        discard_calls.append(request_id)
+        return original_discard(request_id, reservation_key=reservation_key)
+
+    monkeypatch.setattr(service, "discard_generated_output", counted_discard)
+    assert speech._discard_exact_output(
+        first.request_id, first.reservation_key, first.accepted_request, receipt_a
+    )
+    assert not speech._discard_exact_output(
+        second.request_id, second.reservation_key, second.accepted_request, receipt_a
+    )
+    assert discard_calls == []
+    assert receipt_b.state is TtsOutputCleanupState.UNRESOLVED
+    assert speech._discard_exact_output(
+        second.request_id, second.reservation_key, second.accepted_request, receipt_b
+    )
+    assert discard_calls == ["B"]
+
+
+def test_a17_s5_output_receipts_are_consumer_owned_and_service_bounded(
+    service_factory,
+) -> None:
+    service = service_factory()
+    registry = service.owned_wavs
+    for index in range(1000):
+        request_id = f"receipt-{index}"
+        registry.reserve(request_id)
+        record = registry.get(request_id)
+        assert record is not None
+        obligation = service._compatibility_output_obligation(record)
+        identity = TtsAcceptedRequestIdentity(request_id, record.reservation_key)
+        receipt = service.output_cleanup_receipt(identity)
+        assert receipt is obligation.cleanup_receipt
+        assert service.discard_generated_output(
+            request_id, reservation_key=record.reservation_key
+        )
+        assert receipt.state is TtsOutputCleanupState.COMPLETED
+        assert service.output_cleanup_receipt(identity) is None
+        assert not service._output_obligations
 
 
 def test_shutdown_close_refuses_registry_owned_pending_persistence(

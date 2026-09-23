@@ -41,6 +41,8 @@ from app.services.tts_service import (
     TtsGenerationRequestAccepted,
     TtsGenerationResult,
     TtsService,
+    TtsOutputCleanupReceipt,
+    TtsOutputCleanupState,
     TtsSubmissionToken,
 )
 
@@ -159,6 +161,7 @@ class _SpeechChunkRecord:
     # submission state machine.
     submission_started: bool = False
     submission_resolved: bool = False
+    generation_terminal_observed: bool = False
     output_path: Path | None = None
     reservation_key: str | None = None
     playback_item_id: str | None = None
@@ -249,6 +252,9 @@ class _CancellationOperation:
     terminal_logged: bool = False
     failure_emitted: bool = False
     in_flight: bool = False
+    output_receipts: dict[TtsAcceptedRequestIdentity, TtsOutputCleanupReceipt] = field(
+        default_factory=dict
+    )
 
 
 class AssistantSpeechPipeline(QObject):
@@ -780,6 +786,13 @@ class AssistantSpeechPipeline(QObject):
                     "activation authorityを失ったため音声を停止しました。",
                     notify=False,
                 )
+        if any(
+            record.accepted_request is not None
+            and not record.generation_terminal_observed
+            for interaction in targets
+            for record in interaction.chunks
+        ):
+            raise RuntimeError("exact Speech generation result is still pending")
         return tuple(interaction.interaction_id for interaction in targets)
 
     @tracks_quiescence
@@ -1248,6 +1261,7 @@ class AssistantSpeechPipeline(QObject):
                 identity,
             )
             return
+        record.generation_terminal_observed = True
         normalized_output = result.output_path.expanduser().resolve(strict=False)
         interaction = self._interactions.get(record.interaction_id)
 
@@ -1294,6 +1308,7 @@ class AssistantSpeechPipeline(QObject):
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
+            self._register_late_output_cleanup(interaction, result)
             if (
                 interaction is not None
                 and interaction.status is SpeechInteractionStatus.ACTIVE
@@ -1305,11 +1320,7 @@ class AssistantSpeechPipeline(QObject):
                     "late TTS successの所有権は失効しています。",
                     notify=False,
                 )
-            self._discard_exact_output(
-                result.request_id,
-                result.reservation_key,
-                identity,
-            )
+            self._discard_late_output(interaction, result)
             return
         if (
             self._closing
@@ -1328,6 +1339,7 @@ class AssistantSpeechPipeline(QObject):
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
+            self._register_late_output_cleanup(interaction, result)
             if closing_interaction is not None:
                 self._stop_interaction(
                     closing_interaction,
@@ -1336,11 +1348,7 @@ class AssistantSpeechPipeline(QObject):
                     "音声serviceの終了中に生成が完了したため再生を取り消しました。",
                     notify=False,
                 )
-            self._discard_exact_output(
-                result.request_id,
-                result.reservation_key,
-                identity,
-            )
+            self._discard_late_output(interaction, result)
             return
         if (
             interaction is None
@@ -1352,6 +1360,7 @@ class AssistantSpeechPipeline(QObject):
             record.output_path = normalized_output
             record.reservation_key = result.reservation_key
             record.status = SpeechChunkStatus.DISCARDED
+            self._register_late_output_cleanup(interaction, result)
             if (
                 interaction is not None
                 and interaction.status is SpeechInteractionStatus.ACTIVE
@@ -1363,11 +1372,7 @@ class AssistantSpeechPipeline(QObject):
                     "late TTS successの所有権は失効しています。",
                     notify=False,
                 )
-            self._discard_exact_output(
-                result.request_id,
-                result.reservation_key,
-                identity,
-            )
+            self._discard_late_output(interaction, result)
             return
 
         record.output_path = normalized_output
@@ -1600,12 +1605,13 @@ class AssistantSpeechPipeline(QObject):
         if record is None:
             return
         record.submission_resolved = True
-        if record.status is not SpeechChunkStatus.GENERATING:
-            return
         if failure.accepted_request is None:
             if record.accepted_request is not None:
                 return
         elif failure.accepted_request != record.accepted_request:
+            return
+        record.generation_terminal_observed = True
+        if record.status is not SpeechChunkStatus.GENERATING:
             return
         interaction = self._interactions.get(record.interaction_id)
         if (
@@ -1645,12 +1651,13 @@ class AssistantSpeechPipeline(QObject):
         if record is None:
             return
         record.submission_resolved = True
-        if record.status is not SpeechChunkStatus.GENERATING:
-            return
         if cancellation.accepted_request is None:
             if record.accepted_request is not None:
                 return
         elif cancellation.accepted_request != record.accepted_request:
+            return
+        record.generation_terminal_observed = True
+        if record.status is not SpeechChunkStatus.GENERATING:
             return
         interaction = self._interactions.get(record.interaction_id)
         record_authorized = self._record_has_playback_authority(record)
@@ -1685,15 +1692,36 @@ class AssistantSpeechPipeline(QObject):
         request_id: str,
         reservation_key: str,
         identity: TtsAcceptedRequestIdentity | None,
+        receipt: TtsOutputCleanupReceipt | None = None,
     ) -> bool:
         """Hand off cleanup once for one immutable accepted output identity."""
 
-        if identity is not None and identity in self._cleaned_output_identities:
+        if identity is not None and (
+            identity.request_id != request_id
+            or identity.reservation_key != reservation_key
+        ):
             return False
-        discarded = self._tts_service.discard_generated_output(
-            request_id,
-            reservation_key=reservation_key,
+        if identity is not None and identity in self._cleaned_output_identities:
+            return True
+        if receipt is not None and receipt.identity != identity:
+            return False
+        discarded = bool(
+            receipt is not None
+            and receipt.state in {
+                TtsOutputCleanupState.ACCEPTED,
+                TtsOutputCleanupState.COMPLETED,
+            }
         )
+        if not discarded:
+            discarded = self._tts_service.discard_generated_output(
+                request_id,
+                reservation_key=reservation_key,
+            )
+        if receipt is not None and receipt.state in {
+            TtsOutputCleanupState.ACCEPTED,
+            TtsOutputCleanupState.COMPLETED,
+        }:
+            discarded = True
         if discarded and identity is not None:
             self._cleaned_output_identities[identity] = None
             self._cleaned_output_identities.move_to_end(identity)
@@ -1703,6 +1731,77 @@ class AssistantSpeechPipeline(QObject):
             ):
                 self._cleaned_output_identities.popitem(last=False)
         return discarded
+
+    def _output_receipt(
+        self, identity: TtsAcceptedRequestIdentity
+    ) -> TtsOutputCleanupReceipt | None:
+        query = getattr(self._tts_service, "output_cleanup_receipt", None)
+        return query(identity) if query is not None else None
+
+    def _register_late_output_cleanup(
+        self, interaction: _Interaction | None, result: TtsGenerationResult
+    ) -> None:
+        if interaction is None:
+            return
+        operation = interaction.cancellation
+        if operation is None:
+            self._cancellation_generation += 1
+            operation = _CancellationOperation(
+                self._cancellation_generation,
+                interaction.interaction_id,
+                (),
+                (),
+                deque(),
+                interaction.status,
+                interaction.terminal_reason or "late_tts_success",
+                "",
+                None,
+                False,
+            )
+            operation.terminal_logged = interaction.status is not SpeechInteractionStatus.ACTIVE
+            interaction.cancellation = operation
+        target = (result.request_id, result.reservation_key, result.accepted_request)
+        if target not in operation.ready_outputs:
+            operation.ready_outputs.append(target)
+            operation.logical_complete = False
+        receipt = self._output_receipt(result.accepted_request)
+        if receipt is not None:
+            operation.output_receipts[result.accepted_request] = receipt
+
+    def _discard_late_output(
+        self, interaction: _Interaction | None, result: TtsGenerationResult
+    ) -> None:
+        operation = interaction.cancellation if interaction is not None else None
+        if operation is not None and operation.in_flight:
+            return
+        if operation is not None:
+            operation.in_flight = True
+        try:
+            discarded = self._discard_exact_output(
+                result.request_id,
+                result.reservation_key,
+                result.accepted_request,
+                (
+                    operation.output_receipts.get(result.accepted_request)
+                    if operation is not None
+                    else None
+                ),
+            )
+            if discarded and operation is not None:
+                target = (result.request_id, result.reservation_key, result.accepted_request)
+                if target in operation.ready_outputs:
+                    operation.ready_outputs.remove(target)
+        finally:
+            if operation is not None:
+                operation.in_flight = False
+        if (
+            discarded
+            and interaction is not None
+            and interaction.status is not SpeechInteractionStatus.ACTIVE
+            and interaction.cancellation is operation
+            and operation is not None
+        ):
+            self._resume_cancellation(interaction)
 
     @tracks_quiescence
     def _on_request_physically_completed(
@@ -1719,8 +1818,18 @@ class AssistantSpeechPipeline(QObject):
         )
         self._refill_after_physical_terminal(self._claim_physical_tts_terminal(identity))
         if record is not None:
+            # TTS emits this only after the exact request has reached its
+            # terminal worker boundary. No later output can emerge from it.
+            record.generation_terminal_observed = True
             interaction = self._interactions.get(record.interaction_id)
             if interaction is not None:
+                operation = interaction.cancellation
+                if (
+                    operation is not None
+                    and not operation.in_flight
+                    and not operation.ready_outputs
+                ):
+                    self._resume_cancellation(interaction)
                 self._try_reclaim_interaction(interaction)
 
     @tracks_quiescence
@@ -1943,6 +2052,13 @@ class AssistantSpeechPipeline(QObject):
             and chunk.request_id is not None
             and chunk.reservation_key is not None
         )
+        previous_operation = interaction.cancellation
+        if previous_operation is not None:
+            ready_outputs += tuple(
+                target
+                for target in previous_operation.ready_outputs
+                if target not in ready_outputs
+            )
         operation = _CancellationOperation(
             self._cancellation_generation,
             interaction.interaction_id,
@@ -1955,6 +2071,13 @@ class AssistantSpeechPipeline(QObject):
             chunk_index,
             notify,
         )
+        if previous_operation is not None:
+            operation.output_receipts.update(previous_operation.output_receipts)
+        for _request_id, _reservation_key, accepted_request in ready_outputs:
+            if accepted_request is not None and accepted_request not in operation.output_receipts:
+                receipt = self._output_receipt(accepted_request)
+                if receipt is not None:
+                    operation.output_receipts[accepted_request] = receipt
         interaction.cancellation = operation
 
         # Close every logical gate and freeze every target before crossing a
@@ -2008,6 +2131,7 @@ class AssistantSpeechPipeline(QObject):
                         request_id,
                         reservation_key,
                         accepted_request,
+                        operation.output_receipts.get(accepted_request),
                     ):
                         raise RuntimeError(
                             f"generated output discard was not accepted: {request_id}"
@@ -2017,6 +2141,15 @@ class AssistantSpeechPipeline(QObject):
                 if operation.playback_item_ids:
                     self._playback_queue.cancel_items(operation.playback_item_ids)
                 operation.playback_cancelled = True
+            if any(
+                record.accepted_request is not None
+                and not record.generation_terminal_observed
+                for record in interaction.chunks
+            ):
+                # A successful cancel handoff can leave an active generator.
+                # Its later terminal callback may still create an output to
+                # discard, so the Speech owner has not settled yet.
+                return
             operation.logical_complete = True
             if not operation.terminal_logged:
                 log_chat_timing(
