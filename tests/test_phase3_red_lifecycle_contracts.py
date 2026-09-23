@@ -9,7 +9,9 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile, VoiceConfig
+from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
@@ -360,12 +362,27 @@ def make_window(
     runner: HoldingThreadPool,
 ) -> MainWindow:
     player = AudioPlayer(audio_output=QObject())
+    profile = make_profile()
+    coordinator = CharacterActivationCoordinator()
+    activation = coordinator.accept(
+        CharacterActivationPlan(
+            character_id=profile.character_id,
+            display_name=profile.display_name,
+            instructions=profile.build_instructions(),
+            voice_profile=None,
+            character_lora=None,
+        )
+    ).attempt
+    assert activation is not None
+    assert coordinator.commit(activation).outcome.value == "committed"
     return MainWindow(
-        character_profile=make_profile(),
+        character_profile=profile,
         chat_service=NeverRunChatService(),  # type: ignore[arg-type]
         tts_service=tts,  # type: ignore[arg-type]
         audio_player=player,
         thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation,
     )
 
 
@@ -702,9 +719,17 @@ def test_worker_finished_signal_is_not_runner_return_and_defers_b_start(
             assert worker.interaction_id in self.window._chat_records
 
     runner = FinishedBeforeReturnRunner()
+    coordinator = CharacterActivationCoordinator()
+    activation = coordinator.accept(
+        CharacterActivationPlan("default", "まどか", "You are Madoka.", None, None)
+    ).attempt
+    assert activation is not None
+    assert coordinator.commit(activation).outcome.value == "committed"
     window = MainWindow(
         chat_service=NeverRunChatService(),  # type: ignore[arg-type]
         thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation,
     )
     runner.window = window
 

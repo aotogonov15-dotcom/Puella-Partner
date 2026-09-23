@@ -12,7 +12,9 @@ from app.main_window import (
     MAX_WAITING_CHAT_STARTS,
     MainWindow,
 )
+from app.models.character_activation import CharacterActivationPlan
 from app.models.chat_timing import ChatTimingMetrics
+from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.assistant_speech_pipeline import SpeechFailure
 from app.workers.chat_worker import ChatWorker
 
@@ -58,9 +60,23 @@ class ManualExecutionRunner(QObject):
 
 
 def make_window(runner: ManualExecutionRunner) -> MainWindow:
+    coordinator = CharacterActivationCoordinator()
+    activation = coordinator.accept(
+        CharacterActivationPlan(
+            character_id="default",
+            display_name="まどか",
+            instructions="You are Madoka.",
+            voice_profile=None,
+            character_lora=None,
+        )
+    ).attempt
+    assert activation is not None
+    assert coordinator.commit(activation).outcome.value == "committed"
     return MainWindow(
         chat_service=NeverRunChatService(),  # type: ignore[arg-type]
         thread_pool=runner,
+        activation_coordinator=coordinator,
+        chat_activation=activation,
     )
 
 

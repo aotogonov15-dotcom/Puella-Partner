@@ -533,10 +533,11 @@ def test_c3_new_work_is_rejected_until_new_authority_is_explicitly_bound(
     window.send_current_message()
 
     assert runner.workers == [worker_a]
-    assert window.chat_activation is activation_a
+    assert window.chat_activation is None
     assert window._chat_records[worker_a.interaction_id].ownership.activation is (
         activation_a
     )
+    assert coordinator.commit(activation_b).outcome.value == "committed"
     assert window.bind_chat_activation(activation_b)
     worker_b = submit(window, "explicit B")
     assert window._chat_records[worker_b.interaction_id].ownership.activation is (

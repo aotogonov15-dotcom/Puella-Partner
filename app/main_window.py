@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 
-from app.models.character_activation import ActivationId, CharacterActivationPlan
+from app.models.character_activation import ActivationId
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.character_profile import CharacterProfile
 from app.models.chat_submission import ChatSubmission
@@ -32,7 +32,7 @@ from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
 )
-from app.services.openai_chat_service import DEFAULT_INSTRUCTIONS, OpenAIChatService
+from app.services.openai_chat_service import OpenAIChatService
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 from app.services.tts_service import TtsService
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
@@ -165,7 +165,7 @@ class MainWindow(QMainWindow):
                 tts_service,
                 self._audio_playback_queue,
                 timer=self._timer,
-                activation_authorized=self._activation_coordinator.can_start_work,
+                activation_authorized=self._speech_activation_authorized,
                 parent=self,
             )
 
@@ -190,6 +190,7 @@ class MainWindow(QMainWindow):
         self._activation_coordinator.state_changed.connect(
             self._on_activation_state_changed
         )
+        self._refresh_chat_panel_state()
 
     def send_current_message(self) -> None:
         self.chat_panel.submit_current_message()
@@ -199,44 +200,22 @@ class MainWindow(QMainWindow):
         character_profile: CharacterProfile | None,
         coordinator: CharacterActivationCoordinator | None,
         activation: ActivationAttempt | None,
-    ) -> tuple[CharacterActivationCoordinator, ActivationAttempt]:
+    ) -> tuple[CharacterActivationCoordinator, ActivationAttempt | None]:
         if coordinator is None:
             if activation is not None:
                 raise ValueError(
                     "chat_activation requires its CharacterActivationCoordinator"
                 )
             coordinator = CharacterActivationCoordinator()
-            plan = CharacterActivationPlan(
-                character_id=(
-                    character_profile.character_id
-                    if character_profile is not None
-                    else "default"
-                ),
-                display_name=(
-                    character_profile.display_name
-                    if character_profile is not None
-                    else "まどか"
-                ),
-                instructions=(
-                    character_profile.build_instructions()
-                    if character_profile is not None
-                    else DEFAULT_INSTRUCTIONS
-                ),
-                voice_profile=None,
-                character_lora=None,
-            )
-            accepted = coordinator.accept(plan).attempt
-            if accepted is None:  # pragma: no cover - fresh coordinator invariant
-                raise RuntimeError("initial chat activation was not accepted")
-            coordinator.commit(accepted)
-            activation = accepted
-        elif activation is None:
-            activation = coordinator.current or coordinator.desired
 
-        if activation is None or not coordinator.has_authority(activation):
-            raise ValueError("chat activation must have product authority")
+        if activation is not None and (
+            coordinator.current is not activation
+            or not coordinator.can_start_work(activation)
+        ):
+            raise ValueError("chat activation must be product-current")
         if (
-            character_profile is not None
+            activation is not None
+            and character_profile is not None
             and activation.plan.character_id != character_profile.character_id
         ):
             raise ValueError("chat activation does not match the character profile")
@@ -249,7 +228,7 @@ class MainWindow(QMainWindow):
         return self._activation_coordinator
 
     @property
-    def chat_activation(self) -> ActivationAttempt:
+    def chat_activation(self) -> ActivationAttempt | None:
         """Return the activation to which newly accepted chat work is bound."""
 
         return self._chat_activation
@@ -263,13 +242,21 @@ class MainWindow(QMainWindow):
         character switch.
         """
 
-        if not self._chat_request_registry.can_accept(activation):
+        if (
+            self._is_closing
+            or self._shutdown_started
+            or self._activation_coordinator.current is not activation
+            or not self._chat_request_registry.can_accept(activation)
+        ):
             return False
+        if self._chat_activation is activation:
+            return True
         self._chat_activation = activation
         self._cancel_unauthorized_chat_requests()
         self._refresh_chat_panel_state()
         return (
             self._chat_activation is activation
+            and self._activation_coordinator.current is activation
             and self._chat_request_registry.can_accept(activation)
             and not self._is_closing
         )
@@ -463,6 +450,8 @@ class MainWindow(QMainWindow):
     def _on_activation_state_changed(self, _snapshot: object) -> None:
         """Retire requests immediately when their C-C1 authority is lost."""
 
+        if self._activation_coordinator.current is not self._chat_activation:
+            self._chat_activation = None
         if self._speech_pipeline is not None:
             self._speech_pipeline.invalidate_unauthorized_speech()
         if self._activation_coordinator.shutdown_started:
@@ -1105,7 +1094,18 @@ class MainWindow(QMainWindow):
             and self._accepts_new_interactions
             and not self._is_closing
             and service_accepts is not False
+            and self._chat_activation is ownership.activation
             and self._chat_request_registry.is_authoritative(ownership)
+        )
+
+    def _speech_activation_authorized(self, activation: ActivationAttempt) -> bool:
+        """Keep window-owned speech behind the same committed Chat binding."""
+
+        return (
+            self._chat_activation is activation
+            and self._activation_coordinator.current is activation
+            and self._activation_coordinator.can_start_work(activation)
+            and not self._is_closing
         )
 
     def _refresh_chat_panel_state(self) -> None:

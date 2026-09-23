@@ -10,9 +10,11 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 
 from app.main_window import MainWindow
+from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
+from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.audio_player import (
     AudioPlayer,
     PlaybackReleaseFailed,
@@ -21,6 +23,7 @@ from app.services.audio_player import (
     PlaybackTerminal,
 )
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceError
+from app.services.openai_chat_service import DEFAULT_INSTRUCTIONS
 from app.services.assistant_speech_pipeline import SpeechInteractionStatus
 from app.workers.chat_worker import ChatWorker
 from app.services.tts_service import (
@@ -334,6 +337,28 @@ def make_voice_config(enabled: bool = True) -> VoiceConfig:
     )
 
 
+def make_activated_window(**kwargs: object) -> MainWindow:
+    """Give legacy Chat tests an explicit real TEXT_ONLY product activation."""
+    profile = kwargs.get("character_profile")
+    assert profile is None or isinstance(profile, CharacterProfile)
+    coordinator = CharacterActivationCoordinator()
+    plan = CharacterActivationPlan(
+        character_id=profile.character_id if profile else "default",
+        display_name=profile.display_name if profile else "まどか",
+        instructions=profile.build_instructions() if profile else DEFAULT_INSTRUCTIONS,
+        voice_profile=None,
+        character_lora=None,
+    )
+    activation = coordinator.accept(plan).attempt
+    assert activation is not None
+    assert coordinator.commit(activation).outcome.value == "committed"
+    return MainWindow(
+        **kwargs,
+        activation_coordinator=coordinator,
+        chat_activation=activation,
+    )
+
+
 def test_main_window_can_be_created(qapp: QApplication) -> None:
     window = MainWindow()
 
@@ -343,7 +368,7 @@ def test_main_window_can_be_created(qapp: QApplication) -> None:
 
 
 def test_submit_message_appends_history(qapp: QApplication) -> None:
-    window = MainWindow(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
     window.message_input.setText("こんにちは")
 
     window.send_button.click()
@@ -353,7 +378,7 @@ def test_submit_message_appends_history(qapp: QApplication) -> None:
 
 
 def test_return_key_submits_message(qapp: QApplication) -> None:
-    window = MainWindow(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=FakeChatService(), thread_pool=SyncThreadPool())
     window.message_input.setText("Enterから送信")
 
     window.message_input.returnPressed.emit()
@@ -363,7 +388,7 @@ def test_return_key_submits_message(qapp: QApplication) -> None:
 
 
 def test_reply_is_added_to_history(qapp: QApplication) -> None:
-    window = MainWindow(
+    window = make_activated_window(
         chat_service=FakeChatService(replies=["こんにちは、まどかです"]),
         thread_pool=SyncThreadPool(),
     )
@@ -380,7 +405,7 @@ def test_ui_display_timing_is_recorded_without_logging_user_text(
     qapp: QApplication,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    window = MainWindow(
+    window = make_activated_window(
         chat_service=FakeChatService(replies=["返答です"]),
         thread_pool=SyncThreadPool(),
         timer=SequenceTimer([100.0, 104.5, 105.0]),
@@ -403,7 +428,7 @@ def test_character_profile_instructions_are_passed_to_worker(
 ) -> None:
     profile = make_profile()
     service = FakeChatService(replies=["任せてください"])
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=profile,
         chat_service=service,
         thread_pool=SyncThreadPool(),
@@ -419,7 +444,7 @@ def test_character_profile_display_name_is_used_for_reply(
     qapp: QApplication,
 ) -> None:
     service = FakeChatService(replies=["こんにちは"])
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(display_name="彩音"),
         chat_service=service,
         thread_pool=SyncThreadPool(),
@@ -435,7 +460,7 @@ def test_character_profile_display_name_is_used_for_api_error(
     qapp: QApplication,
 ) -> None:
     service = FakeChatService(errors=[OpenAIChatServiceError("APIエラーです")])
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(display_name="彩音"),
         chat_service=service,
         thread_pool=SyncThreadPool(),
@@ -450,7 +475,7 @@ def test_character_profile_display_name_is_used_for_api_error(
 def test_active_response_allows_interrupting_submit(qapp: QApplication) -> None:
     service = FakeChatService()
     thread_pool = HoldingThreadPool()
-    window = MainWindow(chat_service=service, thread_pool=thread_pool)
+    window = make_activated_window(chat_service=service, thread_pool=thread_pool)
     window.message_input.setText("最初の送信")
 
     window.send_button.click()
@@ -469,7 +494,7 @@ def test_owner_waits_for_physical_runner_completion_after_finished_signal(
     qapp: QApplication,
 ) -> None:
     runner = CompletionAwareThreadPool()
-    window = MainWindow(chat_service=FakeChatService(), thread_pool=runner)
+    window = make_activated_window(chat_service=FakeChatService(), thread_pool=runner)
     window.message_input.setText("A")
     window.send_button.click()
     first = runner.workers[0]
@@ -499,7 +524,7 @@ def test_main_window_exposes_idempotent_current_chat_stop(
     qapp: QApplication,
 ) -> None:
     runner = HoldingThreadPool()
-    window = MainWindow(chat_service=FakeChatService(), thread_pool=runner)
+    window = make_activated_window(chat_service=FakeChatService(), thread_pool=runner)
     window.message_input.setText("stop")
     window.send_button.click()
 
@@ -510,7 +535,7 @@ def test_main_window_exposes_idempotent_current_chat_stop(
 
 def test_streaming_reply_updates_one_assistant_message(qapp: QApplication) -> None:
     service = FakeStreamingChatService()
-    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=service, thread_pool=SyncThreadPool())
     window.message_input.setText("こんにちは")
 
     window.send_button.click()
@@ -528,7 +553,7 @@ def test_streaming_character_profile_instructions_are_preserved(
 ) -> None:
     profile = make_profile()
     service = FakeStreamingChatService()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=profile,
         chat_service=service,
         thread_pool=SyncThreadPool(),
@@ -548,7 +573,7 @@ def test_streaming_error_before_first_delta_replaces_assistant_message(
         deltas=[],
         error=OpenAIChatServiceError("APIエラーです"),
     )
-    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=service, thread_pool=SyncThreadPool())
     window.message_input.setText("失敗する送信")
 
     window.send_button.click()
@@ -566,7 +591,7 @@ def test_streaming_midstream_error_keeps_partial_text_and_restores_busy(
         deltas=["今日は", "大変だったんだ"],
         error=OpenAIChatServiceError("APIエラーです"),
     )
-    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=service, thread_pool=SyncThreadPool())
     window.message_input.setText("途中で失敗")
 
     window.send_button.click()
@@ -584,7 +609,7 @@ def test_error_allows_resubmission(qapp: QApplication) -> None:
         replies=["次は成功です"],
         errors=[OpenAIChatServiceError("APIキーが設定されていません")],
     )
-    window = MainWindow(chat_service=service, thread_pool=SyncThreadPool())
+    window = make_activated_window(chat_service=service, thread_pool=SyncThreadPool())
 
     window.message_input.setText("失敗する送信")
     window.send_button.click()
@@ -599,7 +624,7 @@ def test_error_allows_resubmission(qapp: QApplication) -> None:
 
 
 def test_blank_message_is_not_appended(qapp: QApplication) -> None:
-    window = MainWindow()
+    window = make_activated_window()
     window.message_input.setText("   ")
 
     window.send_current_message()
@@ -614,7 +639,7 @@ def test_missing_portrait_does_not_prevent_startup(
 ) -> None:
     missing_path = tmp_path / "missing.png"
 
-    window = MainWindow(portrait_path=missing_path)
+    window = make_activated_window(portrait_path=missing_path)
 
     assert window.portrait_label.text() == "立ち絵が見つかりません"
     assert window.windowTitle() == "Puella Partner"
@@ -626,7 +651,7 @@ def test_partial_reply_does_not_start_tts_but_final_reply_does(
     thread_pool = HoldingThreadPool()
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeStreamingChatService(),
         tts_service=tts_service,
@@ -654,7 +679,7 @@ def test_partial_reply_does_not_start_tts_but_final_reply_does(
 def test_tts_generation_does_not_delay_chat_ui_recovery(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["音声生成待ちです"]),
         tts_service=tts_service,
@@ -673,7 +698,7 @@ def test_tts_generation_does_not_delay_chat_ui_recovery(qapp: QApplication) -> N
 def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config(enabled=False)),
         chat_service=FakeChatService(replies=["テキストだけです"]),
         tts_service=tts_service,
@@ -696,7 +721,7 @@ def test_disabled_voice_keeps_text_only_flow(qapp: QApplication) -> None:
 def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["返答は残ります"]),
         tts_service=tts_service,
@@ -725,7 +750,7 @@ def test_tts_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None
 def test_preload_failure_does_not_block_text_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["テキスト応答は利用できます"]),
         tts_service=tts_service,
@@ -746,7 +771,7 @@ def test_preload_failure_does_not_block_text_reply(qapp: QApplication) -> None:
 def test_tts_success_triggers_audio_player(qapp: QApplication, tmp_path: Path) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["音声として再生する返答です"]),
         tts_service=tts_service,
@@ -779,7 +804,7 @@ def test_tts_cleanup_requires_matching_playback_id(
 ) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer(auto_release=False)
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["解放相関を確認する返答です"]),
         tts_service=tts_service,
@@ -837,7 +862,7 @@ def test_media_release_boundary_failure_retains_service_obligation(
         return request_id
 
     monkeypatch.setattr(service, "generate", accept_without_worker)
-    window = MainWindow(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(tts_service=service, audio_player=audio_player)
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
         "release-interaction",
@@ -923,7 +948,7 @@ def test_tts_success_during_closing_is_discarded_without_playback(
     tts_service = FakeTtsService()
     tts_service.is_closing = True
     audio_player = FakeAudioPlayer()
-    window = MainWindow(tts_service=tts_service, audio_player=audio_player)
+    window = make_activated_window(tts_service=tts_service, audio_player=audio_player)
     output_path = tmp_path / "closing.wav"
 
     tts_service.generation_succeeded.emit(
@@ -949,7 +974,7 @@ def test_reference_failure_discards_exact_result_reservation(
     tts_service = FakeTtsService()
     tts_service.reference_result = False
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["参照失敗を確認する返答です"]),
         tts_service=tts_service,
@@ -985,7 +1010,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
 ) -> None:
     service = TtsService(output_dir=tmp_path / "outputs")
     audio_player = FakeAudioPlayer(auto_release=True)
-    window = MainWindow(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(tts_service=service, audio_player=audio_player)
     accepted_ids: list[str] = []
     submission_tokens: list[TtsSubmissionToken] = []
 
@@ -1059,7 +1084,7 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     )
     releases = []
     audio_player.source_released.connect(releases.append)
-    window = MainWindow(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(tts_service=service, audio_player=audio_player)
     accepted_ids: list[str] = []
     submission_tokens: list[TtsSubmissionToken] = []
 
@@ -1132,7 +1157,7 @@ def test_tts_timeline_logs_deterministic_correlated_metrics(
     thread_pool = HoldingThreadPool()
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer(auto_start=False)
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeStreamingChatService(),
         tts_service=tts_service,
@@ -1217,7 +1242,7 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
     thread_pool = HoldingThreadPool()
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer(auto_start=False)
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeStreamingChatService(),
         tts_service=tts_service,
@@ -1288,7 +1313,7 @@ def test_playback_error_cleans_only_matching_timing_and_next_playback_logs(
 def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) -> None:
     tts_service = FakeTtsService()
     audio_player = FakeAudioPlayer()
-    window = MainWindow(
+    window = make_activated_window(
         character_profile=make_profile(voice=make_voice_config()),
         chat_service=FakeChatService(replies=["再生できなくても残ります"]),
         tts_service=tts_service,

@@ -23,6 +23,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.main_window import MainWindow
+from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
@@ -39,6 +40,7 @@ from app.services.audio_player import AudioPlayer
 from app.services.character_activation_orchestrator import (
     CharacterActivationOrchestrator,
 )
+from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.character_session_manager import CharacterSessionManager
 from app.services.openai_chat_service import (
     OpenAIChatServiceCancelled,
@@ -59,6 +61,27 @@ from app.services.voice_profile_loader import VoiceProfileLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_TTS_WORKER = Path(__file__).parent / "fixtures" / "fake_tts_worker.py"
+
+
+def make_activated_window(**kwargs: object) -> MainWindow:
+    """Supply an explicit committed activation to Chat-dependent C-C6 tests."""
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.accept(
+        CharacterActivationPlan(
+            character_id="default",
+            display_name="まどか",
+            instructions="You are Madoka.",
+            voice_profile=None,
+            character_lora=None,
+        )
+    ).attempt
+    assert attempt is not None
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    return MainWindow(
+        **kwargs,
+        activation_coordinator=coordinator,
+        chat_activation=attempt,
+    )
 
 
 class ManualScheduler:
@@ -1018,7 +1041,7 @@ def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
     process_starts: list[str] = []
     monkeypatch.setattr(tts._process, "start", lambda: process_starts.append("start"))
     player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
-    window = MainWindow(
+    window = make_activated_window(
         chat_service=chat,  # type: ignore[arg-type]
         tts_service=tts,
         audio_player=player,
@@ -1044,6 +1067,8 @@ def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
     reference = tmp_path / "c6f4-reference.wav"
     reference.write_bytes(b"reference")
     observations: list[tuple[AppShutdownState, bool, int, int, int, int]] = []
+    initial_activation = window.chat_activation
+    assert initial_activation is not None
 
     def reenter_from_chat_shutdown() -> None:
         # The scheduled TTS continuation may run in a nested Qt event loop
@@ -1065,7 +1090,7 @@ def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
             )
         tts._run_dispatch()
         activation_result = window.activation_coordinator.accept(
-            window._chat_activation.plan
+            initial_activation.plan
         )
         window.message_input.setText("late chat")
         window.send_current_message()
@@ -2848,7 +2873,7 @@ def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
 
     tts.generation_request_accepted.connect(cancel_before_pipeline)
     player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
-    window = MainWindow(tts_service=tts, audio_player=player)
+    window = make_activated_window(tts_service=tts, audio_player=player)
     queue = window.audio_playback_queue
     pipeline = window.speech_pipeline
     assert queue is not None
@@ -3292,7 +3317,7 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
         media_player=DeferredDeleteMediaPlayer(),  # type: ignore[arg-type]
         audio_output=QObject(),  # type: ignore[arg-type]
     )
-    window = MainWindow(tts_service=tts, audio_player=player)
+    window = make_activated_window(tts_service=tts, audio_player=player)
     pipeline = window.speech_pipeline
     queue = window.audio_playback_queue
     assert pipeline is not None and queue is not None
@@ -3320,6 +3345,8 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
     close.bind_activation_orchestrator(orchestrator, session_manager=manager)
 
     observations: list[tuple[AppShutdownState, bool, bool, bool, bool]] = []
+    initial_activation = window.chat_activation
+    assert initial_activation is not None
     speech_stop_calls = 0
     if failed_owner == "chat":
         owner = window
@@ -3354,7 +3381,7 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
                 not tts.accepts_new_requests,
             )
         )
-        rejected = window.activation_coordinator.accept(window.chat_activation.plan)
+        rejected = window.activation_coordinator.accept(initial_activation.plan)
         assert rejected.outcome.value != "accepted"
         with pytest.raises(RuntimeError, match="shutting down"):
             queue.enqueue(tmp_path / "after-shutdown.wav")
@@ -4036,7 +4063,7 @@ def test_c6_close_event_after_provider_failure(
         media_player=DeferredDeleteMediaPlayer(),  # type: ignore[arg-type]
         audio_output=QObject(),  # type: ignore[arg-type]
     )
-    window = MainWindow(
+    window = make_activated_window(
         chat_service=FailingChatService(),  # type: ignore[arg-type]
         thread_pool=InlineExecutor(),  # type: ignore[arg-type]
         tts_service=tts,
