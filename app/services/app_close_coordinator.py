@@ -13,6 +13,10 @@ from app.main_window import MainWindow
 from app.services.assistant_speech_pipeline import AssistantSpeechPipeline
 from app.services.audio_playback_queue import AudioPlaybackQueue
 from app.services.audio_player import AudioPlayer
+from app.services.character_activation_orchestrator import (
+    CharacterActivationOrchestrator,
+)
+from app.services.character_session_manager import CharacterSessionManager
 from app.services.tts_service import TtsService
 
 
@@ -32,6 +36,14 @@ class AppCloseState(str, Enum):
     BLOCKED = "blocked"
     QUIESCENT = "quiescent"
     QUIT_REQUESTED = "quit_requested"
+
+
+class AppShutdownState(str, Enum):
+    """Product-facing, monotonic application shutdown lifecycle."""
+
+    RUNNING = "running"
+    SHUTTING_DOWN = "shutting_down"
+    SAFE_TO_EXIT = "safe_to_exit"
 
 
 _ALLOWED_TRANSITIONS: dict[AppCloseState, frozenset[AppCloseState]] = {
@@ -93,6 +105,8 @@ class AppCloseCoordinator(QObject):
         self._schedule_later_callback = schedule_later or _qt_schedule_later
 
         self._state = AppCloseState.RUNNING
+        self._activation_orchestrator: CharacterActivationOrchestrator | None = None
+        self._activation_cleanup_in_progress = False
         self._blocking_owners: tuple[str, ...] = ()
         self._initializing_shutdown = False
         self._reevaluation_scheduled = False
@@ -109,18 +123,26 @@ class AppCloseCoordinator(QObject):
         self._about_to_quit_observed = False
         self._unexpected_about_to_quit = False
 
-        admission_steps: list[Callable[[], None]] = [window.close_admission]
+        # These gates publish no callbacks. Close them before product shutdown
+        # calls the C-C5 admission closer, which can synchronously do cleanup.
+        admission_steps: list[Callable[[], None]] = []
         if pipeline is not None:
             admission_steps.append(pipeline.close_admission)
         if playback_queue is not None:
             admission_steps.append(playback_queue.close_admission)
-        admission_steps.extend(
-            (
-                audio_player.close_admission,
-                tts_service.close_admission,
-            )
-        )
+        admission_steps.append(audio_player.close_admission)
+        admission_steps.append(window.close_admission)
+        admission_steps.append(tts_service.close_admission)
         self._admission_steps = tuple(admission_steps)
+
+        # Register before constructing the C-C5 orchestrator. The product
+        # coordinator latches shutdown before invoking admission closers; TTS
+        # admission then closes before C-C5 invokes callback-capable cleanup.
+        product_coordinator = getattr(window, "activation_coordinator", None)
+        if product_coordinator is not None:
+            product_coordinator.register_shutdown_admission_closer(
+                tts_service.close_admission
+            )
 
         shutdown_steps: list[tuple[str, str, Callable[[], object]]] = [
             ("chat_admission", "chat", window.begin_shutdown),
@@ -156,6 +178,42 @@ class AppCloseCoordinator(QObject):
         return self._state is not AppCloseState.RUNNING
 
     @property
+    def shutdown_state(self) -> AppShutdownState:
+        if self._state is AppCloseState.RUNNING:
+            return AppShutdownState.RUNNING
+        if self._state is AppCloseState.QUIT_REQUESTED:
+            return AppShutdownState.SAFE_TO_EXIT
+        return AppShutdownState.SHUTTING_DOWN
+
+    def bind_activation_orchestrator(
+        self,
+        orchestrator: CharacterActivationOrchestrator,
+        *,
+        session_manager: CharacterSessionManager | None = None,
+    ) -> None:
+        """Install the C-C5 authority before application shutdown can start."""
+
+        if self.is_closing or self._activation_orchestrator is not None:
+            raise RuntimeError("activation shutdown authority is already fixed")
+        if (
+            isinstance(orchestrator, CharacterActivationOrchestrator)
+            and session_manager is None
+        ):
+            raise ValueError("exact Session progress notification is required")
+        self._activation_orchestrator = orchestrator
+        orchestrator.stage_changed.connect(self._on_owner_notification)
+        if session_manager is not None:
+            session_manager.session_event.connect(self._on_owner_notification)
+            session_manager.current_session_changed.connect(
+                self._on_owner_notification
+            )
+        # C-C5 deliberately keeps Session/Runtime ownership. Observe public
+        # completion signals, then ask only its authoritative completion fact.
+        runtime_retired = getattr(self._tts_service, "runtime_retired", None)
+        if runtime_retired is not None:
+            runtime_retired.connect(self._on_owner_notification)
+
+    @property
     def blocking_owners(self) -> tuple[str, ...]:
         return self._blocking_owners
 
@@ -187,12 +245,13 @@ class AppCloseCoordinator(QObject):
 
         self._initializing_shutdown = True
         try:
-            # Commit every global admission gate before DRAINING is observable.
-            # An owner may synchronously publish its one-way admission barrier;
-            # reentrant close requests are ignored until initialization ends.
+            # Commit the app lifecycle without emitting a callback. Publish the
+            # state only after all admission gates have closed.
+            self._state = AppCloseState.DRAINING
             for close_admission in self._admission_steps:
                 close_admission()
-            self._transition(AppCloseState.DRAINING)
+            self.state_changed.emit(AppCloseState.DRAINING)
+            self._render_status()
             for step_name, _owner_name, callback in self._shutdown_steps:
                 self._invoke_shutdown_step(step_name, callback)
         finally:
@@ -210,11 +269,10 @@ class AppCloseCoordinator(QObject):
 
         if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
             return
-        if self._registry_close_in_progress:
-            # close_owned_wav_registry() deliberately publishes its result.
-            # The current reevaluation verifies that result synchronously, so
-            # feeding this notification back would create a zero-tick retry
-            # loop for a persistent close failure.
+        if self._registry_close_in_progress or self._activation_cleanup_in_progress:
+            # Both progress drives can synchronously publish notifications.
+            # The current reevaluation reads their result, so feeding those
+            # notifications back would create a zero-tick retry loop.
             return
         if self._initializing_shutdown or self._reevaluating:
             self._reevaluation_deferred = True
@@ -335,6 +393,7 @@ class AppCloseCoordinator(QObject):
             self.schedule_reevaluation()
 
     def _reevaluate(self) -> None:
+        self._drive_activation_cleanup()
         self._retry_player_pending_releases()
         blockers = self._collect_owner_blockers()
         if blockers:
@@ -418,9 +477,39 @@ class AppCloseCoordinator(QObject):
         )
         self._transition(target)
 
+    def _drive_activation_cleanup(self) -> None:
+        orchestrator = self._activation_orchestrator
+        if orchestrator is None or self._activation_cleanup_in_progress:
+            return
+        self._activation_cleanup_in_progress = True
+        try:
+            orchestrator.drive_shutdown_cleanup()
+        except Exception as exc:
+            self._shutdown_errors["activation_cleanup"] = (
+                str(exc) or type(exc).__name__
+            )
+            self._step_owners["activation_cleanup"] = "activation"
+            logger.exception("Exact activation shutdown cleanup drive failed")
+        else:
+            self._shutdown_errors.pop("activation_cleanup", None)
+        finally:
+            self._activation_cleanup_in_progress = False
+
     def _collect_owner_blockers(self) -> tuple[str, ...]:
         blockers: list[str] = []
+        activation_checks: tuple[tuple[str, Callable[[], bool]], ...] = ()
+        if self._activation_orchestrator is not None:
+            activation_checks = (
+                (
+                    "activation",
+                    lambda: self._read_bool(
+                        self._activation_orchestrator,
+                        "shutdown_cleanup_complete",
+                    ),
+                ),
+            )
         checks: tuple[tuple[str, Callable[[], bool]], ...] = (
+            *activation_checks,
             (
                 "chat",
                 lambda: (
@@ -566,6 +655,7 @@ class AppCloseCoordinator(QObject):
         # Claim quit before close()/quit(), both of which can synchronously
         # re-enter through Qt callbacks.
         self._quit_requested = True
+        self._diagnostic_scheduled = False
         self._transition(AppCloseState.QUIT_REQUESTED)
         try:
             self._window.authorize_final_close()

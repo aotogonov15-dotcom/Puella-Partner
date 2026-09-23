@@ -31,12 +31,19 @@ from app.models.character_session import (
 from app.services.app_close_coordinator import (
     AppCloseCoordinator,
     AppCloseState,
+    AppShutdownState,
 )
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.audio_playback_queue import AudioPlaybackQueue
 from app.services.audio_player import AudioPlayer
+from app.services.character_activation_orchestrator import (
+    CharacterActivationOrchestrator,
+)
 from app.services.character_session_manager import CharacterSessionManager
-from app.services.openai_chat_service import OpenAIChatServiceCancelled
+from app.services.openai_chat_service import (
+    OpenAIChatServiceCancelled,
+    OpenAIChatServiceError,
+)
 from app.services.owned_wav_registry import DEFAULT_CLEANUP_RETRY_DELAYS_MS
 from app.services.tts_service import (
     TtsAcceptedRequestIdentity,
@@ -1305,7 +1312,7 @@ def test_draining_observes_character_session_admission_gate_closed(
     manager.session_event.connect(retry_close_from_admission)
     coordinator.request_close()
 
-    assert reentrant_states == [AppCloseState.RUNNING]
+    assert reentrant_states == [AppCloseState.DRAINING]
     assert draining_snapshots == [
         (
             True,
@@ -2808,4 +2815,296 @@ def test_c4f2_real_coordinator_clears_authorizing_queue_item_and_quits(
     assert player.is_quiescent()
     assert "queue" not in coordinator.blocking_owners
     assert coordinator.state is AppCloseState.QUIT_REQUESTED
+    assert app.quit_calls == 1
+
+
+class FakeActivationShutdown(QObject):
+    stage_changed = Signal(object)
+
+    def __init__(self, *, failures: int = 0, delayed: bool = False) -> None:
+        super().__init__()
+        self.failures = failures
+        self.delayed = delayed
+        self.drive_calls = 0
+        self.shutdown_cleanup_complete = False
+
+    def drive_shutdown_cleanup(self) -> bool:
+        self.drive_calls += 1
+        if self.failures:
+            self.failures -= 1
+            return False
+        if not self.delayed:
+            self.shutdown_cleanup_complete = True
+        return self.shutdown_cleanup_complete
+
+    def complete(self) -> None:
+        self.delayed = False
+        self.shutdown_cleanup_complete = True
+        self.stage_changed.emit(None)
+
+
+def test_c6_exact_cleanup_barrier_and_retry_progress(qapp: QApplication) -> None:
+    harness = make_harness(qapp)
+    activation = FakeActivationShutdown(failures=1, delayed=True)
+    harness.coordinator.bind_activation_orchestrator(activation)  # type: ignore[arg-type]
+
+    assert harness.coordinator.shutdown_state is AppShutdownState.RUNNING
+    harness.coordinator.request_close()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+    harness.scheduler.run_all()
+
+    assert activation.drive_calls == 1
+    assert harness.coordinator.blocking_owners == ("activation",)
+    assert harness.app.quit_calls == 0
+
+    harness.pipeline.quiescence_changed.emit()
+    harness.scheduler.run_all()
+    assert activation.drive_calls == 2
+    assert harness.app.quit_calls == 0
+
+    activation.complete()
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.app.quit_calls == 1
+    assert harness.window.close_calls == 1
+
+    activation.stage_changed.emit(None)
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert harness.app.quit_calls == 1
+    assert harness.window.close_calls == 1
+
+
+def test_c6_session_completion_notification_cannot_be_missed(
+    qapp: QApplication,
+) -> None:
+    class SessionProgress(QObject):
+        session_event = Signal(object)
+        current_session_changed = Signal(object)
+
+    harness = make_harness(qapp)
+    activation = FakeActivationShutdown(delayed=True)
+    sessions = SessionProgress()
+    harness.coordinator.bind_activation_orchestrator(  # type: ignore[arg-type]
+        activation, session_manager=sessions  # type: ignore[arg-type]
+    )
+    harness.coordinator.request_close()
+    harness.scheduler.run_all()
+    assert harness.coordinator.blocking_owners == ("activation",)
+    assert harness.app.quit_calls == 0
+
+    activation.shutdown_cleanup_complete = True
+    sessions.session_event.emit(None)
+    harness.scheduler.run_all()
+    assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert harness.app.quit_calls == 1
+
+
+@pytest.mark.parametrize("failed_owner", ["chat", "speech"])
+def test_c6_real_c5_cleanup_retries_after_first_failure(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_owner: str,
+) -> None:
+    tts = TtsService(output_dir=tmp_path / "tts-output")
+    player = AudioPlayer(
+        media_player=DeferredDeleteMediaPlayer(),  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+    )
+    window = MainWindow(tts_service=tts, audio_player=player)
+    pipeline = window.speech_pipeline
+    queue = window.audio_playback_queue
+    assert pipeline is not None and queue is not None
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    close = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    manager = CharacterSessionManager(tts)
+    orchestrator = CharacterActivationOrchestrator(
+        window.activation_coordinator,
+        manager,
+        chat_owner=window,
+        speech_owner=pipeline,
+        playback_queue=queue,
+    )
+    close.bind_activation_orchestrator(orchestrator, session_manager=manager)
+
+    observations: list[tuple[AppShutdownState, bool, bool, bool, bool]] = []
+    if failed_owner == "chat":
+        owner = window
+        name = "cancel_chat_requests_for_activation"
+    else:
+        owner = pipeline
+        name = "invalidate_activation"
+    original = getattr(owner, name)
+
+    def fail_once(*args: object, **kwargs: object) -> object:
+        observations.append(
+            (
+                close.shutdown_state,
+                window.activation_coordinator.shutdown_started,
+                not pipeline.accepts_new_interactions,
+                not queue.accepts_new_items,
+                not tts.accepts_new_requests,
+            )
+        )
+        rejected = window.activation_coordinator.accept(window.chat_activation.plan)
+        assert rejected.outcome.value != "accepted"
+        with pytest.raises(RuntimeError, match="shutting down"):
+            queue.enqueue(tmp_path / "after-shutdown.wav")
+        assert not player.play(tmp_path / "after-shutdown.wav")
+        if len(observations) == 1:
+            raise RuntimeError("transient exact cleanup failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, fail_once)
+    close.request_close()
+    assert observations == [
+        (AppShutdownState.SHUTTING_DOWN, True, True, True, True)
+    ]
+    assert not orchestrator.shutdown_cleanup_complete
+    assert app.quit_calls == 0
+
+    scheduler.run_all()
+    assert len(observations) == 2
+    assert orchestrator.shutdown_cleanup_complete
+    assert orchestrator.cleanup_obligation_count == 0
+    assert close.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert app.quit_calls == 1
+
+
+def test_c6_1000_coordinated_shutdown_lifecycles(qapp: QApplication) -> None:
+    for cycle in range(1000):
+        owner_name = ("chat", "pipeline", "queue", "player", "tts", None)[
+            cycle % 6
+        ]
+        harness = make_harness(qapp, blocked_owner=owner_name)
+        activation = FakeActivationShutdown(
+            failures=cycle % 3,
+            delayed=cycle % 7 == 0,
+        )
+        harness.coordinator.bind_activation_orchestrator(activation)  # type: ignore[arg-type]
+
+        harness.coordinator.request_close()
+        harness.coordinator.request_close()
+        harness.scheduler.run_all()
+        for _ in range(3):
+            if activation.shutdown_cleanup_complete:
+                break
+            harness.queue.quiescence_changed.emit()
+            harness.scheduler.run_all()
+        if activation.delayed:
+            activation.complete()
+        if owner_name is not None:
+            owner = (
+                harness.window
+                if owner_name == "chat"
+                else getattr(harness, owner_name)
+            )
+            owner.complete()
+        harness.scheduler.run_all()
+
+        assert harness.coordinator.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+        assert harness.coordinator.blocking_owners == ()
+        assert activation.shutdown_cleanup_complete
+        assert harness.app.quit_calls == 1
+        assert harness.window.close_calls == 1
+        assert harness.window.authorize_calls == 1
+        assert not harness.coordinator._reevaluation_scheduled
+        assert not harness.coordinator._diagnostic_scheduled
+        assert not harness.window.accepts_new_interactions
+        assert not harness.pipeline.accepts_new_interactions
+        assert not harness.queue.accepts_new_items
+        assert not harness.player.accepts_new_playback
+        assert not harness.tts.accepts_new_requests
+
+
+@pytest.mark.parametrize("close_during_failure", [False, True])
+def test_c6_close_event_after_provider_failure(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    close_during_failure: bool,
+) -> None:
+    class FailingChatService:
+        def generate_reply(self, _text: str, instructions: str | None = None) -> str:
+            raise OpenAIChatServiceError("deterministic provider failure")
+
+        def close_admission(self) -> None:
+            pass
+
+    class InlineExecutor:
+        def start(self, worker: object) -> None:
+            worker.run()  # type: ignore[attr-defined]
+
+    tts = TtsService(output_dir=tmp_path / "tts-output")
+    player = AudioPlayer(
+        media_player=DeferredDeleteMediaPlayer(),  # type: ignore[arg-type]
+        audio_output=QObject(),  # type: ignore[arg-type]
+    )
+    window = MainWindow(
+        chat_service=FailingChatService(),  # type: ignore[arg-type]
+        thread_pool=InlineExecutor(),  # type: ignore[arg-type]
+        tts_service=tts,
+        audio_player=player,
+    )
+    pipeline = window.speech_pipeline
+    queue = window.audio_playback_queue
+    assert pipeline is not None and queue is not None
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    close = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    manager = CharacterSessionManager(tts)
+    orchestrator = CharacterActivationOrchestrator(
+        window.activation_coordinator,
+        manager,
+        chat_owner=window,
+        speech_owner=pipeline,
+        playback_queue=queue,
+    )
+    close.bind_activation_orchestrator(orchestrator, session_manager=manager)
+
+    if close_during_failure:
+        original = window.chat_panel.fail_assistant_message
+
+        def close_in_failure(*args: object, **kwargs: object) -> object:
+            window.close()
+            assert close.shutdown_state is AppShutdownState.SHUTTING_DOWN
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(
+            window.chat_panel, "fail_assistant_message", close_in_failure
+        )
+
+    window.message_input.setText("provider will fail")
+    window.send_button.click()
+    if not close_during_failure:
+        window.close()
+    assert close.shutdown_state is AppShutdownState.SHUTTING_DOWN
+    assert app.quit_calls == 0
+
+    scheduler.run_all()
+    assert close.shutdown_state is AppShutdownState.SAFE_TO_EXIT
+    assert orchestrator.shutdown_cleanup_complete
+    assert window.chat_quiescent
     assert app.quit_calls == 1

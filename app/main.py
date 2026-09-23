@@ -11,10 +11,14 @@ from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile
 from app.services.app_close_coordinator import AppCloseCoordinator
 from app.services.audio_player import AudioPlayer
+from app.services.character_activation_orchestrator import (
+    CharacterActivationOrchestrator,
+)
 from app.services.character_profile_loader import (
     CharacterProfileError,
     load_character_profile,
 )
+from app.services.character_session_manager import CharacterSessionManager
 from app.services.tts_service import TtsService
 
 
@@ -77,6 +81,18 @@ def main() -> int:
         window,
         tts_service,
         audio_player,
+    )
+    session_manager = CharacterSessionManager(tts_service, parent=app)
+    activation_orchestrator = CharacterActivationOrchestrator(
+        window.activation_coordinator,
+        session_manager,
+        chat_owner=window,
+        speech_owner=window.speech_pipeline,
+        playback_queue=window.audio_playback_queue,
+        parent=app,
+    )
+    close_coordinator.bind_activation_orchestrator(
+        activation_orchestrator, session_manager=session_manager
     )
     window.show()
     QTimer.singleShot(
