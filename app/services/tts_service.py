@@ -1289,6 +1289,20 @@ class TtsService(QObject):
         # can change more than once as physical handoffs recover.
         self.quiescence_changed.emit()
 
+    @property
+    def shutdown_maintenance_retry_needed(self) -> bool:
+        """Observe retained logical handoffs without advancing shutdown."""
+
+        registry = self._owned_wavs
+        return bool(
+            any(obligation.pending_facts for obligation in self._output_obligations.values())
+            or (
+                registry is not None
+                and not registry.is_closed
+                and registry.maintenance_retry_needed
+            )
+        )
+
     def preload(
         self,
         reference_audio: Path | str | None = None,

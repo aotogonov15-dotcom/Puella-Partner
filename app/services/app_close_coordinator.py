@@ -23,6 +23,8 @@ from app.services.tts_service import TtsService
 logger = logging.getLogger(__name__)
 
 DEFAULT_BLOCKED_DIAGNOSTIC_MS = 35_000
+INITIAL_SHUTDOWN_RETRY_MS = 50
+MAX_SHUTDOWN_RETRY_MS = 1_000
 
 _ScheduleSoon = Callable[[Callable[[], None]], None]
 _ScheduleLater = Callable[[int, Callable[[], None]], None]
@@ -117,6 +119,8 @@ class AppCloseCoordinator(QObject):
         self._quit_requested = False
         self._diagnostic_scheduled = False
         self._diagnostic_deadline_reached = False
+        self._retry_scheduled = False
+        self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
         self._shutdown_errors: dict[str, str] = {}
         self._observation_errors: dict[str, str] = {}
         self._registry_close_error: str | None = None
@@ -391,6 +395,83 @@ class AppCloseCoordinator(QObject):
         if self._reevaluation_deferred:
             self._reevaluation_deferred = False
             self.schedule_reevaluation()
+        self._schedule_retry_if_needed()
+
+    def _schedule_retry_if_needed(self) -> None:
+        if self._state is AppCloseState.QUIT_REQUESTED:
+            self._retry_scheduled = False
+            self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
+            return
+        if self._retry_scheduled or not self._retry_needed():
+            if not self._retry_scheduled:
+                self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
+            return
+        self._retry_scheduled = True
+        self._schedule_later_callback(
+            self._retry_delay_ms,
+            self._run_scheduled_retry,
+        )
+
+    def _retry_needed(self) -> bool:
+        if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
+            return False
+        owner_needs = tuple(
+            self._owner_retry_needed(owner, name)
+            for owner, name in (
+                (self._activation_orchestrator, "shutdown_cleanup_retry_needed"),
+                (self._audio_player, "has_retryable_release"),
+                (self._tts_service, "shutdown_maintenance_retry_needed"),
+            )
+        )
+        return bool(
+            any(owner_needs)
+            or self._shutdown_errors
+            or self._observation_errors
+            or self._registry_close_error
+        )
+
+    def _owner_retry_needed(self, owner: object | None, name: str) -> bool:
+        if owner is None:
+            return False
+        try:
+            value = getattr(owner, name, False)
+            result = bool(value() if callable(value) else value)
+        except Exception as exc:
+            self._observation_errors[name] = str(exc) or type(exc).__name__
+            logger.exception("Application retry predicate failed: %s", name)
+            return True
+        self._observation_errors.pop(name, None)
+        return result
+
+    def _run_scheduled_retry(self) -> None:
+        self._retry_scheduled = False
+        if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
+            self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
+            return
+        errors_before = len(self._shutdown_errors)
+        obligations_before = getattr(
+            self._activation_orchestrator, "cleanup_obligation_count", None
+        )
+        if (
+            self._owner_retry_needed(
+                self._tts_service, "shutdown_maintenance_retry_needed"
+            )
+            or "tts_maintenance" in self._shutdown_errors
+        ):
+            self._retry_shutdown_maintenance()
+        self._retry_failed_shutdown_steps()
+        if len(self._shutdown_errors) < errors_before or (
+            obligations_before is not None
+            and getattr(
+                self._activation_orchestrator, "cleanup_obligation_count", None
+            ) < obligations_before
+        ):
+            self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
+        else:
+            self._retry_delay_ms = min(
+                MAX_SHUTDOWN_RETRY_MS, self._retry_delay_ms * 2
+            )
+        self.schedule_reevaluation()
 
     def _reevaluate(self) -> None:
         self._drive_activation_cleanup()
@@ -438,7 +519,9 @@ class AppCloseCoordinator(QObject):
         self._schedule_quit()
 
     def _retry_player_pending_releases(self) -> None:
-        has_pending = getattr(self._audio_player, "has_pending_release", None)
+        has_pending = getattr(self._audio_player, "has_retryable_release", None)
+        if not callable(has_pending):
+            has_pending = getattr(self._audio_player, "has_pending_release", None)
         retry_pending = getattr(
             self._audio_player,
             "retry_pending_releases",
@@ -656,6 +739,8 @@ class AppCloseCoordinator(QObject):
         # re-enter through Qt callbacks.
         self._quit_requested = True
         self._diagnostic_scheduled = False
+        self._retry_scheduled = False
+        self._retry_delay_ms = INITIAL_SHUTDOWN_RETRY_MS
         self._transition(AppCloseState.QUIT_REQUESTED)
         try:
             self._window.authorize_final_close()

@@ -613,6 +613,15 @@ class OwnedWavRegistry:
         )
 
     @property
+    def maintenance_retry_needed(self) -> bool:
+        """Observe retryable persistence/deletion work, excluding physical waits."""
+
+        return any(
+            self._maintenance_retry_pending(record)
+            for record in self._records.values()
+        )
+
+    @property
     def old_session_recovery_failures(
         self,
     ) -> tuple[OldSessionRecoveryFailure, ...]:

@@ -195,6 +195,11 @@ class AudioPlayer(QObject):
 
         return bool(self._release_pending or self._retired)
 
+    def has_retryable_release(self) -> bool:
+        """Whether a failed detach needs another explicit release attempt."""
+
+        return bool(self._release_pending)
+
     def owns_playback_responsibility(self, playback_id: str) -> bool:
         """Whether an exact attempt still owns a physical backend/source."""
 

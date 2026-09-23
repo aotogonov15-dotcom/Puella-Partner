@@ -252,6 +252,24 @@ class CharacterActivationOrchestrator(QObject):
             )
         )
 
+    @property
+    def shutdown_cleanup_retry_needed(self) -> bool:
+        """Observe logical cleanup still requiring a drive, excluding physical waits."""
+
+        if not self._shutdown_cleanup_started:
+            return False
+        return any(
+            obligation.chat_pending
+            or obligation.speech_pending
+            or (
+                obligation.session is not None
+                and not obligation.close_requested
+                and not obligation.close_in_flight
+                and not self._session_manager.is_session_terminal(obligation.session)
+            )
+            for obligation in self._cleanup_obligations.values()
+        )
+
     def drive_shutdown_cleanup(self) -> bool:
         """Idempotently re-drive retained exact shutdown cleanup ownership.
 
