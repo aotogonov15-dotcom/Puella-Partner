@@ -821,6 +821,7 @@ class _WorkerGenerationRecord:
     lifecycle: _WorkerLifecycle = _WorkerLifecycle.STARTING
     authoritatively_finalized: bool = False
     process_start_committed: bool = False
+    start_handoff_in_flight: bool = False
     stdout_buffer: bytes = b""
     stderr_tail: str = ""
     active_request: _QueuedRequest | None = None
@@ -2073,8 +2074,8 @@ class TtsService(QObject):
         # request cannot pass _try_commit_request_start.
         return request.acceptance_order == 0 and request.terminal_kind is None
 
-    @staticmethod
     def _try_commit_request_start(
+        self,
         request: _QueuedRequest,
         boundary: str,
     ) -> bool:
@@ -2082,12 +2083,26 @@ class TtsService(QObject):
             return False
         context = request.activation_context
         if context is not None:
-            return context.try_commit(boundary)
-        authority = request.legacy_start_authority
-        return bool(
-            authority is not None
-            and authority.try_commit(request.request_id, request.acceptance_order)
-        )
+            committed = context.try_commit(boundary)
+        else:
+            authority = request.legacy_start_authority
+            committed = bool(
+                authority is not None
+                and authority.try_commit(request.request_id, request.acceptance_order)
+            )
+        if committed and boundary == "process-start":
+            worker = self._current_worker
+            if (
+                worker is not None
+                and self._matches_worker_identity(worker)
+                and worker.startup_request is request
+                and not worker.authoritatively_finalized
+            ):
+                # Publish ownership before a caller can observe the successful
+                # commit or reenter retirement at the start-call boundary.
+                worker.process_start_committed = True
+                worker.start_handoff_in_flight = True
+        return committed
 
     def _cancel_revoked_preload_requests(self) -> None:
         """Compatibility name for universal exact-attempt queue reclamation."""
@@ -3004,7 +3019,11 @@ class TtsService(QObject):
                 self._set_preload_state(TtsPreloadState.NOT_STARTED)
 
             state = worker.process.state()
-            if state == QProcess.ProcessState.NotRunning:
+            if worker.start_handoff_in_flight and state == QProcess.ProcessState.NotRunning:
+                # A committed continuation can still invoke process.start().
+                # The exact transition retains retirement until it returns.
+                pass
+            elif state == QProcess.ProcessState.NotRunning:
                 transition.residual_processing_complete = True
                 transition.process_finalized = True
                 self._clear_worker_capability_negotiation(
@@ -3493,19 +3512,54 @@ class TtsService(QObject):
                 )
                 return
         worker.start_timer.start(self._start_timeout_ms)
-        # This is the physical start commit. Exact authority close and this
-        # decision are ordered by the capability lock; no callback-capable
-        # work occurs between the commit and invoking QProcess.start. A close
-        # after the commit owns the worker through its normal start/stop path.
+        # The successful exact-authority check records this worker's committed
+        # start handoff before a reentrant observer can retire the generation.
         if not self._try_commit_request_start(startup_request, "process-start"):
             self._finalize_denied_worker_start(worker)
             self._cancel_revoked_requests()
             if self._queue and not self._closing:
                 self._dispatch_next()
             return
-        worker.process_start_committed = True
-        process.start()
+        try:
+            process.start()
+        except Exception:
+            # QProcess normally reports FailedToStart through its signal, but
+            # a synchronous binding/start-call failure has the same lifecycle.
+            self._on_process_error(worker, QProcess.ProcessError.FailedToStart)
+        finally:
+            worker.start_handoff_in_flight = False
+            self._resolve_committed_start_handoff(worker)
         self._emit_preload_worker_materialized(worker)
+
+    def _resolve_committed_start_handoff(self, worker: _WorkerGenerationRecord) -> None:
+        """Re-drive exact pending retirement after the start call has returned."""
+
+        if not self._worker_callback_may_mutate(worker):
+            return
+        transition = self._generation_transition
+        if transition is not None and transition.worker is worker:
+            if transition.process_finalized:
+                self._try_complete_generation_transition(transition)
+            elif transition.runtime_retirement_started:
+                if worker.process.state() == QProcess.ProcessState.NotRunning:
+                    transition.residual_processing_complete = True
+                    transition.process_finalized = True
+                    self._forced_stopping = False
+                    self._clear_worker_capability_negotiation(
+                        worker, "Runtime retired"
+                    )
+                    worker.lifecycle = _WorkerLifecycle.RETIRED
+                    self._try_complete_generation_transition(transition)
+                else:
+                    self._begin_forced_stop(transition)
+            return
+        if self._closing:
+            state = worker.process.state()
+            if state == QProcess.ProcessState.Starting:
+                if worker.shutdown_timer is not None:
+                    worker.shutdown_timer.start(self._shutdown_timeout_ms)
+            elif state == QProcess.ProcessState.Running:
+                self._send_shutdown_request()
 
     def _finalize_denied_worker_start(self, worker: _WorkerGenerationRecord) -> None:
         """Retire an allocated generation that never crossed process start."""
@@ -6695,6 +6749,7 @@ class TtsService(QObject):
         if (
             transition.initiator_depth != 0
             or transition.finalizer_active
+            or transition.worker.start_handoff_in_flight
             or not transition.process_finalized
             or not transition.residual_processing_complete
             or transition.process.state() != QProcess.ProcessState.NotRunning
@@ -6823,6 +6878,12 @@ class TtsService(QObject):
         ):
             return
 
+        if (
+            transition.worker.start_handoff_in_flight
+            and transition.process.state() == QProcess.ProcessState.NotRunning
+        ):
+            return
+
         self._forced_stopping = True
         if transition.forced_stop_requested:
             return
@@ -6905,7 +6966,8 @@ class TtsService(QObject):
         if worker is None:
             return True
         return (
-            worker.lifecycle is _WorkerLifecycle.RETIRED
+            not worker.start_handoff_in_flight
+            and worker.lifecycle is _WorkerLifecycle.RETIRED
             and worker.authoritatively_finalized
             and not any(
                 timer is not None and timer.isActive()
