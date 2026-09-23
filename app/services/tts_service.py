@@ -890,6 +890,7 @@ class _WorkerGenerationTransition:
     finalizer_active: bool = False
     process_finalized: bool = False
     residual_processing_complete: bool = False
+    stop_required: bool = False
     forced_stop_requested: bool = False
     failure_frozen: bool = False
     failure_code: str | None = None
@@ -2993,6 +2994,7 @@ class TtsService(QObject):
 
         worker = transition.worker
         transition.runtime_retirement_started = True
+        transition.stop_required = True
         transition.initiator_depth += 1
         try:
             # Preparation deliberately has no callbacks. Publish binding loss
@@ -3532,7 +3534,7 @@ class TtsService(QObject):
         self._emit_preload_worker_materialized(worker)
 
     def _resolve_committed_start_handoff(self, worker: _WorkerGenerationRecord) -> None:
-        """Re-drive exact pending retirement after the start call has returned."""
+        """Re-drive this generation's pending stop after the start call returns."""
 
         if not self._worker_callback_may_mutate(worker):
             return
@@ -3540,7 +3542,7 @@ class TtsService(QObject):
         if transition is not None and transition.worker is worker:
             if transition.process_finalized:
                 self._try_complete_generation_transition(transition)
-            elif transition.runtime_retirement_started:
+            elif transition.stop_required:
                 if worker.process.state() == QProcess.ProcessState.NotRunning:
                     transition.residual_processing_complete = True
                     transition.process_finalized = True
@@ -6878,6 +6880,10 @@ class TtsService(QObject):
         ):
             return
 
+        # Own the stop before the committed start barrier can defer it. The
+        # resolving handoff will re-drive this exact transition once it knows
+        # whether process.start() actually made a physical process.
+        transition.stop_required = True
         if (
             transition.worker.start_handoff_in_flight
             and transition.process.state() == QProcess.ProcessState.NotRunning
