@@ -12,7 +12,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 import logging
-from typing import Protocol
+from typing import Literal, Protocol
 
 from PySide6.QtCore import QObject, Signal
 
@@ -42,6 +42,25 @@ from app.services.character_session_manager import (
 
 
 logger = logging.getLogger(__name__)
+
+_SessionCloseIntent = Literal[
+    "app_shutting_down", "character_switch", "session_initialization_failed"
+]
+_RuntimeCloseReason = Literal["character_switch", "session_initialization_failed"]
+
+
+def _session_close_reason(reason: _SessionCloseIntent) -> _RuntimeCloseReason:
+    """Translate product shutdown into the exact Session/TTS close vocabulary."""
+
+    if reason == "app_shutting_down":
+        # TTS has no distinct physical shutdown retirement. This is an
+        # ordinary exact Session retirement, not a worker or activation failure.
+        return "character_switch"
+    if reason == "character_switch":
+        return reason
+    if reason == "session_initialization_failed":
+        return reason
+    raise ValueError(f"unsupported Session close intent: {reason}")
 
 
 class CharacterSwitchStage(str, Enum):
@@ -1340,10 +1359,11 @@ class CharacterActivationOrchestrator(QObject):
     def _close_stale_session(
         self,
         session: CharacterSession | None,
-        reason: str = "character_switch",
+        reason: _SessionCloseIntent = "character_switch",
     ) -> None:
         if session is None or self._session_manager.is_session_terminal(session):
             return
+        close_reason = _session_close_reason(reason)
         obligation = next(
             (
                 candidate
@@ -1353,10 +1373,10 @@ class CharacterActivationOrchestrator(QObject):
             None,
         )
         if obligation is not None:
-            self._request_exact_session_close(obligation, reason=reason)
+            self._request_exact_session_close(obligation, reason=close_reason)
             return
         try:
-            self._session_manager.close_session(session, reason)
+            self._session_manager.close_session(session, close_reason)
         except Exception:
             logger.exception(
                 "Unregistered exact Session close failed for session %s",
