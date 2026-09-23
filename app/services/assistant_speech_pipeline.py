@@ -252,6 +252,7 @@ class _CancellationOperation:
     terminal_logged: bool = False
     failure_emitted: bool = False
     in_flight: bool = False
+    work_revision: int = 0
     output_receipts: dict[TtsAcceptedRequestIdentity, TtsOutputCleanupReceipt] = field(
         default_factory=dict
     )
@@ -793,6 +794,12 @@ class AssistantSpeechPipeline(QObject):
             for record in interaction.chunks
         ):
             raise RuntimeError("exact Speech generation result is still pending")
+        if any(
+            interaction.cancellation is not None
+            and not interaction.cancellation.logical_complete
+            for interaction in targets
+        ):
+            raise RuntimeError("exact Speech cleanup is still pending")
         return tuple(interaction.interaction_id for interaction in targets)
 
     @tracks_quiescence
@@ -1763,6 +1770,7 @@ class AssistantSpeechPipeline(QObject):
         target = (result.request_id, result.reservation_key, result.accepted_request)
         if target not in operation.ready_outputs:
             operation.ready_outputs.append(target)
+            operation.work_revision += 1
             operation.logical_complete = False
         receipt = self._output_receipt(result.accepted_request)
         if receipt is not None:
@@ -2119,7 +2127,11 @@ class AssistantSpeechPipeline(QObject):
                 if operation.request_ids:
                     self._tts_service.cancel_pending(operation.request_ids)
                 operation.pending_cancelled = True
-            while operation.ready_outputs:
+            # Process one bounded snapshot. Discard callbacks may append more
+            # exact outputs; the next owner drive will process those instead
+            # of letting callback churn extend this pass without a bound.
+            ready_revision = operation.work_revision
+            for _ in range(len(operation.ready_outputs)):
                 request_id, reservation_key, accepted_request = (
                     operation.ready_outputs[0]
                 )
@@ -2137,6 +2149,12 @@ class AssistantSpeechPipeline(QObject):
                             f"generated output discard was not accepted: {request_id}"
                         )
                 operation.ready_outputs.popleft()
+            if operation.work_revision != ready_revision or operation.ready_outputs:
+                return
+            # The queue is drained before playback cancellation, but its
+            # callbacks can register a new exact output while this owner is
+            # in flight. A later completion decision must reject that view.
+            observed_revision = operation.work_revision
             if not operation.playback_cancelled:
                 if operation.playback_item_ids:
                     self._playback_queue.cancel_items(operation.playback_item_ids)
@@ -2150,7 +2168,8 @@ class AssistantSpeechPipeline(QObject):
                 # Its later terminal callback may still create an output to
                 # discard, so the Speech owner has not settled yet.
                 return
-            operation.logical_complete = True
+            if operation.work_revision != observed_revision or operation.ready_outputs:
+                return
             if not operation.terminal_logged:
                 log_chat_timing(
                     "speech_interaction_terminal",
@@ -2174,6 +2193,20 @@ class AssistantSpeechPipeline(QObject):
                     )
                 )
                 operation.failure_emitted = True
+            # Logging and the failure signal can also call back into Speech.
+            # Defer newly registered work to the next external owner drive;
+            # this bounds one pass even when callbacks keep producing work.
+            if (
+                operation.work_revision != observed_revision
+                or operation.ready_outputs
+                or any(
+                    record.accepted_request is not None
+                    and not record.generation_terminal_observed
+                    for record in interaction.chunks
+                )
+            ):
+                return
+            operation.logical_complete = True
             self._try_reclaim_interaction(interaction)
             interaction.cancellation = None
         finally:
