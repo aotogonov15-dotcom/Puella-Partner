@@ -176,6 +176,14 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        # The product coordinator latches shutdown before running closers.
+        # Close TTS first: the Chat provider closer can synchronously reenter
+        # legacy TTS submission, whose requests have no activation context.
+        close_tts_admission = getattr(self._tts_service, "close_admission", None)
+        if callable(close_tts_admission):
+            self._activation_coordinator.register_shutdown_admission_closer(
+                close_tts_admission
+            )
         self._activation_coordinator.register_shutdown_admission_closer(
             self._close_chat_provider_admission
         )

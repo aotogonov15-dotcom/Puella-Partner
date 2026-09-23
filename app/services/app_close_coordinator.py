@@ -128,8 +128,9 @@ class AppCloseCoordinator(QObject):
         self._about_to_quit_observed = False
         self._unexpected_about_to_quit = False
 
-        # These gates publish no callbacks. Close them before product shutdown
-        # calls the C-C5 admission closer, which can synchronously do cleanup.
+        # Close the pipeline and playback gates before MainWindow enters product
+        # shutdown. Its product coordinator closes TTS before invoking the
+        # callback-capable Chat provider closer.
         admission_steps: list[Callable[[], None]] = []
         if pipeline is not None:
             admission_steps.append(pipeline.close_admission)
@@ -140,9 +141,9 @@ class AppCloseCoordinator(QObject):
         admission_steps.append(tts_service.close_admission)
         self._admission_steps = tuple(admission_steps)
 
-        # Register before constructing the C-C5 orchestrator. The product
-        # coordinator latches shutdown before invoking admission closers; TTS
-        # admission then closes before C-C5 invokes callback-capable cleanup.
+        # MainWindow registers this TTS closer before its Chat provider closer.
+        # Registering it here too is idempotent and retains integration with
+        # windows that do not own that registration.
         product_coordinator = getattr(window, "activation_coordinator", None)
         if product_coordinator is not None:
             product_coordinator.register_shutdown_admission_closer(

@@ -47,6 +47,7 @@ from app.services.openai_chat_service import (
 from app.services.owned_wav_registry import DEFAULT_CLEANUP_RETRY_DELAYS_MS
 from app.services.tts_service import (
     TtsAcceptedRequestIdentity,
+    TtsCharacterVoice,
     TtsFailure,
     TtsPreparedVoiceBindingInvalidated,
     TtsRuntimeLost,
@@ -989,6 +990,162 @@ def test_real_producers_reject_work_in_first_global_state_callback(
     assert not player.accepts_new_playback
     assert not tts.accepts_new_requests
     scheduler.run_all()
+    assert app.quit_calls == 1
+
+
+def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider closer reenters before shutdown's later owner steps."""
+
+    class ReentrantChatService:
+        def __init__(self) -> None:
+            self.on_close: Callable[[], None] | None = None
+
+        def close_admission(self) -> None:
+            assert self.on_close is not None
+            self.on_close()
+
+    chat = ReentrantChatService()
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "c6f4-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+    )
+    process_starts: list[str] = []
+    monkeypatch.setattr(tts._process, "start", lambda: process_starts.append("start"))
+    player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
+    window = MainWindow(
+        chat_service=chat,  # type: ignore[arg-type]
+        tts_service=tts,
+        audio_player=player,
+    )
+    pipeline = window.speech_pipeline
+    queue = window.audio_playback_queue
+    assert pipeline is not None and queue is not None
+    app = RecordingApplication()
+    scheduler = ManualScheduler()
+    close = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,
+        pipeline=pipeline,
+        playback_queue=queue,
+        audio_player=player,
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    tts.generation_request_accepted.connect(accepted.append)
+    reference = tmp_path / "c6f4-reference.wav"
+    reference.write_bytes(b"reference")
+    observations: list[tuple[AppShutdownState, bool, int, int, int, int]] = []
+
+    def reenter_from_chat_shutdown() -> None:
+        # The scheduled TTS continuation may run in a nested Qt event loop
+        # before the provider callback returns to the close coordinator.
+        tts.generate("late speech", request_id="c6f4-late", no_ref=True)
+        tts._run_dispatch()
+        speech_accepted = pipeline.begin_interaction(
+            "c6f4-speech", reference_audio=reference
+        )
+        tts.preload(reference, request_id="c6f4-preload")
+        tts.claim_character(
+            "c6f4-session", "c6f4-runtime", TtsCharacterVoice.base(),
+            worker_generation=1, request_id="c6f4-claim",
+        )
+        tts.prepare_voice(reference, request_id="c6f4-prepare")
+        for index in range(20):
+            tts.generate(
+                "late storm", request_id=f"c6f4-storm-{index}", no_ref=True
+            )
+        tts._run_dispatch()
+        activation_result = window.activation_coordinator.accept(
+            window._chat_activation.plan
+        )
+        window.message_input.setText("late chat")
+        window.send_current_message()
+        observations.append(
+            (
+                close.shutdown_state,
+                tts.accepts_new_requests,
+                len(accepted),
+                len(process_starts),
+                int(speech_accepted),
+                int(activation_result.attempt is not None),
+            )
+        )
+        assert len(window._chat_records) == 0
+        assert pipeline.current_interaction_id is None
+
+    chat.on_close = reenter_from_chat_shutdown
+    close.request_close()
+
+    assert observations == [(AppShutdownState.SHUTTING_DOWN, False, 0, 0, 0, 0)]
+    assert tts._accepted_requests == {}
+    assert not tts._queue
+    assert tts.worker_generation == 0
+    assert not tts.has_owned_wav_registry
+    scheduler.run_all()
+    assert app.quit_calls == 1
+    reenter_from_chat_shutdown()  # Stale callback after owner finalization.
+    assert len(accepted) == 0
+    assert len(process_starts) == 0
+    assert app.quit_calls == 1
+
+
+def test_c6f4_request_committed_before_latch_keeps_cleanup_ownership(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    tts = TtsService(
+        tts_root=PROJECT_ROOT,
+        python_executable=Path(sys.executable),
+        output_dir=tmp_path / "c6f4-existing-output",
+        worker_arguments=[str(FAKE_TTS_WORKER)],
+    )
+    accepted: list[TtsAcceptedRequestIdentity] = []
+    tts.generation_request_accepted.connect(accepted.append)
+    tts.generate("existing work", request_id="c6f4-existing", no_ref=True)
+    assert len(accepted) == 1
+    assert len(tts._accepted_requests) == 1
+    assert len(tts._output_obligations) == 1
+
+    order: list[str] = []
+    scheduler = ManualScheduler()
+    app = RecordingApplication()
+    window = FakeWindow(order)
+    pipeline = FakeOwner("pipeline", "accepts_new_interactions", order)
+    queue = FakeOwner("queue", "accepts_new_items", order)
+    player = FakeOwner("player", "accepts_new_playback", order)
+    close = AppCloseCoordinator(
+        app,  # type: ignore[arg-type]
+        window,  # type: ignore[arg-type]
+        pipeline=pipeline,  # type: ignore[arg-type]
+        playback_queue=queue,  # type: ignore[arg-type]
+        audio_player=player,  # type: ignore[arg-type]
+        tts_service=tts,
+        schedule_soon=scheduler.schedule_soon,
+        schedule_later=scheduler.schedule_later,
+        parent=app,
+    )
+    close.request_close()
+    QCoreApplication.processEvents()  # Drain the pre-latch scheduled dispatch.
+    scheduler.run_all()
+
+    assert close.shutdown_state is AppShutdownState.SAFE_TO_EXIT, (
+        close.blocking_owners,
+        tts._accepted_requests,
+        tts._output_obligations,
+    )
+    assert len(accepted) == 1  # The earlier commit remains an exact old request.
+    assert tts._accepted_requests == {}
+    assert tts._output_obligations == {}
+    assert tts.worker_generation == 0
     assert app.quit_calls == 1
 
 
@@ -3603,6 +3760,8 @@ def test_c6f3_1000_mixed_reentrant_shutdown_lifecycles(
 ) -> None:
     maximum_depth = 0
     maximum_pending_retry = 0
+    admission_attempts_after_shutdown = 0
+    accepted_admission_after_shutdown = 0
     for cycle in range(1000):
         mode = cycle % 10
         harness = make_harness(
@@ -3617,6 +3776,29 @@ def test_c6f3_1000_mixed_reentrant_shutdown_lifecycles(
         harness.coordinator.bind_activation_orchestrator(  # type: ignore[arg-type]
             activation
         )
+
+        def attempt_during_callback() -> None:
+            nonlocal admission_attempts_after_shutdown
+            nonlocal accepted_admission_after_shutdown
+
+            assert harness.coordinator.shutdown_state is AppShutdownState.SHUTTING_DOWN
+            for _ in range(20 if mode == 2 else 1):
+                admission_attempts_after_shutdown += 1
+                accepted_admission_after_shutdown += int(
+                    any(
+                        (
+                            harness.window.accepts_new_interactions,
+                            harness.pipeline.accepts_new_interactions,
+                            harness.queue.accepts_new_items,
+                            harness.player.accepts_new_playback,
+                            harness.tts.accepts_new_requests,
+                        )
+                    )
+                )
+
+        harness.window.on_begin = attempt_during_callback
+        if mode == 9:
+            harness.window.on_stop = attempt_during_callback
         if mode in {4, 5, 6}:
             original_drive = activation.drive_shutdown_cleanup
 
@@ -3665,6 +3847,7 @@ def test_c6f3_1000_mixed_reentrant_shutdown_lifecycles(
             maintenance_calls += 1
             try:
                 if maintenance_calls == 1:
+                    attempt_during_callback()
                     for _ in range(120 if mode == 2 else 1):
                         harness.window.close_requested.emit()
                 original_maintenance()
@@ -3729,6 +3912,8 @@ def test_c6f3_1000_mixed_reentrant_shutdown_lifecycles(
 
     assert maximum_depth == 1
     assert maximum_pending_retry <= 1
+    assert admission_attempts_after_shutdown >= 3_000
+    assert accepted_admission_after_shutdown == 0
 
 
 @pytest.mark.parametrize("playback_delayed", [False, True])
@@ -3883,12 +4068,26 @@ def test_c6_close_event_after_provider_failure(
     )
     close.bind_activation_orchestrator(orchestrator, session_manager=manager)
 
+    failure_reentry: list[tuple[AppShutdownState, int, int]] = []
     if close_during_failure:
         original = window.chat_panel.fail_assistant_message
 
         def close_in_failure(*args: object, **kwargs: object) -> object:
             window.close()
             assert close.shutdown_state is AppShutdownState.SHUTTING_DOWN
+            tts.generate(
+                "failure callback late work",
+                request_id="c6f4-failure-late",
+                no_ref=True,
+            )
+            tts._run_dispatch()
+            failure_reentry.append(
+                (
+                    close.shutdown_state,
+                    len(tts._accepted_requests),
+                    tts.worker_generation,
+                )
+            )
             return original(*args, **kwargs)
 
         monkeypatch.setattr(
@@ -3901,6 +4100,8 @@ def test_c6_close_event_after_provider_failure(
         window.close()
     assert close.shutdown_state is AppShutdownState.SHUTTING_DOWN
     assert app.quit_calls == 0
+    if close_during_failure:
+        assert failure_reentry == [(AppShutdownState.SHUTTING_DOWN, 0, 0)]
 
     scheduler.run_all()
     assert close.shutdown_state is AppShutdownState.SAFE_TO_EXIT
