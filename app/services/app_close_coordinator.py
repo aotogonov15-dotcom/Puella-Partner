@@ -262,9 +262,22 @@ class AppCloseCoordinator(QObject):
 
         self._initializing_shutdown = True
         try:
-            # Commit the app lifecycle without emitting a callback. Publish the
-            # state only after all admission gates have closed.
-            self._state = AppCloseState.DRAINING
+            # Compose the app latch with the existing Product start authority.
+            # All three mutations are bounded and callback-free; the historical
+            # admission closers and their notifications run after G is released.
+            product_coordinator = getattr(self._window, "activation_coordinator", None)
+            gate = getattr(product_coordinator, "speech_start_gate", None)
+            if gate is not None:
+                with gate.lock:
+                    gate.shutdown()
+                    if (
+                        isinstance(self._pipeline, AssistantSpeechPipeline)
+                        and self._pipeline._product_start_gate in (None, gate)
+                    ):
+                        self._pipeline._close_admission_unlocked()
+                    self._state = AppCloseState.DRAINING
+            else:
+                self._state = AppCloseState.DRAINING
             for close_admission in self._admission_steps:
                 close_admission()
             self.state_changed.emit(AppCloseState.DRAINING)

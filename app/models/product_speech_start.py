@@ -23,6 +23,7 @@ class RealizationFact:
     binding: PreparedVoiceBinding
     reference_epoch: int
     revision: int
+    source_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +127,10 @@ class ProductSpeechStartGate:
             self._revoke_locked()
 
     def publish_realization(
-        self, binding: PreparedVoiceBinding, reference_epoch: int
+        self,
+        binding: PreparedVoiceBinding,
+        reference_epoch: int,
+        source_generation: int | None = None,
     ) -> RealizationFact | None:
         with self.lock:
             if self._shutdown or not self._source_admission_open:
@@ -135,10 +139,13 @@ class ProductSpeechStartGate:
                 self._source is not None
                 and self._source.binding == binding
                 and self._source.reference_epoch == reference_epoch
+                and self._source.source_generation == source_generation
             ):
                 return self._source
             self._revoke_locked()
-            fact = RealizationFact(binding, reference_epoch, self._revision)
+            fact = RealizationFact(
+                binding, reference_epoch, self._revision, source_generation
+            )
             self._source = fact
             return fact
 
