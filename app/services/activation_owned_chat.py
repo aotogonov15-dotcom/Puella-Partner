@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import RLock
+from typing import Callable
 
 from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.services.character_activation_coordinator import (
@@ -44,6 +46,9 @@ class ActivationOwnedChatRequest:
     display_name: str = field(init=False)
     instructions: str = field(init=False, repr=False)
     admission: ExactActivationAdmission = field(init=False, repr=False)
+    _owning_registry: ActivationOwnedChatRequestRegistry | None = field(
+        init=False, default=None, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -61,6 +66,7 @@ class ActivationOwnedChatRequestRegistry:
     def __init__(self, coordinator: CharacterActivationCoordinator) -> None:
         self._coordinator = coordinator
         self._requests: dict[str, ActivationOwnedChatRequest] = {}
+        self._lock = RLock()
 
     def can_accept(self, activation: ActivationAttempt | None) -> bool:
         """Return whether new work may be accepted for this exact activation."""
@@ -75,31 +81,61 @@ class ActivationOwnedChatRequestRegistry:
     ) -> ActivationOwnedChatRequest | None:
         """Capture immutable activation ownership at request acceptance time."""
 
-        if not self.can_accept(activation):
-            return None
-        if request_id in self._requests:
-            raise ValueError("chat request_id is already live")
-        request = ActivationOwnedChatRequest(request_id, activation)
-        self._requests[request_id] = request
-        return request
+        with self._lock:
+            if not self.can_accept(activation):
+                return None
+            if request_id in self._requests:
+                raise ValueError("chat request_id is already live")
+            request = ActivationOwnedChatRequest(request_id, activation)
+            object.__setattr__(request, "_owning_registry", self)
+            self._requests[request_id] = request
+            return request
 
     def is_authoritative(self, request: ActivationOwnedChatRequest) -> bool:
         """Validate exact request registration and its captured activation."""
 
+        with self._lock:
+            return self._is_authoritative_locked(request)
+
+    def _is_authoritative_locked(self, request: ActivationOwnedChatRequest) -> bool:
+        # The coordinator check can re-enter application code. Check the live
+        # identity last so a synchronous release during that check wins.
         return (
-            self._requests.get(request.request_id) is request
+            request._owning_registry is self
             and request.activation_id == request.activation.activation_id
             and request.character_id == request.activation.plan.character_id
             and self._coordinator.can_start_work(request.activation)
+            and self._requests.get(request.request_id) is request
         )
+
+    def commit_if_authoritative(
+        self,
+        request: ActivationOwnedChatRequest,
+        prepare: Callable[[], bool],
+        commit: Callable[[], bool],
+    ) -> bool:
+        """Serialize a Speech start commit with exact Chat release.
+
+        ``prepare`` may re-enter application code. The registry check follows
+        it. ``commit`` must only perform pure local state changes and must not
+        invoke external callbacks.
+        """
+
+        if not prepare():
+            return False
+        with self._lock:
+            if not self._is_authoritative_locked(request):
+                return False
+            return commit()
 
     def release(self, request: ActivationOwnedChatRequest) -> bool:
         """Release only the exact request's local ownership record."""
 
-        if self._requests.get(request.request_id) is not request:
-            return False
-        del self._requests[request.request_id]
-        return True
+        with self._lock:
+            if self._requests.get(request.request_id) is not request:
+                return False
+            del self._requests[request.request_id]
+            return True
 
     def requests_for_activation(
         self,
@@ -107,8 +143,9 @@ class ActivationOwnedChatRequestRegistry:
     ) -> tuple[ActivationOwnedChatRequest, ...]:
         """Return a stable snapshot of requests owned by one activation."""
 
-        return tuple(
-            request
-            for request in self._requests.values()
-            if request.activation_id == activation_id
-        )
+        with self._lock:
+            return tuple(
+                request
+                for request in self._requests.values()
+                if request.activation_id == activation_id
+            )

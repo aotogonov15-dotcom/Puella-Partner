@@ -387,13 +387,29 @@ def begin_owned(
     activation: ActivationAttempt,
     interaction_id: str,
 ) -> ActivationOwnedChatRequest:
-    chat_request = ActivationOwnedChatRequest(interaction_id, activation)
+    chat_request = registered_request(activation, interaction_id)
     assert pipeline.begin_interaction(
         interaction_id,
         chat_request=chat_request,
         reference_audio=Path(f"voice-{activation.plan.character_id}.wav"),
     )
     return chat_request
+
+
+def registered_request(
+    activation: ActivationAttempt,
+    request_id: str,
+) -> ActivationOwnedChatRequest:
+    """Give older Speech-only fixtures a real exact registration."""
+
+    class FixtureCoordinator:
+        def can_start_work(self, candidate: ActivationAttempt) -> bool:
+            return candidate is activation and candidate.has_authority
+
+    registry = ActivationOwnedChatRequestRegistry(FixtureCoordinator())  # type: ignore[arg-type]
+    request = registry.accept(activation, request_id=request_id)
+    assert request is not None and registry.is_authoritative(request)
+    return request
 
 
 def test_e4_direct_backend_text_only_keeps_chat_but_denies_speech(
@@ -572,7 +588,7 @@ def test_e4_13_late_tts_success_after_voice_revocation_is_cleanup_only(
     voice = committed_voice(coordinator, "a")
     pipeline, tts, queue = make_pipeline()
     pipeline._activation_authorized = coordinator.can_start_work
-    request = ActivationOwnedChatRequest("late-voice", voice)
+    request = registered_request(voice, "late-voice")
     assert pipeline.begin_interaction(
         "late-voice", chat_request=request, reference_audio=Path("voice.wav")
     )
@@ -2651,10 +2667,7 @@ def test_c4_c_success_reentry_rechecks_authority_before_playback_enqueue(
         nested.append(
             pipeline.begin_interaction(
                 "interaction-b",
-                chat_request=ActivationOwnedChatRequest(
-                    "interaction-b",
-                    activation_b,
-                ),
+                chat_request=registered_request(activation_b, "interaction-b"),
                 reference_audio=Path("voice-b.wav"),
             )
         )
@@ -2985,10 +2998,7 @@ def test_c4f2_playback_authorization_denies_superseded_exact_speech(
             nested.append(
                 pipeline.begin_interaction(
                     "interaction-b",
-                    chat_request=ActivationOwnedChatRequest(
-                        "interaction-b",
-                        activation,
-                    ),
+                    chat_request=registered_request(activation, "interaction-b"),
                     reference_audio=Path("voice-b.wav"),
                 )
             )
@@ -3049,7 +3059,7 @@ def test_c4f2_begin_authorization_shutdown_cannot_commit_stale_interaction(
 
     assert not pipeline.begin_interaction(
         "interaction-a",
-        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        chat_request=registered_request(activation, "interaction-a"),
         reference_audio=Path("voice-a.wav"),
     )
     assert pipeline.current_interaction_id is None
@@ -3077,10 +3087,7 @@ def test_c4f2_nested_same_activation_newer_begin_wins(
             nested.append(
                 pipeline.begin_interaction(
                     "interaction-b",
-                    chat_request=ActivationOwnedChatRequest(
-                        "interaction-b",
-                        activation,
-                    ),
+                    chat_request=registered_request(activation, "interaction-b"),
                     reference_audio=Path("voice-b.wav"),
                 )
             )
@@ -3094,7 +3101,7 @@ def test_c4f2_nested_same_activation_newer_begin_wins(
 
     assert not pipeline.begin_interaction(
         "interaction-a",
-        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        chat_request=registered_request(activation, "interaction-a"),
         reference_audio=Path("voice-a.wav"),
     )
     assert nested == [True]
@@ -3125,10 +3132,7 @@ def test_c4f2_rejected_nested_different_activation_does_not_supersede_begin(
             nested.append(
                 pipeline.begin_interaction(
                     "interaction-b",
-                    chat_request=ActivationOwnedChatRequest(
-                        "interaction-b",
-                        activation_b,
-                    ),
+                    chat_request=registered_request(activation_b, "interaction-b"),
                     reference_audio=Path("voice-b.wav"),
                 )
             )
@@ -3142,7 +3146,7 @@ def test_c4f2_rejected_nested_different_activation_does_not_supersede_begin(
 
     assert pipeline.begin_interaction(
         "interaction-a",
-        chat_request=ActivationOwnedChatRequest("interaction-a", activation_a),
+        chat_request=registered_request(activation_a, "interaction-a"),
         reference_audio=Path("voice-a.wav"),
     )
     assert nested == [False]
@@ -3158,7 +3162,7 @@ def test_c4f2_normal_owned_begin_still_succeeds(qapp: QApplication) -> None:
 
     assert pipeline.begin_interaction(
         "interaction-a",
-        chat_request=ActivationOwnedChatRequest("interaction-a", activation),
+        chat_request=registered_request(activation, "interaction-a"),
         reference_audio=Path("voice-a.wav"),
     )
     assert pipeline.current_interaction_id == "interaction-a"

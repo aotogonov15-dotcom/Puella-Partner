@@ -895,9 +895,8 @@ def test_media_release_boundary_failure_retains_service_obligation(
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
         "release-interaction",
-        chat_request=ActivationOwnedChatRequest(
-            "release-interaction",
-            window.chat_activation,
+        chat_request=window._chat_request_registry.accept(
+            window.chat_activation, request_id="release-interaction"
         ),
         reference_audio="voice.wav",
     )
@@ -1065,9 +1064,8 @@ def test_full_response_playback_releases_more_than_registry_limit(
             interaction_id = f"interaction-{index}"
             window._speech_pipeline.begin_interaction(
                 interaction_id,
-                chat_request=ActivationOwnedChatRequest(
-                    interaction_id,
-                    window.chat_activation,
+                chat_request=window._chat_request_registry.accept(
+                    window.chat_activation, request_id=interaction_id
                 ),
                 reference_audio="voice.wav",
             )
@@ -1137,9 +1135,8 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
         "sync-interaction",
-        chat_request=ActivationOwnedChatRequest(
-            "sync-interaction",
-            window.chat_activation,
+        chat_request=window._chat_request_registry.accept(
+            window.chat_activation, request_id="sync-interaction"
         ),
         reference_audio="voice.wav",
     )

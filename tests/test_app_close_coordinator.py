@@ -2896,9 +2896,8 @@ def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
     interaction_id = f"reentrant-close-{_iteration}"
     assert pipeline.begin_interaction(
         interaction_id,
-        chat_request=ActivationOwnedChatRequest(
-            interaction_id,
-            window.chat_activation,
+        chat_request=window._chat_request_registry.accept(
+            window.chat_activation, request_id=interaction_id
         ),
         reference_audio=reference,
     )

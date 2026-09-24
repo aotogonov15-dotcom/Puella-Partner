@@ -18,7 +18,10 @@ from PySide6.QtCore import QObject, Signal
 
 from app.models.character_activation import ActivationId
 from app.models.chat_timing import log_chat_timing
-from app.services.activation_owned_chat import ActivationOwnedChatRequest
+from app.services.activation_owned_chat import (
+    ActivationOwnedChatRequest,
+    ActivationOwnedChatRequestRegistry,
+)
 from app.services.audio_playback_queue import (
     AudioPlaybackQueue,
     PlaybackQueueReleased,
@@ -566,12 +569,17 @@ class AssistantSpeechPipeline(QObject):
             )
         ):
             return False
+        registry = ownership.chat_request._owning_registry if ownership is not None else None
+        if ownership is not None and type(registry) is not ActivationOwnedChatRequestRegistry:
+            return False
 
         # Establish request-local ordering before any callback-capable
         # authorization or settings-copy boundary. A nested newer begin (or
         # shutdown) permanently makes this operation stale.
         self._begin_generation += 1
         begin_generation = self._begin_generation
+        if ownership is not None and not registry.is_authoritative(ownership.chat_request):
+            return False
         if (
             ownership is not None
             and not self._ownership_has_activation_authority(ownership)
@@ -625,14 +633,43 @@ class AssistantSpeechPipeline(QObject):
         ):
             return False
 
-        self._current_interaction_id = interaction_id
-        self._interactions[interaction_id] = _Interaction(
+        interaction = _Interaction(
             interaction_id=interaction_id,
             ownership=ownership,
             voice=voice,
             chunker=StreamingTextChunker(),
             user_submitted_at=user_submitted_at,
         )
+        if ownership is not None:
+            request = ownership.chat_request
+
+            def prepare_start() -> bool:
+                # Readiness and policy checks may synchronously release Chat.
+                return self._begin_is_eligible(
+                    interaction_id, ownership, begin_generation
+                )
+
+            def commit_start() -> bool:
+                # The registry lock spans this pure state commit. These reads
+                # cannot call out or re-enter before Speech owns its lifecycle.
+                if (
+                    self._closing
+                    or not self._accepts_new_interactions
+                    or begin_generation != self._latest_eligible_begin_generation
+                    or interaction_id in self._interactions
+                ):
+                    return False
+                self._current_interaction_id = interaction_id
+                self._interactions[interaction_id] = interaction
+                return True
+
+            if not registry.commit_if_authoritative(
+                request, prepare_start, commit_start
+            ):
+                return False
+        else:
+            self._current_interaction_id = interaction_id
+            self._interactions[interaction_id] = interaction
         log_chat_timing("speech_interaction_start", interaction_id=interaction_id)
         return True
 

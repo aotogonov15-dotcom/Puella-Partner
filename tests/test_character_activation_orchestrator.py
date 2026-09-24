@@ -541,7 +541,10 @@ def test_e4_real_session_readiness_controls_exact_speech_start() -> None:
         SpeechAdmissionQueue(),  # type: ignore[arg-type]
         activation_authorized=harness.coordinator.can_start_work,
     )
-    request = ActivationOwnedChatRequest("e4-ready", activation)
+    request = ActivationOwnedChatRequestRegistry(harness.coordinator).accept(
+        activation, request_id="e4-ready"
+    )
+    assert request is not None
     assert speech.begin_interaction(
         "e4-ready", chat_request=request, reference_audio=Path("voice-a.wav")
     )
@@ -1002,7 +1005,10 @@ def test_c5f1_c_duplicate_selection_preserves_real_c4_speech_admission(
     sessions.make_ready(session_b)
     assert coordinator.current is accepted_b.attempt
 
-    request = ActivationOwnedChatRequest("interaction-b", accepted_b.attempt)
+    request = ActivationOwnedChatRequestRegistry(coordinator).accept(
+        accepted_b.attempt, request_id="interaction-b"
+    )
+    assert request is not None
     assert pipeline.begin_interaction(
         "interaction-b",
         chat_request=request,
