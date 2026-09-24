@@ -15,7 +15,10 @@ from app.models.character_activation import (
     ActivationId,
     CharacterActivationPlan,
 )
+from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
+from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
+from app.services.activation_owned_chat import ActivationOwnedChatRequestRegistry
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
     SpeechChunkStatus,
@@ -39,6 +42,7 @@ from app.services.speech_playback_ownership import (
     SpeechInteractionOwnership,
 )
 from app.services.tts_service import (
+    ActivationOwnedTtsRequestContext,
     CancelPendingResult,
     TtsAcceptedRequestIdentity,
     TtsCancellation,
@@ -333,12 +337,49 @@ def make_activation(name: str) -> ActivationAttempt:
             character_id=name,
             display_name=name,
             instructions=f"instructions-{name}",
-            voice_profile=None,
+            voice_profile=ResolvedVoiceProfile(
+                voice_profile_id=f"voice-{name}",
+                revision=1,
+                neutral=ResolvedNeutralVoiceProfile(
+                    reference_audio=Path(f"voice-{name}.wav"),
+                    preprocessing={},
+                    backend_options={},
+                ),
+            ),
             character_lora=None,
         ),
     )
     activation._open_work_admission()
+    activation.voice_authority.bind_readiness(lambda: True)
     return activation
+
+
+def voice_plan(name: str, instructions: str = "instructions") -> CharacterActivationPlan:
+    return CharacterActivationPlan(
+        name,
+        name.upper(),
+        instructions,
+        ResolvedVoiceProfile(
+            f"voice-{name}",
+            1,
+            ResolvedNeutralVoiceProfile(Path(f"voice-{name}.wav"), {}, {}),
+        ),
+        None,
+    )
+
+
+def bind_test_voice(attempt: ActivationAttempt) -> None:
+    attempt.voice_authority.bind_readiness(lambda: True)
+
+
+def committed_voice(
+    coordinator: CharacterActivationCoordinator, name: str
+) -> ActivationAttempt:
+    attempt = coordinator.reactivate(voice_plan(name)).attempt
+    assert attempt is not None
+    bind_test_voice(attempt)
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    return attempt
 
 
 def begin_owned(
@@ -353,6 +394,328 @@ def begin_owned(
         reference_audio=Path(f"voice-{activation.plan.character_id}.wav"),
     )
     return chat_request
+
+
+def test_e4_direct_backend_text_only_keeps_chat_but_denies_speech(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.accept(
+        CharacterActivationPlan("a", "A", "instructions", None, None)
+    ).attempt
+    assert attempt is not None
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    assert coordinator.can_start_work(attempt)
+    request = ActivationOwnedChatRequest("text-only", attempt)
+    pipeline, tts, _queue = make_pipeline()
+    pipeline._activation_authorized = coordinator.can_start_work
+
+    assert not pipeline.begin_interaction(
+        request.request_id,
+        chat_request=request,
+        reference_audio=Path("configured-static-voice.wav"),
+    )
+    stream_sentences(pipeline, 1, request.request_id)
+    assert tts.requests == []
+
+
+def test_e4_03_unbound_and_04_voice_pending_are_denied(qapp: QApplication) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    pipeline, tts, _queue = make_pipeline()
+    pipeline._activation_authorized = coordinator.can_start_work
+    assert not pipeline.begin_interaction(
+        "no-bound-request", reference_audio=Path("voice.wav")
+    )
+    unbound = ActivationOwnedChatRequest("unbound", make_activation("orphan"))
+    assert not pipeline.begin_interaction(
+        "unbound", chat_request=unbound, reference_audio=Path("voice.wav")
+    )
+    attempt = coordinator.reactivate(voice_plan("a")).attempt
+    assert attempt is not None
+    ready = [False]
+    attempt.voice_authority.bind_readiness(lambda: ready[0])
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    assert not coordinator.can_start_speech(attempt)
+    assert not pipeline.begin_interaction(
+        "pending",
+        chat_request=ActivationOwnedChatRequest("pending", attempt),
+        reference_audio=Path("voice.wav"),
+    )
+    assert tts.requests == []
+
+
+def test_e4_02_static_voice_profile_does_not_grant_text_plan_speech(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    profile = CharacterProfile(
+        character_id="a",
+        display_name="A",
+        first_person="I",
+        personality=[],
+        speaking_style=[],
+        relationship="partner",
+        response_rules=[],
+        voice=VoiceConfig(True, "assets/private/a.wav", {"seed": 1}),
+    )
+    coordinator = CharacterActivationCoordinator()
+    attempt = coordinator.accept(
+        CharacterActivationPlan.from_resolved_profile(profile, voice_profile=None)
+    ).attempt
+    assert attempt is not None
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    pipeline, tts, _queue = make_pipeline()
+    pipeline._activation_authorized = coordinator.can_start_work
+    assert not pipeline.begin_interaction(
+        "static-profile",
+        chat_request=ActivationOwnedChatRequest("static-profile", attempt),
+        reference_audio=Path(profile.voice.reference_audio),
+    )
+    assert tts.requests == []
+
+
+def test_e4_05_06_07_08_ready_and_same_character_switches(qapp: QApplication) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    registry = ActivationOwnedChatRequestRegistry(coordinator)
+    pipeline, tts, _queue = make_pipeline()
+    pipeline._activation_authorized = coordinator.can_start_work
+    text = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "text", None, None)
+    ).attempt
+    assert text is not None
+    assert coordinator.commit(text).outcome.value == "committed"
+    text_chat = registry.accept(text, request_id="text-chat")
+    assert text_chat is not None and registry.is_authoritative(text_chat)
+    assert not pipeline.begin_interaction(
+        "text-chat", chat_request=text_chat, reference_audio=Path("voice.wav")
+    )
+    voice = committed_voice(coordinator, "a")
+    assert voice.activation_id != text.activation_id
+    assert coordinator.can_start_speech(voice)
+    voice_chat = registry.accept(voice, request_id="voice-chat")
+    assert voice_chat is not None
+    assert pipeline.begin_interaction(
+        "voice-chat", chat_request=voice_chat, reference_audio=Path("voice.wav")
+    )
+    stream_sentences(pipeline, 1, "voice-chat")
+    assert len(tts.requests) == 1
+    speech_context = ActivationOwnedTtsRequestContext.capture_speech(
+        voice, operation_id="voice-context"
+    )
+    assert speech_context.try_commit("process-start")
+    next_text = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "text-again", None, None)
+    ).attempt
+    assert next_text is not None
+    assert coordinator.commit(next_text).outcome.value == "committed"
+    assert not speech_context.try_commit("process-start")
+    assert not registry.is_authoritative(voice_chat)
+    assert not pipeline.begin_interaction(
+        "stale-chat",
+        chat_request=ActivationOwnedChatRequest("stale-chat", voice),
+        reference_audio=Path("voice.wav"),
+    )
+    assert not pipeline.begin_interaction(
+        "new-text-chat",
+        chat_request=ActivationOwnedChatRequest("new-text-chat", next_text),
+        reference_audio=Path("voice.wav"),
+    )
+    pipeline.feed_delta("voice-chat", SENTENCES[1])
+    pipeline.finish_interaction("voice-chat", SENTENCES[0] + SENTENCES[1])
+    assert len(tts.requests) == 1
+
+
+def test_e4_10_11_12_14_shutdown_direct_context_chat_and_no_op(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    text = coordinator.accept(
+        CharacterActivationPlan("a", "A", "text", None, None)
+    ).attempt
+    assert text is not None
+    assert coordinator.commit(text).outcome.value == "committed"
+    registry = ActivationOwnedChatRequestRegistry(coordinator)
+    chat = registry.accept(text, request_id="text-chat")
+    assert chat is not None and registry.is_authoritative(chat)
+    repeated = coordinator.accept(text.plan)
+    assert repeated.attempt is text
+    assert not text.voice_authority.is_open
+    desired_coordinator = CharacterActivationCoordinator()
+    desired = desired_coordinator.accept(text.plan).attempt
+    assert desired is not None
+    assert desired_coordinator.accept(text.plan).attempt is desired
+    assert desired_coordinator.can_start_work(desired)
+    assert not desired.voice_authority.is_open
+    context = ActivationOwnedTtsRequestContext.capture_speech(
+        text, operation_id="text-tts"
+    )
+    assert not context.is_open
+    assert not context.try_commit("process-start")
+    voice = committed_voice(coordinator, "b")
+    assert coordinator.can_start_speech(voice)
+    assert coordinator.begin_shutdown()
+    assert not coordinator.can_start_speech(voice)
+    assert not ActivationOwnedTtsRequestContext.capture_speech(
+        voice, operation_id="post-shutdown"
+    ).try_commit("wire-send")
+
+
+def test_e4_13_late_tts_success_after_voice_revocation_is_cleanup_only(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    coordinator = CharacterActivationCoordinator()
+    voice = committed_voice(coordinator, "a")
+    pipeline, tts, queue = make_pipeline()
+    pipeline._activation_authorized = coordinator.can_start_work
+    request = ActivationOwnedChatRequest("late-voice", voice)
+    assert pipeline.begin_interaction(
+        "late-voice", chat_request=request, reference_audio=Path("voice.wav")
+    )
+    stream_sentences(pipeline, 1, "late-voice")
+    request_id = request_ids(tts)[0]
+    replacement = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "text", None, None)
+    ).attempt
+    assert replacement is not None
+    assert coordinator.commit(replacement).outcome.value == "committed"
+    pipeline.invalidate_activation(voice.activation_id)
+    tts.succeed(request_id)
+    assert queue.enqueued == []
+    assert tts.discarded == [
+        (request_id, tts.identities[request_id].reservation_key)
+    ]
+    assert pipeline.interaction_status("late-voice") is SpeechInteractionStatus.CANCELLED
+
+
+def test_e4_deterministic_1000_exact_voice_authority_lifecycles(
+    qapp: QApplication,
+) -> None:
+    del qapp
+    counts = {
+        "text_chat": 0,
+        "denied_speech": 0,
+        "ready_speech": 0,
+        "tts_requests": 0,
+        "worker_allocations": 0,
+        "physical_start_commits": 0,
+        "wire_sends": 0,
+        "playback_starts": 0,
+        "stale_start_commits": 0,
+        "cleanup": 0,
+    }
+    activation_ids: set[ActivationId] = set()
+    for index in range(1_000):
+        scenario = index % 10
+        coordinator = CharacterActivationCoordinator()
+        pipeline, tts, queue = make_pipeline()
+        pipeline._activation_authorized = coordinator.can_start_work
+        registry = ActivationOwnedChatRequestRegistry(coordinator)
+        if scenario == 0:
+            attempt = make_activation(f"unbound-{index}")
+        elif scenario in {1, 4}:
+            attempt = coordinator.reactivate(
+                CharacterActivationPlan("a", "A", "text", None, None)
+            ).attempt
+            assert attempt is not None
+            assert coordinator.commit(attempt).outcome.value == "committed"
+        else:
+            attempt = coordinator.reactivate(voice_plan("a")).attempt
+            assert attempt is not None
+            attempt.voice_authority.bind_readiness(lambda: scenario != 2)
+            assert coordinator.commit(attempt).outcome.value == "committed"
+        assert attempt is not None
+        assert attempt.activation_id not in activation_ids
+        activation_ids.add(attempt.activation_id)
+        if coordinator.current is attempt:
+            chat = registry.accept(attempt, request_id=f"chat-{index}")
+            assert chat is not None and registry.is_authoritative(chat)
+            if attempt.plan.is_text_only:
+                counts["text_chat"] += 1
+        else:
+            chat = ActivationOwnedChatRequest(f"chat-{index}", attempt)
+        started = pipeline.begin_interaction(
+            chat.request_id,
+            chat_request=chat,
+            reference_audio=Path("static-configured-voice.wav"),
+        )
+        if scenario in {0, 1, 2, 4}:
+            assert not started
+            counts["denied_speech"] += 1
+        else:
+            assert started
+            counts["ready_speech"] += 1
+            stream_sentences(pipeline, 1, chat.request_id)
+            assert len(tts.requests) == 1
+            counts["tts_requests"] += 1
+            context = ActivationOwnedTtsRequestContext.capture_speech(
+                attempt, operation_id=f"tts-{index}"
+            )
+            assert context.try_commit("queue-selection")
+            if scenario in {5, 6, 7, 8}:
+                if scenario == 6:
+                    middle = committed_voice(coordinator, "b")
+                    assert middle.activation_id != attempt.activation_id
+                replacement = coordinator.reactivate(
+                    CharacterActivationPlan(
+                        "c" if scenario == 6 else "a", "Replacement", "text", None, None
+                    )
+                ).attempt
+                assert replacement is not None
+                assert coordinator.commit(replacement).outcome.value == "committed"
+                assert not context.try_commit("process-start")
+                counts["stale_start_commits"] += 1
+                if scenario == 7:
+                    pipeline.feed_delta(chat.request_id, SENTENCES[1])
+                    pipeline.finish_interaction(
+                        chat.request_id, SENTENCES[0] + SENTENCES[1]
+                    )
+                    assert len(tts.requests) == 1
+                assert not pipeline.begin_interaction(
+                    f"new-text-{index}",
+                    chat_request=ActivationOwnedChatRequest(
+                        f"new-text-{index}", replacement
+                    ),
+                    reference_audio=Path("static-configured-voice.wav"),
+                )
+            elif scenario == 9:
+                assert coordinator.begin_shutdown()
+                assert not context.try_commit("process-start")
+                counts["stale_start_commits"] += 1
+            else:
+                assert context.try_commit("worker-allocation")
+                counts["worker_allocations"] += 1
+                assert context.try_commit("process-start")
+                counts["physical_start_commits"] += 1
+                assert context.try_commit("wire-send")
+                counts["wire_sends"] += 1
+                tts.succeed(request_ids(tts)[0])
+                queue.start()
+                counts["playback_starts"] += 1
+                queue.finish()
+            if scenario != 3:
+                pipeline.invalidate_activation(attempt.activation_id)
+                counts["cleanup"] += 1
+        if scenario == 4:
+            voice = committed_voice(coordinator, "a")
+            assert coordinator.can_start_speech(voice)
+            assert not attempt.voice_authority.is_open
+    assert counts == {
+        "text_chat": 200,
+        "denied_speech": 400,
+        "ready_speech": 600,
+        "tts_requests": 600,
+        "worker_allocations": 100,
+        "physical_start_commits": 100,
+        "wire_sends": 100,
+        "playback_starts": 100,
+        "stale_start_commits": 500,
+        "cleanup": 500,
+    }
 
 
 def playback_ownership_for(item: PlaybackQueueItem) -> PlaybackOwnership | None:
@@ -1307,6 +1670,7 @@ def test_a15_s6_old_retry_does_not_touch_fresh_same_character_activation(
     old = make_activation("same-character")
     fresh = ActivationAttempt(ActivationId("fresh-activation"), old.plan)
     fresh._open_work_admission()
+    bind_test_voice(fresh)
     begin_owned(pipeline, old, "old")
     stream_sentences(pipeline, 1, "old")
     old_request = request_ids(tts)[0]
@@ -1977,16 +2341,10 @@ def test_a4_never_submitted_speech_resolves_and_reclaims_exact_indexes(
     revocation_source: str,
 ) -> None:
     coordinator = CharacterActivationCoordinator()
-    initial = coordinator.reactivate(
-        CharacterActivationPlan(
-            character_id="a",
-            display_name="A",
-            instructions="instructions-a",
-            voice_profile=None,
-            character_lora=None,
-        )
-    ).attempt
+    initial = coordinator.reactivate(voice_plan("a", "instructions-a")).attempt
     assert initial is not None
+    bind_test_voice(initial)
+    assert coordinator.commit(initial).outcome.value == "committed"
     tts = FakeTtsService()
     queue = FakePlaybackQueue()
     pipeline: AssistantSpeechPipeline
@@ -2010,16 +2368,9 @@ def test_a4_never_submitted_speech_resolves_and_reclaims_exact_indexes(
                 pipeline.shutdown()
             else:
                 result = coordinator.reactivate(
-                    CharacterActivationPlan(
-                        character_id=(
-                            "a"
-                            if revocation_source == "same_character_reactivate"
-                            else "b"
-                        ),
-                        display_name="replacement",
-                        instructions="replacement",
-                        voice_profile=None,
-                        character_lora=None,
+                    voice_plan(
+                        "a" if revocation_source == "same_character_reactivate" else "b",
+                        "replacement",
                     )
                 )
                 assert result.attempt is not None
@@ -2060,11 +2411,15 @@ def test_a4_never_submitted_speech_resolves_and_reclaims_exact_indexes(
     if revocation_source == "failure":
         retry = coordinator.retry(initial).attempt
         assert retry is not None
+        bind_test_voice(retry)
         replacement.append(retry)
     if replacement:
         fresh = replacement[0]
         assert fresh.activation_id != initial.activation_id
         assert fresh.admits_new_work
+        if revocation_source != "failure":
+            bind_test_voice(fresh)
+        assert coordinator.commit(fresh).outcome.value == "committed"
         begin_owned(pipeline, fresh, "never-submitted-fresh")
         tts.generation_cancelled.emit(
             TtsCancellation(old_request_id, "late cancellation")
@@ -2095,15 +2450,11 @@ def test_a4_deterministic_1000_mixed_speech_lifecycles_reclaim_all_indexes(
         scenario_counts[scenario] += 1
         coordinator = CharacterActivationCoordinator()
         attempt = coordinator.reactivate(
-            CharacterActivationPlan(
-                character_id="a",
-                display_name="A",
-                instructions=f"instructions-{index}",
-                voice_profile=None,
-                character_lora=None,
-            )
+            voice_plan("a", f"instructions-{index}")
         ).attempt
         assert attempt is not None
+        bind_test_voice(attempt)
+        assert coordinator.commit(attempt).outcome.value == "committed"
         tts = FakeTtsService()
         queue = FakePlaybackQueue()
         pipeline: AssistantSpeechPipeline

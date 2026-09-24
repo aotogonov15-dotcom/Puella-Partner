@@ -16,6 +16,7 @@ from test_a15_owner_cleanup import DelayedReleaseQueue
 from test_assistant_speech_pipeline import (
     FakeTtsService as SpeechTts,
     begin_owned,
+    bind_test_voice,
     make_activation,
     request_ids,
     stream_sentences,
@@ -124,6 +125,9 @@ def test_a19_orchestrator_retains_exact_obligation_and_receipt(
     session = sessions.reserve_session(plan)
     sessions.begin_session(session)
     activate_session(session_tts, session)
+    activation.voice_authority.bind_readiness(
+        lambda: sessions.session_readiness(session)
+    )
 
     speech_tts = SpeechTts()
     queue = DelayedReleaseQueue()
@@ -337,6 +341,7 @@ def test_a19_fresh_same_character_and_stale_callback_are_isolated(
     old_plan = speech._interactions["old"].ownership.activation.plan
     fresh = ActivationAttempt(ActivationId("fresh"), old_plan)
     fresh._open_work_admission()
+    bind_test_voice(fresh)
     original_cancel = queue.cancel_items
 
     def callback(ids: tuple[str, ...]):

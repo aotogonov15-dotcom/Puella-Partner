@@ -761,6 +761,7 @@ class CharacterActivationOrchestrator(QObject):
                     ),
                 )
                 return False
+        self._bind_voice_authority(operation.attempt, session)
         bind_failure_handoff = getattr(
             self._session_manager,
             "bind_failure_handoff",
@@ -1354,7 +1355,29 @@ class CharacterActivationOrchestrator(QObject):
             )
         if session.spec.character_id != attempt.plan.character_id:
             raise ValueError("current activation and CharacterSession do not match")
+        self._bind_voice_authority(attempt, session)
         return session
+
+    def _bind_voice_authority(
+        self, attempt: ActivationAttempt, session: CharacterSession
+    ) -> None:
+        """Bind one exact plan to the existing Session owner's live readiness."""
+
+        voice = attempt.plan.voice_profile
+        if (
+            voice is None
+            or session.spec.character_id != attempt.plan.character_id
+            or session.spec.voice_profile_id != voice.voice_profile_id
+            or session.spec.voice_profile_revision != voice.revision
+        ):
+            raise ValueError("voice authority Session does not match activation plan")
+        if attempt.voice_authority.has_readiness:
+            return
+        attempt.voice_authority.bind_readiness(
+            lambda: self._coordinator.current is attempt
+            and self._session_manager.current_session is session
+            and self._session_manager.session_readiness(session)
+        )
 
     def _close_stale_session(
         self,

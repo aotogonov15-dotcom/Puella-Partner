@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from threading import RLock
-from typing import TypeAlias
+from typing import Callable, TypeAlias
 from uuid import uuid4
 
 from app.models.character_profile import CharacterProfile
@@ -97,6 +97,73 @@ class ExactActivationAdmission:
             return False
         with self._lock:
             return activation_id == self._activation_id and self._state == "open"
+
+
+class ExactVoiceStartAuthority:
+    """Revocable Speech start authority for one immutable activation plan.
+
+    Readiness is observed from the exact Session owner rather than copied here.
+    A text-only plan can never bind voice readiness or open.
+    """
+
+    __slots__ = (
+        "activation_id", "admission", "_permits_voice", "_readiness",
+        "_current", "_closed",
+    )
+
+    def __init__(
+        self,
+        activation_id: ActivationId,
+        admission: ExactActivationAdmission,
+        *,
+        permits_voice: bool,
+    ) -> None:
+        self.activation_id = activation_id
+        self.admission = admission
+        self._permits_voice = permits_voice
+        self._readiness: Callable[[], bool] | None = None
+        self._current: Callable[[], bool] | None = None
+        self._closed = False
+
+    def bind_current(self, current: Callable[[], bool]) -> None:
+        if self._closed or self._current is not None:
+            raise RuntimeError("voice current owner cannot be bound")
+        self._current = current
+
+    @property
+    def has_readiness(self) -> bool:
+        return self._readiness is not None
+
+    def bind_readiness(self, readiness: Callable[[], bool]) -> None:
+        if not self._permits_voice or self._closed or self._readiness is not None:
+            raise RuntimeError("voice readiness cannot be bound")
+        self._readiness = readiness
+
+    def close(self) -> None:
+        self._closed = True
+        self._readiness = None
+        self._current = None
+
+    @property
+    def is_open(self) -> bool:
+        readiness = self._readiness
+        if self._closed or not self._permits_voice or readiness is None:
+            return False
+        if not self.admission.is_open:
+            return False
+        try:
+            ready = bool((self._current is None or self._current()) and readiness())
+        except Exception:
+            return False
+        return ready and not self._closed and self.admission.is_open
+
+    def try_commit_start(self, activation_id: ActivationId, operation_id: str) -> bool:
+        return bool(
+            activation_id == self.activation_id
+            and self.is_open
+            and self.admission.try_commit_start(activation_id, operation_id)
+            and self.is_open
+        )
 
 
 @dataclass(frozen=True, slots=True)

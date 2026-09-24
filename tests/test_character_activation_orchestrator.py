@@ -530,6 +530,32 @@ def make_harness(*, a_text_only: bool = False) -> Harness:
     )
 
 
+def test_e4_real_session_readiness_controls_exact_speech_start() -> None:
+    harness = make_harness()
+    activation = harness.activation_a
+    session = harness.session_a
+    assert session is not None
+    assert harness.coordinator.can_start_speech(activation)
+    speech = AssistantSpeechPipeline(
+        SpeechAdmissionTts(),  # type: ignore[arg-type]
+        SpeechAdmissionQueue(),  # type: ignore[arg-type]
+        activation_authorized=harness.coordinator.can_start_work,
+    )
+    request = ActivationOwnedChatRequest("e4-ready", activation)
+    assert speech.begin_interaction(
+        "e4-ready", chat_request=request, reference_audio=Path("voice-a.wav")
+    )
+    harness.sessions.lose_readiness(session)
+    assert not harness.coordinator.can_start_speech(activation)
+    assert not speech.begin_interaction(
+        "e4-not-ready",
+        chat_request=ActivationOwnedChatRequest("e4-not-ready", activation),
+        reference_audio=Path("voice-a.wav"),
+    )
+    assert speech.invalidate_activation(activation.activation_id) == ("e4-ready",)
+    assert speech.interaction_status("e4-ready") is SpeechInteractionStatus.CANCELLED
+
+
 def make_independent_barrier_harness() -> Harness:
     coordinator = CharacterActivationCoordinator()
     plan_a = make_plan("a", text_only=True)
@@ -2126,7 +2152,7 @@ def test_c5f6_a_accept_publication_real_work_is_cleanup_covered_before_shutdown(
         )
         request = chat.accept(activation, "interaction-b")
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             "interaction-b",
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2144,10 +2170,7 @@ def test_c5f6_a_accept_publication_real_work_is_cleanup_covered_before_shutdown(
         (activation_id, "app_shutting_down", ("interaction-b",))
     ]
     assert invalidations == [(activation_id, "app_shutting_down")]
-    assert (
-        speech.interaction_status("interaction-b")
-        is SpeechInteractionStatus.CANCELLED
-    )
+    assert speech.interaction_status("interaction-b") is None
     assert activation_id not in orchestrator._cleanup_obligations
 
 
@@ -2195,7 +2218,7 @@ def test_c5f6_b_real_work_during_begin_is_cleaned_on_missing_reference(
             return
         request = chat.accept(activation, "interaction-b")
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             "interaction-b",
             chat_request=request,
             reference_audio=missing_reference,
@@ -2219,10 +2242,7 @@ def test_c5f6_b_real_work_during_begin_is_cleaned_on_missing_reference(
         (activation_id, "activation_failed", ("interaction-b",))
     ]
     assert invalidations == [(activation_id, "activation_failed")]
-    assert (
-        speech.interaction_status("interaction-b")
-        is SpeechInteractionStatus.CANCELLED
-    )
+    assert speech.interaction_status("interaction-b") is None
     assert activation_id not in orchestrator._cleanup_obligations
     snapshot = coordinator.snapshot
     assert isinstance(snapshot, FailedSnapshot)
@@ -2380,7 +2400,7 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
         request_id = f"interaction-{index}"
         request = chat.accept(attempt, request_id)
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             request_id,
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2422,13 +2442,12 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
     assert len(chat.cancelled) == len(attempts)
     assert all(len(cancelled[2]) == 1 for cancelled in chat.cancelled)
     assert all(
-        speech.interaction_status(f"interaction-{index}")
-        is SpeechInteractionStatus.CANCELLED
-        for index in range(iteration_count - speech.interaction_history_limit, iteration_count)
+        speech.interaction_status(f"interaction-{index}") is None
+        for index in range(iteration_count)
     )
     assert speech.interaction_status("interaction-0") is None
     assert maximum_cleanup_obligations == 1
-    assert maximum_live_speech_interactions == 1
+    assert maximum_live_speech_interactions == 0
     assert maximum_live_chat_requests == 1
     assert injected_failures == {
         "initialization_failed": 100,
@@ -2439,8 +2458,8 @@ def test_c5f6_i_j_same_character_stress_keeps_exact_cleanup_bounded(
     assert speech.live_request_index_count == 0
     assert speech.live_submission_index_count == 0
     assert speech.live_playback_index_count == 0
-    assert speech.interaction_history_count == speech.interaction_history_limit == 256
-    assert len(speech._interactions) == speech.interaction_history_limit
+    assert speech.interaction_history_count == 0
+    assert len(speech._interactions) == 0
     assert len(orchestrator.stage_history) <= orchestrator.stage_history_limit == 512
     assert len(chat.registry._requests) == 0
     assert not hasattr(speech, "_invalidated_activation_ids")
@@ -2583,7 +2602,7 @@ def test_f7_public_failure_cleans_exact_committed_or_accept_time_work(
             return
         request = chat.accept(attempt, "f7-public-work")
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             "f7-public-work",
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2597,7 +2616,7 @@ def test_f7_public_failure_cleans_exact_committed_or_accept_time_work(
     if not start_during_accept:
         request = chat.accept(attempt, "f7-public-work")
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             "f7-public-work",
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2618,10 +2637,7 @@ def test_f7_public_failure_cleans_exact_committed_or_accept_time_work(
         (activation_id, "activation_failed", ("f7-public-work",))
     ]
     assert invalidations == [(activation_id, "activation_failed")]
-    assert (
-        speech.interaction_status("f7-public-work")
-        is SpeechInteractionStatus.CANCELLED
-    )
+    assert speech.interaction_status("f7-public-work") is None
     assert activation_id in orchestrator._cleanup_obligations
     snapshot = coordinator.snapshot
     assert isinstance(snapshot, FailedSnapshot)
@@ -2659,7 +2675,7 @@ def test_f7_public_failure_handoff_drains_while_orchestrator_is_advancing() -> N
         advancing.append(orchestrator._advancing)
         request = chat.accept(attempt, "f7-advancing")
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             "f7-advancing",
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2684,10 +2700,7 @@ def test_f7_public_failure_handoff_drains_while_orchestrator_is_advancing() -> N
     assert chat.cancelled == [
         (activation_id, "activation_failed", ("f7-advancing",))
     ]
-    assert (
-        speech.interaction_status("f7-advancing")
-        is SpeechInteractionStatus.CANCELLED
-    )
+    assert speech.interaction_status("f7-advancing") is None
     assert activation_id not in orchestrator._cleanup_obligations
     snapshot = coordinator.snapshot
     assert isinstance(snapshot, FailedSnapshot)
@@ -2739,7 +2752,7 @@ def test_f7_repeated_public_failures_remain_exact_and_bounded() -> None:
         request_id = f"f7-stress-{index}"
         request = chat.accept(attempt, request_id)
         assert request is not None
-        assert speech.begin_interaction(
+        assert not speech.begin_interaction(
             request_id,
             chat_request=request,
             reference_audio=Path("voice-b.wav"),
@@ -2751,10 +2764,7 @@ def test_f7_repeated_public_failures_remain_exact_and_bounded() -> None:
             cleanup_status=ActivationCleanupStatus.PENDING,
         )
         assert not attempt.admits_new_work
-        assert (
-            speech.interaction_status(request_id)
-            is SpeechInteractionStatus.CANCELLED
-        )
+        assert speech.interaction_status(request_id) is None
         assert orchestrator._cleanup_obligations == {}
 
     assert len({attempt.activation_id for attempt in attempts}) == 100

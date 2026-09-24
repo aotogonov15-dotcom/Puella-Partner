@@ -27,6 +27,7 @@ from app.models.character_activation import (
     CharacterActivationPlan,
 )
 from app.models.character_profile import CharacterProfile
+from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
     CharacterSessionState,
@@ -93,6 +94,97 @@ from app.services.tts_service import (
     _QueuedPrepareVoiceRequest,
 )
 from app.services.voice_profile_loader import VoiceProfileLoader
+
+
+def test_e4_09_11_speech_tts_start_checks_exact_voice_at_each_boundary(
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    coordinator = CharacterActivationCoordinator()
+    text = coordinator.reactivate(
+        CharacterActivationPlan("a", "A", "text", None, None)
+    ).attempt
+    assert text is not None
+    assert coordinator.commit(text).outcome.value == "committed"
+    text_context = ActivationOwnedTtsRequestContext.capture_speech(
+        text, operation_id="e4-text-tts"
+    )
+    assert not text_context.is_open
+    service.generate(
+        "forbidden speech", reference_audio, request_id="e4-text-tts",
+        activation_context=text_context,
+    )
+    assert service.queued_request_count == 0
+    assert service.live_request_count == 0
+    with pytest.raises(ValueError, match="requires voice authority"):
+        service.generate(
+            "generic context cannot bypass voice",
+            reference_audio,
+            request_id="e4-generic-tts",
+            activation_context=ActivationOwnedTtsRequestContext.capture(
+                text, operation_id="e4-generic-tts"
+            ),
+        )
+    assert service.queued_request_count == 0
+
+    voice_plan = CharacterActivationPlan(
+        "a", "A", "voice",
+        ResolvedVoiceProfile(
+            "voice-a", 1,
+            ResolvedNeutralVoiceProfile(reference_audio, {}, {}),
+        ),
+        None,
+    )
+    voice = coordinator.reactivate(voice_plan).attempt
+    assert voice is not None
+    ready = [True]
+    voice.voice_authority.bind_readiness(lambda: ready[0])
+    assert coordinator.commit(voice).outcome.value == "committed"
+    context = ActivationOwnedTtsRequestContext.capture_speech(
+        voice, operation_id="e4-voice-tts"
+    )
+    service.generate(
+        "permitted speech", reference_audio, request_id="e4-voice-tts",
+        activation_context=context,
+    )
+    assert service.queued_request_count == 1
+    request = service._queue[0]
+    assert service._try_commit_request_start(request, "queue-selection")
+    assert service._try_commit_request_start(request, "worker-allocation")
+    ready[0] = False
+    assert not service._try_commit_request_start(request, "process-start")
+    ready[0] = True
+    assert coordinator.begin_shutdown()
+    assert not service._try_commit_request_start(request, "wire-send")
+    assert service.cancel_pending(("e4-voice-tts",)).removed_pending_ids == (
+        "e4-voice-tts",
+    )
+
+
+def test_e4_voice_setup_uses_general_admission_before_speech_readiness(
+    service_factory,
+    tmp_path: Path,
+) -> None:
+    service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
+    coordinator = CharacterActivationCoordinator()
+    plan = manager.resolve_activation(profiles["a"])
+    attempt = coordinator.reactivate(plan).attempt
+    assert attempt is not None
+    session = manager.reserve_session(plan)
+    assert manager.bind_work_admission(
+        session, attempt, coordinator.can_start_work
+    )
+    assert not attempt.voice_authority.is_open
+    context = manager._activation_context(session, "setup-request")
+    assert context is not None
+    assert context.voice_authority is None
+    assert context.is_open
+    assert context.try_commit("queue-selection")
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
@@ -648,11 +740,16 @@ def test_a2_all_activation_owned_queue_types_share_exact_revocation(
             character_id="a",
             display_name="A",
             instructions="instructions-a",
-            voice_profile=None,
+            voice_profile=ResolvedVoiceProfile(
+                "voice-a", 1,
+                ResolvedNeutralVoiceProfile(reference_audio, {}, {}),
+            ),
             character_lora=None,
         )
     ).attempt
     assert attempt is not None
+    attempt.voice_authority.bind_readiness(lambda: True)
+    assert coordinator.commit(attempt).outcome.value == "committed"
     monkeypatch.setattr(service, "_dispatch_next", lambda: None)
     monkeypatch.setattr(service, "_run_dispatch", lambda: None)
     cancellations: list[tuple[str, str]] = []
@@ -695,7 +792,7 @@ def test_a2_all_activation_owned_queue_types_share_exact_revocation(
         "queued generation",
         reference_audio,
         request_id="queued-generation",
-        activation_context=ActivationOwnedTtsRequestContext.capture(
+        activation_context=ActivationOwnedTtsRequestContext.capture_speech(
             attempt,
             operation_id="queued-generation",
         ),
@@ -863,9 +960,18 @@ def test_a2_generation_revoked_after_writer_reservation_never_crosses_wire(
     service = service_factory()
     coordinator = CharacterActivationCoordinator()
     attempt = coordinator.reactivate(
-        CharacterActivationPlan("a", "A", "instructions", None, None)
+        CharacterActivationPlan(
+            "a", "A", "instructions",
+            ResolvedVoiceProfile(
+                "voice-a", 1,
+                ResolvedNeutralVoiceProfile(reference_audio, {}, {}),
+            ),
+            None,
+        )
     ).attempt
     assert attempt is not None
+    attempt.voice_authority.bind_readiness(lambda: True)
+    assert coordinator.commit(attempt).outcome.value == "committed"
     stderr: list[str] = []
     cancellations: list[TtsCancellation] = []
     service.stderr_received.connect(stderr.append)
@@ -887,7 +993,7 @@ def test_a2_generation_revoked_after_writer_reservation_never_crosses_wire(
         "final boundary",
         reference_audio,
         request_id="pre-wire-revoked",
-        activation_context=ActivationOwnedTtsRequestContext.capture(
+        activation_context=ActivationOwnedTtsRequestContext.capture_speech(
             attempt,
             operation_id="pre-wire-revoked",
         ),

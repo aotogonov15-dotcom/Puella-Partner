@@ -873,6 +873,7 @@ class AssistantSpeechPipeline(QObject):
             and ownership.interaction_id == ownership.chat_request.request_id
             and ownership.activation is ownership.chat_request.activation
             and ownership.activation.has_authority
+            and ownership.activation.voice_authority.is_open
         )
 
     def _interaction_has_activation_authority(
@@ -1146,7 +1147,7 @@ class AssistantSpeechPipeline(QObject):
             if self._uses_submission_binding:
                 generate_kwargs["submission_token"] = submission_token
             if interaction.ownership is not None:
-                context = ActivationOwnedTtsRequestContext.capture(
+                context = ActivationOwnedTtsRequestContext.capture_speech(
                     interaction.ownership.activation,
                     operation_id=request_id,
                 )

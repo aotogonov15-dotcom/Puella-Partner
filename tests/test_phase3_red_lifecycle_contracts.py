@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 from app.main_window import MainWindow
 from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile, VoiceConfig
+from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
@@ -369,12 +370,18 @@ def make_window(
             character_id=profile.character_id,
             display_name=profile.display_name,
             instructions=profile.build_instructions(),
-            voice_profile=None,
+            voice_profile=ResolvedVoiceProfile(
+                "test-voice", 1,
+                ResolvedNeutralVoiceProfile(
+                    Path(profile.voice.reference_audio), {}, {}
+                ),
+            ),
             character_lora=None,
         )
     ).attempt
     assert activation is not None
     assert coordinator.commit(activation).outcome.value == "committed"
+    activation.voice_authority.bind_readiness(lambda: True)
     return MainWindow(
         character_profile=profile,
         chat_service=NeverRunChatService(),  # type: ignore[arg-type]

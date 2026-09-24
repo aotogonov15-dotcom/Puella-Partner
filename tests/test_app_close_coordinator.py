@@ -25,6 +25,7 @@ from PySide6.QtWidgets import QApplication
 from app.main_window import MainWindow
 from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile
+from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.models.character_session import (
     CharacterPreloadAttemptPhase,
     CharacterSessionState,
@@ -65,18 +66,28 @@ FAKE_TTS_WORKER = Path(__file__).parent / "fixtures" / "fake_tts_worker.py"
 
 def make_activated_window(**kwargs: object) -> MainWindow:
     """Supply an explicit committed activation to Chat-dependent C-C6 tests."""
+    test_voice_authority = bool(kwargs.pop("test_voice_authority", False))
     coordinator = CharacterActivationCoordinator()
+    voice = (
+        ResolvedVoiceProfile(
+            "test-voice", 1,
+            ResolvedNeutralVoiceProfile(Path("voice.wav"), {}, {}),
+        )
+        if test_voice_authority else None
+    )
     attempt = coordinator.accept(
         CharacterActivationPlan(
             character_id="default",
             display_name="まどか",
             instructions="You are Madoka.",
-            voice_profile=None,
+            voice_profile=voice,
             character_lora=None,
         )
     ).attempt
     assert attempt is not None
     assert coordinator.commit(attempt).outcome.value == "committed"
+    if voice is not None:
+        attempt.voice_authority.bind_readiness(lambda: True)
     return MainWindow(
         **kwargs,
         activation_coordinator=coordinator,
@@ -2873,7 +2884,9 @@ def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
 
     tts.generation_request_accepted.connect(cancel_before_pipeline)
     player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
-    window = make_activated_window(tts_service=tts, audio_player=player)
+    window = make_activated_window(
+        tts_service=tts, audio_player=player, test_voice_authority=True
+    )
     queue = window.audio_playback_queue
     pipeline = window.speech_pipeline
     assert queue is not None
@@ -3355,7 +3368,7 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
         owner = pipeline
         name = "invalidate_activation"
         request = ActivationOwnedChatRequest("partial-speech", window.chat_activation)
-        assert pipeline.begin_interaction(
+        assert not pipeline.begin_interaction(
             "partial-speech",
             chat_request=request,
             reference_audio=tmp_path / "unused-reference.wav",
@@ -3412,7 +3425,7 @@ def test_c6f2_real_c5_cleanup_retries_after_immediate_attempts(
     scheduler.run_all()
     assert len(observations) == 3
     if failed_owner == "speech":
-        assert speech_stop_calls == 1
+        assert speech_stop_calls == 0
     assert orchestrator.shutdown_cleanup_complete
     assert orchestrator.cleanup_obligation_count == 0
     assert close.shutdown_state is AppShutdownState.SAFE_TO_EXIT

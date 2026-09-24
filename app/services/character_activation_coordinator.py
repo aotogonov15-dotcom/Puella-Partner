@@ -20,6 +20,7 @@ from app.models.character_activation import (
     CharacterActivationPlan,
     CharacterDisplay,
     ExactActivationAdmission,
+    ExactVoiceStartAuthority,
     FailedSnapshot,
     NoCharacterSnapshot,
     ProductActivationSnapshot,
@@ -57,12 +58,22 @@ class ActivationAttempt:
         compare=False,
     )
     admission: ExactActivationAdmission = field(init=False, repr=False, compare=False)
+    voice_authority: ExactVoiceStartAuthority = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
             "admission",
             ExactActivationAdmission(self.activation_id),
+        )
+        object.__setattr__(
+            self,
+            "voice_authority",
+            ExactVoiceStartAuthority(
+                self.activation_id,
+                self.admission,
+                permits_voice=not self.plan.is_text_only,
+            ),
         )
 
     @property
@@ -84,6 +95,7 @@ class ActivationAttempt:
         # Admission closure is the first irreversible fact.  Cancellation and
         # callback-capable cleanup always happen after this method returns.
         self.admission.close(self.activation_id)
+        self.voice_authority.close()
         self._authority.invalidate()
 
 
@@ -231,6 +243,15 @@ class CharacterActivationCoordinator(QObject):
             and attempt.admits_new_work
             and self.has_authority(attempt)
             and self._failure is None
+        )
+
+    def can_start_speech(self, attempt: ActivationAttempt) -> bool:
+        """Observe exact committed voice authority without starting work."""
+
+        return bool(
+            attempt is self._current
+            and self.can_start_work(attempt)
+            and attempt.voice_authority.is_open
         )
 
     def can_start_activation(self, attempt: ActivationAttempt) -> bool:
@@ -500,6 +521,7 @@ class CharacterActivationCoordinator(QObject):
         stage: str,
     ) -> ActivationRequestResult:
         attempt = ActivationAttempt(ActivationId.create(), plan)
+        attempt.voice_authority.bind_current(lambda: self._current is attempt)
         target = self._target(attempt)
         from_display = self._from_display
         if self._current is not None:

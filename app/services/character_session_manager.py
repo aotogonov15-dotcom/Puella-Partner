@@ -228,8 +228,21 @@ class CharacterSessionManager(QObject):
             or expected_session.state is not CharacterSessionState.INITIALIZING
         ):
             return False
+        voice = activation.plan.voice_profile
+        if (
+            voice is None
+            or expected_session.spec.character_id != activation.plan.character_id
+            or expected_session.spec.voice_profile_id != voice.voice_profile_id
+            or expected_session.spec.voice_profile_revision != voice.revision
+        ):
+            return False
         self._work_admissions[expected_session] = (activation, authorize)
-        return self._work_admission_open(expected_session)
+        if not self._work_admission_open(expected_session):
+            return False
+        activation.voice_authority.bind_readiness(
+            lambda: self.session_readiness(expected_session)
+        )
+        return True
 
     def bind_failure_handoff(
         self,

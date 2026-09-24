@@ -255,6 +255,9 @@ def test_a17_m1_late_receipt_reentry_and_physical_barriers(
     session = sessions.reserve_session(plan)
     sessions.begin_session(session)
     activate_session(session_tts, session)
+    activation.voice_authority.bind_readiness(
+        lambda: sessions.session_readiness(session)
+    )
 
     speech_tts = SpeechTts()
     queue = DelayedReleaseQueue()

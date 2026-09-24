@@ -12,6 +12,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from app.main_window import MainWindow
 from app.models.character_activation import CharacterActivationPlan
 from app.models.character_profile import CharacterProfile, VoiceConfig
+from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.models.chat_timing import ChatTimingMetrics
 from app.services.activation_owned_chat import ActivationOwnedChatRequest
 from app.services.character_activation_coordinator import CharacterActivationCoordinator
@@ -338,20 +339,42 @@ def make_voice_config(enabled: bool = True) -> VoiceConfig:
 
 
 def make_activated_window(**kwargs: object) -> MainWindow:
-    """Give legacy Chat tests an explicit real TEXT_ONLY product activation."""
+    """Provide exact Chat binding and test-only ready voice for legacy UI tests."""
+    test_voice_authority = bool(kwargs.pop("test_voice_authority", False))
     profile = kwargs.get("character_profile")
     assert profile is None or isinstance(profile, CharacterProfile)
     coordinator = CharacterActivationCoordinator()
+    configured_voice = profile.voice if profile else None
+    resolved_voice = (
+        ResolvedVoiceProfile(
+            voice_profile_id=f"test-{profile.character_id}",
+            revision=1,
+            neutral=ResolvedNeutralVoiceProfile(
+                reference_audio=Path(configured_voice.reference_audio),
+                preprocessing={},
+                backend_options=configured_voice.settings,
+            ),
+        )
+        if configured_voice is not None and configured_voice.enabled
+        else None
+    )
+    if resolved_voice is None and test_voice_authority:
+        resolved_voice = ResolvedVoiceProfile(
+            "test-voice", 1,
+            ResolvedNeutralVoiceProfile(Path("voice.wav"), {}, {}),
+        )
     plan = CharacterActivationPlan(
         character_id=profile.character_id if profile else "default",
         display_name=profile.display_name if profile else "まどか",
         instructions=profile.build_instructions() if profile else DEFAULT_INSTRUCTIONS,
-        voice_profile=None,
+        voice_profile=resolved_voice,
         character_lora=None,
     )
     activation = coordinator.accept(plan).attempt
     assert activation is not None
     assert coordinator.commit(activation).outcome.value == "committed"
+    if resolved_voice is not None:
+        activation.voice_authority.bind_readiness(lambda: True)
     return MainWindow(
         **kwargs,
         activation_coordinator=coordinator,
@@ -862,7 +885,9 @@ def test_media_release_boundary_failure_retains_service_obligation(
         return request_id
 
     monkeypatch.setattr(service, "generate", accept_without_worker)
-    window = make_activated_window(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(
+        tts_service=service, audio_player=audio_player, test_voice_authority=True
+    )
     assert window._speech_pipeline is not None
     window._speech_pipeline.begin_interaction(
         "release-interaction",
@@ -1010,7 +1035,9 @@ def test_full_response_playback_releases_more_than_registry_limit(
 ) -> None:
     service = TtsService(output_dir=tmp_path / "outputs")
     audio_player = FakeAudioPlayer(auto_release=True)
-    window = make_activated_window(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(
+        tts_service=service, audio_player=audio_player, test_voice_authority=True
+    )
     accepted_ids: list[str] = []
     submission_tokens: list[TtsSubmissionToken] = []
 
@@ -1084,7 +1111,9 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
     )
     releases = []
     audio_player.source_released.connect(releases.append)
-    window = make_activated_window(tts_service=service, audio_player=audio_player)
+    window = make_activated_window(
+        tts_service=service, audio_player=audio_player, test_voice_authority=True
+    )
     accepted_ids: list[str] = []
     submission_tokens: list[TtsSubmissionToken] = []
 

@@ -21,7 +21,11 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
-from app.models.character_activation import ActivationId, ExactActivationAdmission
+from app.models.character_activation import (
+    ActivationId,
+    ExactActivationAdmission,
+    ExactVoiceStartAuthority,
+)
 from app.services.owned_wav_registry import (
     DEFAULT_CLEANUP_RETRY_DELAYS_MS,
     OwnedWavFact,
@@ -184,10 +188,16 @@ class ActivationOwnedTtsRequestContext:
     admission: ExactActivationAdmission
     operation_id: str
     character_session_id: str | None = None
+    voice_authority: ExactVoiceStartAuthority | None = None
 
     def __post_init__(self) -> None:
         if self.admission.activation_id != self.activation_id:
             raise ValueError("TTS activation context capability mismatch")
+        if self.voice_authority is not None and (
+            self.voice_authority.activation_id != self.activation_id
+            or self.voice_authority.admission is not self.admission
+        ):
+            raise ValueError("TTS voice authority capability mismatch")
         if not isinstance(self.operation_id, str) or not self.operation_id.strip():
             raise ValueError("TTS activation operation_id must not be empty")
         if self.character_session_id is not None and (
@@ -217,11 +227,42 @@ class ActivationOwnedTtsRequestContext:
             character_session_id,
         )
 
+    @classmethod
+    def capture_speech(
+        cls,
+        activation: object,
+        *,
+        operation_id: str,
+        character_session_id: str | None = None,
+    ) -> ActivationOwnedTtsRequestContext:
+        context = cls.capture(
+            activation,
+            operation_id=operation_id,
+            character_session_id=character_session_id,
+        )
+        authority = getattr(activation, "voice_authority", None)
+        if not isinstance(authority, ExactVoiceStartAuthority):
+            raise TypeError("speech TTS requires exact voice authority")
+        return cls(
+            context.activation_id,
+            context.admission,
+            context.operation_id,
+            context.character_session_id,
+            authority,
+        )
+
     @property
     def is_open(self) -> bool:
-        return self.admission.is_open
+        return self.admission.is_open and (
+            self.voice_authority is None or self.voice_authority.is_open
+        )
 
     def try_commit(self, boundary: str) -> bool:
+        if self.voice_authority is not None:
+            return self.voice_authority.try_commit_start(
+                self.activation_id,
+                f"{self.operation_id}:{boundary}",
+            )
         return self.admission.try_commit_start(
             self.activation_id,
             f"{self.operation_id}:{boundary}",
@@ -2060,6 +2101,11 @@ class TtsService(QObject):
             or context.character_session_id != character_session_id
         ):
             raise ValueError("TTS activation context correlation mismatch")
+        if (
+            isinstance(request, _QueuedGenerationRequest)
+            and context.voice_authority is None
+        ):
+            raise ValueError("activation-owned generation requires voice authority")
 
     @staticmethod
     def _request_admission_open(request: _QueuedRequest) -> bool:

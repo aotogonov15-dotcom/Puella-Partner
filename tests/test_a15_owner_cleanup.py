@@ -71,6 +71,9 @@ def test_a15_m1_mixed_partial_owner_cleanup_keeps_physical_barriers(
     sessions.begin_session(session)
     activate_session(session_tts, session)
     assert session.state is CharacterSessionState.ACTIVE
+    activation.voice_authority.bind_readiness(
+        lambda: sessions.session_readiness(session)
+    )
 
     speech_tts = SpeechTts()
     queue = DelayedReleaseQueue()
@@ -188,6 +191,9 @@ def test_a15_1000_partial_owner_failure_lifecycles(
         session = sessions.reserve_session(plan)
         sessions.begin_session(session)
         activate_session(session_tts, session)
+        activation.voice_authority.bind_readiness(
+            lambda: sessions.session_readiness(session)
+        )
 
         speech_tts = SpeechTts()
         queue = DelayedReleaseQueue()
