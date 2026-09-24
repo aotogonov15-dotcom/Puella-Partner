@@ -108,7 +108,6 @@ class MainWindow(QMainWindow):
 
         self.character_panel = CharacterPanel(portrait_path)
         self.chat_panel = ChatPanel()
-        self._character_profile = character_profile
         (
             self._activation_coordinator,
             self._chat_activation,
@@ -393,6 +392,20 @@ class MainWindow(QMainWindow):
             self._accepts_new_interactions
             and not self._is_closing
             and self._chat_request_registry.can_accept(self._chat_activation)
+        )
+
+    @property
+    def speech_available(self) -> bool:
+        """Project exact current Product Speech readiness without caching it."""
+
+        activation = self._chat_activation
+        return bool(
+            self._speech_pipeline is not None
+            and activation is not None
+            and not self._is_closing
+            and not self._shutdown_started
+            and self._activation_coordinator.current is activation
+            and self._activation_coordinator.can_start_speech(activation)
         )
 
     @property
@@ -779,7 +792,9 @@ class MainWindow(QMainWindow):
             if not self._owns_current_ui(record):
                 self._try_reclaim_chat_record(record)
                 return
-            if interaction_status is None:
+            if interaction_status is None or not self._speech_request_authorized(record):
+                if interaction_status is not None:
+                    self._speech_pipeline.invalidate_unauthorized_speech()
                 self._speech_pipeline.complete_text_only_interaction(
                     interaction_id,
                     reason="voice_disabled_or_unavailable",
@@ -1104,8 +1119,17 @@ class MainWindow(QMainWindow):
         return (
             self._chat_activation is activation
             and self._activation_coordinator.current is activation
-            and self._activation_coordinator.can_start_work(activation)
+            and self._activation_coordinator.can_start_speech(activation)
             and not self._is_closing
+        )
+
+    def _speech_request_authorized(self, record: _ChatInteractionRecord) -> bool:
+        """Require the registered reply owner and exact live voice authority."""
+
+        return bool(
+            self._owns_current_ui(record)
+            and self._chat_request_registry.is_authoritative(record.ownership)
+            and self.speech_available
         )
 
     def _refresh_chat_panel_state(self) -> None:
@@ -1123,47 +1147,29 @@ class MainWindow(QMainWindow):
         interaction_id = record.interaction_id
         if not self._owns_current_ui(record):
             return False
-        if (
-            self._character_profile is not None
-            and self._character_profile.character_id
-            != record.ownership.character_id
-        ):
-            # C-C3 must not route a newly bound character through an old
-            # profile's voice. C-C5 will bind the matching speech/session side.
-            return True
-        voice = self._character_profile.voice if self._character_profile is not None else None
-        if self._speech_pipeline is None:
-            return True
-        if voice is None or not voice.enabled:
+        if not self._speech_request_authorized(record):
+            if self._speech_pipeline is None:
+                return True
             previous_id = self._speech_pipeline.current_interaction_id
             if previous_id is not None:
                 self._speech_pipeline.cancel_interaction(previous_id)
             return self._owns_current_ui(record)
-
-        try:
-            reference_audio = voice.resolve_reference_audio(
-                Path(__file__).resolve().parents[1]
-            )
-        except ValueError as exc:
-            previous_id = self._speech_pipeline.current_interaction_id
-            if previous_id is not None:
-                self._speech_pipeline.cancel_interaction(previous_id)
-            if (
-                self._owns_current_ui(record)
-                and not self._current_chat_was_cancelled
-            ):
-                self.statusBar().showMessage(
-                    f"音声生成に失敗しました: {exc}", 5_000
-                )
+        voice = record.ownership.activation.plan.voice_profile
+        if voice is None:  # pragma: no cover - exact authority invariant
             return self._owns_current_ui(record)
-        accepted = self._speech_pipeline.begin_interaction(
+        reference_audio = voice.neutral.reference_audio
+        if not reference_audio.is_absolute():
+            reference_audio = Path(__file__).resolve().parents[1] / reference_audio
+        self._speech_pipeline.begin_interaction(
             interaction_id,
             chat_request=record.ownership,
             reference_audio=reference_audio,
-            settings=voice.settings,
+            settings=voice.neutral.effective_settings(),
             user_submitted_at=record.request_started_at,
         )
-        return accepted and self._owns_current_ui(record)
+        # A readiness loss or rejection at the frozen backend boundary must not
+        # cancel a still-authoritative Chat reply.
+        return self._owns_current_ui(record)
 
     def _on_speech_failed(self, failure: SpeechFailure) -> None:
         record = self._chat_records.get(failure.interaction_id)

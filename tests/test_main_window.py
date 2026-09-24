@@ -10,7 +10,11 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 
 from app.main_window import MainWindow
-from app.models.character_activation import CharacterActivationPlan
+from app.models.character_activation import (
+    ActivationCleanupStatus,
+    ActivationError,
+    CharacterActivationPlan,
+)
 from app.models.character_profile import CharacterProfile, VoiceConfig
 from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.models.chat_timing import ChatTimingMetrics
@@ -1378,3 +1382,289 @@ def test_playback_failure_keeps_completed_assistant_reply(qapp: QApplication) ->
 
     assert window.history_edit.toPlainText() == history_before
     assert "fake playback failure" in window.statusBar().currentMessage()
+
+
+def _e3_plan(name: str, *, voice: bool) -> CharacterActivationPlan:
+    resolved = (
+        ResolvedVoiceProfile(
+            f"voice-{name}",
+            1,
+            ResolvedNeutralVoiceProfile(Path("assets/private/test/reference.wav"), {}, {"seed": 4321}),
+        )
+        if voice
+        else None
+    )
+    return CharacterActivationPlan(name, name, name, resolved, None)
+
+
+def test_e3_ui_text_only_with_static_voice_keeps_chat_and_skips_speech(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    tts = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        activation_coordinator=coordinator,
+        chat_service=FakeChatService(replies=["text-only reply"]),
+        tts_service=tts,
+        audio_player=FakeAudioPlayer(),
+        thread_pool=SyncThreadPool(),
+    )
+    assert window.chat_activation is None
+    assert not window.accepts_new_interactions
+    assert not window.speech_available
+    assert not window.send_button.isEnabled()
+
+    attempt = coordinator.accept(_e3_plan("test", voice=False)).attempt
+    assert attempt is not None
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    assert window.bind_chat_activation(attempt)
+    assert window.accepts_new_interactions and window.send_button.isEnabled()
+    assert not window.speech_available
+
+    window.message_input.setText("text only")
+    window.send_current_message()
+    assert "text-only reply" in window.history_edit.toPlainText()
+    assert tts.requests == []
+    assert window.speech_pipeline is not None
+    assert window.speech_pipeline.interaction_metrics(
+        window._chat_interaction_id
+    ).status is SpeechInteractionStatus.TEXT_ONLY
+    assert not window.speech_pipeline.begin_interaction(
+        "wrong-chat",
+        chat_request=ActivationOwnedChatRequest("wrong-chat", attempt),
+        reference_audio=Path("voice.wav"),
+    )
+    assert tts.requests == []
+
+
+def test_e3_ui_voice_readiness_uses_exact_registered_chat_request(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    tts = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        activation_coordinator=coordinator,
+        chat_service=FakeChatService(replies=["pending reply", "ready reply"]),
+        tts_service=tts,
+        audio_player=FakeAudioPlayer(),
+        thread_pool=SyncThreadPool(),
+    )
+    attempt = coordinator.accept(_e3_plan("test", voice=True)).attempt
+    assert attempt is not None
+    ready = [False]
+    attempt.voice_authority.bind_readiness(lambda: ready[0])
+    assert coordinator.commit(attempt).outcome.value == "committed"
+    assert window.bind_chat_activation(attempt)
+    assert window.accepts_new_interactions and not window.speech_available
+
+    window.message_input.setText("pending")
+    window.send_current_message()
+    assert "pending reply" in window.history_edit.toPlainText()
+    assert tts.requests == []
+
+    ready[0] = True
+    assert window.speech_available
+    pipeline = window.speech_pipeline
+    assert pipeline is not None
+    passed: list[ActivationOwnedChatRequest] = []
+    product_begin = pipeline.begin_interaction
+
+    def record_product_begin(*args: object, **kwargs: object) -> bool:
+        passed.append(kwargs["chat_request"])
+        return product_begin(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "begin_interaction", record_product_begin)
+    monkeypatch.setattr(
+        pipeline,
+        "_begin_legacy_interaction",
+        lambda *args, **kwargs: pytest.fail("product UI called legacy Speech"),
+    )
+    window.message_input.setText("ready")
+    window.send_current_message()
+    assert "ready reply" in window.history_edit.toPlainText()
+    assert len(tts.requests) == 1
+    assert passed == [window._chat_interaction_ownership]
+    assert passed[0].activation is attempt
+    assert passed[0].activation_id == attempt.activation_id
+
+
+def test_e3_ui_same_character_transitions_failure_and_shutdown(
+    qapp: QApplication,
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    tts = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        activation_coordinator=coordinator,
+        tts_service=tts,
+        audio_player=FakeAudioPlayer(),
+    )
+
+    text = coordinator.accept(_e3_plan("test", voice=False)).attempt
+    assert text is not None
+    assert coordinator.commit(text).outcome.value == "committed"
+    assert window.bind_chat_activation(text)
+    assert not window.speech_available
+
+    voice = coordinator.reactivate(_e3_plan("test", voice=True)).attempt
+    assert voice is not None and voice.activation_id != text.activation_id
+    voice.voice_authority.bind_readiness(lambda: True)
+    assert coordinator.commit(voice).outcome.value == "committed"
+    assert window.bind_chat_activation(voice)
+    assert window.speech_available
+    window._on_activation_state_changed(None)  # stale notification re-queries current
+    assert window.chat_activation is voice and window.speech_available
+
+    text_again = coordinator.reactivate(_e3_plan("test", voice=False)).attempt
+    assert text_again is not None and text_again.activation_id != voice.activation_id
+    assert not window.speech_available
+    assert coordinator.commit(text_again).outcome.value == "committed"
+    assert window.bind_chat_activation(text_again)
+    assert window.accepts_new_interactions and not window.speech_available
+    window._on_activation_state_changed(None)
+    assert window.chat_activation is text_again and not window.speech_available
+    assert not window.speech_pipeline.begin_interaction(
+        "stale-voice",
+        chat_request=ActivationOwnedChatRequest("stale-voice", voice),
+        reference_audio=Path("voice.wav"),
+    )
+
+    failing = coordinator.reactivate(_e3_plan("other", voice=True)).attempt
+    assert failing is not None
+    assert coordinator.report_failure(
+        failing,
+        ActivationError("test_failure", "test"),
+        cleanup_status=ActivationCleanupStatus.COMPLETE,
+    )
+    assert window.chat_activation is None
+    assert not window.accepts_new_interactions and not window.speech_available
+    retry = coordinator.retry(failing).attempt
+    assert retry is not None and retry.activation_id != failing.activation_id
+    assert coordinator.commit(retry).outcome.value == "committed"
+    assert window.bind_chat_activation(retry)
+    assert not window.speech_available
+
+    window.begin_shutdown()
+    window._on_activation_state_changed(None)
+    window._on_reply_ready("stale-voice", "late")
+    assert not window.accepts_new_interactions
+    assert not window.speech_available
+    assert not window.send_button.isEnabled()
+    assert tts.requests == []
+
+
+def test_e3_1000_ui_authority_lifecycles(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = CharacterActivationCoordinator()
+    tts = FakeTtsService()
+    window = MainWindow(
+        character_profile=make_profile(voice=make_voice_config()),
+        activation_coordinator=coordinator,
+        chat_service=FakeChatService(replies=["stress reply"] * 100),
+        tts_service=tts,
+        audio_player=FakeAudioPlayer(),
+        thread_pool=SyncThreadPool(),
+    )
+    assert not window.speech_available
+    observed = {"text": 0, "pending": 0, "ready": 0, "failed": 0}
+    stale_enables = 0
+    product_speech_attempts = 0
+    text_chats = 0
+    voice_chats = 0
+    legacy_calls = 0
+    pipeline = window.speech_pipeline
+    assert pipeline is not None
+    product_begin = pipeline.begin_interaction
+
+    def count_product_begin(*args: object, **kwargs: object) -> bool:
+        nonlocal product_speech_attempts
+        product_speech_attempts += 1
+        return product_begin(*args, **kwargs)
+
+    def count_legacy_begin(*args: object, **kwargs: object) -> bool:
+        nonlocal legacy_calls
+        legacy_calls += 1
+        return False
+
+    monkeypatch.setattr(pipeline, "begin_interaction", count_product_begin)
+    monkeypatch.setattr(pipeline, "_begin_legacy_interaction", count_legacy_begin)
+    prior_attempt = None
+    prior_chat_id = None
+    for index in range(1000):
+        mode = index % 4
+        voice = mode in (1, 2, 3)
+        if index % 20 == 2:
+            a = coordinator.reactivate(_e3_plan("rapid-a", voice=False)).attempt
+            b = coordinator.reactivate(_e3_plan("rapid-b", voice=True)).attempt
+            assert a is not None and b is not None
+            assert not coordinator.can_start_speech(b)
+        attempt = coordinator.reactivate(_e3_plan(f"test-{index % 3}", voice=voice)).attempt
+        assert attempt is not None
+        if voice:
+            attempt.voice_authority.bind_readiness(lambda mode=mode: mode == 2)
+        if mode == 3:
+            assert coordinator.report_failure(
+                attempt,
+                ActivationError("stress_failure", "stress"),
+                cleanup_status=ActivationCleanupStatus.COMPLETE,
+            )
+            observed["failed"] += 1
+            assert window.chat_activation is None
+            assert not window.accepts_new_interactions
+        else:
+            assert coordinator.commit(attempt).outcome.value == "committed"
+            assert window.bind_chat_activation(attempt)
+            observed[("text", "pending", "ready")[mode]] += 1
+            assert window.accepts_new_interactions
+        expected_speech = mode == 2
+        assert window.speech_available == expected_speech
+        if prior_chat_id is not None:
+            history = window.history_edit.toPlainText()
+            window._on_reply_ready(prior_chat_id, "stale reply")
+            assert window.history_edit.toPlainText() == history
+        if prior_attempt is not None and mode == 2:
+            wrong_id = f"wrong-{index}"
+            assert not pipeline.begin_interaction(
+                wrong_id,
+                chat_request=ActivationOwnedChatRequest(wrong_id, prior_attempt),
+                reference_audio=Path("voice.wav"),
+            )
+        stale_snapshot = coordinator.snapshot
+        window._on_activation_state_changed(stale_snapshot)
+        if window.speech_available != expected_speech:
+            stale_enables += 1
+        assert window.speech_available == expected_speech
+        if mode != 3:
+            same = coordinator.accept(attempt.plan)
+            assert same.outcome.value == "no_op"
+            assert same.attempt is attempt
+            assert window.chat_activation is attempt
+        if mode in (0, 2) and index % 40 in (0, 2):
+            before_tts = len(tts.requests)
+            window.message_input.setText(f"stress {index}")
+            window.send_current_message()
+            assert "stress reply" in window.history_edit.toPlainText()
+            prior_chat_id = window._chat_interaction_id
+            if mode == 0:
+                text_chats += 1
+                assert len(tts.requests) == before_tts
+            else:
+                voice_chats += 1
+                assert len(tts.requests) == before_tts + 1
+        prior_attempt = attempt
+    assert observed == {"text": 250, "pending": 250, "ready": 250, "failed": 250}
+    assert stale_enables == 0
+    assert text_chats == voice_chats == 25
+    assert product_speech_attempts == voice_chats + 250
+    assert len(tts.requests) == voice_chats
+    assert legacy_calls == 0
+    window.begin_shutdown()
+    window._on_activation_state_changed(None)
+    if prior_chat_id is not None:
+        window._on_reply_ready(prior_chat_id, "post-shutdown")
+    pipeline.interaction_completed.emit(prior_chat_id or "stale")
+    assert not window.speech_available and not window.accepts_new_interactions
+    assert len(tts.requests) == voice_chats
