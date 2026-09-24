@@ -4328,6 +4328,19 @@ class TtsService(QObject):
             ):
                 return None
             previous = self._prepared_voice_binding
+            if previous == binding and self._source_binding_generation == source_generation:
+                # A generation may return a fresh wrapper for the same prepared
+                # realization. Keep the source token and READY publication only
+                # while the protected gate still owns that exact source.
+                source_fact = gate.realization if gate is not None else None
+                if gate is None or (
+                    source_fact is not None
+                    and source_fact.binding == previous
+                    and source_fact.reference_epoch == reference_epoch
+                    and source_fact.source_generation == source_generation
+                ):
+                    self._prepared_voice_binding = binding
+                    return binding
             if gate is not None and gate.publish_realization(
                 binding, reference_epoch, self._source_generation + 1
             ) is None:
