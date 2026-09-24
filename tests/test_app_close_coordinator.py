@@ -58,6 +58,7 @@ from app.services.tts_service import (
     TtsService,
 )
 from app.services.voice_profile_loader import VoiceProfileLoader
+from test_assistant_speech_pipeline import publish_test_readiness
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +89,7 @@ def make_activated_window(**kwargs: object) -> MainWindow:
     assert coordinator.commit(attempt).outcome.value == "committed"
     if voice is not None:
         attempt.voice_authority.bind_readiness(lambda: True)
+        publish_test_readiness(attempt)
     return MainWindow(
         **kwargs,
         activation_coordinator=coordinator,

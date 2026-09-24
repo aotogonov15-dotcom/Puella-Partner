@@ -39,6 +39,7 @@ from app.services.tts_service import (
     TtsGenerationResult,
 )
 from app.workers.chat_worker import ChatWorker
+from test_assistant_speech_pipeline import publish_test_readiness
 
 
 pytestmark = pytest.mark.phase3_red
@@ -382,6 +383,7 @@ def make_window(
     assert activation is not None
     assert coordinator.commit(activation).outcome.value == "committed"
     activation.voice_authority.bind_readiness(lambda: True)
+    publish_test_readiness(activation)
     return MainWindow(
         character_profile=profile,
         chat_service=NeverRunChatService(),  # type: ignore[arg-type]

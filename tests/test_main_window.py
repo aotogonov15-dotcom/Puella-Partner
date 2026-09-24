@@ -48,6 +48,7 @@ from app.services.owned_wav_registry import (
     OwnedWavState,
     OwnershipBoundaryError,
 )
+from test_assistant_speech_pipeline import publish_test_readiness
 
 
 class SyncThreadPool:
@@ -379,6 +380,7 @@ def make_activated_window(**kwargs: object) -> MainWindow:
     assert coordinator.commit(activation).outcome.value == "committed"
     if resolved_voice is not None:
         activation.voice_authority.bind_readiness(lambda: True)
+        publish_test_readiness(activation)
     return MainWindow(
         **kwargs,
         activation_coordinator=coordinator,
@@ -1462,6 +1464,7 @@ def test_e3_ui_voice_readiness_uses_exact_registered_chat_request(
     assert tts.requests == []
 
     ready[0] = True
+    publish_test_readiness(attempt)
     assert window.speech_available
     pipeline = window.speech_pipeline
     assert pipeline is not None
@@ -1508,6 +1511,7 @@ def test_e3_ui_same_character_transitions_failure_and_shutdown(
     voice = coordinator.reactivate(_e3_plan("test", voice=True)).attempt
     assert voice is not None and voice.activation_id != text.activation_id
     voice.voice_authority.bind_readiness(lambda: True)
+    publish_test_readiness(voice)
     assert coordinator.commit(voice).outcome.value == "committed"
     assert window.bind_chat_activation(voice)
     assert window.speech_available
@@ -1602,6 +1606,8 @@ def test_e3_1000_ui_authority_lifecycles(
         assert attempt is not None
         if voice:
             attempt.voice_authority.bind_readiness(lambda mode=mode: mode == 2)
+            if mode == 2:
+                publish_test_readiness(attempt)
         if mode == 3:
             assert coordinator.report_failure(
                 attempt,

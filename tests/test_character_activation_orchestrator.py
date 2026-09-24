@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
@@ -104,6 +105,22 @@ class FakeSessionManager(QObject):
         self.ready: set[str] = set()
         self.reserve_error: Exception | None = None
         self.before_retirement_emit: object | None = None
+        self.product_start_gate = None
+        self.work_attempts: dict[CharacterSession, ActivationAttempt] = {}
+
+    def attach_product_speech_start_gate(self, gate) -> None:
+        self.product_start_gate = gate
+        gate.attach_session_source()
+
+    def bind_work_admission(
+        self, session: CharacterSession, attempt: ActivationAttempt
+    ) -> bool:
+        self.work_attempts[session] = attempt
+        gate = self.product_start_gate
+        if gate is not None:
+            session._speech_start_gate = gate
+            gate.bind_session(session)
+        return True
 
     def install_active(self, plan: CharacterActivationPlan) -> CharacterSession:
         session = self.reserve_session(plan)
@@ -198,10 +215,25 @@ class FakeSessionManager(QObject):
         assert session is self.current_session
         session.state = CharacterSessionState.ACTIVE
         self.ready.add(session.character_session_id)
+        gate = self.product_start_gate
+        attempt = self.work_attempts.get(session)
+        if gate is not None and attempt is not None:
+            session.worker_generation = 1
+            session.runtime_generation = "fixture-runtime"
+            binding = SimpleNamespace(
+                worker_generation=1,
+                runtime_generation="fixture-runtime",
+                character_session_id=session.character_session_id,
+            )
+            session.neutral_binding = binding
+            gate.publish_realization(binding, 1)
+            assert gate.publish_ready(attempt, session, binding) is not None
         self.session_event.emit((session, "session_active"))
 
     def lose_readiness(self, session: CharacterSession) -> None:
         self.ready.discard(session.character_session_id)
+        if self.product_start_gate is not None:
+            self.product_start_gate.revoke_session(session)
 
     def fail_initialization(
         self,
@@ -508,6 +540,20 @@ def make_harness(*, a_text_only: bool = False) -> Harness:
     assert coordinator.commit(activation_a).outcome.value == "committed"
     sessions = FakeSessionManager()
     session_a = None if a_text_only else sessions.install_active(plan_a)
+    if session_a is not None:
+        gate = coordinator.speech_start_gate
+        gate.attach_session_source()
+        gate.bind_session(session_a)
+        session_a.worker_generation = 1
+        session_a.runtime_generation = "fixture-runtime"
+        binding = SimpleNamespace(
+            worker_generation=1,
+            runtime_generation="fixture-runtime",
+            character_session_id=session_a.character_session_id,
+        )
+        session_a.neutral_binding = binding
+        gate.publish_realization(binding, 1)
+        assert gate.publish_ready(activation_a, session_a, binding) is not None
     chat = FakeChatOwner(coordinator)
     speech = FakeSpeechOwner(coordinator)
     playback = FakePlaybackQueue()
@@ -549,6 +595,7 @@ def test_e4_real_session_readiness_controls_exact_speech_start() -> None:
         "e4-ready", chat_request=request, reference_audio=Path("voice-a.wav")
     )
     harness.sessions.lose_readiness(session)
+    harness.coordinator.speech_start_gate.revoke_session(session)
     assert not harness.coordinator.can_start_speech(activation)
     assert not speech.begin_interaction(
         "e4-not-ready",

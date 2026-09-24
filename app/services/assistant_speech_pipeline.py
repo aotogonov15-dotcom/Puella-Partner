@@ -303,6 +303,7 @@ class AssistantSpeechPipeline(QObject):
         self._interaction_chunks = interaction_chunks
         self._timer = timer
         self._activation_authorized = activation_authorized
+        self._product_start_gate = None
         self._current_interaction_id: str | None = None
         self._interactions: dict[str, _Interaction] = {}
         # ``_requests`` is the bounded compatibility/diagnostic view. Runtime
@@ -434,6 +435,14 @@ class AssistantSpeechPipeline(QObject):
     def close_admission(self) -> None:
         """Close normal begin/feed/refill admission without emitting signals."""
 
+        gate = self._product_start_gate
+        if gate is not None:
+            with gate.lock:
+                self._close_admission_unlocked()
+            return
+        self._close_admission_unlocked()
+
+    def _close_admission_unlocked(self) -> None:
         if not self._accepts_new_interactions:
             return
         self._accepts_new_interactions = False
@@ -446,8 +455,14 @@ class AssistantSpeechPipeline(QObject):
 
         # Commit admission closure and invalidate every in-progress begin before
         # cancellation crosses an external callback boundary.
-        self._closing = True
-        self.close_admission()
+        gate = self._product_start_gate
+        if gate is not None:
+            with gate.lock:
+                self._closing = True
+                self._close_admission_unlocked()
+        else:
+            self._closing = True
+            self._close_admission_unlocked()
         active = tuple(
             interaction
             for interaction in self._interactions.values()
@@ -573,6 +588,17 @@ class AssistantSpeechPipeline(QObject):
         if ownership is not None and type(registry) is not ActivationOwnedChatRequestRegistry:
             return False
 
+        product_gate = (
+            getattr(registry._coordinator, "speech_start_gate", None)
+            if registry is not None
+            else None
+        )
+        if product_gate is not None:
+            bound_gate = self._product_start_gate
+            if bound_gate is not None and bound_gate is not product_gate:
+                return False
+            self._product_start_gate = product_gate
+
         # Establish request-local ordering before any callback-capable
         # authorization or settings-copy boundary. A nested newer begin (or
         # shutdown) permanently makes this operation stale.
@@ -591,6 +617,17 @@ class AssistantSpeechPipeline(QObject):
             begin_generation,
         ):
             return False
+
+        gate = (
+            getattr(registry._coordinator, "speech_start_gate", None)
+            if registry is not None
+            else None
+        )
+        expected_readiness_revision = (
+            gate.snapshot_for_draft(ownership.activation)
+            if gate is not None and ownership is not None
+            else None
+        )
 
         voice = VoiceSnapshot.create(reference_audio, settings)
         if not self._begin_is_eligible(
@@ -659,12 +696,13 @@ class AssistantSpeechPipeline(QObject):
                     or interaction_id in self._interactions
                 ):
                     return False
-                self._current_interaction_id = interaction_id
                 self._interactions[interaction_id] = interaction
+                self._current_interaction_id = interaction_id
                 return True
 
             if not registry.commit_if_authoritative(
-                request, prepare_start, commit_start
+                request, prepare_start, commit_start,
+                expected_readiness_revision,
             ):
                 return False
         else:

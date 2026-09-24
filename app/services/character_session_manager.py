@@ -105,6 +105,7 @@ class CharacterSessionManager(QObject):
             legacy_project_root or Path(__file__).resolve().parents[2]
         ).resolve(strict=False)
         self._current: CharacterSession | None = None
+        self._product_speech_start_gate = None
         self._sessions: WeakValueDictionary[str, CharacterSession] = (
             WeakValueDictionary()
         )
@@ -146,6 +147,31 @@ class CharacterSessionManager(QObject):
         )
         tts_service.admission_closed.connect(self._on_service_admission_closed)
         tts_service.shutdown_started.connect(self._on_service_shutdown_started)
+
+    def attach_product_speech_start_gate(self, gate: object) -> None:
+        """Connect exact TTS source and Session publication to one start gate."""
+
+        existing = self._product_speech_start_gate
+        if existing is not None and existing is not gate:
+            raise RuntimeError("Product Speech start gate is already attached")
+        install = getattr(self._tts_service, "install_product_speech_start_gate", None)
+        if not callable(install):
+            return
+        install(gate)
+        self._product_speech_start_gate = gate
+        gate.attach_session_source()
+        session = self._current
+        if session is not None:
+            session._speech_start_gate = gate
+            gate.bind_session(session)
+            admission = self._work_admissions.get(session)
+            binding = session.neutral_binding
+            if (
+                admission is not None
+                and binding is not None
+                and self.session_readiness(session)
+            ):
+                gate.publish_ready(admission[0], session, binding)
 
     @property
     def current_session(self) -> CharacterSession | None:
@@ -210,6 +236,10 @@ class CharacterSessionManager(QObject):
         )
         session = CharacterSession(spec)
         self._sessions[session.character_session_id] = session
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            session._speech_start_gate = gate
+            gate.bind_session(session)
         self._current = session
         return session
 
@@ -1110,7 +1140,27 @@ class CharacterSessionManager(QObject):
                     ),
                 )
             return
-        session.activate(binding)
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            admission = self._work_admissions.get(session)
+            if (
+                admission is None
+                or session is not self._current
+                or not self._tts_service.is_prepared_voice_binding_current(binding)
+                or gate.publish_ready(admission[0], session, binding) is None
+            ):
+                self._fail_after_runtime(
+                    session,
+                    CharacterSessionFailure(
+                        code="invalid_prepare_completion",
+                        stage="neutral_prepare_failed",
+                        reason="publication_source_changed",
+                        message="neutral voice realizationがpublication前に失われました。",
+                    ),
+                )
+                return
+        else:
+            session.activate(binding)
         self._publish(session, "session_active")
         if (
             session is self._current
@@ -1480,7 +1530,7 @@ class CharacterSessionManager(QObject):
             and self._tts_service.worker_generation == session.worker_generation
             and self._tts_service.runtime_generation == session.runtime_generation
             and self._tts_service.character_session_id == session.character_session_id
-            and self._tts_service.prepared_voice_binding == binding
+            and self._tts_service.is_prepared_voice_binding_current(binding)
         )
 
     def _begin_service_unavailable_close(

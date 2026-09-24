@@ -27,6 +27,7 @@ from app.models.character_activation import (
     ShuttingDownSnapshot,
     TextOnlySnapshot,
 )
+from app.models.product_speech_start import ProductSpeechStartGate
 
 
 class _ActivationAuthority:
@@ -146,6 +147,7 @@ class CharacterActivationCoordinator(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._shutdown_started = False
+        self.speech_start_gate = ProductSpeechStartGate()
         self._desired: ActivationAttempt | None = None
         self._current: ActivationAttempt | None = None
         self._operation: ActivationOperation | None = None
@@ -246,12 +248,12 @@ class CharacterActivationCoordinator(QObject):
         )
 
     def can_start_speech(self, attempt: ActivationAttempt) -> bool:
-        """Observe exact committed voice authority without starting work."""
+        """Observe the protected published Product Speech readiness fact."""
 
         return bool(
             attempt is self._current
             and self.can_start_work(attempt)
-            and attempt.voice_authority.is_open
+            and self.speech_start_gate.snapshot_for_draft(attempt) is not None
         )
 
     def can_start_activation(self, attempt: ActivationAttempt) -> bool:
@@ -358,13 +360,27 @@ class CharacterActivationCoordinator(QObject):
                 ActivationCommitReason.STALE_OR_INVALID,
             )
 
-        self._current = attempt
-        self._desired = None
-        self._operation = None
-        self._failure = None
-        self._failed_attempt = None
-        self._cleanup_status = None
-        self._from_display = None
+        with self.speech_start_gate.lock:
+            with attempt.admission._scoped_start_guard(
+                attempt.activation_id
+            ) as open_admission:
+                if (
+                    self._shutdown_started
+                    or self._desired is not attempt
+                    or not open_admission
+                ):
+                    return ActivationCommitResult(
+                        ActivationCommitOutcome.REJECTED,
+                        ActivationCommitReason.STALE_OR_INVALID,
+                    )
+                self._current = attempt
+                self._desired = None
+                self._operation = None
+                self._failure = None
+                self._failed_attempt = None
+                self._cleanup_status = None
+                self._from_display = None
+                self.speech_start_gate.set_current(attempt)
         self._emit_snapshot()
         return ActivationCommitResult(
             ActivationCommitOutcome.COMMITTED,
@@ -392,15 +408,19 @@ class CharacterActivationCoordinator(QObject):
 
         target = self._target(attempt)
         failure = ActivationFailure(target=target, error=error)
-        attempt._invalidate_authority()
-        if attempt is self._desired:
-            self._desired = None
-        if attempt is self._current:
-            self._current = None
-        self._operation = None
-        self._failure = failure
-        self._failed_attempt = attempt
-        self._cleanup_status = cleanup_status
+        with self.speech_start_gate.lock:
+            if self._shutdown_started or not self.has_authority(attempt):
+                return False
+            attempt._invalidate_authority()
+            self.speech_start_gate.revoke_attempt(attempt)
+            if attempt is self._desired:
+                self._desired = None
+            if attempt is self._current:
+                self._current = None
+            self._operation = None
+            self._failure = failure
+            self._failed_attempt = attempt
+            self._cleanup_status = cleanup_status
         handoff = self._failure_handoff
         if handoff is not None:
             handed_off_status = handoff(attempt, error, cleanup_status)
@@ -446,13 +466,17 @@ class CharacterActivationCoordinator(QObject):
         # Commit the product shutdown facts without crossing a callback-capable
         # boundary. Admission and old authority must already be irreversible
         # when an execution-layer closer re-enters this coordinator.
-        self._shutdown_transition_active = True
-        self._shutdown_started = True
-        self._invalidate(self._desired)
-        self._invalidate(self._current)
-        self._desired = None
-        self._current = None
-        self._operation = None
+        with self.speech_start_gate.lock:
+            if self._shutdown_started or self._shutdown_transition_active:
+                return False
+            self._shutdown_transition_active = True
+            self._shutdown_started = True
+            self.speech_start_gate.shutdown()
+            self._invalidate(self._desired)
+            self._invalidate(self._current)
+            self._desired = None
+            self._current = None
+            self._operation = None
         try:
             for close_admission in tuple(self._shutdown_admission_closers):
                 try:
@@ -521,6 +545,7 @@ class CharacterActivationCoordinator(QObject):
         stage: str,
     ) -> ActivationRequestResult:
         attempt = ActivationAttempt(ActivationId.create(), plan)
+        attempt.voice_authority._bind_start_gate(self.speech_start_gate)
         attempt.voice_authority.bind_current(lambda: self._current is attempt)
         target = self._target(attempt)
         from_display = self._from_display
@@ -533,16 +558,23 @@ class CharacterActivationCoordinator(QObject):
         prepare = self._work_admission_preparer
         if prepare is not None:
             prepare(attempt)
-        self._invalidate(self._desired)
-        self._invalidate(self._current)
-        self._current = None
-        attempt._open_work_admission()
-        self._desired = attempt
-        self._operation = ActivationOperation(target=target, stage=stage)
-        self._failure = None
-        self._failed_attempt = None
-        self._cleanup_status = None
-        self._from_display = from_display
+        with self.speech_start_gate.lock:
+            if self._shutdown_started:
+                return self._request_rejected(
+                    ActivationRequestReason.SHUTDOWN_STARTED
+                )
+            self._invalidate(self._desired)
+            self._invalidate(self._current)
+            self.speech_start_gate.set_current(None)
+            self._current = None
+            attempt._open_work_admission()
+            self._desired = attempt
+            self.speech_start_gate.set_candidate(attempt)
+            self._operation = ActivationOperation(target=target, stage=stage)
+            self._failure = None
+            self._failed_attempt = None
+            self._cleanup_status = None
+            self._from_display = from_display
         self._emit_snapshot()
         return ActivationRequestResult(
             ActivationRequestOutcome.ACCEPTED,

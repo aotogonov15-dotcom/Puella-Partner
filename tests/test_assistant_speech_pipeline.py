@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -370,6 +371,40 @@ def voice_plan(name: str, instructions: str = "instructions") -> CharacterActiva
 
 def bind_test_voice(attempt: ActivationAttempt) -> None:
     attempt.voice_authority.bind_readiness(lambda: True)
+    publish_test_readiness(attempt)
+
+
+def publish_test_readiness(attempt: ActivationAttempt) -> None:
+    """Give isolated Speech fixtures an explicit published source/Session."""
+
+    gate = attempt.voice_authority._start_gate
+    if gate is None:
+        return
+
+    class Session:
+        def __init__(self) -> None:
+            self.character_session_id = f"fixture-{attempt.activation_id.value}"
+            self.worker_generation = 1
+            self.runtime_generation = "fixture-runtime"
+            self.state = SimpleNamespace(value="initializing")
+            self.neutral_binding = None
+
+        def activate(self, binding) -> None:
+            self.neutral_binding = binding
+            self.state = SimpleNamespace(value="active")
+
+    session = Session()
+    binding = SimpleNamespace(
+        worker_generation=1,
+        runtime_generation="fixture-runtime",
+        character_session_id=session.character_session_id,
+        prepared_voice_id=f"fixture-voice-{attempt.activation_id.value}",
+        reference_revision="fixture-reference",
+    )
+    gate.attach_session_source()
+    gate.bind_session(session)
+    gate.publish_realization(binding, 1)
+    assert gate.publish_ready(attempt, session, binding) is not None
 
 
 def committed_voice(
@@ -643,6 +678,8 @@ def test_e4_deterministic_1000_exact_voice_authority_lifecycles(
             attempt = coordinator.reactivate(voice_plan("a")).attempt
             assert attempt is not None
             attempt.voice_authority.bind_readiness(lambda: scenario != 2)
+            if scenario != 2:
+                publish_test_readiness(attempt)
             assert coordinator.commit(attempt).outcome.value == "committed"
         assert attempt is not None
         assert attempt.activation_id not in activation_ids

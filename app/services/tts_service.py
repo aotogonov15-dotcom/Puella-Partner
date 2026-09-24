@@ -1082,6 +1082,28 @@ class TtsService(QObject):
         self._prepared_voice_binding: PreparedVoiceBinding | None = None
         self._intended_reference: VoiceReferenceSnapshot | None = None
         self._reference_epoch = 0
+        self._product_speech_start_gate = None
+
+    def install_product_speech_start_gate(self, gate: object) -> None:
+        """Attach the coordinator's narrow realization publication domain."""
+
+        existing = self._product_speech_start_gate
+        if existing is not None and existing is not gate:
+            raise RuntimeError("Product Speech start gate is already attached")
+        self._product_speech_start_gate = gate
+        if self._closing or not self._accepts_new_requests:
+            gate.close_source_admission()
+            return
+        binding = self._prepared_voice_binding
+        if binding is not None and self.is_prepared_voice_binding_current(binding):
+            gate.publish_realization(binding, self._reference_epoch)
+
+    @property
+    def product_speech_realization(self):
+        """Pure protected source snapshot; no binding mutation or signal."""
+
+        gate = self._product_speech_start_gate
+        return gate.realization if gate is not None else None
 
     @property
     def is_running(self) -> bool:
@@ -1291,6 +1313,9 @@ class TtsService(QObject):
 
         if not self._accepts_new_requests:
             return
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            gate.close_source_admission()
         self._accepts_new_requests = False
         # Close each accepted legacy capability before a synchronous observer
         # can reenter the pending worker-start continuation.
@@ -3869,6 +3894,9 @@ class TtsService(QObject):
     ) -> None:
         if reference == self._intended_reference:
             return
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            gate.revoke_realization()
         self._intended_reference = reference
         self._reference_epoch += 1
         self._invalidate_prepared_voice_binding("voice configuration changed")
@@ -3941,6 +3969,9 @@ class TtsService(QObject):
         binding = self._prepared_voice_binding
         if binding is None:
             return
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            gate.revoke_realization()
         transition = self._prepare_binding_invalidation_retirement(binding)
         retirement = self._runtime_retirement
         if (
@@ -4152,6 +4183,10 @@ class TtsService(QObject):
                 runtime_generation=runtime_generation,
             ):
                 return False
+        if worker.runtime_generation != runtime_generation:
+            gate = self._product_speech_start_gate
+            if gate is not None:
+                gate.revoke_realization()
         worker.runtime_generation = runtime_generation
         return True
 
@@ -4193,6 +4228,9 @@ class TtsService(QObject):
             character_session_id=character_session_id,
         )
         self._prepared_voice_binding = binding
+        gate = self._product_speech_start_gate
+        if gate is not None:
+            gate.publish_realization(binding, self._reference_epoch)
         logger.info(
             "Prepared voice binding %s (%s, worker_generation=%s, handle=%s...)",
             "replaced" if previous is not None else "installed",
@@ -4732,16 +4770,19 @@ class TtsService(QObject):
                 worker.protocol_version = protocol_version_value
                 worker.capabilities = capabilities
                 if runtime_generation is None:
-                    worker.runtime_generation = None
                     self._invalidate_prepared_voice_binding(
                         "legacy preload has no runtime generation"
                     )
+                    worker.runtime_generation = None
                 worker.character_session_mode = (
                     character_session_mode
                     or request.character_session_mode
                     or "legacy"
                 )
                 worker.character_state = character_state or "unclaimed"
+                gate = self._product_speech_start_gate
+                if gate is not None:
+                    gate.revoke_realization()
                 worker.character_session_id = None
                 worker.character_voice_kind = None
                 worker.capability_negotiation_complete = True
@@ -4832,6 +4873,9 @@ class TtsService(QObject):
             if worker.request_timer is not None:
                 worker.request_timer.stop()
             self._active = None
+            gate = self._product_speech_start_gate
+            if gate is not None:
+                gate.revoke_realization()
             worker.character_state = character_state
             worker.character_session_id = character_session_id
             worker.character_voice_kind = voice_kind
@@ -6728,6 +6772,9 @@ class TtsService(QObject):
             return None
         transition = self._generation_transition
         if transition is None:
+            gate = self._product_speech_start_gate
+            if gate is not None:
+                gate.revoke_realization()
             process_was_running = (
                 worker.process.state() != QProcess.ProcessState.NotRunning
             )

@@ -100,6 +100,7 @@ class CharacterSession:
         "spec",
         "state",
         "worker_generation",
+        "_speech_start_gate",
     )
 
     def __init__(self, spec: CharacterSessionSpec) -> None:
@@ -120,6 +121,7 @@ class CharacterSession:
         self._retirement_handoff_complete = False
         self._retirement_handoff_in_flight = False
         self._targeted_close_in_flight = False
+        self._speech_start_gate = None
         self._terminal_after_retirement: CharacterSessionState | None = None
 
     @property
@@ -187,6 +189,17 @@ class CharacterSession:
         *,
         terminal_state: CharacterSessionState = CharacterSessionState.CLOSED,
     ) -> None:
+        gate = self._speech_start_gate
+        if gate is not None:
+            with gate.lock:
+                gate.revoke_session(self)
+                self._begin_closing_unlocked(terminal_state=terminal_state)
+            return
+        self._begin_closing_unlocked(terminal_state=terminal_state)
+
+    def _begin_closing_unlocked(
+        self, *, terminal_state: CharacterSessionState
+    ) -> None:
         if terminal_state not in {
             CharacterSessionState.CLOSED,
             CharacterSessionState.FAILED,
@@ -234,6 +247,18 @@ class CharacterSession:
 
     def fail_without_runtime(self, failure: CharacterSessionFailure) -> None:
         """Fail logically without asserting that physical ownership is absent."""
+
+        gate = self._speech_start_gate
+        if gate is not None:
+            with gate.lock:
+                gate.revoke_session(self)
+                self._fail_without_runtime_unlocked(failure)
+            return
+        self._fail_without_runtime_unlocked(failure)
+
+    def _fail_without_runtime_unlocked(
+        self, failure: CharacterSessionFailure
+    ) -> None:
 
         if self.state is not CharacterSessionState.INITIALIZING:
             raise RuntimeError(f"cannot fail session from {self.state.value}")

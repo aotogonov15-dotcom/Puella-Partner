@@ -9,10 +9,11 @@ configuration.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from threading import RLock
-from typing import Callable, TypeAlias
+from typing import TYPE_CHECKING, Callable, Iterator, TypeAlias
 from uuid import uuid4
 
 from app.models.character_profile import CharacterProfile
@@ -22,6 +23,9 @@ from app.models.voice_profile import (
     ResolvedVoiceProfile,
     freeze_mapping,
 )
+
+if TYPE_CHECKING:
+    from app.models.product_speech_start import ProductSpeechStartGate
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +102,13 @@ class ExactActivationAdmission:
         with self._lock:
             return activation_id == self._activation_id and self._state == "open"
 
+    @contextmanager
+    def _scoped_start_guard(self, activation_id: ActivationId) -> Iterator[bool]:
+        """Internal composed-start leaf; C-C5 public API remains unchanged."""
+
+        with self._lock:
+            yield activation_id == self._activation_id and self._state == "open"
+
 
 class ExactVoiceStartAuthority:
     """Revocable Speech start authority for one immutable activation plan.
@@ -108,7 +119,7 @@ class ExactVoiceStartAuthority:
 
     __slots__ = (
         "activation_id", "admission", "_permits_voice", "_readiness",
-        "_current", "_closed",
+        "_current", "_closed", "_start_gate",
     )
 
     def __init__(
@@ -124,6 +135,14 @@ class ExactVoiceStartAuthority:
         self._readiness: Callable[[], bool] | None = None
         self._current: Callable[[], bool] | None = None
         self._closed = False
+        self._start_gate: ProductSpeechStartGate | None = None
+
+    @property
+    def permits_voice(self) -> bool:
+        return self._permits_voice
+
+    def _bind_start_gate(self, gate: ProductSpeechStartGate) -> None:
+        self._start_gate = gate
 
     def bind_current(self, current: Callable[[], bool]) -> None:
         if self._closed or self._current is not None:
@@ -140,6 +159,15 @@ class ExactVoiceStartAuthority:
         self._readiness = readiness
 
     def close(self) -> None:
+        gate = self._start_gate
+        if gate is None:
+            self._close_locked()
+        else:
+            with gate.lock:
+                self._close_locked()
+                gate.revoke_attempt_readiness(self.activation_id)
+
+    def _close_locked(self) -> None:
         self._closed = True
         self._readiness = None
         self._current = None

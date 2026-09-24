@@ -197,6 +197,11 @@ class CharacterActivationOrchestrator(QObject):
         super().__init__(parent)
         self._coordinator = coordinator
         self._session_manager = session_manager
+        attach_start_gate = getattr(
+            session_manager, "attach_product_speech_start_gate", None
+        )
+        if callable(attach_start_gate):
+            attach_start_gate(coordinator.speech_start_gate)
         self._chat_owner = chat_owner
         self._speech_owner = speech_owner
         self._playback_queue = playback_queue

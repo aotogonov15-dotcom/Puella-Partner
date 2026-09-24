@@ -94,17 +94,19 @@ class ActivationOwnedChatRequestRegistry:
     def is_authoritative(self, request: ActivationOwnedChatRequest) -> bool:
         """Validate exact request registration and its captured activation."""
 
+        if not self._coordinator.can_start_work(request.activation):
+            return False
         with self._lock:
             return self._is_authoritative_locked(request)
 
     def _is_authoritative_locked(self, request: ActivationOwnedChatRequest) -> bool:
-        # The coordinator check can re-enter application code. Check the live
-        # identity last so a synchronous release during that check wins.
+        # Pure identity inspection. Final Speech commit calls this under R;
+        # coordinator callbacks must have run before R/G/A protection.
         return (
             request._owning_registry is self
             and request.activation_id == request.activation.activation_id
             and request.character_id == request.activation.plan.character_id
-            and self._coordinator.can_start_work(request.activation)
+            and request.admission is request.activation.admission
             and self._requests.get(request.request_id) is request
         )
 
@@ -113,6 +115,7 @@ class ActivationOwnedChatRequestRegistry:
         request: ActivationOwnedChatRequest,
         prepare: Callable[[], bool],
         commit: Callable[[], bool],
+        expected_readiness_revision: int | None = None,
     ) -> bool:
         """Serialize a Speech start commit with exact Chat release.
 
@@ -123,10 +126,31 @@ class ActivationOwnedChatRequestRegistry:
 
         if not prepare():
             return False
+        if not self._coordinator.can_start_work(request.activation):
+            return False
         with self._lock:
             if not self._is_authoritative_locked(request):
                 return False
-            return commit()
+            gate = getattr(self._coordinator, "speech_start_gate", None)
+            if gate is None:
+                # Isolated Speech fixtures without a product coordinator.
+                with request.admission._scoped_start_guard(
+                    request.activation_id
+                ) as open_admission:
+                    return bool(
+                        open_admission
+                        and not request.activation.voice_authority._closed
+                        and commit()
+                    )
+            with gate.lock:
+                with request.admission._scoped_start_guard(
+                    request.activation_id
+                ) as open_admission:
+                    if not open_admission or not gate.allows_start_locked(
+                        request.activation, expected_readiness_revision
+                    ):
+                        return False
+                    return commit()
 
     def release(self, request: ActivationOwnedChatRequest) -> bool:
         """Release only the exact request's local ownership record."""
