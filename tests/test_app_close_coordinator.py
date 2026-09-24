@@ -979,6 +979,7 @@ def test_real_producers_reject_work_in_first_global_state_callback(
         window.send_current_message()
         pipeline_begin_rejected = not pipeline.begin_interaction(
             "late-pipeline",
+            chat_request=None,
             reference_audio=reference,
         )
         try:
@@ -1087,7 +1088,7 @@ def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
         tts.generate("late speech", request_id="c6f4-late", no_ref=True)
         tts._run_dispatch()
         speech_accepted = pipeline.begin_interaction(
-            "c6f4-speech", reference_audio=reference
+            "c6f4-speech", chat_request=None, reference_audio=reference
         )
         tts.preload(reference, request_id="c6f4-preload")
         tts.claim_character(

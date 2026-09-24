@@ -388,6 +388,44 @@ def service_factory(qapp: QApplication, tmp_path: Path):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_e3_01_unbound_product_speech_cannot_reach_legacy_start_authority(
+    service_factory,
+    reference_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = service_factory()
+    monkeypatch.setattr(service, "_dispatch_next", lambda: None)
+    pipeline = AssistantSpeechPipeline(
+        service, RecordingPlaybackQueue(),  # type: ignore[arg-type]
+    )
+    interaction_id = "e3-unbound-product"
+    try:
+        begun = pipeline.begin_interaction(
+            interaction_id, reference_audio=reference_audio,
+        )
+    except TypeError:
+        begun = False
+    pipeline.feed_delta(interaction_id, "所有権のない音声生成を拒否します。")
+    pipeline.finish_interaction(interaction_id, "所有権のない音声生成を拒否します。")
+    requests = tuple(service._accepted_requests.values())
+    legacy_authorities = sum(
+        request.legacy_start_authority is not None for request in requests
+    )
+    process_commits = sum(
+        service._try_commit_request_start(request, "process-start")
+        for request in requests
+    )
+    wire_sends = sum(
+        service._try_commit_request_start(request, "wire-send")
+        for request in requests
+    )
+
+    assert service._current_worker is None
+    assert (begun, len(requests), legacy_authorities, process_commits, wire_sends) == (
+        False, 0, 0, 0, 0,
+    )
+
+
 def test_initial_preload_state_is_not_started(service_factory) -> None:
     service = service_factory()
 
@@ -1920,7 +1958,7 @@ def test_accepted_callback_reentrant_cancel_registers_before_physical_completion
     )
     pipeline_box.append(pipeline)
     interaction_id = f"reentrant-accept-{_iteration}"
-    assert pipeline.begin_interaction(
+    assert pipeline._begin_legacy_interaction(
         interaction_id,
         reference_audio=reference_audio,
     )
@@ -1965,7 +2003,7 @@ def test_accepted_callback_duplicate_rejection_cannot_fail_original_interaction(
         ahead_chunks=1,
     )
     interaction_id = f"duplicate-during-accept-{_iteration}"
-    assert pipeline.begin_interaction(
+    assert pipeline._begin_legacy_interaction(
         interaction_id,
         reference_audio=reference_audio,
     )
@@ -2006,7 +2044,7 @@ def test_accepted_callback_can_begin_new_interaction_without_cross_releasing_slo
         nested_started = True
         pipeline = pipeline_box[0]
         nested_id = f"nested-B-{_iteration}"
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             nested_id,
             reference_audio=reference_audio,
         )
@@ -2022,7 +2060,7 @@ def test_accepted_callback_can_begin_new_interaction_without_cross_releasing_slo
     )
     pipeline_box.append(pipeline)
     original_id = f"original-A-{_iteration}"
-    assert pipeline.begin_interaction(
+    assert pipeline._begin_legacy_interaction(
         original_id,
         reference_audio=reference_audio,
     )
@@ -2062,7 +2100,7 @@ def test_reentrant_same_id_acceptance_binds_to_exact_source_pipeline(
         if len(accepted) != 1:
             return
         pipelines["A"].cancel_interaction("A")
-        assert pipelines["B"].begin_interaction(
+        assert pipelines["B"]._begin_legacy_interaction(
             "B",
             reference_audio=reference_audio,
         )
@@ -2087,7 +2125,7 @@ def test_reentrant_same_id_acceptance_binds_to_exact_source_pipeline(
         lambda: SimpleNamespace(hex="shared-X"),
     )
 
-    assert pipelines["A"].begin_interaction(
+    assert pipelines["A"]._begin_legacy_interaction(
         "A",
         reference_audio=reference_audio,
     )
@@ -2129,7 +2167,7 @@ def test_three_level_reentrant_same_id_acceptance_keeps_each_source(
     accepted: list[TtsAcceptedRequestIdentity] = []
 
     def submit(name: str) -> None:
-        assert pipelines[name].begin_interaction(
+        assert pipelines[name]._begin_legacy_interaction(
             name,
             reference_audio=reference_audio,
         )
@@ -2208,7 +2246,7 @@ def test_shutdown_during_accepted_callback_settles_exact_submission(
         "app.services.assistant_speech_pipeline.uuid4",
         lambda: SimpleNamespace(hex="shutdown-X"),
     )
-    assert pipeline.begin_interaction("A", reference_audio=reference_audio)
+    assert pipeline._begin_legacy_interaction("A", reference_audio=reference_audio)
     text = "accepted callback中のshutdownを確認する十分に長い文章です。"
 
     pipeline.feed_delta("A", text)
@@ -2305,7 +2343,7 @@ def test_reused_textual_id_keeps_each_accepted_reservation_isolated(
 
     for iteration in range(10):
         interaction_id = f"reused-identity-{iteration}"
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             interaction_id,
             reference_audio=reference_audio,
         )
@@ -2383,7 +2421,7 @@ def test_pipeline_discards_registered_active_success_during_shutdown(
     shutdowns: list[bool] = []
     service.stderr_received.connect(stderr.append)
     service.shutdown_finished.connect(lambda: shutdowns.append(True))
-    pipeline.begin_interaction("closing", reference_audio=reference_audio)
+    pipeline._begin_legacy_interaction("closing", reference_audio=reference_audio)
     pipeline.feed_delta("closing", "__slow__")
     pipeline.finish_interaction("closing", "__slow__")
     initial = pipeline.chunks_for_interaction("closing")

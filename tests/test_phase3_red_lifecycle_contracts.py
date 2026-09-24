@@ -280,7 +280,7 @@ class NeverRunChatService:
 
 
 def begin(pipeline: AssistantSpeechPipeline, interaction_id: str) -> None:
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         interaction_id,
         reference_audio=Path(f"voice-{interaction_id}.wav"),
         settings={"seed": 1},

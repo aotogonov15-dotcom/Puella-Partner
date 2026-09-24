@@ -501,12 +501,53 @@ class AssistantSpeechPipeline(QObject):
             return historical[1] if historical is not None else ()
         return tuple(chunk.snapshot() for chunk in interaction.chunks)
 
-    @tracks_quiescence
     def begin_interaction(
         self,
         interaction_id: str,
         *,
-        chat_request: ActivationOwnedChatRequest | None = None,
+        chat_request: ActivationOwnedChatRequest,
+        reference_audio: Path | str,
+        settings: Mapping[str, Any] | None = None,
+        user_submitted_at: float | None = None,
+    ) -> bool:
+        """Start product Speech for one exact Chat request and activation."""
+
+        if not isinstance(chat_request, ActivationOwnedChatRequest):
+            return False
+        return self._begin_interaction(
+            interaction_id,
+            ownership=SpeechInteractionOwnership(chat_request),
+            reference_audio=reference_audio,
+            settings=settings,
+            user_submitted_at=user_submitted_at,
+        )
+
+    def _begin_legacy_interaction(
+        self,
+        interaction_id: str,
+        *,
+        reference_audio: Path | str,
+        settings: Mapping[str, Any] | None = None,
+        user_submitted_at: float | None = None,
+    ) -> bool:
+        """Explicit compatibility entry for non-product Speech test harnesses."""
+
+        if self._activation_authorized is not None:
+            return False
+        return self._begin_interaction(
+            interaction_id,
+            ownership=None,
+            reference_audio=reference_audio,
+            settings=settings,
+            user_submitted_at=user_submitted_at,
+        )
+
+    @tracks_quiescence
+    def _begin_interaction(
+        self,
+        interaction_id: str,
+        *,
+        ownership: SpeechInteractionOwnership | None,
         reference_audio: Path | str,
         settings: Mapping[str, Any] | None = None,
         user_submitted_at: float | None = None,
@@ -517,13 +558,6 @@ class AssistantSpeechPipeline(QObject):
             raise ValueError("interaction_id must not be empty")
         if interaction_id in self._interactions:
             raise ValueError("interaction_id is already registered")
-        if self._activation_authorized is not None and chat_request is None:
-            return False
-        ownership = (
-            SpeechInteractionOwnership(chat_request)
-            if chat_request is not None
-            else None
-        )
         if (
             ownership is not None
             and (

@@ -302,7 +302,7 @@ def make_pipeline(**limits: int) -> tuple[AssistantSpeechPipeline, FakeTtsServic
 
 
 def begin(pipeline: AssistantSpeechPipeline, interaction_id: str = "A") -> None:
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         interaction_id,
         reference_audio=Path("voice-a.wav"),
         settings={"seed": 1},
@@ -426,7 +426,7 @@ def test_e4_03_unbound_and_04_voice_pending_are_denied(qapp: QApplication) -> No
     pipeline, tts, _queue = make_pipeline()
     pipeline._activation_authorized = coordinator.can_start_work
     assert not pipeline.begin_interaction(
-        "no-bound-request", reference_audio=Path("voice.wav")
+        "no-bound-request", chat_request=None, reference_audio=Path("voice.wav")
     )
     unbound = ActivationOwnedChatRequest("unbound", make_activation("orphan"))
     assert not pipeline.begin_interaction(
@@ -750,7 +750,7 @@ def test_shutdown_reentrancy_invalidates_in_progress_and_nested_begins(
 ) -> None:
     for iteration in range(10):
         pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             f"A-{iteration}",
             reference_audio=Path("voice-a.wav"),
         )
@@ -763,14 +763,14 @@ def test_shutdown_reentrancy_invalidates_in_progress_and_nested_begins(
                 return
             pipeline.shutdown()
             nested_results.append(
-                pipeline.begin_interaction(
+                pipeline._begin_legacy_interaction(
                     f"C-{iteration}",
                     reference_audio=Path("voice-c.wav"),
                 )
             )
 
         tts.generation_cancelled.connect(shutdown_and_try_nested_begin)
-        committed = pipeline.begin_interaction(
+        committed = pipeline._begin_legacy_interaction(
             f"B-{iteration}",
             reference_audio=Path("voice-b.wav"),
         )
@@ -797,7 +797,7 @@ def test_logical_failure_keeps_old_physical_ahead_slot_until_completion(
         pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
         a_id = f"A-{iteration}"
         b_id = f"B-{iteration}"
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             a_id,
             reference_audio=Path("voice-a.wav"),
         )
@@ -806,7 +806,7 @@ def test_logical_failure_keeps_old_physical_ahead_slot_until_completion(
         tts.pending.remove(old_request_id)
         tts.active_id = old_request_id
 
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             b_id,
             reference_audio=Path("voice-b.wav"),
         )
@@ -850,7 +850,7 @@ def test_duplicate_rejection_and_stale_completion_cannot_release_old_slot(
         pipeline, tts, _queue = make_pipeline(ahead_chunks=2)
         a_id = f"accepted-A-{iteration}"
         b_id = f"new-B-{iteration}"
-        assert pipeline.begin_interaction(a_id, reference_audio=Path("voice-a.wav"))
+        assert pipeline._begin_legacy_interaction(a_id, reference_audio=Path("voice-a.wav"))
         stream_sentences(pipeline, 1, a_id)
         old_request_id = request_ids(tts)[0]
         old_identity = tts.identities[old_request_id]
@@ -869,7 +869,7 @@ def test_duplicate_rejection_and_stale_completion_cannot_release_old_slot(
         assert pipeline.interaction_status(a_id) is SpeechInteractionStatus.ACTIVE
         assert old_identity in pipeline._physical_tts_requests
 
-        assert pipeline.begin_interaction(b_id, reference_audio=Path("voice-b.wav"))
+        assert pipeline._begin_legacy_interaction(b_id, reference_audio=Path("voice-b.wav"))
         stream_sentences(pipeline, 3, b_id)
         assert len(tts.requests) == 2
         assert len(pipeline._physical_tts_requests) == 2
@@ -913,7 +913,7 @@ def test_physical_completion_requires_exact_accepted_identity(
     for iteration in range(10):
         pipeline, tts, _queue = make_pipeline(ahead_chunks=1)
         interaction_id = f"identity-authority-{iteration}"
-        assert pipeline.begin_interaction(
+        assert pipeline._begin_legacy_interaction(
             interaction_id,
             reference_audio=Path("voice-a.wav"),
         )
@@ -989,7 +989,7 @@ def test_completed_history_does_not_block_pipeline_quiescence(
     pipeline.shutdown()
     assert pipeline.is_quiescent()
     assert observations == [True]
-    assert not pipeline.begin_interaction(
+    assert not pipeline._begin_legacy_interaction(
         "late",
         reference_audio=Path("voice-late.wav"),
     )
@@ -1827,7 +1827,7 @@ def test_cancelled_or_failed_interaction_never_refills_or_revives_on_finish(
 def test_voice_is_snapshotted_per_interaction(qapp: QApplication) -> None:
     pipeline, tts, _queue = make_pipeline()
     settings = {"seed": 1, "nested": {"speed": 2}}
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         "A", reference_audio="voice-a.wav", settings=settings
     )
     settings["seed"] = 99
@@ -1836,7 +1836,7 @@ def test_voice_is_snapshotted_per_interaction(qapp: QApplication) -> None:
     assert tts.requests[0]["reference_audio"] == Path("voice-a.wav").resolve()
     assert tts.requests[0]["settings"] == {"seed": 1, "nested": {"speed": 2}}
 
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         "B", reference_audio="voice-b.wav", settings={"seed": 2}
     )
     pipeline.feed_delta("B", SENTENCES[1] + "次の")
@@ -2011,7 +2011,7 @@ def test_mismatch_is_targeted_and_reentrant_cancellation_accepts_new_interaction
         if nested:
             return
         nested.append(
-            pipeline.begin_interaction(
+            pipeline._begin_legacy_interaction(
                 "B",
                 reference_audio=Path("voice-b.wav"),
             )
@@ -2039,7 +2039,7 @@ def test_first_and_final_playback_metrics_are_correlated_and_exactly_once(
 ) -> None:
     timer = SequenceTimer([104.0])
     pipeline, tts, queue = make_pipeline(timer=timer)
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         "A",
         reference_audio=Path("voice-a.wav"),
         user_submitted_at=100.0,
@@ -2164,7 +2164,7 @@ def test_stale_started_cancel_and_failure_do_not_write_completion_metrics(
     qapp: QApplication,
 ) -> None:
     pipeline, tts, queue = make_pipeline(timer=SequenceTimer([101.0, 102.0]))
-    pipeline.begin_interaction(
+    pipeline._begin_legacy_interaction(
         "A", reference_audio=Path("voice-a.wav"), user_submitted_at=100.0
     )
     stream_sentences(pipeline, 1)
@@ -2583,6 +2583,7 @@ def test_c4_speech_admission_requires_exact_immutable_chat_owner(
 
     assert not pipeline.begin_interaction(
         "missing-owner",
+        chat_request=None,
         reference_audio=Path("voice.wav"),
     )
     chat_request = ActivationOwnedChatRequest("interaction-a", activation)
