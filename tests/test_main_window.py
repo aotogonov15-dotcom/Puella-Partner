@@ -173,6 +173,10 @@ class FakeTtsService(QObject):
         settings: dict[str, object],
         *,
         request_id: str | None = None,
+        activation_context: object | None = None,
+        character_session_id: str | None = None,
+        worker_generation: int | None = None,
+        runtime_generation: str | None = None,
     ) -> str:
         request_id = request_id or "tts-request"
         self.requests.append(
@@ -885,6 +889,7 @@ def test_media_release_boundary_failure_retains_service_obligation(
         *,
         request_id: str,
         submission_token: TtsSubmissionToken,
+        **_provenance: object,
     ) -> str:
         accepted_ids.append(request_id)
         submission_tokens.append(submission_token)
@@ -1053,6 +1058,7 @@ def test_full_response_playback_releases_more_than_registry_limit(
         *,
         request_id: str,
         submission_token: TtsSubmissionToken,
+        **_provenance: object,
     ) -> str:
         accepted_ids.append(request_id)
         submission_tokens.append(submission_token)
@@ -1128,6 +1134,7 @@ def test_sync_play_failure_does_not_cleanup_before_failed_source_release(
         *,
         request_id: str,
         submission_token: TtsSubmissionToken,
+        **_provenance: object,
     ) -> str:
         accepted_ids.append(request_id)
         submission_tokens.append(submission_token)

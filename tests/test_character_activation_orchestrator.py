@@ -224,6 +224,8 @@ class FakeSessionManager(QObject):
                 worker_generation=1,
                 runtime_generation="fixture-runtime",
                 character_session_id=session.character_session_id,
+                prepared_voice_id=f"fixture-voice-{session.character_session_id}",
+                reference_revision="fixture-reference",
             )
             session.neutral_binding = binding
             gate.publish_realization(binding, 1)
@@ -550,6 +552,8 @@ def make_harness(*, a_text_only: bool = False) -> Harness:
             worker_generation=1,
             runtime_generation="fixture-runtime",
             character_session_id=session_a.character_session_id,
+            prepared_voice_id=f"fixture-voice-{session_a.character_session_id}",
+            reference_revision="fixture-reference",
         )
         session_a.neutral_binding = binding
         gate.publish_realization(binding, 1)

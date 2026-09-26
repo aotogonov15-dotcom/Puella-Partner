@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING
 
+from app.models.character_activation import ActivationId
+
 if TYPE_CHECKING:
     from app.services.character_activation_coordinator import ActivationAttempt
     from app.models.character_session import CharacterSession
@@ -36,6 +38,22 @@ class ReadinessPublication:
     binding: PreparedVoiceBinding
     source_revision: int
     revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechStartProvenance:
+    """Immutable identities selected by one successful Product Speech start."""
+
+    activation_id: ActivationId
+    character_session_id: str
+    worker_generation: int
+    runtime_generation: str
+    prepared_voice_id: str
+    reference_revision: str
+    reference_epoch: int
+    source_generation: int | None
+    source_revision: int
+    readiness_revision: int
 
 
 class ProductSpeechStartGate:
@@ -265,6 +283,34 @@ class ProductSpeechStartGate:
             and publication.binding == source.binding
             and publication.session.state.value == "active"
             and publication.session.neutral_binding == publication.binding
+        )
+
+    def start_provenance_locked(
+        self, attempt: ActivationAttempt, expected_revision: int | None
+    ) -> SpeechStartProvenance | None:
+        """Copy the same protected READY identities after the final start check.
+
+        Caller holds G. This reads only immutable fields and never queries a
+        Session manager, TTS service, or callback-capable source.
+        """
+
+        if not self.allows_start_locked(attempt, expected_revision):
+            return None
+        publication = self._readiness
+        source = self._source
+        assert publication is not None and source is not None
+        binding = publication.binding
+        return SpeechStartProvenance(
+            activation_id=attempt.activation_id,
+            character_session_id=publication.character_session_id,
+            worker_generation=publication.worker_generation,
+            runtime_generation=publication.runtime_generation,
+            prepared_voice_id=binding.prepared_voice_id,
+            reference_revision=binding.reference_revision,
+            reference_epoch=source.reference_epoch,
+            source_generation=source.source_generation,
+            source_revision=publication.source_revision,
+            readiness_revision=publication.revision,
         )
 
     def _revoke_locked(self) -> None:

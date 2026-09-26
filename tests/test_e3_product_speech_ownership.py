@@ -37,6 +37,9 @@ class ContextTts(FakeTtsService):
         *,
         request_id: str,
         activation_context: ActivationOwnedTtsRequestContext | None = None,
+        character_session_id: str | None = None,
+        worker_generation: int | None = None,
+        runtime_generation: str | None = None,
     ) -> str:
         self.contexts.append(activation_context)
         return super().generate(

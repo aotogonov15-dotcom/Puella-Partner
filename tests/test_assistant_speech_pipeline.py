@@ -96,6 +96,10 @@ class FakeTtsService(QObject):
         settings: object,
         *,
         request_id: str,
+        activation_context: object | None = None,
+        character_session_id: str | None = None,
+        worker_generation: int | None = None,
+        runtime_generation: str | None = None,
     ) -> str:
         self.requests.append(
             {

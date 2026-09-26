@@ -17,6 +17,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Signal
 
 from app.models.character_activation import ActivationId
+from app.models.product_speech_start import SpeechStartProvenance
 from app.models.chat_timing import log_chat_timing
 from app.services.activation_owned_chat import (
     ActivationOwnedChatRequest,
@@ -202,6 +203,7 @@ class _Interaction:
     ownership: SpeechInteractionOwnership | None
     voice: VoiceSnapshot | None
     chunker: StreamingTextChunker
+    start_provenance: SpeechStartProvenance | None = None
     status: SpeechInteractionStatus = SpeechInteractionStatus.ACTIVE
     chunks: list[_SpeechChunkRecord] = field(default_factory=list)
     backlog: deque[_SpeechChunkRecord] = field(default_factory=deque)
@@ -696,6 +698,16 @@ class AssistantSpeechPipeline(QObject):
                     or interaction_id in self._interactions
                 ):
                     return False
+                provenance = (
+                    gate.start_provenance_locked(
+                        ownership.activation, expected_readiness_revision
+                    )
+                    if gate is not None
+                    else None
+                )
+                if gate is not None and provenance is None:
+                    return False
+                interaction.start_provenance = provenance
                 self._interactions[interaction_id] = interaction
                 self._current_interaction_id = interaction_id
                 return True
@@ -1256,11 +1268,30 @@ class AssistantSpeechPipeline(QObject):
             if self._uses_submission_binding:
                 generate_kwargs["submission_token"] = submission_token
             if interaction.ownership is not None:
+                provenance = interaction.start_provenance
                 context = ActivationOwnedTtsRequestContext.capture_speech(
                     interaction.ownership.activation,
                     operation_id=request_id,
+                    character_session_id=(
+                        provenance.character_session_id if provenance is not None else None
+                    ),
                 )
-                if self._generate_accepts_activation_context():
+                if provenance is not None:
+                    if not self._generate_accepts_explicit_product_context():
+                        self._stop_interaction(
+                            interaction,
+                            SpeechInteractionStatus.FAILED,
+                            "tts_provenance_unsupported",
+                            "Product TTS requires exact Session generation fields.",
+                            notify=True,
+                        )
+                        return
+                    generate_kwargs["activation_context"] = context
+                    generate_kwargs["character_session_id"] = provenance.character_session_id
+                    generate_kwargs["worker_generation"] = provenance.worker_generation
+                    generate_kwargs["runtime_generation"] = provenance.runtime_generation
+                elif self._generate_accepts_activation_context():
+                    # Isolated Speech-only fixtures have no Product start gate.
                     generate_kwargs["activation_context"] = context
             # This is the local submission boundary.  Before it, revocation
             # can authoritatively resolve the prepared indexes as never sent;
@@ -1296,6 +1327,20 @@ class AssistantSpeechPipeline(QObject):
             parameter.kind is Parameter.VAR_KEYWORD
             for parameter in parameters.values()
         )
+
+    def _generate_accepts_explicit_product_context(self) -> bool:
+        """Require the four existing exact TTS fields for Product Speech."""
+
+        try:
+            parameters = signature(self._tts_service.generate).parameters
+        except (TypeError, ValueError):
+            return False
+        if any(parameter.kind is Parameter.VAR_KEYWORD for parameter in parameters.values()):
+            return True
+        return {
+            "activation_context", "character_session_id",
+            "worker_generation", "runtime_generation",
+        } <= parameters.keys()
 
     @tracks_quiescence
     def _on_generation_submission_accepted(
