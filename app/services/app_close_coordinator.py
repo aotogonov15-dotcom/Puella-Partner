@@ -262,11 +262,14 @@ class AppCloseCoordinator(QObject):
 
         self._initializing_shutdown = True
         try:
-            # Compose the app latch with the existing Product start authority.
-            # All three mutations are bounded and callback-free; the historical
-            # admission closers and their notifications run after G is released.
+            # Compose the app latch with the existing Product and TTS start
+            # authorities. These mutations are bounded and callback-free;
+            # admission notifications and shutdown closers run after G is
+            # released.
             product_coordinator = getattr(self._window, "activation_coordinator", None)
             gate = getattr(product_coordinator, "speech_start_gate", None)
+            latch_product = getattr(product_coordinator, "latch_shutdown", None)
+            latch_tts = getattr(self._tts_service, "latch_admission_closed", None)
             if gate is not None:
                 with gate.lock:
                     gate.shutdown()
@@ -275,8 +278,16 @@ class AppCloseCoordinator(QObject):
                         and self._pipeline._product_start_gate in (None, gate)
                     ):
                         self._pipeline._close_admission_unlocked()
+                    if callable(latch_product):
+                        latch_product()
+                    if callable(latch_tts):
+                        latch_tts()
                     self._state = AppCloseState.DRAINING
             else:
+                if callable(latch_product):
+                    latch_product()
+                if callable(latch_tts):
+                    latch_tts()
                 self._state = AppCloseState.DRAINING
             for close_admission in self._admission_steps:
                 close_admission()

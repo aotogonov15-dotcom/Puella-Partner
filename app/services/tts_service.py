@@ -1048,6 +1048,8 @@ class TtsService(QObject):
         self._queue: deque[_QueuedRequest] = deque()
         self._stderr_tail = ""
         self._accepts_new_requests = True
+        self._admission_lock = RLock()
+        self._admission_closed_notified = False
         self._closing = False
         self._shutdown_request_id: str | None = None
         self._shutdown_acknowledged = False
@@ -1338,19 +1340,40 @@ class TtsService(QObject):
     def close_admission(self) -> None:
         """Close normal admission and publish the one-way logical barrier."""
 
-        if not self._accepts_new_requests:
-            return
-        gate = self._product_speech_start_gate
-        if gate is not None:
-            gate.close_source_admission()
-        self._accepts_new_requests = False
-        # Close each accepted legacy capability before a synchronous observer
-        # can reenter the pending worker-start continuation.
-        for request in tuple(self._accepted_requests.values()):
-            authority = request.legacy_start_authority
-            if authority is not None:
-                authority.close()
+        self.latch_admission_closed()
+        with self._admission_guard():
+            if self._admission_closed_notified:
+                return
+            self._admission_closed_notified = True
         self.admission_closed.emit()
+
+    def _admission_guard(self):
+        """Use the Product start domain when attached, otherwise the local one."""
+
+        gate = self._product_speech_start_gate
+        return gate.lock if gate is not None else self._admission_lock
+
+    def latch_admission_closed(self) -> None:
+        """Close existing TTS authorities without callbacks or signals.
+
+        AppClose composes this command with its DRAINING publication while
+        holding the Product start gate. The later close_admission() publishes
+        the notification after that protected transition has ended.
+        """
+
+        with self._admission_guard():
+            if not self._accepts_new_requests:
+                return
+            gate = self._product_speech_start_gate
+            if gate is not None:
+                gate.close_source_admission()
+            self._accepts_new_requests = False
+            # Close each accepted legacy capability before a synchronous
+            # observer can reenter its pending worker-start continuation.
+            for request in tuple(self._accepted_requests.values()):
+                authority = request.legacy_start_authority
+                if authority is not None:
+                    authority.close()
 
     @property
     def owned_wavs(self) -> OwnedWavRegistry:
@@ -2120,11 +2143,10 @@ class TtsService(QObject):
             runtime_generation=runtime_generation,
         )
 
-    @staticmethod
-    def _request_allocation_eligible(request: _QueuedRequest) -> bool:
+    def _request_allocation_eligible(self, request: _QueuedRequest) -> bool:
         """Whether this request may justify allocating a fresh worker."""
 
-        if not TtsService._request_admission_open(request):
+        if not self._request_admission_open(request):
             return False
         if isinstance(request, _QueuedPreloadRequest):
             return True
@@ -2132,11 +2154,10 @@ class TtsService(QObject):
         # generation and may never manufacture a replacement Runtime.
         return getattr(request, "character_session_id", None) is None
 
-    @staticmethod
-    def _preload_work_admission_open(request: _QueuedPreloadRequest) -> bool:
+    def _preload_work_admission_open(self, request: _QueuedPreloadRequest) -> bool:
         """Inspect the exact attempt guard without consulting product pointers."""
 
-        return TtsService._request_admission_open(request)
+        return self._request_admission_open(request)
 
     @staticmethod
     def _validate_activation_context(
@@ -2159,9 +2180,8 @@ class TtsService(QObject):
         ):
             raise ValueError("activation-owned generation requires voice authority")
 
-    @staticmethod
-    def _request_admission_open(request: _QueuedRequest) -> bool:
-        if request.terminal_kind is not None:
+    def _request_admission_open(self, request: _QueuedRequest) -> bool:
+        if not self._accepts_new_requests or request.terminal_kind is not None:
             return False
         context = request.activation_context
         if context is not None:
@@ -2178,30 +2198,45 @@ class TtsService(QObject):
         request: _QueuedRequest,
         boundary: str,
     ) -> bool:
-        if request.acceptance_order == 0 or request.terminal_kind is not None:
+        if (
+            not self._accepts_new_requests
+            or request.acceptance_order == 0
+            or request.terminal_kind is not None
+        ):
             return False
         context = request.activation_context
-        if context is not None:
-            committed = context.try_commit(boundary)
-        else:
-            authority = request.legacy_start_authority
-            committed = bool(
-                authority is not None
-                and authority.try_commit(request.request_id, request.acceptance_order)
-            )
-        if committed and boundary == "process-start":
-            worker = self._current_worker
+        # Exact voice readiness may invoke a bound predicate. Evaluate it
+        # outside the shared gate, then commit against AppClose below.
+        if context is not None and not context.try_commit(boundary):
+            return False
+        with self._admission_guard():
             if (
-                worker is not None
-                and self._matches_worker_identity(worker)
-                and worker.startup_request is request
-                and not worker.authoritatively_finalized
+                not self._accepts_new_requests
+                or request.acceptance_order == 0
+                or request.terminal_kind is not None
             ):
-                # Publish ownership before a caller can observe the successful
-                # commit or reenter retirement at the start-call boundary.
-                worker.process_start_committed = True
-                worker.start_handoff_in_flight = True
-        return committed
+                return False
+            if context is None:
+                authority = request.legacy_start_authority
+                committed = bool(
+                    authority is not None
+                    and authority.try_commit(request.request_id, request.acceptance_order)
+                )
+            else:
+                committed = True
+            if committed and boundary == "process-start":
+                worker = self._current_worker
+                if (
+                    worker is not None
+                    and self._matches_worker_identity(worker)
+                    and worker.startup_request is request
+                    and not worker.authoritatively_finalized
+                ):
+                    # Publish ownership before a caller can observe the successful
+                    # commit or reenter retirement at the start-call boundary.
+                    worker.process_start_committed = True
+                    worker.start_handoff_in_flight = True
+            return committed
 
     def _cancel_revoked_preload_requests(self) -> None:
         """Compatibility name for universal exact-attempt queue reclamation."""

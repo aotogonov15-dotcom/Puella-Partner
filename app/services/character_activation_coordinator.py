@@ -159,6 +159,7 @@ class CharacterActivationCoordinator(QObject):
         self._snapshot_dispatch_pending = False
         self._shutdown_admission_closers: list[Callable[[], object]] = []
         self._shutdown_transition_active = False
+        self._shutdown_closers_started = False
         self._work_admission_preparer: Callable[[ActivationAttempt], object] | None = (
             None
         )
@@ -460,8 +461,31 @@ class CharacterActivationCoordinator(QObject):
     def begin_shutdown(self) -> bool:
         """Latch shutdown and invalidate every product activation authority."""
 
-        if self._shutdown_started or self._shutdown_transition_active:
+        if not self._shutdown_started and not self.latch_shutdown():
             return False
+        with self.speech_start_gate.lock:
+            if not self._shutdown_started or self._shutdown_closers_started:
+                return False
+            self._shutdown_closers_started = True
+
+        try:
+            for close_admission in tuple(self._shutdown_admission_closers):
+                try:
+                    close_admission()
+                except Exception:
+                    # One integration must never prevent shutdown publication.
+                    continue
+        finally:
+            self._shutdown_transition_active = False
+        self._emit_snapshot()
+        return True
+
+    def latch_shutdown(self) -> bool:
+        """Commit existing Product shutdown facts without invoking callbacks.
+
+        AppClose may compose this with its DRAINING latch under the shared
+        Speech start gate; begin_shutdown later runs the registered closers.
+        """
 
         # Commit the product shutdown facts without crossing a callback-capable
         # boundary. Admission and old authority must already be irreversible
@@ -477,16 +501,6 @@ class CharacterActivationCoordinator(QObject):
             self._desired = None
             self._current = None
             self._operation = None
-        try:
-            for close_admission in tuple(self._shutdown_admission_closers):
-                try:
-                    close_admission()
-                except Exception:
-                    # One integration must never prevent shutdown publication.
-                    continue
-        finally:
-            self._shutdown_transition_active = False
-        self._emit_snapshot()
         return True
 
     def register_shutdown_admission_closer(
@@ -495,13 +509,16 @@ class CharacterActivationCoordinator(QObject):
     ) -> bool:
         """Register a narrow pre-publication closer for an execution boundary."""
 
-        if close_admission in self._shutdown_admission_closers:
-            return True
-        if self._shutdown_started or self._shutdown_transition_active:
-            close_admission()
-            return False
-        self._shutdown_admission_closers.append(close_admission)
-        return True
+        with self.speech_start_gate.lock:
+            if close_admission in self._shutdown_admission_closers:
+                return True
+            if not self._shutdown_started and not self._shutdown_transition_active:
+                self._shutdown_admission_closers.append(close_admission)
+                return True
+        # A concurrent latch must release G before a callback-capable closer
+        # can run, even when registration itself arrived during shutdown.
+        close_admission()
+        return False
 
     def register_work_admission_preparer(
         self,
