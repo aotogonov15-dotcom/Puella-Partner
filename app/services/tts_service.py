@@ -2637,6 +2637,21 @@ class TtsService(QObject):
             character_session_id=character_session_id,
         )
 
+        # Explicit activation origin + missing Product provenance = reject.
+        # Context-free direct callers use the legacy generation contract.
+        # Optional Session metadata never changes either request's origin.
+        if activation_context is not None and (
+            character_session_id is None
+            or worker_generation is None
+            or runtime_generation is None
+        ):
+            self._emit_failure(
+                request,
+                "invalid_request",
+                "activation-owned generation requires exact Session, worker, and Runtime provenance.",
+            )
+            return request_id
+
         if self._closing or not self._accepts_new_requests:
             self._emit_failure(
                 request,

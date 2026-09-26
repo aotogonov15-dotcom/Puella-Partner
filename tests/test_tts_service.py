@@ -143,11 +143,14 @@ def test_e4_09_11_speech_tts_start_checks_exact_voice_at_each_boundary(
     ready = [True]
     voice.voice_authority.bind_readiness(lambda: ready[0])
     assert coordinator.commit(voice).outcome.value == "committed"
+    monkeypatch.setattr(service, "_explicit_session_is_current", lambda **_: True)
     context = ActivationOwnedTtsRequestContext.capture_speech(
-        voice, operation_id="e4-voice-tts"
+        voice, operation_id="e4-voice-tts", character_session_id="e4-session"
     )
     service.generate(
         "permitted speech", reference_audio, request_id="e4-voice-tts",
+        character_session_id="e4-session", worker_generation=1,
+        runtime_generation="e4-runtime",
         activation_context=context,
     )
     assert service.queued_request_count == 1
@@ -790,6 +793,7 @@ def test_a2_all_activation_owned_queue_types_share_exact_revocation(
     assert coordinator.commit(attempt).outcome.value == "committed"
     monkeypatch.setattr(service, "_dispatch_next", lambda: None)
     monkeypatch.setattr(service, "_run_dispatch", lambda: None)
+    monkeypatch.setattr(service, "_explicit_session_is_current", lambda **_: True)
     cancellations: list[tuple[str, str]] = []
     service.preload_cancelled.connect(
         lambda event: cancellations.append(("preload", event.request_id))
@@ -833,7 +837,11 @@ def test_a2_all_activation_owned_queue_types_share_exact_revocation(
         activation_context=ActivationOwnedTtsRequestContext.capture_speech(
             attempt,
             operation_id="queued-generation",
+            character_session_id="queued-session",
         ),
+        character_session_id="queued-session",
+        worker_generation=1,
+        runtime_generation="1" * 32,
     )
     claim = _QueuedCharacterClaimRequest(
         request_id="queued-claim",
@@ -992,23 +1000,19 @@ def test_a2_process_started_reentry_revocation_blocks_preload_wire_send(
 def test_a2_generation_revoked_after_writer_reservation_never_crosses_wire(
     qapp: QApplication,
     service_factory,
-    reference_audio: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = service_factory()
+    manager, profiles = make_real_character_manager(service, tmp_path)
     coordinator = CharacterActivationCoordinator()
-    attempt = coordinator.reactivate(
-        CharacterActivationPlan(
-            "a", "A", "instructions",
-            ResolvedVoiceProfile(
-                "voice-a", 1,
-                ResolvedNeutralVoiceProfile(reference_audio, {}, {}),
-            ),
-            None,
-        )
-    ).attempt
+    plan = manager.resolve_activation(profiles["a"])
+    attempt = coordinator.accept(plan).attempt
     assert attempt is not None
-    attempt.voice_authority.bind_readiness(lambda: True)
+    session = manager.reserve_session(plan)
+    assert manager.bind_work_admission(session, attempt)
+    assert manager.begin_session(session) is SessionBeginResult.STARTED
+    wait_for_session_state(manager, session, CharacterSessionState.ACTIVE)
     assert coordinator.commit(attempt).outcome.value == "committed"
     stderr: list[str] = []
     cancellations: list[TtsCancellation] = []
@@ -1029,12 +1033,16 @@ def test_a2_generation_revoked_after_writer_reservation_never_crosses_wire(
     )
     service.generate(
         "final boundary",
-        reference_audio,
+        plan.voice_profile.neutral.reference_audio,
         request_id="pre-wire-revoked",
         activation_context=ActivationOwnedTtsRequestContext.capture_speech(
             attempt,
             operation_id="pre-wire-revoked",
+            character_session_id=session.character_session_id,
         ),
+        character_session_id=session.character_session_id,
+        worker_generation=session.worker_generation,
+        runtime_generation=session.runtime_generation,
     )
     wait_for_signal_condition(
         service.generation_cancelled,
