@@ -50,11 +50,11 @@ JSONを編集すると、表示名、性格、話し方、返答ルールを変�
 
 Phase C以降の音声product設定は、キャラクター側の`voice_profile_id`から`config/voices/<voice_profile_id>.json`を参照します。VoiceProfileは正の整数`revision`とneutral voiceだけを持ち、参照音声などのpathは`assets/private/`基準で記述します。`character_lora`はCharacterProfile側に置き、asset pathと`backend` / `base_model_id`のcompatibility制約だけを保存します。runtime generation、character session ID、Prepared voice handleは設定や履歴へ保存しません。
 
-既存のinline `voice`は移行期間中だけ互換入力として読み込み、runtime-onlyの一時VoiceProfileへ変換します。新規設定では`voice_profile_id`を使用してください。現時点のlive startup/UIは引き続きinline `voice`を使用し、CharacterSessionManagerへの全面接続は次のPhase C-Cで行います。
+既存のinline `voice`は移行期間中だけ互換入力として読み込み、runtime-onlyの一時VoiceProfileへ変換します。新規設定では`voice_profile_id`を使用してください。起動時のUIはキャラクター未選択です。メニューから選択するとCharacterSessionManagerが設定を解決し、activation orchestratorが選択を確定します。
 
-音声設定の`voice.enabled`が`true`の場合、アプリのevent loop開始直後に参照音声とは独立してIrodori-TTS worker/modelなどのglobal runtimeを事前読み込みします。参照音声はこのpreloadでは使わず、各interactionで固定したvoice snapshotから生成requestへ渡します。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
+起動だけではTTS preloadやworker起動は行いません。音声キャラクターを選んだ場合に限り、選択されたactivationのSession準備からTTS Runtimeを開始します。メニューの「テキストのみ」を選べば、静的設定に音声があってもSessionやRuntimeを作らずChatを利用できます。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
 
-新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。事前読み込みに失敗してもtext chatは利用でき、後続の音声生成で再試行します。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
+新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。音声Session準備に失敗した場合はREADYへ進まず、メニューから再選択できます。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
 
 既定では、隣接する`../Irodori-TTS` repositoryと、その`.venv/Scripts/python.exe`を使用します。別の場所を使う場合は`IRODORI_TTS_ROOT`と`IRODORI_TTS_PYTHON`で上書きできます。生成timeoutは`IRODORI_TTS_TIMEOUT_SECONDS`で変更できます。
 
@@ -73,6 +73,8 @@ uv run python -m app.main
 ```
 
 `OPENAI_API_KEY`が未設定でもアプリは起動できます。その場合、送信時に画面へ設定が必要であることを表示します。
+
+起動直後はChatと音声が無効です。「キャラクター」メニューから音声またはテキストのみを選択してください。音声の準備が完了すると音声付きChatが利用可能になります。
 
 ## 構成
 

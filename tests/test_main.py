@@ -1,21 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QObject, QProcess
+from PySide6.QtWidgets import QApplication
 
 from app import main as app_main
+from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile, VoiceConfig
-
-
-class RecordingTtsService:
-    def __init__(self) -> None:
-        self.preload_requests: list[Path | None] = []
-
-    def preload(self, reference_audio: Path | None = None) -> str:
-        self.preload_requests.append(reference_audio)
-        return "preload-1"
+from app.services.app_close_coordinator import AppCloseState
+from app.services.audio_player import AudioPlayer
+from app.services.tts_service import TtsService
+from test_main_window import FakeChatService, SyncThreadPool
 
 
 class RecordingSignal:
@@ -52,20 +49,152 @@ def make_profile(*, voice_enabled: bool) -> CharacterProfile:
     )
 
 
-def test_application_lifecycle_preloads_runtime_without_character_reference() -> None:
-    service = RecordingTtsService()
+def test_application_starts_unbound_without_preload_or_worker(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    class RecordingProcess(QProcess):
+        def __init__(self) -> None:
+            super().__init__()
+            self.starts = 0
 
-    app_main._preload_tts_for_profile(make_profile(voice_enabled=True), service)
+        def start(self, *args: object) -> None:
+            self.starts += 1
 
-    assert service.preload_requests == [None]
+    process = RecordingProcess()
+    tts = TtsService(process=process, output_dir=tmp_path / "tts")
+    preload_calls: list[object] = []
+    start_authority_checks: list[object] = []
+    wire_sends: list[object] = []
+    monkeypatch.setattr(
+        tts, "preload", lambda *args, **kwargs: preload_calls.append((args, kwargs))
+    )
+    monkeypatch.setattr(
+        tts,
+        "_try_commit_request_start",
+        lambda *args, **kwargs: start_authority_checks.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        tts, "_send_active_request", lambda: wire_sends.append(object())
+    )
+    monkeypatch.setattr(app_main, "TtsService", lambda *, parent: tts)
+    monkeypatch.setattr(
+        app_main, "AudioPlayer",
+        lambda *, parent: AudioPlayer(audio_output=QObject(), parent=parent),
+    )
+    chat = FakeChatService(replies=["text reply."])
+    real_window = MainWindow
+    monkeypatch.setattr(
+        app_main,
+        "MainWindow",
+        lambda **kwargs: real_window(
+            **kwargs, chat_service=chat, thread_pool=SyncThreadPool()
+        ),
+    )
+
+    window, close, sessions, orchestrator = app_main._compose_application(
+        qapp, make_profile(voice_enabled=True)
+    )
+    for _ in range(3):
+        qapp.processEvents()
+
+    assert window.activation_coordinator.current is None
+    assert window.activation_coordinator.desired is None
+    assert window.chat_activation is None
+    assert not window.accepts_new_interactions
+    assert not window.speech_available
+    assert sessions.current_session is None
+    assert orchestrator.operation is None
+    assert tts.worker_generation == 0
+    assert tts._current_worker is None
+    assert tts.product_speech_realization is None
+    assert preload_calls == []
+    assert start_authority_checks == []
+    assert wire_sends == []
+    assert process.starts == 0
+
+    menu = window.menuBar().actions()[0].menu()
+    assert menu is not None
+    menu.actions()[1].trigger()  # explicit TEXT_ONLY selection
+    selected = window.activation_coordinator.current
+    assert selected is not None and selected.plan.is_text_only
+    assert window.chat_activation is selected
+    assert window.accepts_new_interactions
+    assert not window.speech_available
+    assert sessions.current_session is None
+    assert preload_calls == [] and process.starts == 0
+    assert start_authority_checks == [] and wire_sends == []
+    window.message_input.setText("hello")
+    window.send_current_message()
+    assert chat.requests == ["hello"]
+    assert "text reply." in window.history_edit.toPlainText()
+
+    close.request_close()
+    for _ in range(20):
+        qapp.processEvents()
+        if close.state is AppCloseState.QUIT_REQUESTED:
+            break
+    assert close.state is AppCloseState.QUIT_REQUESTED
+    assert process.starts == 0
+    window.deleteLater()
 
 
-def test_application_lifecycle_does_not_preload_disabled_voice() -> None:
-    service = RecordingTtsService()
+def test_explicit_repeat_selection_gets_fresh_activation(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    tts = TtsService(output_dir=tmp_path / "tts")
+    monkeypatch.setattr(app_main, "TtsService", lambda *, parent: tts)
+    monkeypatch.setattr(
+        app_main, "AudioPlayer",
+        lambda *, parent: AudioPlayer(audio_output=QObject(), parent=parent),
+    )
+    window, close, sessions, _orchestrator = app_main._compose_application(
+        qapp, make_profile(voice_enabled=True)
+    )
+    menu = window.menuBar().actions()[0].menu()
+    assert menu is not None
+    action = menu.actions()[1]
+    action.trigger()
+    first = window.activation_coordinator.current
+    assert first is not None and first.plan.is_text_only
+    action.trigger()
+    second = window.activation_coordinator.current
+    assert second is not None and second.plan.is_text_only
+    assert second.activation_id != first.activation_id
+    assert window.chat_activation is second
+    assert sessions.current_session is None
+    assert tts.worker_generation == 0
+    close.request_close()
+    window.deleteLater()
 
-    app_main._preload_tts_for_profile(make_profile(voice_enabled=False), service)
 
-    assert service.preload_requests == []
+def test_application_can_close_without_any_character_selection(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    tts = TtsService(output_dir=tmp_path / "tts")
+    monkeypatch.setattr(app_main, "TtsService", lambda *, parent: tts)
+    monkeypatch.setattr(
+        app_main, "AudioPlayer",
+        lambda *, parent: AudioPlayer(audio_output=QObject(), parent=parent),
+    )
+    window, close, sessions, orchestrator = app_main._compose_application(
+        qapp, make_profile(voice_enabled=True)
+    )
+    assert window.activation_coordinator.current is None
+    assert sessions.current_session is None
+    assert tts.worker_generation == 0
+    close.request_close()
+    for _ in range(20):
+        qapp.processEvents()
+        if close.state is AppCloseState.QUIT_REQUESTED:
+            break
+    assert close.state is AppCloseState.QUIT_REQUESTED
+    assert orchestrator.shutdown_cleanup_complete
+    assert sessions.current_session is None
+    assert tts.worker_generation == 0
+    assert not tts.is_running
+    close.request_close()
+    assert close.state is AppCloseState.QUIT_REQUESTED
+    window.deleteLater()
 
 
 def test_application_composes_close_coordinator_before_event_loop(

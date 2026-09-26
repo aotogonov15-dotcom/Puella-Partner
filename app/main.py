@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 
 from app.main_window import MainWindow
 from app.models.character_profile import CharacterProfile
@@ -16,22 +16,14 @@ from app.services.character_activation_orchestrator import (
 )
 from app.services.character_profile_loader import (
     CharacterProfileError,
+    DEFAULT_CHARACTER_PROFILE_PATH,
     load_character_profile,
 )
-from app.services.character_session_manager import CharacterSessionManager
+from app.services.character_session_manager import (
+    CharacterSessionInitializationError,
+    CharacterSessionManager,
+)
 from app.services.tts_service import TtsService
-
-
-def _preload_tts_for_profile(
-    character_profile: CharacterProfile,
-    tts_service: TtsService,
-) -> None:
-    """Start global TTS runtime preparation when voice output is enabled."""
-
-    voice = character_profile.voice
-    if voice is None or not voice.enabled:
-        return
-    tts_service.preload()
 
 
 def _configure_shutdown(
@@ -56,18 +48,16 @@ def _configure_shutdown(
     return coordinator
 
 
-def main() -> int:
-    app = QApplication(sys.argv)
-    try:
-        character_profile = load_character_profile()
-    except CharacterProfileError as exc:
-        QMessageBox.critical(
-            None,
-            "起動エラー",
-            f"キャラクター設定を読み込めませんでした。\n{exc}",
-        )
-        return 1
-
+def _compose_application(
+    app: QApplication,
+    character_profile: CharacterProfile,
+) -> tuple[
+    MainWindow,
+    AppCloseCoordinator,
+    CharacterSessionManager,
+    CharacterActivationOrchestrator,
+]:
+    """Build the UNBOUND product graph without starting character work."""
     tts_service = TtsService(parent=app)
     audio_player = AudioPlayer(parent=app)
 
@@ -94,15 +84,79 @@ def main() -> int:
     close_coordinator.bind_activation_orchestrator(
         activation_orchestrator, session_manager=session_manager
     )
-    window.show()
-    QTimer.singleShot(
-        0,
-        lambda: (
-            _preload_tts_for_profile(character_profile, tts_service)
-            if not close_coordinator.is_closing
-            else None
-        ),
+    _install_character_selection(
+        window, character_profile, session_manager, activation_orchestrator,
+        close_coordinator,
     )
+    return window, close_coordinator, session_manager, activation_orchestrator
+
+
+def _install_character_selection(
+    window: MainWindow,
+    startup_profile: CharacterProfile,
+    session_manager: CharacterSessionManager,
+    orchestrator: CharacterActivationOrchestrator,
+    close_coordinator: AppCloseCoordinator,
+) -> None:
+    """Offer explicit selections; the menu itself owns no activation state."""
+    menu = QMenu("キャラクター", window)
+    window.menuBar().addMenu(menu)
+    profiles = [startup_profile]
+    for path in sorted(DEFAULT_CHARACTER_PROFILE_PATH.parent.glob("*.json")):
+        if path == DEFAULT_CHARACTER_PROFILE_PATH:
+            continue
+        try:
+            profiles.append(load_character_profile(path))
+        except CharacterProfileError:
+            continue
+
+    def select(profile: CharacterProfile, *, text_only: bool) -> None:
+        if close_coordinator.is_closing:
+            return
+        selected = (
+            replace(profile, voice=None, voice_profile_id=None, character_lora=None)
+            if text_only
+            else profile
+        )
+        try:
+            plan = session_manager.resolve_activation(selected)
+        except CharacterSessionInitializationError as exc:
+            window.statusBar().showMessage(str(exc))
+            return
+        # A deliberate repeat selection is a new activation, including a
+        # voice/text choice for the same character ID.
+        orchestrator.reactivate(plan)
+
+    for profile in profiles:
+        if profile.voice_profile_id is not None or (
+            profile.voice is not None and profile.voice.enabled
+        ):
+            voice_action = menu.addAction(f"{profile.display_name} — 音声")
+            voice_action.triggered.connect(
+                lambda _checked=False, selected=profile: select(selected, text_only=False)
+            )
+        text_action = menu.addAction(f"{profile.display_name} — テキストのみ")
+        text_action.triggered.connect(
+            lambda _checked=False, selected=profile: select(selected, text_only=True)
+        )
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    try:
+        character_profile = load_character_profile()
+    except CharacterProfileError as exc:
+        QMessageBox.critical(
+            None,
+            "起動エラー",
+            f"キャラクター設定を読み込めませんでした。\n{exc}",
+        )
+        return 1
+
+    window, _close, _sessions, _orchestrator = _compose_application(
+        app, character_profile
+    )
+    window.show()
     return app.exec()
 
 
