@@ -270,6 +270,7 @@ class AssistantSpeechPipeline(QObject):
     chunk_playback_started = Signal(object)
     interaction_completed = Signal(str)
     quiescence_changed = Signal()
+    activation_cleanup_progress = Signal(object)
 
     def __init__(
         self,
@@ -2276,6 +2277,7 @@ class AssistantSpeechPipeline(QObject):
             return
         if operation.in_flight:
             raise RuntimeError("speech cancellation is already in flight")
+        completed_activation_id = None
         operation.in_flight = True
         try:
             if not operation.pending_cancelled:
@@ -2364,8 +2366,14 @@ class AssistantSpeechPipeline(QObject):
             operation.logical_complete = True
             self._try_reclaim_interaction(interaction)
             interaction.cancellation = None
+            if interaction.ownership is not None:
+                completed_activation_id = interaction.ownership.activation_id
         finally:
             operation.in_flight = False
+        if completed_activation_id is not None:
+            # Only the exact Speech cleanup fact changed. The receiver must
+            # re-evaluate its own pending operation and Product authority.
+            self.activation_cleanup_progress.emit(completed_activation_id)
 
     @staticmethod
     def _resolve_never_submitted(record: _SpeechChunkRecord) -> bool:

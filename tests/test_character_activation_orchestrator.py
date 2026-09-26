@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
 import pytest
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, QUrl, Signal
 from PySide6.QtMultimedia import QMediaPlayer
 
 from app.models.character_activation import (
     ActivationCleanupStatus,
     ActivationError,
+    ActivationId,
     CharacterActivationPlan,
     FailedSnapshot,
     ProductActivationState,
@@ -51,7 +53,9 @@ from app.services.character_session_manager import (
     SessionBeginResult,
 )
 from app.services.tts_service import (
+    CancelPendingResult,
     TtsAcceptedRequestIdentity,
+    TtsFailure,
     TtsPreloadAcceptance,
     TtsPreloadPhysicalState,
     TtsRuntimeRetired,
@@ -429,6 +433,31 @@ class FakeSpeechOwner:
             self.visible_callbacks.append(value)
 
 
+class ProgressSpeechOwner(QObject):
+    activation_cleanup_progress = Signal(object)
+
+    def __init__(self, coordinator: CharacterActivationCoordinator) -> None:
+        super().__init__()
+        self.coordinator = coordinator
+        self.invalidated: list[tuple[object, str]] = []
+        self.held: set[object] = set()
+
+    def invalidate_activation(
+        self,
+        activation_id: object,
+        *,
+        reason: str = "activation_superseded",
+    ) -> tuple[str, ...]:
+        self.invalidated.append((activation_id, reason))
+        if activation_id in self.held:
+            raise RuntimeError("exact Speech cleanup is still pending")
+        return ("speech",)
+
+    def complete(self, activation_id: object) -> None:
+        self.held.discard(activation_id)
+        self.activation_cleanup_progress.emit(activation_id)
+
+
 @dataclass(frozen=True)
 class FakeArtifact:
     activation_id: object
@@ -469,6 +498,46 @@ class SpeechAdmissionTts(QObject):
     generation_cancelled = Signal(object)
     generation_request_accepted = Signal(object)
     request_physically_completed = Signal(object)
+
+
+class HeldGenerationTts(SpeechAdmissionTts):
+    def __init__(self) -> None:
+        super().__init__()
+        self.identity: TtsAcceptedRequestIdentity | None = None
+
+    @property
+    def is_closing(self) -> bool:
+        return False
+
+    def generate(
+        self,
+        text: str,
+        reference_audio: Path,
+        settings: object,
+        *,
+        request_id: str,
+        **_kwargs: object,
+    ) -> str:
+        del text, reference_audio, settings
+        self.identity = TtsAcceptedRequestIdentity(request_id, f"reservation-{request_id}")
+        self.generation_request_accepted.emit(self.identity)
+        return request_id
+
+    def cancel_pending(self, request_ids: tuple[str, ...]) -> CancelPendingResult:
+        return CancelPendingResult((), request_ids, ())
+
+    def finish_generation(self) -> None:
+        identity = self.identity
+        assert identity is not None
+        self.generation_failed.emit(
+            TtsFailure(
+                identity.request_id,
+                "cancelled",
+                "held generation stopped",
+                accepted_request=identity,
+            )
+        )
+        self.request_physically_completed.emit(identity)
 
 
 class SpeechAdmissionQueue(QObject):
@@ -533,7 +602,11 @@ class Harness:
     session_a: CharacterSession | None
 
 
-def make_harness(*, a_text_only: bool = False) -> Harness:
+def make_harness(
+    *,
+    a_text_only: bool = False,
+    speech_factory: Callable[[CharacterActivationCoordinator], FakeSpeechOwner] = FakeSpeechOwner,
+) -> Harness:
     coordinator = CharacterActivationCoordinator()
     plan_a = make_plan("a", text_only=a_text_only)
     accepted = coordinator.accept(plan_a)
@@ -559,7 +632,7 @@ def make_harness(*, a_text_only: bool = False) -> Harness:
         gate.publish_realization(binding, 1)
         assert gate.publish_ready(activation_a, session_a, binding) is not None
     chat = FakeChatOwner(coordinator)
-    speech = FakeSpeechOwner(coordinator)
+    speech = speech_factory(coordinator)
     playback = FakePlaybackQueue()
     orchestrator = CharacterActivationOrchestrator(
         coordinator,
@@ -654,6 +727,411 @@ def retire_old_a(harness: Harness) -> None:
     assert harness.session_a is not None
     harness.sessions.finish_logical_close(harness.session_a)
     harness.sessions.finish_retirement(harness.session_a)
+
+
+def test_a15_01_pending_same_character_speech_cleanup_redrives(qapp: object) -> None:
+    tts = HeldGenerationTts()
+    pipelines: list[AssistantSpeechPipeline] = []
+
+    def make_speech(coordinator: CharacterActivationCoordinator) -> AssistantSpeechPipeline:
+        pipeline = AssistantSpeechPipeline(
+            tts,  # type: ignore[arg-type]
+            SpeechAdmissionQueue(),  # type: ignore[arg-type]
+            activation_authorized=coordinator.can_start_work,
+        )
+        pipelines.append(pipeline)
+        return pipeline
+
+    harness = make_harness(speech_factory=make_speech)  # type: ignore[arg-type]
+    speech = pipelines[0]
+    chat = RegistryChatOwner(harness.coordinator)
+    harness.orchestrator._chat_owner = chat
+    chat_request = chat.accept(harness.activation_a, "a15-b1")
+    assert chat_request is not None
+    assert speech.begin_interaction(
+        "a15-b1", chat_request=chat_request, reference_audio=Path("voice-a.wav")
+    )
+    speech.feed_delta("a15-b1", "これは十分に長いテスト文章です。")
+    speech.finish_interaction("a15-b1", "これは十分に長いテスト文章です。")
+    assert tts.identity is not None
+
+    result = harness.orchestrator.reactivate(make_plan("a"))
+    assert result.attempt is not None
+    assert result.attempt.activation_id != harness.activation_a.activation_id
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+    assert harness.orchestrator._cleanup_obligations[
+        harness.activation_a.activation_id
+    ].speech_pending
+
+    tts.finish_generation()
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert speech.interaction_status("a15-b1") is SpeechInteractionStatus.CANCELLED
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+
+
+@pytest.mark.parametrize("same_character", [True, False])
+@pytest.mark.parametrize("cleanup_first", [True, False])
+def test_a15_exact_progress_is_order_independent(
+    qapp: object, same_character: bool, cleanup_first: bool
+) -> None:
+    harness = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(harness.speech, ProgressSpeechOwner)
+    old_id = harness.activation_a.activation_id
+    harness.speech.held.add(old_id)
+    if cleanup_first:
+        harness.speech.complete(old_id)
+        qapp.processEvents()  # type: ignore[union-attr]
+
+    result = (
+        harness.orchestrator.reactivate(make_plan("a"))
+        if same_character
+        else harness.orchestrator.activate(make_plan("b"))
+    )
+    assert result.attempt is not None
+    assert result.attempt.activation_id != old_id
+    if not cleanup_first:
+        assert harness.orchestrator.operation is not None
+        assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+        harness.speech.activation_cleanup_progress.emit(ActivationId.create())
+        qapp.processEvents()  # type: ignore[union-attr]
+        assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+        assert harness.sessions.close_calls == []
+        harness.speech.complete(old_id)
+        harness.speech.activation_cleanup_progress.emit(old_id)
+        qapp.processEvents()  # type: ignore[union-attr]
+
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+    assert len(harness.sessions.close_calls) == 1
+    assert harness.sessions.reserve_calls == ["a"]
+    retire_old_a(harness)
+    target_session = harness.sessions.current_session
+    assert target_session is not None
+    harness.sessions.make_ready(target_session)
+    assert harness.coordinator.current is result.attempt
+    assert harness.sessions.reserve_calls == ["a", "a" if same_character else "b"]
+    assert len(harness.sessions.begin_calls) == 1
+    assert harness.orchestrator.operation is None
+    assert harness.orchestrator.cleanup_obligation_count == 1
+
+
+def test_a15_stale_duplicate_and_superseded_progress(qapp: object) -> None:
+    harness = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(harness.speech, ProgressSpeechOwner)
+    old_id = harness.activation_a.activation_id
+    harness.speech.held.add(old_id)
+    b2 = harness.orchestrator.reactivate(make_plan("a"))
+    assert b2.attempt is not None
+    b3 = harness.orchestrator.activate(make_plan("b"))
+    assert b3.attempt is not None
+    assert not b2.attempt.has_authority
+
+    harness.speech.activation_cleanup_progress.emit(ActivationId.create())
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.activation_id == b3.attempt.activation_id
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+
+    harness.speech.complete(old_id)
+    harness.speech.activation_cleanup_progress.emit(old_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.activation_id == b3.attempt.activation_id
+    assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+    assert len(harness.sessions.close_calls) == 1
+    retire_old_a(harness)
+    target_session = harness.sessions.current_session
+    assert target_session is not None
+    harness.sessions.make_ready(target_session)
+    assert harness.coordinator.current is b3.attempt
+    assert harness.sessions.reserve_calls == ["a", "b"]
+
+
+def test_a15_b0_completion_cannot_wake_b2_waiting_on_b1(qapp: object) -> None:
+    harness = make_harness(a_text_only=True, speech_factory=ProgressSpeechOwner)
+    assert isinstance(harness.speech, ProgressSpeechOwner)
+    b0 = harness.activation_a
+    b1 = harness.orchestrator.reactivate(make_plan("a", text_only=True))
+    assert b1.attempt is not None
+    assert harness.coordinator.current is b1.attempt
+    harness.speech.held.add(b1.attempt.activation_id)
+    b2 = harness.orchestrator.reactivate(make_plan("a", text_only=True))
+    assert b2.attempt is not None
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+
+    harness.speech.complete(b0.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+    assert harness.coordinator.current is None
+
+    harness.speech.complete(b1.attempt.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert harness.coordinator.current is b2.attempt
+    assert harness.orchestrator.operation is None
+
+
+def test_a15_shutdown_failure_text_only_and_playback_barriers(qapp: object) -> None:
+    shutdown = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(shutdown.speech, ProgressSpeechOwner)
+    shutdown.speech.held.add(shutdown.activation_a.activation_id)
+    waiting = shutdown.orchestrator.reactivate(make_plan("a"))
+    assert waiting.attempt is not None
+    assert shutdown.coordinator.begin_shutdown()
+    shutdown.speech.complete(shutdown.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert shutdown.coordinator.current is None
+    assert shutdown.sessions.reserve_calls == ["a"]
+
+    failure = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(failure.speech, ProgressSpeechOwner)
+    failure.speech.held.add(failure.activation_a.activation_id)
+    failed = failure.orchestrator.reactivate(make_plan("a"))
+    assert failed.attempt is not None
+    assert failure.coordinator.report_failure(
+        failed.attempt,
+        ActivationError(code="a15_failure", stage="stopping_old_work"),
+        cleanup_status=ActivationCleanupStatus.PENDING,
+    )
+    failure.speech.complete(failure.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert failure.coordinator.current is None
+    assert failure.sessions.reserve_calls == ["a"]
+
+    text_only = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(text_only.speech, ProgressSpeechOwner)
+    text_only.speech.held.add(text_only.activation_a.activation_id)
+    selected = text_only.orchestrator.activate(make_plan("b", text_only=True))
+    assert selected.attempt is not None
+    text_only.speech.complete(text_only.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    retire_old_a(text_only)
+    assert text_only.coordinator.current is selected.attempt
+    assert text_only.sessions.reserve_calls == ["a"]
+
+    playback = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(playback.speech, ProgressSpeechOwner)
+    playback.speech.held.add(playback.activation_a.activation_id)
+    playback.playback.play_for(playback.activation_a)
+    selected = playback.orchestrator.activate(make_plan("b"))
+    assert selected.attempt is not None
+    playback.speech.complete(playback.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert playback.orchestrator.operation is not None
+    assert (
+        playback.orchestrator.operation.stage
+        is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+    )
+    assert playback.sessions.close_calls == []
+    playback.playback.release()
+    assert len(playback.sessions.close_calls) == 1
+
+
+def test_a15_no_op_and_callback_reentry_do_not_resurrect(qapp: object) -> None:
+    harness = make_harness(speech_factory=ProgressSpeechOwner)
+    assert isinstance(harness.speech, ProgressSpeechOwner)
+    no_op = harness.orchestrator.activate(make_plan("a"))
+    assert no_op.outcome is ActivationRequestOutcome.NO_OP
+    harness.speech.complete(harness.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert harness.orchestrator.operation is None
+    assert harness.sessions.reserve_calls == ["a"]
+
+    harness.speech.held.add(harness.activation_a.activation_id)
+    b2 = harness.orchestrator.reactivate(make_plan("a"))
+    assert b2.attempt is not None
+    b3: list[ActivationAttempt] = []
+
+    def supersede_on_progress(_activation_id: object) -> None:
+        if b3:
+            return
+        harness.speech.invalidate_activation(harness.activation_a.activation_id)
+        harness.orchestrator._request_advance()
+        selected = harness.orchestrator.activate(make_plan("b"))
+        assert selected.attempt is not None
+        b3.append(selected.attempt)
+
+    harness.speech.activation_cleanup_progress.connect(supersede_on_progress)
+    harness.speech.complete(harness.activation_a.activation_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert len(b3) == 1
+    assert harness.coordinator.desired is b3[0]
+    assert not b2.attempt.has_authority
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.activation_id == b3[0].activation_id
+
+
+def test_a15_1200_event_driven_redrive_lifecycles(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Every case owns a fresh coordinator and one bounded live operation.
+    caplog.set_level("CRITICAL", logger="app.services.character_activation_orchestrator")
+    scenarios = 12
+    cycles = 100 * scenarios
+    completed = 0
+    maximum_obligations = 0
+    maximum_reentry_depth = 0
+    for index in range(cycles):
+        scenario = index % scenarios
+        harness = make_harness(speech_factory=ProgressSpeechOwner)
+        assert isinstance(harness.speech, ProgressSpeechOwner)
+        advance_depth = 0
+        original_advance_once = harness.orchestrator._advance_once
+
+        def tracked_advance_once() -> bool:
+            nonlocal advance_depth, maximum_reentry_depth
+            advance_depth += 1
+            maximum_reentry_depth = max(maximum_reentry_depth, advance_depth)
+            try:
+                return original_advance_once()
+            finally:
+                advance_depth -= 1
+
+        harness.orchestrator._advance_once = tracked_advance_once  # type: ignore[method-assign]
+        old_id = harness.activation_a.activation_id
+        if scenario != 2:
+            harness.speech.held.add(old_id)
+        if scenario == 2:
+            harness.speech.complete(old_id)
+            qapp.processEvents()  # type: ignore[union-attr]
+        if scenario == 9:
+            harness.playback.play_for(harness.activation_a)
+
+        if scenario in {0, 2, 3, 4, 5, 6, 8, 10}:
+            result = harness.orchestrator.reactivate(make_plan("a"))
+        else:
+            result = harness.orchestrator.activate(
+                make_plan("b", text_only=scenario == 7)
+            )
+        assert result.attempt is not None
+        if scenario != 2:
+            assert harness.orchestrator.operation is not None
+            assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+        if scenario == 4:
+            harness.speech.activation_cleanup_progress.emit(ActivationId.create())
+            qapp.processEvents()  # type: ignore[union-attr]
+            assert harness.orchestrator.operation is not None
+            assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+        if scenario in {5, 10}:
+            if scenario == 10:
+                harness.speech.activation_cleanup_progress.connect(
+                    lambda _id, owner=harness.orchestrator: owner.activate(make_plan("b"))
+                )
+            else:
+                superseding = harness.orchestrator.activate(make_plan("b"))
+                assert superseding.attempt is not None
+        if scenario == 6:
+            assert harness.coordinator.begin_shutdown()
+        if scenario == 8:
+            assert harness.coordinator.report_failure(
+                result.attempt,
+                ActivationError(code="a15_stress_failure", stage="stopping_old_work"),
+                cleanup_status=ActivationCleanupStatus.PENDING,
+            )
+
+        maximum_obligations = max(
+            maximum_obligations, harness.orchestrator.cleanup_obligation_count
+        )
+        pre_completion_drives = sum(
+            activation_id == old_id
+            for activation_id, _reason in harness.speech.invalidated
+        )
+        if scenario != 2:
+            harness.speech.complete(old_id)
+            if scenario == 3:
+                harness.speech.activation_cleanup_progress.emit(old_id)
+            qapp.processEvents()  # type: ignore[union-attr]
+        post_completion_drives = sum(
+            activation_id == old_id
+            for activation_id, _reason in harness.speech.invalidated
+        )
+        if scenario not in {2, 6, 8}:
+            assert post_completion_drives == pre_completion_drives + 1
+        maximum_obligations = max(
+            maximum_obligations, harness.orchestrator.cleanup_obligation_count
+        )
+        assert advance_depth == 0
+        if scenario in {6, 8}:
+            assert harness.sessions.reserve_calls == ["a"]
+            assert harness.coordinator.current is None
+            continue
+        if scenario == 9:
+            assert harness.orchestrator.operation is not None
+            assert (
+                harness.orchestrator.operation.stage
+                is CharacterSwitchStage.WAITING_OLD_PLAYBACK_RELEASE
+            )
+            harness.playback.release()
+        assert harness.orchestrator.operation is not None
+        assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+        retire_old_a(harness)
+        if scenario != 7:
+            target_session = harness.sessions.current_session
+            assert target_session is not None
+            harness.sessions.make_ready(target_session)
+            assert len(harness.sessions.begin_calls) == 1
+            assert len(harness.sessions.reserve_calls) == 2
+        else:
+            assert harness.sessions.reserve_calls == ["a"]
+        if scenario in {5, 10}:
+            assert harness.coordinator.current is not result.attempt
+            assert harness.coordinator.current is not None
+            assert harness.coordinator.current.plan.character_id == "b"
+        else:
+            assert harness.coordinator.current is result.attempt
+        assert harness.orchestrator.operation is None
+        completed += 1
+
+    assert completed == cycles - 200
+    assert maximum_obligations <= 3
+    assert maximum_reentry_depth == 1
+
+
+def test_a15_real_qprocess_terminal_redrives_same_character(qapp: object) -> None:
+    tts = HeldGenerationTts()
+    pipelines: list[AssistantSpeechPipeline] = []
+
+    def make_speech(coordinator: CharacterActivationCoordinator) -> AssistantSpeechPipeline:
+        pipeline = AssistantSpeechPipeline(
+            tts,  # type: ignore[arg-type]
+            SpeechAdmissionQueue(),  # type: ignore[arg-type]
+            activation_authorized=coordinator.can_start_work,
+        )
+        pipelines.append(pipeline)
+        return pipeline
+
+    harness = make_harness(speech_factory=make_speech)  # type: ignore[arg-type]
+    speech = pipelines[0]
+    chat = RegistryChatOwner(harness.coordinator)
+    harness.orchestrator._chat_owner = chat
+    request = chat.accept(harness.activation_a, "a15-qprocess-b1")
+    assert request is not None
+    assert speech.begin_interaction(
+        "a15-qprocess-b1", chat_request=request, reference_audio=Path("voice-a.wav")
+    )
+    speech.feed_delta("a15-qprocess-b1", "これは十分に長いテスト文章です。")
+    speech.finish_interaction("a15-qprocess-b1", "これは十分に長いテスト文章です。")
+    assert tts.identity is not None
+
+    process = QProcess()
+    process.finished.connect(lambda _code, _status: tts.finish_generation())
+    process.start(sys.executable, ["-c", "import sys; sys.stdin.read(1)"])
+    assert process.waitForStarted(5000)
+    result = harness.orchestrator.reactivate(make_plan("a"))
+    assert result.attempt is not None
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+    process.write(b"x")
+    assert process.waitForBytesWritten(5000)
+    assert process.waitForFinished(5000)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert process.state() is QProcess.ProcessState.NotRunning
+    assert speech.interaction_status("a15-qprocess-b1") is SpeechInteractionStatus.CANCELLED
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
 
 
 def test_c5_a_clean_a_to_b_enforces_exact_stage_order() -> None:

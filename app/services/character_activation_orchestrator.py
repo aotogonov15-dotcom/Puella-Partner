@@ -14,7 +14,7 @@ from enum import Enum
 import logging
 from typing import Literal, Protocol
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 
 from app.models.character_activation import (
     ActivationCleanupStatus,
@@ -238,6 +238,13 @@ class CharacterActivationOrchestrator(QObject):
         session_manager.current_session_changed.connect(
             self._on_current_session_changed
         )
+        if speech_owner is not None:
+            cleanup_progress = getattr(speech_owner, "activation_cleanup_progress", None)
+            if cleanup_progress is not None and hasattr(cleanup_progress, "connect"):
+                cleanup_progress.connect(
+                    self._on_speech_cleanup_progress,
+                    Qt.ConnectionType.QueuedConnection,
+                )
         if playback_queue is not None:
             for signal_name in ("item_released", "item_terminal", "quiescence_changed"):
                 signal = getattr(playback_queue, signal_name, None)
@@ -1466,6 +1473,20 @@ class CharacterActivationOrchestrator(QObject):
         failed = self._failed_cleanup
         if failed is not None:
             self._finish_failed_cleanup_if_ready(failed)
+        self._request_advance()
+
+    def _on_speech_cleanup_progress(self, activation_id: ActivationId) -> None:
+        """Recheck only a live transition waiting on this exact predecessor."""
+
+        operation = self._operation
+        if (
+            operation is None
+            or operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+            or activation_id not in operation.cleanup_activation_ids
+            or (obligation := self._cleanup_obligations.get(activation_id)) is None
+            or not obligation.speech_pending
+        ):
+            return
         self._request_advance()
 
     def _close_stage_admission(self) -> None:
