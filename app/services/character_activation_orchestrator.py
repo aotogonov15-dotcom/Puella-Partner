@@ -1475,19 +1475,43 @@ class CharacterActivationOrchestrator(QObject):
             self._finish_failed_cleanup_if_ready(failed)
         self._request_advance()
 
-    def _on_speech_cleanup_progress(self, activation_id: ActivationId) -> None:
-        """Recheck only a live transition waiting on this exact predecessor."""
+    def _pending_owned_speech_cleanup(
+        self, activation_id: ActivationId
+    ) -> _CleanupObligation | None:
+        """Cleanup ownership does not depend on current Product authority."""
 
+        obligation = self._cleanup_obligations.get(activation_id)
+        if obligation is None or not obligation.speech_pending:
+            return None
+        return obligation
+
+    def _on_speech_cleanup_progress(self, activation_id: ActivationId) -> None:
+        """Record exact owned cleanup, then recheck any live Product waiter."""
+
+        obligation = self._pending_owned_speech_cleanup(activation_id)
+        if obligation is None:
+            return
+        failed = self._failed_cleanup
+        failed_owner = bool(
+            failed is not None and activation_id in failed.cleanup_activation_ids
+        )
+        reason = "activation_superseded"
+        if failed_owner:
+            reason = self._failed_cleanup_reason or "activation_failed"
+        self._settle_speech_cleanup(
+            obligation,
+            reason=reason,
+        )
+        self._refresh_cleanup_obligations()
+        if failed_owner and failed is not None:
+            self._finish_failed_cleanup_if_ready(failed)
         operation = self._operation
         if (
-            operation is None
-            or operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
-            or activation_id not in operation.cleanup_activation_ids
-            or (obligation := self._cleanup_obligations.get(activation_id)) is None
-            or not obligation.speech_pending
+            operation is not None
+            and operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+            and activation_id in operation.cleanup_activation_ids
         ):
-            return
-        self._request_advance()
+            self._request_advance()
 
     def _close_stage_admission(self) -> None:
         """Synchronously close target-work admission before shutdown publication."""

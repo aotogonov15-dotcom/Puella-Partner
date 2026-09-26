@@ -60,6 +60,10 @@ DEFAULT_INTERACTION_CHUNKS = 256
 logger = logging.getLogger(__name__)
 
 
+class SpeechCleanupPending(RuntimeError):
+    """Exact Speech cancellation is waiting for owned physical progress."""
+
+
 class SpeechInteractionStatus(Enum):
     ACTIVE = "active"
     FAILED = "failed"
@@ -915,13 +919,13 @@ class AssistantSpeechPipeline(QObject):
             for interaction in targets
             for record in interaction.chunks
         ):
-            raise RuntimeError("exact Speech generation result is still pending")
+            raise SpeechCleanupPending("exact Speech generation result is still pending")
         if any(
             interaction.cancellation is not None
             and not interaction.cancellation.logical_complete
             for interaction in targets
         ):
-            raise RuntimeError("exact Speech cleanup is still pending")
+            raise SpeechCleanupPending("exact Speech cleanup is still pending")
         return tuple(interaction.interaction_id for interaction in targets)
 
     @tracks_quiescence

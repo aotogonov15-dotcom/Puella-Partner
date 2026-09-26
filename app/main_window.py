@@ -24,6 +24,7 @@ from app.services.activation_owned_chat import (
 )
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
+    SpeechCleanupPending,
     SpeechFailure,
 )
 from app.services.audio_playback_queue import AudioPlaybackQueue
@@ -466,7 +467,14 @@ class MainWindow(QMainWindow):
         if self._activation_coordinator.current is not self._chat_activation:
             self._chat_activation = None
         if self._speech_pipeline is not None:
-            self._speech_pipeline.invalidate_unauthorized_speech()
+            try:
+                self._speech_pipeline.invalidate_unauthorized_speech()
+            except SpeechCleanupPending:
+                # The exact owner retains this cleanup until physical progress.
+                pass
+        # Speech cancellation can synchronously publish a newer activation.
+        if self._activation_coordinator.current is not self._chat_activation:
+            self._chat_activation = None
         if self._activation_coordinator.shutdown_started:
             self._is_closing = True
             self._accepts_new_interactions = False
