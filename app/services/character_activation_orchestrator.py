@@ -27,6 +27,7 @@ from app.models.character_session import (
     CharacterSessionFailure,
     CharacterSessionState,
 )
+from app.services.assistant_speech_pipeline import SpeechCleanupPending
 from app.services.character_activation_coordinator import (
     ActivationAttempt,
     ActivationCommitOutcome,
@@ -651,6 +652,11 @@ class CharacterActivationOrchestrator(QObject):
                     obligation.attempt.activation_id,
                     reason=reason,
                 )
+        except SpeechCleanupPending:
+            logger.debug(
+                "Exact Speech cleanup remains pending for activation %s",
+                obligation.attempt.activation_id,
+            )
         except Exception:
             logger.exception(
                 "Exact Speech cleanup failed for activation %s",

@@ -729,7 +729,10 @@ def retire_old_a(harness: Harness) -> None:
     harness.sessions.finish_retirement(harness.session_a)
 
 
-def test_a15_01_pending_same_character_speech_cleanup_redrives(qapp: object) -> None:
+def test_a15_01_pending_same_character_speech_cleanup_redrives(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="app.services.character_activation_orchestrator")
     tts = HeldGenerationTts()
     pipelines: list[AssistantSpeechPipeline] = []
 
@@ -760,15 +763,69 @@ def test_a15_01_pending_same_character_speech_cleanup_redrives(qapp: object) -> 
     assert result.attempt.activation_id != harness.activation_a.activation_id
     assert harness.orchestrator.operation is not None
     assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
-    assert harness.orchestrator._cleanup_obligations[
-        harness.activation_a.activation_id
-    ].speech_pending
+    old_id = harness.activation_a.activation_id
+    obligation = harness.orchestrator._cleanup_obligations[old_id]
+    assert obligation.speech_pending
+    assert harness.orchestrator._cleanup_obligations[old_id] is obligation
+    pending_logs = [
+        record for record in caplog.records
+        if record.name == "app.services.character_activation_orchestrator"
+        and "Exact Speech cleanup" in record.getMessage()
+    ]
+    assert len(pending_logs) == 1
+    assert pending_logs[0].levelname == "DEBUG"
+    assert str(old_id) in pending_logs[0].getMessage()
+    assert pending_logs[0].exc_info is None
+    assert "remains pending" in pending_logs[0].getMessage()
 
     tts.finish_generation()
     qapp.processEvents()  # type: ignore[union-attr]
     assert speech.interaction_status("a15-b1") is SpeechInteractionStatus.CANCELLED
+    assert not obligation.speech_pending
     assert harness.orchestrator.operation is not None
     assert harness.orchestrator.operation.stage is not CharacterSwitchStage.STOPPING_OLD_WORK
+    assert not [record for record in caplog.records if record.levelno >= 40]
+
+
+def test_a15_unexpected_speech_cleanup_logs_traceback_and_retains_owner(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="app.services.character_activation_orchestrator")
+    harness = make_harness(a_text_only=True, speech_factory=ProgressSpeechOwner)
+    assert isinstance(harness.speech, ProgressSpeechOwner)
+    old_id = harness.activation_a.activation_id
+    original_invalidate = harness.speech.invalidate_activation
+
+    def fail_unexpectedly(
+        activation_id: object, *, reason: str = "activation_superseded"
+    ) -> tuple[str, ...]:
+        assert activation_id == old_id
+        raise ValueError("unexpected cleanup defect")
+
+    harness.speech.invalidate_activation = fail_unexpectedly  # type: ignore[method-assign]
+    result = harness.orchestrator.activate(make_plan("b", text_only=True))
+    assert result.attempt is not None
+    obligation = harness.orchestrator._cleanup_obligations[old_id]
+    assert obligation.speech_pending
+    assert harness.orchestrator.operation is not None
+    assert harness.orchestrator.operation.stage is CharacterSwitchStage.STOPPING_OLD_WORK
+    failure_logs = [
+        record for record in caplog.records
+        if record.name == "app.services.character_activation_orchestrator"
+        and "Exact Speech cleanup failed" in record.getMessage()
+    ]
+    assert len(failure_logs) == 1
+    assert failure_logs[0].levelname == "ERROR"
+    assert str(old_id) in failure_logs[0].getMessage()
+    assert failure_logs[0].exc_info is not None
+    assert failure_logs[0].exc_info[0] is ValueError
+    assert "unexpected cleanup defect" in caplog.text
+
+    harness.speech.invalidate_activation = original_invalidate  # type: ignore[method-assign]
+    harness.speech.activation_cleanup_progress.emit(old_id)
+    qapp.processEvents()  # type: ignore[union-attr]
+    assert not obligation.speech_pending
+    assert harness.orchestrator.operation is None
 
 
 @pytest.mark.parametrize("same_character", [True, False])
