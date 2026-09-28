@@ -101,10 +101,10 @@ uv run pytest
 テストは変更範囲に応じて実行します。
 
 ```powershell
-# 対象ファイル
-.\.venv\Scripts\python.exe -m pytest tests\<target_test>.py
-# 関連する複数のパス
-.\.venv\Scripts\python.exe -m pytest <related paths...>
+# 対象ファイルの例
+.\.venv\Scripts\python.exe -m pytest tests\test_character_activation_orchestrator.py
+# 関連する複数パスを指定する例（変更範囲に応じて選ぶ）
+.\.venv\Scripts\python.exe -m pytest tests\test_character_activation_orchestrator.py tests\test_character_session.py
 # 全件
 .\.venv\Scripts\python.exe -m pytest
 ```

@@ -9,7 +9,7 @@
 3. 過去の Phase 報告、prompt、会話 transcript は履歴資料であり、現在の設計を自動的に上書きしない。
 4. 文書・テスト・実装に食い違いがあれば黙って一方を選ばない。矛盾と承認済み判断・変更履歴を記録し、意図した動作を確定してから設計、テスト、実装を必要に応じて一緒に更新する。
 
-検証は exact Chat authority、保存待ち、context、tombstone、storage settlement、startup recovery、AppClose barrier などの契約単位で行う。現在の Phase C/D テストは既存所有権の証拠であり、Phase E 実装では対応する fake/fault-injection テストを追加する。
+検証は exact Chat authority、保存待ち、context、tombstone、storage settlement、startup recovery、AppClose barrier などの契約単位で行う。現在の Phase C/D テストは既存所有権の証拠であり、例えば [activation/Chat authority](../tests/test_chat_activation_ownership.py)、[Session](../tests/test_character_session.py)、[終了 barrier](../tests/test_app_close_coordinator.py) がある。Phase E の保存機能は未実装であり、後続実装では対応する fake/fault-injection テストを追加する。
 
 ## Phase C/D の実行基盤
 
@@ -31,6 +31,8 @@
 
 CharacterId は store 内の character namespace で完全一致比較する。ConversationId は create 受理時、TurnId は durable preparation 開始時の `uuid4().hex`（32 桁小文字 hex）。retry は同じ ID を使う。会話内 `turn_seq` は transaction で割り当てる正の一意な順序である。CharacterId を別人物へ手動再利用した意図は検出できないため、再利用しない運用が前提となる。孤立履歴は残し、明示操作で閲覧・rename・delete できる。
 
+CharacterId は会話永続化の character/profile 所有 namespace を一意に識別する。ファイル名・表示名の変更は同じ owner、CharacterId の変更は別 namespace であり、履歴を自動移管しない。同一 ID の複数 profile は「先勝ち」にせず、その ID の**全 profile**を曖昧として通常実行・受理から無効化する。schema 不正でも ID を確実に抽出できる JSON は衝突検査に含める。JSON 自体が壊れていれば profile error とし、ファイル名から ID を推測しない。曖昧な owner の履歴や現在有効な profile に安全に結び付かない孤立履歴は、ID を明示した閲覧・rename・delete はできるが、provider/TTS 実行・context authority を与えない。衝突解消後は明示 reload/restart で再検査し、過去の実行 authority を復活させない。同一 ID の一意な正当 profile が戻れば再接続できる。旧 ID を別人物に手動再利用することは禁止する運用上の前提であり、その意図は技術的に検出できない。別 ID へ保存履歴を黙って移管しない。既存 startup default profile の不正時停止を維持する。（E-A1C §§3/17）
+
 ## Conversation と Turn
 
 Conversation の永続状態は `LIVE` と `DELETED`。`LOADING`、`DELETE_PENDING` 等は操作・表示状態である。Turn の永続状態は次の六つだけ。
@@ -45,6 +47,8 @@ Conversation の永続状態は `LIVE` と `DELETED`。`LOADING`、`DELETE_PENDI
 | `REJECTED` | 準備、allocation、dispatch、provider-entry 前の失敗。 | 不可 |
 
 最初の semantic terminal claim が勝つ。worker の SUCCESS だけでは `SUCCEEDED` にならず、完全応答の証拠、非空 final、exact live 受理が必要。provider-entry commit が前後の失敗分類境界となる。Speech/TTS/playback の結果は Turn の意味を変更しない。同じ terminal payload の retry は冪等とし、別 terminal への書換えは禁止する。
+
+**terminal 未 claim 時の順序:** 既決 terminal があれば常にそれを維持する。なければ generic な「結果なし worker 終了」を分類する前に、その時点ですでに観測可能な shutdown latch と exact authority の失効・停止・supersession を確認する。先行 shutdown は entry 前後とも `INTERRUPTED`、activation 失効、明示 cancel、新 message、会話/character 切替、delete 停止は `CANCELLED` とする。これらがなく有効 authority が続く場合に限り、結果なし終了は provider-entry 前 `REJECTED`（`worker_finished_before_entry`）、entry 後 `FAILED`（`worker_finished_without_result`）を claim する。原因不明の generic worker cancelled 通知も、既知の停止原因がなければ同じ entry 前後規則で分類する。既に generic claim が先に成立した後の失効通知は結果を置換しない。`finished` signal は物理 runner 帰還の証明ではない。（E-A1C §7）
 
 原因は発生境界で typed reason code に分類し、raw exception を保存しない。代表的な固定 code は cancel の `user_cancelled`、`superseded`、`conversation_switched`、`character_switched`、`activation_failed`、`activation_revoked`、`conversation_deleted`、pre-entry の `preparation_failed`、`worker_allocation_failed`、`worker_dispatch_failed`、`provider_entry_rejected`、`initial_save_failed`、post-entry の `provider_error`、`provider_incomplete`、`provider_result_invalid`、`provider_empty_result`、`worker_finished_without_result`、entry 前の `worker_finished_before_entry`、shutdown の `app_shutdown`、起動時の `unclean_exit`。既決 terminal は後続の異常終了で置換しない。
 
@@ -86,7 +90,16 @@ persona と current user は全文を先に確保。候補は同一会話、curr
 
 ## 会話操作と切替
 
-create は明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。open/delta/音声で更新時刻を変えない。履歴 load は provider/TTS/Speech/playback を開始しない。
+create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。
+
+| 操作・retry | 承認済み結果（E-A1C §§9/11） |
+|---|---|
+| create | `uuid4().hex` ConversationId を再利用し、同じ ID・owner・作成時刻を照合する。同じ create の既存行は冪等成功だが、後続 rename/title を初期 title に戻さない。同じ ID を別 owner/payload に転用せず、DELETED を復活させない。 |
+| rename | exact owner と LIVE、expected `title_revision` を確認して更新する。同じ `last_rename_op_id` と payload は冪等成功。後続 rename 済みの古い retry は新 title を上書きせず、古い revision は `CONFLICT` / `SUPERSEDED` として終了する。別 target/payload への同一 ID 再利用は不可。 |
+| delete | 同じ `delete_op_id` の確定済み tombstone は冪等成功。失敗・`UNKNOWN` は削除済みと表示しない。別 operation による DELETED への遅延変更、create retry による復活を拒否する。 |
+| initial/terminal write | 同じ TurnId・operation ID・payload/revision だけを照合して retry する。既存の同一 terminal は冪等成功、異なる terminal/本文、DELETED 配下への write は拒否。`UNKNOWN` は同一性と durable 証拠を調査し、盲目的に再実行しない。確定した遅延 `COMMITTED` receipt は権威を保ち、delete COMMIT 後の依存 ticket は R2 で不要化する。 |
+
+operation ID、target、payload は不変であり、同一 operation ID と異なる target/payload の組合せは整合性エラーとする（E-A1C §6）。冪等成功は対応する既存 commit の証拠がある場合に限り、古い操作の `CONFLICT` / `SUPERSEDED` を成功へ読み替えない。
 
 同じ character 内の会話切替は旧 presentation を fence し、旧 exact Chat/Speech を停止・回収して新 selection revision の load だけを投影する。load 完了前は送信不可。`CharacterSession`、Runtime、LoRA を会話変更だけで交換しない。stop/fence が provider-entry に先行すれば entry 拒否、entry commit が先なら開始済み実行を協調停止・物理回収する。異なる character への切替は既存 activation architecture に従う。
 
@@ -112,7 +125,18 @@ delete 受理時に operation epoch/selection を進め、新 submit、context�
 
 設定は `journal_mode=DELETE`、`synchronous=EXTRA`、`foreign_keys=ON`、`busy_timeout=1000`、`secure_delete=ON`。通常 admission 前に検証する。write は明示 `BEGIN IMMEDIATE`、commit/rollback。create、initial append + seq + 履歴候補 read、terminal、rename、delete、startup recovery、migration を各 transaction とする。未知の commit は同じ ID/payload/revision を照合し、盲目的に retry しない。通常自動 retry は noncommit が確認できる BUSY/LOCKED のみ、100ms/500ms の最大二回追加。
 
-v1 の `store_meta` は format tag `puella-partner-conversations`、store UUID、schema version を持ち、`PRAGMA user_version` と一致させる。`schema_migrations` は version、適用時刻、SQL checksum、maintenance ID を記録する。`conversations` は不変 ID/owner/created、title と title revision、updated/revision、next_turn_seq、deleted timestamp/op ID を持つ。`turns` は不変 ID/所属/seq/user 全文、六状態、assistant 全文または NULL、accepted/terminal 時刻・operation ID、stable reason code、context policy と digest/byte 数を持つ。`UNIQUE(conversation_id, turn_seq)`、FK cascade、PENDING/成功/非成功の NULL 制約、tombstone trigger/transaction 条件を守る。初期化済みでない未知 DB を空 store として上書きしない。
+v1 schema の意味上の列・制約は次の通り（E-A1C §11）。SQL の書式は固定しない。
+
+| table | 列・制約 |
+|---|---|
+| `store_meta` | `singleton` INTEGER PK = 1、`format_tag` TEXT NOT NULL = `puella-partner-conversations`、`store_id` TEXT NOT NULL UNIQUE（UUID hex）、`schema_version` INTEGER NOT NULL = 1。`PRAGMA user_version` と一致させる。 |
+| `schema_migrations` | `version` INTEGER PK、`applied_at_us` INTEGER NOT NULL、`migration_sha256` TEXT NOT NULL（64 桁 hex）、`maintenance_id` TEXT（既存 store 移行時は対応 ID、新規初期化では NULL 可）。SQL/version/checksum/maintenance 対応を同じ migration transaction で確定する。 |
+| `conversations` | `conversation_id` TEXT PK（UUID hex、binary 比較）、`character_id` TEXT NOT NULL（不変・binary 比較）、`title`（LIVE で必須、DELETED で NULL）、`created_at_us` INTEGER NOT NULL（不変）、`updated_at_us` INTEGER NOT NULL（created 以上）、`revision`・`title_revision`・`next_turn_seq` INTEGER NOT NULL（各 1 以上）、`deleted_at_us` INTEGER NULL、`last_rename_op_id` TEXT NULL UNIQUE、`delete_op_id` TEXT NULL UNIQUE（DELETED で必須）。CharacterProfile JSON への FK は設けない。 |
+| `turns` | `turn_id` TEXT PK（UUID hex）、`conversation_id` TEXT NOT NULL（FK `ON DELETE CASCADE`）、`turn_seq` INTEGER NOT NULL（1 以上）、`status` TEXT NOT NULL（規定六状態）、`user_text` TEXT NOT NULL（全文・不変）、`user_utf8_bytes` INTEGER NOT NULL（正）、`assistant_text` と `assistant_utf8_bytes`（SUCCEEDED のみ非 NULL、後者は正）、`accepted_at_us` INTEGER NOT NULL、`terminal_at_us` と `terminal_op_id`（terminal のみ非 NULL、後者は UNIQUE）、`reason_code`（非成功 terminal で必須）、`context_policy_version` TEXT NOT NULL、`persona_sha256` TEXT NOT NULL、`context_sha256` TEXT NULL。 |
+
+`UNIQUE(conversation_id, turn_seq)` を設ける。PENDING では assistant・terminal・reason が NULL。SUCCEEDED では非空 assistant と terminal 情報が必須で reason は NULL。非成功 terminal では assistant は NULL、terminal 情報と allowlist reason が必須。所属・seq・user 本文と terminal の意味は delete 以外で変更しない。Repository は byte 数・digest を検証する。LIVE の CharacterId 変更、`DELETED → LIVE`、tombstone 配下の Turn INSERT/UPDATE は transaction 条件と trigger で拒否する。意味を持つ index は CharacterId 別 LIVE 一覧、会話内 seq UNIQUE、SUCCEEDED の降順 seq partial index、PENDING recovery partial index。未知・metadata 欠落 DB を空 store として上書きしない。
+
+conversation `revision` は初回 append/seq 割当、terminal、delete、起動時 PENDING recovery の transaction で更新し、rename は expected `title_revision` を照合して title・title revision と conversation revision を更新する。（E-A1C §§9/11/13）
 
 ticket は論理責任、attempt は物理実行、receipt はその結果。ticket の再試行でも attempt は重複実行せず、論理解消後も未回収 attempt があれば physical unsettled。repository revision は session 内の単調 serial であり再起動を越える authority ではない。履歴 read は seq の keyset pagination で最大 100 Turn/page。context は成功候補 metadata を最大 12 件取得してから本文を読む。
 
@@ -150,7 +174,13 @@ identity/format、完全な `integrity_check`、`foreign_key_check`、schema の
 
 recovery incident と migration maintenance は独立する。app-data の `conversations/maintenance/<maintenance_id>/` に、source store/backup identity、schema versions、ordered SQL/checksum、phase、検証・cleanup 状態を世代/checksum 付き manifest で保存する。`PREPARING`、`BACKUP_READY`、`COMMITTED_UNVERIFIED`、`VERIFIED_CLEANUP_PENDING`、`COMPLETE`、`MAINTENANCE_BLOCKED` を区別し、target schema version だけで通常 admission を開かない。backup は同じ maintenance owner の限定 connection で作成・検証・close し、最後の検証済み copy を retry で上書きしない。commit UNKNOWN は DB の maintenance ID/checksum を照合してから進める。
 
+R5 の順序（E-A1C §14）は、(1) source store identity/schema/整合性確認、(2) source/target version、ordered migration SQL/checksum、backup ID/path、phase を含む manifest の durable `PREPARING` 公開、(3) 同じ maintenance owner の一時 destination connection と SQLite backup API による新規 path の coherent backup 作成、source 対応・schema・quick_check・FK・domain 検証、connection close と checksum 確定、(4) durable `BACKUP_READY` 公開、(5) immutable migration SQL と metadata の一 transaction、(6) DB 内 maintenance ID/checksum/version による commit 確認、(7) primary close/reopen と post-migration 検証、(8) durable `VERIFIED_CLEANUP_PENDING`、(9) 許可された backup/partial copy cleanup と不在確認、(10) durable `COMPLETE` 公開である。`PREPARING` 前、または検証・close 済み backup と `BACKUP_READY` の耐久確定前に migration SQL を始めない。manifest は旧検証済み世代を保持して新世代を耐久公開し、partial/未知記録を有効扱いしない。新しい copy が必要なら別 ID/path を使う。
+
+再起動では `PREPARING` の primary 未変更と partial copy、`BACKUP_READY` の DB 側 migration 記録を照合する。source が確認できれば検証済み backup を維持して同じ migration を retry できる。target と正しい maintenance ID/checksum が確認できれば SQL 再実行をせず `COMMITTED_UNVERIFIED` として検証へ進む。`UNKNOWN` は調査が先で、調査不能なら blocked。検証は store/format、target table/column/index/trigger、schema/user version、migration sequence/checksum/maintenance ID、quick_check・FK、Turn 状態/NULL/seq/next_seq、tombstone、title/deleted、byte 数の domain を含む。`VERIFIED_CLEANUP_PENDING` の再開では必要な再検証後に cleanup を retry する。copy が既に不在なら durable 検証記録と primary 再検証から不在を確認し、検証記録なしの欠落を成功と推測しない。primary を自動 overwrite-restore しない。保守が物理回収済みで再開可能な durable 証拠を残せる場合のみ、通常 admission を閉じたまま次回へ延期して終了できる。失敗は `MAINTENANCE_BLOCKED` として最後の phase/証拠を保持し、ユーザーに保守状態を示す。
+
 general integrity quarantine は任意の migration SQL retry と破壊的 backup cleanup を止める。ただし既に active な migration を含む SQLite transaction は必須の物理 settlement を行う。対象外の backup は守る。B1 consent は migration `COMPLETE` を与えない。general recovery の証拠処分が可能になった後も、R5 の post-migration schema/domain/整合検証、許可された backup cleanup、不在確認、`COMPLETE` 公開が独立に必要。未完了なら maintenance-blocked または既定の durable deferral とし、通常 admission は閉じる。
+
+会話本文を含む migration backup や recovery copy は、保存した時点で処分責任を生む。未解決の本文入り copy を残したまま通常 admission を再開しない。未解決 incident 中は証拠と対応関係を保護し、後の削除は検証済み recovery disposition と、その copy の cleanup を明示的に許可する policy の下で行う（E-A1C2「R5 evidence and cleanup priority」）。B1 の終了同意は migration/recovery copy の任意削除を許可しない。通常の会話本文は規定のローカル SQLite に平文保存し、marker・ログ metadata へ複製しない。アプリの削除保証は管理下の内容に限り、OS backup、外部 copy、媒体の安全消去、provider 側削除を保証しない。（E-A1C §17、E-A1C2、E-A1C3）
 
 ## 終了
 
