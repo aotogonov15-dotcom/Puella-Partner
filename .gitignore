@@ -7,3 +7,4 @@ outputs/
 assets/private/
 *.wav
 *.mp3
+/docs/phase_d_lora_training.md

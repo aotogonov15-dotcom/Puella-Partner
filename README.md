@@ -89,3 +89,26 @@ OpenAIとの通信は`app/services/openai_chat_service.py`、バックグラウ�
 ```powershell
 uv run pytest
 ```
+
+## 開発
+
+環境の準備には `uv sync` を使用します。Windows では repository 内の Python を直接指定して起動できます。
+
+```powershell
+.\.venv\Scripts\python.exe -m app.main
+```
+
+テストは変更範囲に応じて実行します。
+
+```powershell
+# 対象ファイル
+.\.venv\Scripts\python.exe -m pytest tests\<target_test>.py
+# 関連する複数のパス
+.\.venv\Scripts\python.exe -m pytest <related paths...>
+# 全件
+.\.venv\Scripts\python.exe -m pytest
+```
+
+`uv` が使える環境では `uv run pytest` も便宜的に利用できます。
+
+作業前後の状態確認は [AGENTS.md](AGENTS.md) と [repository-state helper](scripts/verify_repo_state.ps1) を参照してください。承認済み設計は [architecture.md](docs/architecture.md)、判断理由は [ADRs](docs/decisions/) にあります。実 OpenAI API と実 Irodori/GPU smoke は、それぞれのタスクで明示的な許可を得てから実行します。
