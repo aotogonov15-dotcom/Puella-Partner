@@ -36,15 +36,24 @@ function Parse-RemoteUrl {
     $hostName = $null
     $path = $null
     if ($Value -match '^(?<scheme>https?|ssh)://(?<authority>[^/?#]+)(?<path>/[^?#]+)$') {
+        $scheme = $Matches.scheme.ToLowerInvariant()
         $authority = $Matches.authority
         $path = $Matches.path.TrimStart('/')
         $parts = @($authority -split '@')
         if ($parts.Count -gt 2) { return $opaque }
         if ($parts.Count -eq 2 -and ($parts[0] -notmatch '^[A-Za-z0-9._~!$&''()*+,;=:%-]+$')) { return $opaque }
         $hostPort = $parts[-1]
-        if ($hostPort -notmatch '^(?<host>[A-Za-z0-9.-]+)(?::[0-9]+)?$') { return $opaque }
+        if ($hostPort -notmatch '^(?<host>[A-Za-z0-9.-]+)(?::(?<port>[0-9]+))?$') { return $opaque }
         $hostName = $Matches.host.ToLowerInvariant()
+        $port = $Matches.port
+        if ($scheme -eq 'https') {
+            if ($port -and $port -cne '443') { return $opaque }
+        } elseif ($scheme -eq 'ssh') {
+            if ($parts.Count -ne 2 -or $parts[0] -cne 'git' -or
+                ($port -and $port -cne '22')) { return $opaque }
+        } else { return $opaque }
     } elseif ($Value -match '^(?<user>[A-Za-z0-9._-]+)@(?<host>[A-Za-z0-9.-]+):(?<path>[^/?#]+/[^/?#]+)$') {
+        if ($Matches.user -cne 'git') { return $opaque }
         $hostName = $Matches.host.ToLowerInvariant()
         $path = $Matches.path
     } else { return $opaque }
