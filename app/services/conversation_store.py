@@ -724,13 +724,14 @@ class _StorageThread(QThread):
                         self._drain_unexecuted(owner)
                         break
                 else:
+                    if command.future.cancelled():
+                        continue
                     try:
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                         receipt = _inspect_create(connection, command.command, owner._owner_session_id,
                                                   command.attempt_id, store_id)
-                        command.future.set_result(receipt)
                     except BaseException:
-                        command.future.set_result(_receipt(
+                        self._complete_inspection(command.future, _receipt(
                             command.command, owner._owner_session_id, command.attempt_id,
                             AttemptDurability.UNKNOWN, CreateEvidence.UNDETERMINED,
                             CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
@@ -738,6 +739,8 @@ class _StorageThread(QThread):
                         owner._fail_closed()
                         self._drain_unexecuted(owner)
                         break
+                    else:
+                        self._complete_inspection(command.future, receipt)
         except BaseException as exc:
             classification = exc.admission if isinstance(exc, _AdmissionFailure) else Admission.RECOVERY_BLOCKED
             with owner._lock:
@@ -796,11 +799,21 @@ class _StorageThread(QThread):
                 CreateReason.RECOVERY_REQUIRED, WriteStage.ADMISSION))
             owner._deliver_create_result(job.attempt_id)
         else:
-            job.future.set_result(_receipt(
+            self._complete_inspection(job.future, _receipt(
                 job.command, owner._owner_session_id, job.attempt_id,
                 AttemptDurability.UNKNOWN, CreateEvidence.UNDETERMINED,
                 CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
                 CreateReason.RECOVERY_REQUIRED, WriteStage.PRECHECK))
+
+    @staticmethod
+    def _complete_inspection(future: Future[CreateReceipt], receipt: CreateReceipt) -> None:
+        # Inspection has no mutation or write receipt to retire. A cancelled
+        # read must never prevent later admitted writes from being settled.
+        if not future.cancelled():
+            try:
+                future.set_result(receipt)
+            except BaseException:
+                pass
 
     def _retain_create_result(self, owner: ConversationStore,
                               attempt_id: str, receipt: CreateReceipt) -> bool:

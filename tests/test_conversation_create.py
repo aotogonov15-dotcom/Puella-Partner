@@ -425,6 +425,39 @@ def test_unknown_incident_rejects_queued_business_create(
     assert row(app, CID2) is None
 
 
+def test_cancelled_reconciliation_cannot_strand_queued_create_during_incident(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, prior, original, unknown = _unknown_owner(tmp_path, monkeypatch, committed=False)
+    monkeypatch.undo()
+    entered, release = Event(), Event()
+    active = False
+    real_connect = sqlite3.connect
+    class LostCommitAck(sqlite3.Connection):
+        def commit(self):
+            if active:
+                super().commit()
+                raise sqlite3.OperationalError("commit outcome uncertain")
+            return super().commit()
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostCommitAck, **kwargs))
+    def hook(event: str) -> None:
+        if event == "before_create_commit":
+            entered.set()
+            assert release.wait(10)
+    owner = start(app, _test_hook=hook)
+    active = True
+    first = owner.create_conversation(command(owner, cid=CID2))
+    assert entered.wait(10)
+    inspection = owner.reconcile_unknown_create(original, prior, unknown)
+    assert inspection.cancel()
+    later = owner.create_conversation(command(owner, cid=ConversationId("c" * 32)))
+    release.set()
+    assert first.future.result(10).attempt_durability is Durability.UNKNOWN
+    assert later.future.result(10).reason is Reason.RECOVERY_REQUIRED
+    owner.close()
+    assert owner.phase is StoragePhase.CLOSED
+
+
 def test_duplicate_logical_create_is_rejected_while_first_unretired(tmp_path: Path) -> None:
     app = app_root(tmp_path)
     entered, release = Event(), Event()
