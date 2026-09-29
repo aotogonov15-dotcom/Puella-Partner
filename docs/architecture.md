@@ -1,6 +1,6 @@
 # Puella-Partner アーキテクチャ
 
-本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、および C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約を記す。Phase E の保存会話機能は、この文書を作成した時点では未実装であり、既存テストがその新機能を証明済みという意味ではない。
+本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、および C1C0 の Turn write 契約を記す。Phase E の保存会話機能全体が実装済みという意味ではなく、既存テストが未実装機能を証明済みという意味でもない。
 
 ## 正本と矛盾の扱い
 
@@ -31,7 +31,7 @@
 
 CharacterId は store 内の character namespace で完全一致比較する。ConversationId は create 受理時、TurnId は durable preparation 開始時の `uuid4().hex`（32 桁小文字 hex）。retry は同じ ID を使う。会話内 `turn_seq` は transaction で割り当てる正の一意な順序である。CharacterId を別人物へ手動再利用した意図は検出できないため、再利用しない運用が前提となる。孤立履歴は残し、明示操作で閲覧・rename・delete できる。
 
-同一の検証済み store 内で、logical Conversation-create identity は `(CREATE_CONVERSATION, ConversationId)`、store をまたぐ相関は `(store_id, CREATE_CONVERSATION, ConversationId)` とする。command 種別は logical operation namespace の一部で、ConversationId が当該 store の create に対する durable idempotency key である。独立した `create_op_id` は要らない。別の ConversationId は別の create であり、同じ ID を別の create intent に再利用しない。store／create／persistent／physical attempt の identity は、Activation、request、Session/Runtime、Speech/playback の authority を与えない。この create 固有の identity を、未確定の initial／terminal Turn write へ一般化しない。
+同一の検証済み store 内で、logical Conversation-create identity は `(CREATE_CONVERSATION, ConversationId)`、store をまたぐ相関は `(store_id, CREATE_CONVERSATION, ConversationId)` とする。command 種別は logical operation namespace の一部で、ConversationId が当該 store の create に対する durable idempotency key である。独立した `create_op_id` は要らない。別の ConversationId は別の create であり、同じ ID を別の create intent に再利用しない。initial Turn の identity は `(INITIAL_TURN, TurnId)`、terminal Turn の identity は `(TERMINAL_TURN, terminal_op_id)` とし、cross-store ではそれぞれ先頭に `store_id` を加える。これらの store／operation／persistent／physical attempt identity は、Activation、request、Session/Runtime、Speech/playback の authority を与えない。
 
 CharacterId は会話永続化の character/profile 所有 namespace を一意に識別する。ファイル名・表示名の変更は同じ owner、CharacterId の変更は別 namespace であり、履歴を自動移管しない。同一 ID の複数 profile は「先勝ち」にせず、その ID の**全 profile**を曖昧として通常実行・受理から無効化する。schema 不正でも ID を確実に抽出できる JSON は衝突検査に含める。JSON 自体が壊れていれば profile error とし、ファイル名から ID を推測しない。曖昧な owner の履歴や現在有効な profile に安全に結び付かない孤立履歴は、ID を明示した閲覧・rename・delete はできるが、provider/TTS 実行・context authority を与えない。衝突解消後は明示 reload/restart で再検査し、過去の実行 authority を復活させない。同一 ID の一意な正当 profile が戻れば再接続できる。旧 ID を別人物に手動再利用することは禁止する運用上の前提であり、その意図は技術的に検出できない。別 ID へ保存履歴を黙って移管しない。既存 startup default profile の不正時停止を維持する。（E-A1C §§3/17）
 
@@ -101,6 +101,108 @@ UTF-8、BOM/不要空白なし、非 ASCII はそのまま、必要な JSON esca
 
 persona と current user は全文を先に確保。候補は同一会話、current seq より前、保存済み `SUCCEEDED` の完全な pair のみ。最新から最大 12 件を調べ、pair 全体が収まるものを採用し、**最初に収まらない pair で停止**する。選んだ履歴は古い順に戻し current user を最後に置く。partial、失敗・中止・拒否・中断の user 側、UI error は除外。persona/current user を黙って切り詰めず、oversize は送信前に拒否し全文を editor に残す。これは token/window 保証ではない。
 
+## C1C — Initial／Terminal Turn write 契約
+
+C1C-I は initial durable PENDING write、TurnId による replay、seq 割当、親 revision／timestamp、元履歴入力の原子的取得、初回 result／receipt と UNKNOWN 照合、および照合に必要な inspection-only 経路を実装する。続く C1C-T は別の terminal write、operation replay、payload／digest 保存、親 revision／timestamp、終端 result／receipt と UNKNOWN 照合を実装する。initial と terminal を一 transaction に結合しない。C1C-I だけでは製品の provider／UI 送信を開始しない。
+
+### Initial identity、command、replay
+
+検証済み store 内の logical key は `(INITIAL_TURN, TurnId)`、store をまたぐ相関は `(store_id, INITIAL_TURN, TurnId)`。TurnId は durable initial idempotency key であり、durable preparation 開始時に一度生成して retry で再利用し、別 intent に使わない。`initial_op_id` や汎用 operation ledger は設けない。ID／receipt は実行権限ではない。
+
+初回の immutable command は `kind=INITIAL_TURN`、`expected_store_id`、`conversation_id`、`character_id`、`turn_id`、`accepted_at_us`、`user_text`、`user_utf8_bytes`、`context_policy_version=recent-pairs-v1`、`persona_sha256` の全項目を持つ。`turn_seq`、revision、`context_sha256`、assistant／terminal metadata、Activation／request authority は含めない。上位 owner が受理した全文・persona・時刻を捕捉し、storage は trim、case folding、Unicode 正規化、時刻の代入・補正を行わない。
+
+command の各 ID は既存の canonical domain に従い、CharacterId は非空で完全一致比較する。`accepted_at_us` は bool を除く整数で `0 <= accepted_at_us <= 2^63 - 1`。`user_text` は受理済みの非空全文で既存 text domain に適合し、`user_utf8_bytes` は UTF-8 byte 長と正確に一致して current-user 上限 16,384 bytes 以下。`persona_sha256` は小文字 hex 64 桁、policy は `recent-pairs-v1` に完全一致する。不正 command と破損した durable row は異なり、後者を通常の payload conflict として受理しない。
+
+store 全体で TurnId を lookup し、既存 Turn／親の domain と所有関係を独立に検証してから、`TurnId`、`ConversationId`、`CharacterId`、`accepted_at_us`、`user_text`、`user_utf8_bytes`、`context_policy_version`、`persona_sha256` を完全一致比較する。`turn_seq` は割当結果であって command 入力ではない。現在の `status`、assistant／terminal metadata、`context_sha256`、親 revision／`updated_at_us` は initial replay payload ではない。
+
+有効な既存 Turn の初回 payload が一致すれば、現在が PENDING または `SUCCEEDED`／`CANCELLED`／`INTERRUPTED`／`FAILED`／`REJECTED` のどれでも `NOT_COMMITTED + CONFIRMED + EXACT_PRIOR_COMMIT` として元初回 COMMIT を確認し、現在状態は別に観測する。INSERT／UPDATE は行わず、PENDING 復元、terminal payload 消去、seq 再割当、親 revision 変更、provider 再実行をしない。異なる immutable payload は `IDENTITY_CONFLICT + CONFLICT` であり、破損行とは区別する。
+
+親が有効な DELETED tombstone で Turn 行が削除済みなら、今回の attempt は `NOT_COMMITTED`、初回証拠は `UNDETERMINED`、解釈は `REJECTED`、理由は `PARENT_DELETED`、観測は親 `DELETED`／Turn `ABSENT` とする。新規 Turn を作らず親を復活させない。この拒否は歴史的な初回 COMMIT 不在の証明ではなく、以前に保持した信頼できる `COMMITTED` receipt を無効にしない。
+
+### Initial allocator、revision、transaction
+
+`M = 2^63 - 1` とする。新規初回 mutation は同一 transaction で `s = Conversation.next_turn_seq`、`Turn.turn_seq = s`、`Conversation.next_turn_seq = s + 1` とする。新規割当は `1 <= s < M` を要し、`s == M` は枯渇として新規 INSERT を拒否する。型、overflow、counter と既存 seq の不整合は fail closed。rollback、replay、conflict は seq を消費しない。gaps は合法だが COMMIT 済み seq は再利用しない。`MAX(turn_seq)+1` は allocator ではなく整合検査にだけ使用できる。既存 Turn の replay／conflict を枯渇判定より先に分類し、枯渇後も prior commit を確認可能にする。
+
+新規初回 mutation は `Conversation.revision` を正確に `+1` し、`next_turn_seq` の `+1` と PENDING INSERT を同時に commit する。`title_revision` は不変。storage owner は同 transaction 内の DML 前に `mutation_now_utc_us` を一度捕捉し、`updated_at_us = max(previous_updated_at_us, mutation_now_utc_us)` とする。mutation clock の型・範囲と revision overflow を検証し、無効なら変更しない。`accepted_at_us` は親 mutation timestamp ではなく、mutation clock も厳密な COMMIT 時刻ではない。clock rollback があり得るので、accepted time と親 updated time に新しい大小条件を課さない。rollback／replay／conflict は durable revision／timestamp を進めない。
+
+一つの `BEGIN IMMEDIATE` に、(1) store binding／実行前提、(2) 親 lookup／domain と CharacterId ownership、(3) store-wide TurnId lookup と既存 Turn／所属親 domain、(4) replay／conflict 分類、(5) NEW に限り親 LIVE、seq／revision 範囲の確認、(6) PENDING INSERT と counter／revision／timestamp 更新、(7) 同じ transaction snapshot による prior-history 取得・検証と immutable result の確保、(8) COMMIT と durable 判定を含める。親不在は `PARENT_ABSENT`、所有不一致は `OWNER_MISMATCH` として拒否する。履歴取得・検証・result 確保に COMMIT 前に失敗したら全変更を rollback し、COMMIT 後の別 read で履歴入力を代用しない。
+
+### 元履歴入力と snapshot revision
+
+初回 transaction の prior-history 入力は同一 Conversation、`turn_seq < s`、durable `SUCCEEDED`、非空で完全な user／assistant pair の最新最大12候補である。metadata 選択と各本文・byte 数・状態・terminal／domain 検証を同一 transaction snapshot 内で完了し、古い順の immutable result として返す。独立して `BEGIN` する履歴 API をこの transaction 内から呼ばず、必要なら内部 query を分離する。`history_upper_seq` は常に `s - 1`、最初の Turn は `0`。seq の gap があっても変わらず、upper bound だけで履歴適格性は決まらない。
+
+初回前の親 revision が `r` なら、初回 transaction 後の `r+1` が必須の `snapshot_revision`／snapshot の `conversation_revision` であり、元の preparation／history-input view を特定する。元初回 result に保持し、Turn row へは保存しない。後続 mutation 後の現在 revision から再構成・置換しない。
+
+storage は original の immutable history input を返す。pure `ChatContextBuilder` が SQLite transaction **外**で、捕捉済み accepted instructions／persona、current user command、割当 seq、`history_upper_seq`、固定した post-initial revision、元履歴入力、`recent-pairs-v1` から immutable `ChatContextSnapshot` を構築する。builder は DB を再読込せず、storage は provider token policy を実装しない。後日の履歴 read は元 provider snapshot の代替にならない。
+
+`persona_sha256` は accepted instructions の UTF-8 SHA-256 を上位 owner が初回 submission 前に捕捉した値で、初回 command／replay／PENDING row に含めて以後変更しない。storage は digest 形式を検証するが、持たない instructions を再生成したり由来を再計算したと主張しない。`context_policy_version` も初回 command で `recent-pairs-v1` を明示し、完全一致のみ受理し、replay 比較後は不変とする。terminal 化時に policy を黙って移行しない。
+
+### Context digest と terminal payload
+
+新規 PENDING INSERT の `context_sha256` は `NULL`。初回 COMMIT 後に pure builder が exact immutable snapshot を作って digest をメモリで確定し、独立した provenance-binding DB write は行わない。terminal command は snapshot が存在すればその digest を捕捉し、terminal transaction が durable column へ保存する。一度 durable に非 NULL になった digest は変更・消去しない。既存の有効な PENDING が非 NULL digest を持つ場合、terminal command は完全一致で保存しなければならない。
+
+新規 `SUCCEEDED` と `FAILED` には digest が必須。新規 `CANCELLED`／`INTERRUPTED`／`REJECTED` は snapshot が既にあれば digest 必須、なければ `NULL` を許す。semantic terminal claim 後に snapshot が完成しても、凍結した terminal payload は変更しない。既存 v1 schema が許す NULL digest の歴史的 terminal row を、新 writer 規則だけで破損と再分類しない。既存行の domain validity、exact replay と新規 mutation の要件を分ける。
+
+terminal の logical key は検証済み store 内で `(TERMINAL_TURN, terminal_op_id)`、cross-store では `(store_id, TERMINAL_TURN, terminal_op_id)`。canonical ID domain の op ID を semantic terminal claim 時に一度生成し retry で維持して、ConversationId／CharacterId／TurnId に不変に結び付ける。同じ op ID が別 target にあれば operation identity conflict、同じ target の既存 terminal が別 op ID なら terminal decision conflict、同じ op ID／target で payload が違えば terminal payload conflict。第二の terminal operation ID を追加せず、ID は runtime authority を与えない。
+
+immutable terminal command の全項目は `kind=TERMINAL_TURN`、`expected_store_id`、`conversation_id`、`character_id`、`turn_id`、`terminal_op_id`、`terminal_state`、`terminal_at_us`、`reason_code`、`assistant_text`、`assistant_utf8_bytes`、`context_sha256`。expected revision、任意の source-state 指定、persona／policy 更新、runtime authority は含めない。新規 mutation の source state は常に PENDING である。
+
+replay は exact target IDs、terminal_op_id、terminal_state、terminal_at_us、reason_code、assistant_text、assistant_utf8_bytes、context_sha256 の全項目を完全一致比較する。`NULL == NULL` だけが NULL の一致で、本文正規化、時刻許容差、reason alias はない。現在の親 revision／updated_at_us／next_turn_seq は比較しない。正しい既存 terminal 行と完全一致すれば prior terminal COMMIT を確認して UPDATE しない。有効な異なる terminal は既決定の conflict とし、置換しない。
+
+新規 terminal は有効な LIVE 親、完全一致する CharacterId ownership、有効な PENDING Turn だけに許す。Turn 不在は `TARGET_ABSENT` であり INSERT しない。親 DELETED は拒否し、親／Turn の domain 破損は通常 conflict ではなく recovery 対象である。storage は上位 owner が凍結した semantic payload を検証するが、runtime の terminal winner／R6 優先順位を決めない。
+
+| 新規 terminal 状態 | assistant text／bytes | reason | digest |
+|---|---|---|---|
+| `SUCCEEDED` | 完全・非空の全文と正確な正の UTF-8 byte 数 | `NULL` | 必須 |
+| `FAILED` | 両方 `NULL` | 上表の FAILED domain | 必須 |
+| `CANCELLED` | 両方 `NULL` | 上表の CANCELLED domain | snapshot があれば必須、なければ `NULL` 可 |
+| `INTERRUPTED` | 両方 `NULL` | 上表の INTERRUPTED domain | 同上 |
+| `REJECTED` | 両方 `NULL` | 上表の REJECTED domain | 同上 |
+
+全 terminal で `terminal_at_us` と `terminal_op_id` は非 NULL。非 NULL の `context_sha256` は小文字 hex 64 桁であり、assistant byte 数は非空全文の UTF-8 長と厳密に一致する。partial assistant output は保存しない。`initial_save_failed` は存在しない Turn の terminal INSERT を許可しない。上位 semantic owner は claim 時に `terminal_at_us = max(accepted_at_us, current UTC microseconds)` を一度捕捉し、retry 中固定する。storage は bool を除く整数 `0..2^63 - 1` かつ `terminal_at_us >= accepted_at_us` を検証し、再生成・補正しない。これは semantic claim 時刻であり DB COMMIT 時刻ではない。
+
+### Terminal revision、transaction、削除後の証拠
+
+新規 terminal mutation は `Conversation.revision` を正確に `+1`、`updated_at_us = max(previous_updated_at_us, mutation_now_utc_us)` とする。storage owner は transaction 内の DML 前に mutation clock を一度捕捉し、その型・範囲を検証する。`terminal_at_us` を親 updated time に代入しない。`next_turn_seq` と `title_revision` は変えない。revision overflow を拒否し、replay／conflict／rollback では親 revision／timestamp を進めない。
+
+一つの `BEGIN IMMEDIATE` に、(1) store binding／実行前提、(2) 親 lookup／domain／ownership、(3) Turn lookup／domain、(4) store-wide terminal_op_id binding、(5) 既存 terminal の replay／conflict、(6) NEW のみ親 LIVE／Turn PENDING／時刻・payload・digest／revision 範囲、(7) `status=PENDING` と exact IDs を条件とする Turn UPDATE と変更件数確認、(8) 親 revision／timestamp 更新、(9) COMMIT と durable 判定を含める。provider、Activation、現在 UI selection の判定は storage transaction の外で行う。
+
+有効な DELETED 親の下で Turn が削除済みなら、terminal retry は `attempt_durability=NOT_COMMITTED`、terminal evidence `UNDETERMINED`、interpretation `REJECTED`、reason `PARENT_DELETED` とし、変更しない。特定の terminal operation が歴史上 COMMIT しなかったとは推定せず、以前に保持した信頼できる terminal `COMMITTED` receipt は維持する。Turn の再作成、delete の取消しは禁止する。
+
+### Durable result、履歴 input の所有権
+
+`InitialResult` は immutable な `receipt`、観測時点の親／Turn 状態 `observation`、original `history_input`（明示的な unavailable を許す）を分ける。初回専用 `initial_evidence` は `CONFIRMED`／`ABSENT_AT_OBSERVATION`／`IDENTITY_CONFLICT`／`UNDETERMINED`。新規 PENDING commit は `COMMITTED + CONFIRMED + NEW_COMMIT`、exact replay は `NOT_COMMITTED + CONFIRMED + EXACT_PRIOR_COMMIT`、immutable conflict は `NOT_COMMITTED + IDENTITY_CONFLICT + CONFLICT`、delete で証拠消失は `NOT_COMMITTED + UNDETERMINED + REJECTED`、信頼できる観測時点の不在は `NOT_COMMITTED + ABSENT_AT_OBSERVATION + ABSENCE_CONFIRMED`、commit 判定不能は `UNKNOWN + UNDETERMINED + UNRESOLVED`。create 固有の evidence enum を Turn に流用しない。
+
+最小 initial receipt は kind／logical identity、expected store ID／観測した場合の actual store ID、owner session／attempt ID、ConversationId／CharacterId／TurnId、accepted_at_us、user_utf8_bytes、context_policy_version、persona_sha256、確認済みなら turn_seq／history_upper_seq、attempt durability、initial evidence、interpretation、typed reason、最大 write stage を持つ。未確認の仮 seq は confirmed と報告しない。assistant 本文、terminal operation／時刻／reason、context digest、ticket state、runtime authority は含めない。全文比較に必要な元 immutable command は owner-held completion data として保持する。
+
+`history_input` は receipt payload ではなく physical attempt が所有する別の immutable result data。store／target／attempt 相関、確認済み seq、history_upper_seq、snapshot revision、persona／policy binding、最大12件の検証済み prior pair だけを持ち、元 command の current user と accepted plan の instructions は複製しない。marker、log、新 DB table、receipt ledger へ保存しない。storage は次の owner への確実な引渡しまで result 全体を保持し、receipt だけ配送されても history_input が未引渡しなら initial attempt を retire しない。
+
+有効な matching Turn が残れば、失われた initial receipt の元 COMMIT、seq、`history_upper_seq = seq - 1` は確認できる。一方 durable state だけから元履歴入力、元 snapshot revision、完全な provider snapshot は一般に再構成できない。context digest も terminal が後で保存した場合だけ観測できる。通常の同一 process での result 配送失敗は元 owner-held result の引渡しで扱う。元履歴入力を本当に失った場合は、初回 COMMIT を確認できても provider entry を禁止し、現在の DB 履歴を元入力と偽って再構築しない。
+
+terminal result は receipt と observation を分け、terminal evidence に `CONFIRMED`／`PENDING_AT_OBSERVATION`／`ABSENT_AT_OBSERVATION`／`OPERATION_CONFLICT`／`UNDETERMINED` を持つ。最小 terminal receipt は kind／logical identity、expected／観測済み actual store ID、owner session／attempt ID、ConversationId／CharacterId／TurnId、terminal_op_id、terminal_state、terminal_at_us、reason_code、assistant_utf8_bytes、context_sha256、attempt durability、terminal evidence、interpretation、typed reason、最大 write stage を持つ。detached receipt に assistant 全文や歴史的 terminal revision と称する現在の親 revision を入れず、全文は owner-held command に保持する。exact replay は `NOT_COMMITTED + CONFIRMED + EXACT_PRIOR_COMMIT`。有効な terminal 行が残れば元 command との一致を確認できるが、削除後は証拠が失われ得る。
+
+### UNKNOWN の非変更照合と inspection-only 起動
+
+初回／終端の `UNKNOWN` は元 attempt の必須 physical settlement と result の回収後、同じ store と元 immutable command に対して新しい非変更の照合結果を返す。元 UNKNOWN receipt を遡及変更しない。初回は exact row なら元初回 COMMIT、異なる immutable row なら conflict、LIVE 親の信頼できる Turn 不在なら観測時点の `ABSENT_AT_OBSERVATION`、DELETED 親／Turn 不在なら歴史的証拠 `UNDETERMINED` とする。現在の履歴 read から元 `history_input` や snapshot revision を再構成しない。
+
+terminal は exact row なら元 terminal COMMIT を確認して UPDATE せず、異なる terminal row／op binding は conflict として置換しない。PENDING row は `PENDING_AT_OBSERVATION` とし照合中に terminal 化しない。LIVE 親／Turn 不在は `ABSENT_AT_OBSERVATION` で INSERT せず、DELETED 親／Turn 不在は歴史的 terminal evidence `UNDETERMINED` で「未 commit」と断定しない。unsafe／inspection 不可の store は `UNDETERMINED` と recovery 責任を維持する。有効な PENDING 観測は通常 lineage で要求 terminal が未反映であることを示すが、元 physical attempt の記録を書き換えない。
+
+C1C-I は、有効な残存 PENDING が通常 READY を妨げる場合だけの inspection-only startup 経路を備える。先行 owner の物理 settlement／close 後、新しい排他的 ownership、canonical target／store binding、startup evidence 探索、schema／完全 integrity／FK／domain を検証し、同じ owner QThread の read-only connection で typed 照合する。通常 READY、write、Chat admission は閉じたまま。PENDING terminalization、repair、migration、B1／R5 mutation、journal／recovery に変更を及ぼす SQLite access を行わない。他の recovery／maintenance／安全問題があれば inspection 自体を blocked とする。この経路は B1 recovery engine、通常 admission 緩和、provider 再開、runtime authority 復元ではない。C1AX の追跡事項は別に維持し、具体的な B1／R5 分岐前に `StartResult` の安定した typed failure classification と到達 startup／inspection stage を提供する。`StartResult.detail` は parse しない。
+
+### 物理所有権、close、失敗分類
+
+C1C は C1B の owner_session_id／attempt_id、admission と close の順序、FIFO、transaction settlement、durable 判定、completion holder、result delivery／handoff／retirement、UNKNOWN ownership、physical close 失敗時の owner 保持を共有する。共通化は C1C-I で必要に応じて行い、create 固有の command／evidence／receipt の意味を Turn に流用しない。同じ logical initial または terminal operation の先行 attempt が未解決／未回収なら、新しい成功目的の physical attempt を始めず `DUPLICATE_UNRESOLVED` とする。異なる terminal op ID が同じ Turn を狙う場合は queue で直列化し、後続 transaction が durable state を見て conflict にする。先行 incident が後続開始前に起きたら、後続は新規 mutation をせず typed unexecuted completion で回収する。
+
+通常 close は受理済み initial／terminal FIFO work を drain し、active transaction は必要な settlement を行う。確認済み `COMMITTED` は delivery failure 後も維持し、`UNKNOWN` は physical close 後も未知として保持する。Future cancellation は受理済み責任を消さない。初回 history_input 未引渡しのまま receipt 配送だけで attempt を retire しない。connection の物理 close が owner release の前提であり、close failure で責任を手放さない。これらは ticket、R3、AppClose の方針を実装しない。
+
+Turn command の ConversationId／CharacterId／TurnId は切替後も exact target に固定し、UI の現在会話・現在 character へ retarget しない。storage は親 DELETED と永続 CharacterId ownership を検証するが、ActivationId／current UI selection は見ない。実行の現在性は外部の exact runtime gate に残る。
+
+Turn write の typed reason／classification は少なくとも command の `INVALID_COMMAND` と byte／digest／state／reason／time domain、admission／binding の `ADMISSION_CLOSED`／`STORE_ID_MISMATCH`／`DUPLICATE_UNRESOLVED`、initial の `INITIAL_PAYLOAD_CONFLICT`／`PARENT_ABSENT`／`OWNER_MISMATCH`、terminal の `TERMINAL_OP_TARGET_CONFLICT`／`TERMINAL_PAYLOAD_CONFLICT`／`TERMINAL_DECISION_CONFLICT`／`TARGET_ABSENT`、state／counter の `PARENT_DELETED`／`SEQ_EXHAUSTED`／`REVISION_EXHAUSTED`／`MUTATION_CLOCK_INVALID` を区別する。durable 判定は `NEW_COMMIT`／`EXACT_REPLAY`／`SQLITE_PROVEN_NONCOMMIT`／`COMMIT_UNKNOWN`、inspection は `ABSENCE_CONFIRMED`／`PENDING_OBSERVED`／`RECOVERY_REQUIRED`／`RECOVERY_BLOCKED`、physical は `RESULT_HOLDING_FAILED`／`RESULT_DELIVERY_FAILED`／`PHYSICAL_SETTLEMENT_FAILED` を区別する。具体的な code 名は実装選択だが意味を潰さず、raw exception 文字列を correctness 契約にしない。
+
+C1B の最大 write stage `ADMISSION`／`PRECHECK`／`TRANSACTION_ACTIVE`／`MUTATION_APPLIED`／`COMMIT_ATTEMPTED`／`COMMIT_CONFIRMED` を Turn にも使う。stage は transaction の最大進捗であり、`MUTATION_APPLIED` は最初の DML 後で親更新完了を証明しない。exact replay は新規 mutation の `COMMIT_CONFIRMED` ではない。history input の保持、delivery、retirement は別の physical lifecycle であり、追加の context-provenance write stage はない。
+
+後続の provider entry には、初回 durable COMMIT 確認、original initial result／history_input、そこから作った immutable snapshot、persona／policy／target／seq／snapshot revision の一致、現在の exact Activation／request authority、request 非終端、shutdown／stop／switch／delete／storage gate の通過が少なくとも必要である。TurnId、receipt、digest は単独で provider 実行を許可しない。C1C は provider entry を実装しない。初回 PENDING COMMIT 後に process death した場合、揮発性の元履歴／snapshot は失われ、PENDING は残る。現行の通常 admission は recovery rules で閉じ、provider を再開せず、将来の B1 が `INTERRUPTED / unclean_exit` に terminal 化する。元 context の再構築や runtime authority 復元は行わない。
+
 ## 会話操作と切替
 
 create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。
@@ -122,7 +224,7 @@ create は有効で一意な CharacterId に対する明示操作で初期 title
 | create | 同一の検証済み store で `(CREATE_CONVERSATION, ConversationId)` を logical identity とし、既存行の ConversationId、CharacterId、`created_at_us` を完全一致で照合する。一致する LIVE 行または DELETED tombstone は元 create の commit 確認であり、現在状態を別に返す。replay は一切変更せず、不一致は durable identity conflict とする。DELETED を復活させない。 |
 | rename | exact owner と LIVE、expected `title_revision` を確認して更新する。同じ `last_rename_op_id` と payload は冪等成功。後続 rename 済みの古い retry は新 title を上書きせず、古い revision は `CONFLICT` / `SUPERSEDED` として終了する。別 target/payload への同一 ID 再利用は不可。 |
 | delete | 同じ `delete_op_id` の確定済み tombstone は冪等成功。失敗・`UNKNOWN` は削除済みと表示しない。別 operation による DELETED への遅延変更、create retry による復活を拒否する。 |
-| initial/terminal write | 同じ logical operation の immutable identity と payload に基づき retry するが、具体的な identity、比較 payload、revision 規則は Turn-write 契約で確定する。既存の同一 terminal は冪等成功、異なる terminal/本文、DELETED 配下への write は拒否。`UNKNOWN` は durable 証拠を調査し、盲目的に再実行しない。確定した遅延 `COMMITTED` receipt は権威を保ち、delete COMMIT 後の依存 ticket は R2 で不要化する。 |
+| initial/terminal write | 上記 C1C 契約の別々の immutable identity／payload で照合する。初回 COMMIT 後にだけ別 transaction で PENDING を terminal 化する。exact replay は元 COMMIT の確認であり、異なる payload／terminal 決定、DELETED 配下への新規 write は拒否する。`UNKNOWN` は物理 settlement 後に非変更で調べる。確定した遅延 `COMMITTED` receipt は権威を保ち、delete COMMIT 後の依存 ticket は R2 で不要化する。 |
 
 operation ID、target、payload は不変であり、同一 operation ID と異なる target/payload の組合せは整合性エラーとする（E-A1C §6）。冪等成功は対応する既存 commit の証拠がある場合に限り、古い操作の `CONFLICT` / `SUPERSEDED` を成功へ読み替えない。
 
@@ -208,7 +310,7 @@ E-A1 で未定義だった正の bootstrap 判定を C1A0 で補正し、その 
 
 注入した一時 root にも同じ規則を適用する。例えば既存の `H` の下に `A` を置き、`A` 不在、空の `A`、既知の無関係なデータを持つ `A`、未知の `C`、exact な同一操作の `E/C` 継続、partial/invalid `E`、公開・ownership・作成競合の失敗、各 crash 境界、`P` のみまたは `C/P` の削除、会話証拠の完全消去を検証する。テスト専用の fresh bypass は設けない。
 
-設定は `journal_mode=DELETE`、`synchronous=EXTRA`、`foreign_keys=ON`、`busy_timeout=1000`、`secure_delete=ON`。通常 admission 前に検証する。write は明示 `BEGIN IMMEDIATE`、commit/rollback。create、initial append + seq + 履歴候補 read、terminal、rename、delete、startup recovery、migration を各 transaction とする。未知の commit は operation 種別ごとの immutable identity と比較 payload を信頼できる durable evidence に照合する。create は ConversationId、CharacterId、`created_at_us` を比較し、現在 revision は比較しない。initial／terminal の比較 payload・revision 規則は Turn-write 契約に委ねる。UNKNOWN は先行 attempt の必須物理 settlement 後に非変更で照合し、盲目的に retry しない。通常自動 retry は noncommit が確認できる BUSY/LOCKED のみ、100ms/500ms の最大二回追加。backoff は transaction や storage worker を占有せず、close／recovery gate を越えない。
+設定は `journal_mode=DELETE`、`synchronous=EXTRA`、`foreign_keys=ON`、`busy_timeout=1000`、`secure_delete=ON`。通常 admission 前に検証する。write は明示 `BEGIN IMMEDIATE`、commit/rollback。create、initial append + seq + 履歴候補 read、terminal、rename、delete、startup recovery、migration を各 transaction とする。未知の commit は operation 種別ごとの immutable identity と比較 payload を信頼できる durable evidence に照合する。create は ConversationId、CharacterId、`created_at_us`、initial／terminal は上記 C1C の比較 payload を使用し、現在の親 revision は replay 比較しない。UNKNOWN は先行 attempt の必須物理 settlement 後に非変更で照合し、盲目的に retry しない。通常自動 retry は noncommit が確認できる BUSY/LOCKED のみ、100ms/500ms の最大二回追加。backoff は transaction や storage worker を占有せず、close／recovery gate を越えない。
 
 Conversation create は一つの `BEGIN IMMEDIATE` transaction 内で current write admission と store binding を確認し、ConversationId で既存行を lookup する。行があれば domain を検証して immutable 三項目を比較する。exact なら無変更で prior commit を確認し、不一致なら無変更で durable identity conflict とする。行がなければ全 canonical 初期列を明示して INSERT し、その COMMIT を確認する。lookup と条件付き INSERT を別 transaction に分割せず、`INSERT OR REPLACE`、UPSERT、duplicate ID の無条件成功を使わない。create ごとに `store_meta`、`schema_migrations`、bootstrap `E` を変更せず、first Turn、history、ticket も同一 transaction に含めない。
 
@@ -227,7 +329,7 @@ v1 schema の意味上の列・制約は次の通り（E-A1C §11）。SQL の�
 
 `UNIQUE(conversation_id, turn_seq)` を設ける。PENDING では assistant・terminal・reason が NULL。SUCCEEDED では非空 assistant と terminal 情報が必須で reason は NULL。非成功 terminal では assistant は NULL、terminal 情報と上記の状態別 `reason_code` 表に合う reason が必須。v1 の persistence / schema validation は未知 code、別状態の code、PENDING / SUCCEEDED の非 NULL reason、非成功 terminal の NULL reason を拒否する。所属・seq・user 本文と terminal の意味は delete 以外で変更しない。Repository は byte 数・digest を検証する。LIVE の CharacterId 変更、`DELETED → LIVE`、tombstone 配下の Turn INSERT/UPDATE は transaction 条件と trigger で拒否する。意味を持つ index は CharacterId 別 LIVE 一覧、会話内 seq UNIQUE、SUCCEEDED の降順 seq partial index、PENDING recovery partial index。未知・metadata 欠落 DB を空 store として上書きしない。
 
-C1B の Conversation-create は v1 schema を変更しない。既存の不変な ConversationId、CharacterId、`created_at_us` は通常 tombstone にも残り、create 照合に足りる。`create_op_id`、persisted receipt table、operation ledger、create payload digest、create commit revision、persisted physical attempt ID を追加しない。DDL、schema version、migration checksum もこのために変更しない。
+C1B の Conversation-create と C1C-I／C1C-T の Turn write は v1 schema を変更しない。既存の不変な ConversationId、CharacterId、`created_at_us` は通常 tombstone にも残り、create 照合に足りる。Turn の既存 ID／terminal_op_id／seq／nullable digest と Conversation revision で Turn write を表せる。`create_op_id`、`initial_op_id`、別の terminal operation ID、persisted receipt／history／snapshot_revision table・column、operation ledger、provenance-binding column／operation、persisted physical attempt ID を追加しない。DDL、schema version、migration checksum は変更しない。元履歴入力を揮発性の owned result とし、process death 後に provider を再開せず、terminal transaction が digest を保存することがこの判断の前提である。
 
 conversation `revision` は初回 append/seq 割当、terminal、delete、起動時 PENDING recovery の transaction で更新し、rename は expected `title_revision` を照合して title・title revision と conversation revision を更新する。（E-A1C §§9/11/13）
 
@@ -302,7 +404,7 @@ owner は attempt/receipt/transaction/connection/thread と marker I/O を物理
 
 identity/format、完全な `integrity_check`、`foreign_key_check`、schema の table/column/index/trigger、user/schema version、migration checksum、Turn 状態・NULL・seq・next_seq・byte 数、title/deleted/tombstone domain を検証する。利用可能な store の残存 `PENDING` だけを `INTERRUPTED` / `unclean_exit` に transaction で移す。書けなければ admission は閉じる。旧 ticket/payload の replay、provider/TTS 再実行、Activation/Session/Runtime authority の復元は行わない。解決済み incident は本文なしの resolution generation で閉じ、失敗すれば blocked。利用可能な現在状態は、失われた歴史的 outcome の証明ではない。
 
-C1AX の追跡事項として、具体的な B1／R5 分岐の実装前に startup failure の安定した typed failure classification と到達した startup／inspection stage を提供する。C1B はその追加を前提とせず、非 READY を fail closed とする。`StartResult.detail` を parse して分岐しない。
+C1AX の追跡事項として、具体的な B1／R5 分岐の実装前に startup failure の安定した typed failure classification と到達した startup／inspection stage を提供する。C1B はその追加を前提とせず、非 READY を fail closed とする。`StartResult.detail` を parse して分岐しない。上記 C1C の inspection-only 経路は、残存 PENDING の通常起動時 terminal 化に先立つ非変更照合専用であり、この追跡事項や通常 READY の代替ではない。
 
 ## R5 migration composition
 
@@ -328,4 +430,4 @@ storage-settled はアプリ全体の barrier の一つにすぎない。`AppClo
 
 class/module の配置、正確な UI 文言、OS 固有の durable publication 手段、個々の race-test 関数名、内部 helper 名は、別途承認されなければ実装選択である。全 race matrix を逐語転載しないが、上記の順序・結果・数値・状態・物理境界を満たすテストで検証する。
 
-C1B の create 固有契約から Turn write の詳細を推定しない。initial operation identity と比較 payload、`turn_seq` allocator の正確な算術、initial／terminal revision の増分、`context_sha256` の設定時点、persisted persona／policy metadata の不変条件、snapshot revision の意味、initial receipt 喪失後の history result、terminal replay payload は C1C の Turn-write 契約で実装前に確定する。既に規定した正の一意 seq、provider-entry 前の PENDING commit、terminal の一回限りの意味、v1 reason domain、immutable snapshot は維持する。
+C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定した。実装順序は C1C-I → C1C-T とし、C1C-I 単独で製品の送信経路を有効化しない。persistence ticket、R1 の held request／save-wait、R2 の delete／ticket 不要化、R3 の破棄、B1 recovery mutation、R5 migration、AppClose、provider／UI／runtime 接続と Phase C の実行権限は後続の実装対象である。既存の正の一意 seq、provider-entry 前の PENDING commit、terminal の一回限りの意味、v1 reason domain、immutable snapshot を維持する。
