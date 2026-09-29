@@ -576,6 +576,184 @@ def _track_captured_body(app: Path, monkeypatch: pytest.MonkeyPatch):
     return captured
 
 
+@pytest.mark.parametrize("component", ["private holder", "progress holder"])
+def test_initial_infrastructure_allocation_fails_before_capture_and_does_not_strand_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    first_rollback = True
+    active = False
+    entered, proceed, blocked, release = Event(), Event(), Event(), Event()
+
+    class SettlementFault(sqlite3.Connection):
+        def rollback(self):
+            nonlocal first_rollback
+            if active and self.in_transaction and first_rollback:
+                first_rollback = False
+                raise sqlite3.OperationalError("first rollback failed")
+            return super().rollback()
+
+        def close(self):
+            if active:
+                blocked.set()
+                assert release.wait(30)
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=SettlementFault, **kwargs))
+
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            entered.set()
+            assert proceed.wait(30)
+            raise RuntimeError("precommit failure")
+
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    real_holder = storage._PrivateInitialHistory
+    real_progress = storage._InitialProgress
+    fail_once = True
+
+    def allocate_holder(*args):
+        nonlocal fail_once
+        if fail_once and component == "private holder":
+            fail_once = False
+            raise MemoryError("private holder allocation failed")
+        return real_holder(*args)
+
+    def allocate_progress(*args):
+        nonlocal fail_once
+        if fail_once and component == "progress holder":
+            fail_once = False
+            raise MemoryError("progress holder allocation failed")
+        return real_progress(*args)
+
+    monkeypatch.setattr(storage, "_PrivateInitialHistory", allocate_holder)
+    monkeypatch.setattr(storage, "_InitialProgress", allocate_progress)
+    failed = owner.write_initial_turn(command(owner))
+    assert failed.future.done()
+    with pytest.raises(MemoryError, match=component):
+        failed.future.result(10)
+    assert captured == []  # no transaction or history capture began
+    assert owner.initial_attempt_status(failed.attempt_id) is None
+    assert owner._private_initial_history == {}
+
+    active = True
+    first = owner.write_initial_turn(command(owner))
+    assert entered.wait(10)
+    queued = owner.write_initial_turn(command(owner, tid=TurnId("e" * 32)))
+    proceed.set()
+    unknown = first.future.result(10)
+    drained = queued.future.result(10)
+    assert unknown.receipt.attempt_durability is Durability.UNKNOWN
+    assert unknown.history_input is None
+    assert drained.receipt.attempt_durability is Durability.NOT_COMMITTED
+    assert drained.receipt.reason is Reason.RECOVERY_REQUIRED
+    assert blocked.wait(10)
+    assert not owner._physical_closed
+    gc.collect()
+    assert len(captured) == 1 and captured[0]() is not None
+    assert owner._private_initial_history[first.attempt_id].history.attempt_id == first.attempt_id
+    release.set()
+    assert owner._settlement_attempt.wait(10)
+    unknown = drained = first = queued = None
+    gc.collect()
+    assert captured[0]() is None
+    owner.close()
+
+
+@pytest.mark.parametrize("fault_at", ["wrapper", "validation"])
+def test_history_allocation_retains_raw_body_until_physical_settlement(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault_at: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    first_rollback = True
+    blocked, release = Event(), Event()
+
+    class SettlementFault(sqlite3.Connection):
+        def rollback(self):
+            nonlocal first_rollback
+            if active and self.in_transaction and first_rollback:
+                first_rollback = False
+                raise sqlite3.OperationalError("first rollback failed")
+            return super().rollback()
+
+        def close(self):
+            if active:
+                blocked.set()
+                assert release.wait(30)
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=SettlementFault, **kwargs))
+    owner = start(app)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    real_wrapper = storage.InitialHistoryInput
+    fail_once = True
+
+    def allocate_wrapper(*args, **kwargs):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            assert len(captured) == 1  # retrieval and validation completed
+            raise MemoryError("history wrapper allocation failed")
+        return real_wrapper(*args, **kwargs)
+
+    if fault_at == "wrapper":
+        monkeypatch.setattr(storage, "InitialHistoryInput", allocate_wrapper)
+    else:
+        def fail_validation(*args, **kwargs):
+            raise MemoryError("history validation allocation failed")
+        monkeypatch.setattr(schema, "validate_succeeded_turn", fail_validation)
+    active = True
+    submitted = owner.write_initial_turn(command(owner))
+    result = submitted.future.result(10)
+    assert result.receipt.attempt_durability is Durability.UNKNOWN
+    assert result.history_input is None
+    assert blocked.wait(10)
+    assert not owner._physical_closed
+    holder = owner._private_initial_history[submitted.attempt_id]
+    assert holder.history is None and holder.raw_history is not None
+    if fault_at == "wrapper":
+        assert holder.pending_row is None
+        gc.collect()
+        assert captured[0]() is holder.raw_history[0]
+    else:
+        assert captured == []
+        assert holder.pending_row is not None
+        assert holder.pending_row[4] == "prior user"
+        assert holder.pending_row[6] == "prior answer"
+    holder = None
+    if fault_at == "wrapper":
+        real_settle = owner._settle_private_initial_history_locked
+        fail_settlement_once = True
+
+        def fail_private_settlement():
+            nonlocal fail_settlement_once
+            if fail_settlement_once:
+                fail_settlement_once = False
+                raise MemoryError("private holder settlement failed")
+            real_settle()
+
+        monkeypatch.setattr(owner, "_settle_private_initial_history_locked", fail_private_settlement)
+    release.set()
+    assert owner._settlement_attempt.wait(10)
+    if fault_at == "wrapper":
+        assert isinstance(owner._physical_error, MemoryError)
+        assert not owner._physical_closed
+        gc.collect()
+        assert captured[0]() is not None
+    owner.close()  # retries the one-shot private settlement failure
+    result = submitted = None
+    gc.collect()
+    if fault_at == "wrapper":
+        assert captured[0]() is None
+    assert owner._private_initial_history == {}
+
+
 @pytest.mark.parametrize(("fault", "blocked_at"), [
     ("precommit", "rollback"),
     ("precommit", "close"),

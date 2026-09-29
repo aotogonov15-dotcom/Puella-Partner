@@ -135,7 +135,12 @@ class _InitialAttempt:
 
 @dataclass(slots=True)
 class _PrivateInitialHistory:
-    history: InitialHistoryInput
+    # Allocated and registered before the job is accepted. The raw tuple is
+    # assigned immediately on capture, before either public wrapper/result is
+    # constructed. Only UNKNOWN needs this holder after result retention.
+    raw_history: list[PersistedTurn] | tuple[PersistedTurn, ...] | None = None
+    pending_row: tuple[object, ...] | None = None
+    history: InitialHistoryInput | None = None
     result_handed_off: bool = False
     delivery_settled: bool = False
     physical_settled: bool = False
@@ -474,7 +479,8 @@ _TURN_COLUMNS = ("turn_id, conversation_id, turn_seq, status, user_text, user_ut
 
 
 def _history_rows(connection: sqlite3.Connection, conversation_id: ConversationId,
-                  before_turn_seq: int) -> tuple[PersistedTurn, ...]:
+                  before_turn_seq: int,
+                  capture: _PrivateInitialHistory | None = None) -> tuple[PersistedTurn, ...]:
     """Caller owns the read/write transaction and its original snapshot."""
     candidates = connection.execute(
         "SELECT turn_id, turn_seq FROM turns WHERE conversation_id=? AND status='SUCCEEDED' "
@@ -482,8 +488,15 @@ def _history_rows(connection: sqlite3.Connection, conversation_id: ConversationI
         (conversation_id.value, before_turn_seq),
     ).fetchall()
     values: list[PersistedTurn] = []
+    if capture is not None:
+        capture.raw_history = values
     for tid, seq in reversed(candidates):
-        body = connection.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE turn_id=?", (tid,)).fetchone()
+        if capture is not None:
+            capture.pending_row = connection.execute(
+                f"SELECT {_TURN_COLUMNS} FROM turns WHERE turn_id=?", (tid,)).fetchone()
+            body = capture.pending_row
+        else:
+            body = connection.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE turn_id=?", (tid,)).fetchone()
         if body is None:
             raise schema.StoreVerificationError("history candidate vanished")
         schema.validate_succeeded_turn(body, conversation_id.value, before_turn_seq)
@@ -492,6 +505,8 @@ def _history_rows(connection: sqlite3.Connection, conversation_id: ConversationI
             raise schema.StoreVerificationError("untrustworthy history row")
         values.append(PersistedTurn(Turn(TurnId(tid), ConversationId(cid), seq, TurnState.SUCCEEDED),
                                     user, assistant))
+        if capture is not None:
+            capture.pending_row = None
     return tuple(values)
 
 
@@ -683,6 +698,7 @@ def _initial_result(command: InitialTurnCommand, session_id: str, attempt_id: st
 
 @dataclass(slots=True)
 class _InitialProgress:
+    private_history: _PrivateInitialHistory
     stage: WriteStage = WriteStage.PRECHECK
     actual_store_id: str | None = None
     prepared_result: InitialResult | None = None
@@ -865,12 +881,17 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
         if changed.rowcount != 1:
             raise schema.StoreVerificationError("parent changed during initial write")
         hook("before_initial_history")
-        history = _history_rows(connection, command.conversation_id, seq)
+        progress.private_history.raw_history = _history_rows(
+            connection, command.conversation_id, seq, progress.private_history)
         progress.captured_history = InitialHistoryInput(
             verified_store_id, command.conversation_id, command.character_id,
             command.turn_id, attempt_id, seq, seq - 1, revision + 1,
-            command.context_policy_version, command.persona_sha256, history,
+            command.context_policy_version, command.persona_sha256,
+            progress.private_history.raw_history,
         )
+        progress.private_history.history = progress.captured_history
+        progress.private_history.raw_history = None
+        progress.private_history.pending_row = None
         # Reserve the complete immutable result before the transaction can
         # commit. The attempt holder already exists from admission.
         progress.prepared_result = _initial_result(
@@ -966,6 +987,7 @@ class _InspectJob:
 class _InitialJob:
     command: InitialTurnCommand
     attempt_id: str
+    progress: _InitialProgress
 
 
 @dataclass(frozen=True, slots=True)
@@ -1151,8 +1173,12 @@ class _StorageThread(QThread):
                         self._drain_unexecuted(owner)
                         break
                 elif isinstance(command, _InitialJob):
-                    if self._process_initial_job(owner, command, connection, target, exclusive,
-                                                 identities, intent_bytes, store_id):
+                    incident = self._process_initial_job(owner, command, connection, target, exclusive,
+                                                         identities, intent_bytes, store_id)
+                    # The loop variable otherwise retains this job's prepared
+                    # result and history for the whole worker idle period.
+                    command = None
+                    if incident:
                         self._drain_unexecuted(owner)
                         break
                 elif isinstance(command, _InspectInitialJob):
@@ -1213,9 +1239,9 @@ class _StorageThread(QThread):
                         exclusive.release()
                         exclusive = None
                     with owner._lock:
+                        owner._settle_private_initial_history_locked()
                         owner._physical_error = None
                         owner._physical_closed = True
-                        owner._settle_private_initial_history_locked()
                     owner._settlement_attempt.set()
                     break
                 except BaseException as exc:
@@ -1244,7 +1270,7 @@ class _StorageThread(QThread):
         # A separate call frame releases result/progress history references as
         # soon as delivery and handoff finish, even while this thread stays idle.
         owner._mark_initial_state(job.attempt_id, AttemptState.EXECUTING)
-        progress = _InitialProgress()
+        progress = job.progress
         try:
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
             result, incident = _execute_initial(
@@ -1267,12 +1293,16 @@ class _StorageThread(QThread):
                     InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN,
                     progress.stage, actual_store_id=progress.actual_store_id)
             incident = True
-        # UNKNOWN cannot publish the captured body without physical COMMIT
-        # provenance. Its private lifetime is independent of this job frame,
-        # the public result, and the attempt registry.
-        if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
-            owner._retain_private_initial_history(job.attempt_id, progress.captured_history)
         incident = self._retain_initial_result(owner, job.attempt_id, result) or incident
+        # A confirmed public result owns its wrapper, and a proven rollback
+        # ends the raw body's responsibility. UNKNOWN keeps its pre-registered
+        # private holder across delivery, rollback and physical close.
+        if result.receipt.attempt_durability is not AttemptDurability.UNKNOWN or (
+                progress.private_history.history is None
+                and progress.private_history.raw_history is None
+                and progress.private_history.pending_row is None):
+            with owner._lock:
+                owner._private_initial_history.pop(job.attempt_id, None)
         if incident:
             owner._fail_closed()
         owner._deliver_initial_result(job.attempt_id)
@@ -1296,6 +1326,8 @@ class _StorageThread(QThread):
                 AttemptDurability.NOT_COMMITTED, InitialEvidence.UNDETERMINED,
                 InitialInterpretation.REJECTED, InitialReason.RECOVERY_REQUIRED,
                 WriteStage.ADMISSION))
+            with owner._lock:
+                owner._private_initial_history.pop(job.attempt_id, None)
             owner._deliver_initial_result(job.attempt_id)
         elif isinstance(job, _InspectInitialJob):
             self._complete_initial_inspection(job.future, _initial_result(
@@ -1438,12 +1470,6 @@ class ConversationStore:
             if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
                 self._unknown_initial_receipts[attempt_id] = result.receipt
                 self._unknown_initial_commands[attempt_id] = attempt.command
-
-    def _retain_private_initial_history(self, attempt_id: str,
-                                        history: InitialHistoryInput | None) -> None:
-        if history is not None:
-            with self._lock:
-                self._private_initial_history[attempt_id] = _PrivateInitialHistory(history)
 
     def _settle_private_initial_history_locked(self) -> None:
         # Called only after the connection and exclusive owner are released.
@@ -1702,6 +1728,7 @@ class ConversationStore:
                 InitialEvidence.UNDETERMINED, InitialInterpretation.REJECTED,
                 InitialReason.INVALID_COMMAND, WriteStage.ADMISSION))
             return InitialSubmission(attempt_id, future)
+        admission_failure: BaseException | None = None
         with self._lock:
             if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = InitialReason.ADMISSION_CLOSED
@@ -1710,11 +1737,29 @@ class ConversationStore:
             elif command.logical_identity in self._initial_by_logical:
                 reason = InitialReason.DUPLICATE_UNRESOLVED
             else:
-                self._initial_attempts[attempt_id] = _InitialAttempt(command, future, AttemptState.QUEUED)
-                self._initial_by_logical[command.logical_identity] = attempt_id
-                self._thread.commands.put(_InitialJob(command, attempt_id))
-                return InitialSubmission(attempt_id, future)
-            actual = self._store_id if reason is InitialReason.STORE_ID_MISMATCH else None
+                try:
+                    private_history = _PrivateInitialHistory()
+                    progress = _InitialProgress(private_history)
+                    attempt = _InitialAttempt(command, future, AttemptState.QUEUED)
+                    job = _InitialJob(command, attempt_id, progress)
+                    self._initial_attempts[attempt_id] = attempt
+                    self._initial_by_logical[command.logical_identity] = attempt_id
+                    self._private_initial_history[attempt_id] = private_history
+                    self._thread.commands.put(job)
+                except BaseException as exc:
+                    # No mutation or capture can begin before the job is
+                    # queued. Undo any partial registration and settle Future.
+                    self._private_initial_history.pop(attempt_id, None)
+                    self._initial_by_logical.pop(command.logical_identity, None)
+                    self._initial_attempts.pop(attempt_id, None)
+                    admission_failure = exc
+                else:
+                    return InitialSubmission(attempt_id, future)
+            actual = (self._store_id if admission_failure is None
+                      and reason is InitialReason.STORE_ID_MISMATCH else None)
+        if admission_failure is not None:
+            future.set_exception(admission_failure)
+            return InitialSubmission(attempt_id, future)
         future.set_result(_initial_result(
             command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
             InitialEvidence.UNDETERMINED, InitialInterpretation.REJECTED,
