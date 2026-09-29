@@ -1,4 +1,4 @@
-"""C1A conversation storage admission, ownership, and committed-history reads.
+"""C1A storage ownership with C1B typed Conversation-create writes.
 
 Importing this module has no filesystem, Qt application, thread, or SQLite effect.
 The control slot is ``parent(A)/.PuellaPartner.conversations.intent.v1``.  Its
@@ -25,6 +25,11 @@ from uuid import uuid4
 from PySide6.QtCore import QStandardPaths, QThread
 
 from app.models.conversation import ConversationId, PersistedTurn, Turn, TurnId, TurnState
+from app.models.conversation_create import (
+    AttemptDurability, AttemptState, CreateConversationCommand, CreateEvidence,
+    CreateInterpretation, CreateReason, CreateReceipt, InvalidCreateCommand,
+    ObservedState, WriteStage,
+)
 from app.services import conversation_schema as schema
 
 
@@ -62,6 +67,35 @@ class _AdmissionFailure(Exception):
         self.admission = admission
         self.detail = detail
         super().__init__(detail)
+
+
+@dataclass(frozen=True, slots=True)
+class CreateSubmission:
+    attempt_id: str
+    future: Future[CreateReceipt]
+
+
+class _CreateFuture(Future[CreateReceipt]):
+    """A result is handed off only when a caller actually obtains the value."""
+
+    def __init__(self, acknowledge: Callable[[], None]) -> None:
+        super().__init__()
+        self._acknowledge = acknowledge
+
+    def result(self, timeout: float | None = None) -> CreateReceipt:
+        receipt = super().result(timeout)
+        self._acknowledge()
+        return receipt
+
+
+@dataclass(slots=True)
+class _CreateAttempt:
+    command: CreateConversationCommand
+    future: Future[CreateReceipt]
+    state: AttemptState = AttemptState.ADMITTED
+    receipt: CreateReceipt | None = None
+    delivery_failure: CreateReason | None = None
+    handed_off: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,17 +366,28 @@ def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: 
     return Admission.NEW_STORE_ALLOWED
 
 
-def _connect(target: _Target, *, fresh: bool) -> sqlite3.Connection:
+def _connect(target: _Target, *, fresh: bool, writable_existing: bool = False) -> sqlite3.Connection:
     if fresh:
         # Exclusive physical creation closes the recheck-to-connect race.
         descriptor = os.open(target.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
-    # Existing C1A reads are opened read-only; no recovery/journal conversion or
-    # accidental write can occur before later slices define their write gate.
+    # mode=rw cannot create a missing P. Verification always uses mode=ro first.
     from urllib.parse import quote
-    mode = "rw" if fresh else "ro"
+    mode = "rw" if fresh or writable_existing else "ro"
     uri = "file:" + quote(target.database.as_posix(), safe="/:") + f"?mode={mode}"
     return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=1.0)
+
+
+def _check_existing_binding(target: _Target, owner: _ExclusiveOwner,
+                            identities: tuple[tuple[int, int], ...],
+                            intent_bytes: bytes, unrelated: Callable[[Path], bool]) -> None:
+    owner.check()
+    if (_resolve_target(target.app) != target
+            or _discover(target, unrelated) is not Admission.EXISTING_STORE
+            or tuple(_identity(path) for path in (target.anchor, target.app, target.conversations,
+                                                   target.database, target.intent)) != identities
+            or target.intent.read_bytes() != intent_bytes):
+        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "existing target binding changed")
 
 
 def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
@@ -389,11 +434,174 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
         raise
 
 
+def _receipt(command: CreateConversationCommand, session_id: str, attempt_id: str,
+             durability: AttemptDurability, evidence: CreateEvidence,
+             interpretation: CreateInterpretation, observed: ObservedState,
+             reason: CreateReason, stage: WriteStage,
+             actual_store_id: str | None = None) -> CreateReceipt:
+    return CreateReceipt(command.kind, command.logical_identity, command.expected_store_id,
+                         actual_store_id, session_id, attempt_id, command.conversation_id,
+                         command.character_id, command.created_at_us, durability, evidence,
+                         interpretation, observed, reason, stage)
+
+
+def _settle_rollback(connection: sqlite3.Connection) -> bool:
+    try:
+        if connection.in_transaction:
+            connection.rollback()
+        return not connection.in_transaction
+    except BaseException:
+        return False
+
+
+def _execute_create(connection: sqlite3.Connection, command: CreateConversationCommand,
+                    session_id: str, attempt_id: str,
+                    verified_store_id: str, hook: Callable[[str], None],
+                    settling: Callable[[], None]) -> tuple[CreateReceipt, bool]:
+    """Return a durable observation and whether ordinary queue execution must stop."""
+    stage = WriteStage.PRECHECK
+    actual: str | None = None
+    began = False
+    inspecting_existing = True
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        began = True
+        stage = WriteStage.TRANSACTION_ACTIVE
+        row = connection.execute("SELECT store_id FROM store_meta WHERE singleton=1").fetchone()
+        if row is None or type(row[0]) is not str:
+            raise schema.StoreVerificationError("store identity unavailable")
+        actual = row[0]
+        if actual != verified_store_id:
+            raise schema.StoreVerificationError("store identity changed")
+        if actual != command.expected_store_id:
+            settling()
+            if not _settle_rollback(connection):
+                raise RuntimeError("store mismatch rollback unconfirmed")
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                             CreateEvidence.UNDETERMINED, CreateInterpretation.REJECTED,
+                             ObservedState.NOT_OBSERVED, CreateReason.STORE_ID_MISMATCH,
+                             stage, actual), False)
+        row = connection.execute(
+            f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+            (command.conversation_id.value,),
+        ).fetchone()
+        if row is not None:
+            state = ObservedState(schema._validate_conversation(connection, row))
+            same = row[0] == command.conversation_id.value and row[1] == command.character_id \
+                and type(row[4]) is int and row[4] == command.created_at_us
+            settling()
+            if not _settle_rollback(connection):
+                raise RuntimeError("replay rollback unconfirmed")
+            if same:
+                return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                                 CreateEvidence.CONFIRMED, CreateInterpretation.EXACT_PRIOR_COMMIT,
+                                 state, CreateReason.EXACT_REPLAY, stage, actual), False)
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                             CreateEvidence.IDENTITY_CONFLICT, CreateInterpretation.CONFLICT,
+                             state, CreateReason.IDENTITY_CONFLICT, stage, actual), False)
+        inspecting_existing = False
+        hook("before_create_insert")
+        connection.execute(
+            "INSERT INTO conversations (conversation_id, character_id, title, state, "
+            "created_at_us, updated_at_us, revision, title_revision, next_turn_seq, "
+            "deleted_at_us, last_rename_op_id, delete_op_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (command.conversation_id.value, command.character_id, "新しい会話", "LIVE",
+             command.created_at_us, command.created_at_us, 1, 1, 1, None, None, None),
+        )
+        stage = WriteStage.MUTATION_APPLIED
+        hook("before_create_commit")
+        settling()
+        stage = WriteStage.COMMIT_ATTEMPTED
+        connection.commit()
+        stage = WriteStage.COMMIT_CONFIRMED
+        return (_receipt(command, session_id, attempt_id, AttemptDurability.COMMITTED,
+                         CreateEvidence.CONFIRMED, CreateInterpretation.NEW_COMMIT,
+                         ObservedState.LIVE, CreateReason.NEW_COMMIT, stage, actual), False)
+    except BaseException as exc:
+        # A COMMIT exception with no active transaction may be a committed write.
+        # Only a completed rollback proves that this attempt did not commit.
+        if stage is WriteStage.COMMIT_ATTEMPTED and not connection.in_transaction:
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                             CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
+                             ObservedState.NOT_OBSERVED, CreateReason.COMMIT_UNKNOWN,
+                             stage, actual), True)
+        settling()
+        rollback_proven = _settle_rollback(connection)
+        if not rollback_proven:
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                             CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
+                             ObservedState.NOT_OBSERVED, CreateReason.PHYSICAL_SETTLEMENT_FAILED,
+                             stage, actual), True)
+        if isinstance(exc, schema.StoreVerificationError) or (began and inspecting_existing):
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                             CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
+                             ObservedState.NOT_OBSERVED, CreateReason.RECOVERY_REQUIRED,
+                             stage, actual), True)
+        # A failed BEGIN with no transaction or a confirmed rollback is noncommit.
+        return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                         CreateEvidence.UNDETERMINED, CreateInterpretation.REJECTED,
+                         ObservedState.NOT_OBSERVED, CreateReason.SQLITE_PROVEN_NONCOMMIT,
+                         stage, actual), False)
+
+
+def _inspect_create(connection: sqlite3.Connection, command: CreateConversationCommand,
+                    session_id: str, attempt_id: str, verified_store_id: str) -> CreateReceipt:
+    """Read a verified store without mutation; never revise the old UNKNOWN receipt."""
+    connection.execute("BEGIN")
+    try:
+        actual = connection.execute("SELECT store_id FROM store_meta WHERE singleton=1").fetchone()
+        if actual != (verified_store_id,) or actual[0] != command.expected_store_id:
+            raise schema.StoreVerificationError("reconciliation store identity")
+        row = connection.execute(
+            f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+            (command.conversation_id.value,),
+        ).fetchone()
+        if row is None:
+            result = _receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                              CreateEvidence.ABSENT_AT_OBSERVATION,
+                              CreateInterpretation.ABSENCE_CONFIRMED, ObservedState.ABSENT,
+                              CreateReason.ABSENCE_CONFIRMED, WriteStage.PRECHECK, verified_store_id)
+        else:
+            state = ObservedState(schema._validate_conversation(connection, row))
+            same = row[1] == command.character_id and type(row[4]) is int \
+                and row[4] == command.created_at_us
+            result = _receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                              CreateEvidence.CONFIRMED if same else CreateEvidence.IDENTITY_CONFLICT,
+                              CreateInterpretation.EXACT_PRIOR_COMMIT if same else CreateInterpretation.CONFLICT,
+                              state, CreateReason.EXACT_REPLAY if same else CreateReason.IDENTITY_CONFLICT,
+                              WriteStage.PRECHECK, verified_store_id)
+        connection.rollback()
+        return result
+    except BaseException:
+        _settle_rollback(connection)
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryJob:
+    conversation_id: ConversationId
+    before_turn_seq: int
+    future: Future[tuple[PersistedTurn, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class _CreateJob:
+    command: CreateConversationCommand
+    attempt_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectJob:
+    command: CreateConversationCommand
+    attempt_id: str
+    future: Future[CreateReceipt]
+
+
 class _StorageThread(QThread):
     def __init__(self, owner: ConversationStore) -> None:
         super().__init__()
         self._owner = owner
-        self.commands: Queue[tuple[ConversationId, int, Future[tuple[PersistedTurn, ...]]] | None] = Queue()
+        self.commands: Queue[_HistoryJob | _CreateJob | _InspectJob | None] = Queue()
 
     def run(self) -> None:
         owner = self._owner
@@ -454,33 +662,82 @@ class _StorageThread(QThread):
             if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone():
                 raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred")
             exclusive.check()
+            identities = tuple(_identity(path) for path in (
+                target.anchor, target.app, target.conversations, target.database, target.intent))
+            intent_bytes = target.intent.read_bytes()
+            if state == Admission.EXISTING_STORE:
+                owner._hook("after_existing_verification")
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                # A close failure leaves the verification connection owned by this
+                # thread; no writable connection is opened until close succeeds.
+                connection.close()
+                connection = None
+                owner._hook("after_verification_close")
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                connection = _connect(target, fresh=False, writable_existing=True)
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                schema.verify(connection, store_id)
+                if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone():
+                    raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred")
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
             with owner._lock:
                 closing = owner._phase == StoragePhase.CLOSING
                 if not closing:
                     owner._phase = StoragePhase.READY
+                    owner._store_id = store_id
             owner._start_future.set_result(StartResult(stages[-1], not closing, "verified v1", stages))
             while True:
                 command = self.commands.get()
                 if command is None:
                     break
-                conversation_id, before_turn_seq, future = command
-                if not future.set_running_or_notify_cancel():
-                    continue
-                try:
-                    future.set_result(_history(connection, conversation_id, before_turn_seq))
-                except BaseException as exc:
-                    future.set_exception(exc)
-                    with owner._lock:
-                        if owner._phase != StoragePhase.CLOSING:
-                            owner._phase = StoragePhase.FAILED
-                    while True:
-                        try:
-                            queued = self.commands.get_nowait()
-                        except Empty:
-                            break
-                        if queued is not None and queued[2].set_running_or_notify_cancel():
-                            queued[2].set_exception(StorageClosedError("storage read failed"))
-                    break
+                if isinstance(command, _HistoryJob):
+                    if not command.future.set_running_or_notify_cancel():
+                        continue
+                    try:
+                        command.future.set_result(_history(connection, command.conversation_id,
+                                                          command.before_turn_seq))
+                    except BaseException as exc:
+                        command.future.set_exception(exc)
+                        owner._fail_closed()
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _CreateJob):
+                    owner._mark_create_state(command.attempt_id, AttemptState.EXECUTING)
+                    try:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        receipt, incident = _execute_create(connection, command.command,
+                                                            owner._owner_session_id, command.attempt_id,
+                                                            store_id, owner._hook,
+                                                            lambda: owner._mark_create_state(
+                                                                command.attempt_id, AttemptState.SETTLING))
+                    except BaseException:
+                        receipt = _receipt(command.command, owner._owner_session_id, command.attempt_id,
+                                           AttemptDurability.NOT_COMMITTED, CreateEvidence.UNDETERMINED,
+                                           CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
+                                           CreateReason.RECOVERY_BLOCKED, WriteStage.PRECHECK)
+                        incident = True
+                    incident = self._retain_create_result(owner, command.attempt_id, receipt) or incident
+                    if incident:
+                        owner._fail_closed()
+                    owner._deliver_create_result(command.attempt_id)
+                    if incident:
+                        self._drain_unexecuted(owner)
+                        break
+                else:
+                    try:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        receipt = _inspect_create(connection, command.command, owner._owner_session_id,
+                                                  command.attempt_id, store_id)
+                        command.future.set_result(receipt)
+                    except BaseException:
+                        command.future.set_result(_receipt(
+                            command.command, owner._owner_session_id, command.attempt_id,
+                            AttemptDurability.UNKNOWN, CreateEvidence.UNDETERMINED,
+                            CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
+                            CreateReason.RECOVERY_REQUIRED, WriteStage.PRECHECK))
+                        owner._fail_closed()
+                        self._drain_unexecuted(owner)
+                        break
         except BaseException as exc:
             classification = exc.admission if isinstance(exc, _AdmissionFailure) else Admission.RECOVERY_BLOCKED
             with owner._lock:
@@ -510,26 +767,71 @@ class _StorageThread(QThread):
                 except BaseException as exc:
                     with owner._lock:
                         owner._physical_error = exc
-                    # Drain the original close sentinel and any queued reads
+                    # Drain the original close sentinel and any queued work
                     # before waiting for a new, explicit retry request.
                     while True:
                         try:
                             pending = self.commands.get_nowait()
                         except Empty:
                             break
-                        if pending is not None and pending[2].set_running_or_notify_cancel():
-                            pending[2].set_exception(StorageClosedError("storage settlement pending"))
+                        if pending is not None:
+                            self._fail_unexecuted(owner, pending)
                     owner._settlement_attempt.set()
                     while True:
                         retry = self.commands.get()
                         if retry is None:
                             break
-                        if retry[2].set_running_or_notify_cancel():
-                            retry[2].set_exception(StorageClosedError("storage settlement pending"))
+                        self._fail_unexecuted(owner, retry)
+
+    def _fail_unexecuted(self, owner: ConversationStore,
+                         job: _HistoryJob | _CreateJob | _InspectJob) -> None:
+        if isinstance(job, _HistoryJob):
+            if job.future.set_running_or_notify_cancel():
+                job.future.set_exception(StorageClosedError("storage admission closed"))
+        elif isinstance(job, _CreateJob):
+            self._retain_create_result(owner, job.attempt_id, _receipt(
+                job.command, owner._owner_session_id, job.attempt_id,
+                AttemptDurability.NOT_COMMITTED, CreateEvidence.UNDETERMINED,
+                CreateInterpretation.REJECTED, ObservedState.NOT_OBSERVED,
+                CreateReason.RECOVERY_REQUIRED, WriteStage.ADMISSION))
+            owner._deliver_create_result(job.attempt_id)
+        else:
+            job.future.set_result(_receipt(
+                job.command, owner._owner_session_id, job.attempt_id,
+                AttemptDurability.UNKNOWN, CreateEvidence.UNDETERMINED,
+                CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
+                CreateReason.RECOVERY_REQUIRED, WriteStage.PRECHECK))
+
+    def _retain_create_result(self, owner: ConversationStore,
+                              attempt_id: str, receipt: CreateReceipt) -> bool:
+        try:
+            owner._hold_create_result(attempt_id, receipt)
+            return False
+        except BaseException:
+            # Keep the locally determined DB result even when the normal
+            # holder path fails. Never turn a confirmed COMMIT into DB failure.
+            with owner._lock:
+                attempt = owner._create_attempts[attempt_id]
+                attempt.receipt = receipt
+                attempt.state = AttemptState.RESULT_HELD
+                attempt.delivery_failure = CreateReason.RESULT_HOLDING_FAILED
+                if receipt.attempt_durability is AttemptDurability.UNKNOWN:
+                    owner._unknown_receipts[attempt_id] = receipt
+            owner._fail_closed()
+            return True
+
+    def _drain_unexecuted(self, owner: ConversationStore) -> None:
+        while True:
+            try:
+                queued = self.commands.get_nowait()
+            except Empty:
+                return
+            if queued is not None:
+                self._fail_unexecuted(owner, queued)
 
 
 class ConversationStore:
-    """One-shot C1A owner. Futures deliver committed immutable values, never SQL handles."""
+    """One-shot storage owner. SQL handles remain on its QThread."""
 
     def __init__(self, *, app_root: Path | None = None,
                  unrelated_app_data: Callable[[Path], bool] | None = None,
@@ -545,11 +847,103 @@ class ConversationStore:
         self._physical_closed = False
         self._settlement_attempt = Event()
         self._close_serial = Lock()
+        self._owner_session_id = uuid4().hex
+        self._store_id: str | None = None
+        self._create_attempts: dict[str, _CreateAttempt] = {}
+        self._create_by_logical: dict[tuple[object, ConversationId], str] = {}
+        self._unknown_receipts: dict[str, CreateReceipt] = {}
 
     @property
     def phase(self) -> StoragePhase:
         with self._lock:
             return self._phase
+
+    @property
+    def store_id(self) -> str | None:
+        """The identity observed at READY, never a value inferred from a command."""
+        with self._lock:
+            return self._store_id
+
+    @property
+    def owner_session_id(self) -> str:
+        return self._owner_session_id
+
+    def _fail_closed(self) -> None:
+        with self._lock:
+            if self._phase != StoragePhase.CLOSING:
+                self._phase = StoragePhase.FAILED
+
+    def _mark_create_state(self, attempt_id: str, state: AttemptState) -> None:
+        with self._lock:
+            self._create_attempts[attempt_id].state = state
+
+    def _hold_create_result(self, attempt_id: str, receipt: CreateReceipt) -> None:
+        with self._lock:
+            attempt = self._create_attempts[attempt_id]
+            attempt.state = AttemptState.RESULT_HELD
+            attempt.receipt = receipt
+            if receipt.attempt_durability is AttemptDurability.UNKNOWN:
+                self._unknown_receipts[attempt_id] = receipt
+
+    def _retire_create_locked(self, attempt_id: str) -> None:
+        attempt = self._create_attempts.pop(attempt_id)
+        attempt.state = AttemptState.RETIRED
+        self._create_by_logical.pop(attempt.command.logical_identity, None)
+
+    def _acknowledge_create_result(self, attempt_id: str) -> None:
+        with self._lock:
+            attempt = self._create_attempts.get(attempt_id)
+            if attempt is None:
+                return
+            attempt.handed_off = True
+            if attempt.state is AttemptState.DELIVERY_SETTLED:
+                self._retire_create_locked(attempt_id)
+
+    def _deliver_create_result(self, attempt_id: str) -> None:
+        with self._lock:
+            attempt = self._create_attempts[attempt_id]
+            attempt.state = AttemptState.DELIVERY_PENDING
+            receipt = attempt.receipt
+            future = attempt.future
+        assert receipt is not None
+        try:
+            self._hook("create_result_held")
+            self._hook("create_delivery_pending")
+            future.set_result(receipt)
+        except BaseException:
+            with self._lock:
+                attempt.delivery_failure = CreateReason.RESULT_DELIVERY_FAILED
+            return
+        with self._lock:
+            attempt.state = AttemptState.DELIVERY_SETTLED
+            if attempt.handed_off:
+                self._retire_create_locked(attempt_id)
+
+    def collect_create_result(self, attempt_id: str) -> CreateReceipt:
+        """Explicit handoff when the public Future was cancelled or delivery failed."""
+        with self._lock:
+            attempt = self._create_attempts.get(attempt_id)
+            if attempt is None or attempt.receipt is None:
+                raise LookupError("create result is not held")
+            if not (attempt.state is AttemptState.DELIVERY_SETTLED or
+                    (attempt.state is AttemptState.DELIVERY_PENDING
+                     and attempt.delivery_failure is not None)):
+                raise RuntimeError("create delivery is still executing")
+            receipt = attempt.receipt
+            attempt.state = AttemptState.DELIVERY_SETTLED
+            self._retire_create_locked(attempt_id)
+            return receipt
+
+    def create_attempt_status(self, attempt_id: str) -> tuple[AttemptState, CreateReason | None] | None:
+        with self._lock:
+            attempt = self._create_attempts.get(attempt_id)
+            return None if attempt is None else (attempt.state, attempt.delivery_failure)
+
+    def pending_create_results(self) -> tuple[str, ...]:
+        """Owner-visible held receipts, including results whose Future was dropped."""
+        with self._lock:
+            return tuple(attempt_id for attempt_id, attempt in self._create_attempts.items()
+                         if attempt.receipt is not None)
 
     def start(self) -> Future[StartResult]:
         with self._lock:
@@ -580,8 +974,61 @@ class ConversationStore:
             if self._phase != StoragePhase.READY or self._thread is None:
                 raise StorageClosedError("storage is not ready for reads")
             future: Future[tuple[PersistedTurn, ...]] = Future()
-            self._thread.commands.put((conversation_id, before_turn_seq, future))
+            self._thread.commands.put(_HistoryJob(conversation_id, before_turn_seq, future))
             return future
+
+    def create_conversation(self, command: CreateConversationCommand) -> CreateSubmission:
+        if type(command) is not CreateConversationCommand:
+            raise InvalidCreateCommand("command must be CreateConversationCommand")
+        command.validate()
+        attempt_id = uuid4().hex
+        future: Future[CreateReceipt] = _CreateFuture(
+            lambda: self._acknowledge_create_result(attempt_id))
+        with self._lock:
+            if self._phase != StoragePhase.READY or self._thread is None or self._store_id is None:
+                reason = CreateReason.ADMISSION_CLOSED
+            elif command.expected_store_id != self._store_id:
+                reason = CreateReason.STORE_ID_MISMATCH
+            elif command.logical_identity in self._create_by_logical:
+                reason = CreateReason.DUPLICATE_UNRESOLVED
+            else:
+                self._create_attempts[attempt_id] = _CreateAttempt(command, future, AttemptState.QUEUED)
+                self._create_by_logical[command.logical_identity] = attempt_id
+                self._thread.commands.put(_CreateJob(command, attempt_id))
+                return CreateSubmission(attempt_id, future)
+            actual = self._store_id if reason is CreateReason.STORE_ID_MISMATCH else None
+        future.set_result(_receipt(command, self._owner_session_id, attempt_id,
+                                   AttemptDurability.NOT_COMMITTED, CreateEvidence.UNDETERMINED,
+                                   CreateInterpretation.REJECTED, ObservedState.NOT_OBSERVED,
+                                   reason, WriteStage.ADMISSION, actual))
+        return CreateSubmission(attempt_id, future)
+
+    def reconcile_unknown_create(self, command: CreateConversationCommand,
+                                 prior_store: ConversationStore, prior_receipt: CreateReceipt) -> Future[CreateReceipt]:
+        """Inspect only after the prior owner's physical close and result handoff."""
+        if type(command) is not CreateConversationCommand:
+            raise InvalidCreateCommand("command must be CreateConversationCommand")
+        command.validate()
+        if prior_store is self or prior_store.phase is not StoragePhase.CLOSED:
+            raise RuntimeError("prior create attempt is not physically settled")
+        if (prior_store._unknown_receipts.get(prior_receipt.attempt_id) != prior_receipt
+                or prior_receipt.expected_store_id != command.expected_store_id
+                or prior_receipt.conversation_id != command.conversation_id
+                or prior_receipt.character_id != command.character_id
+                or prior_receipt.created_at_us != command.created_at_us):
+            raise ValueError("unknown receipt does not bind to original command")
+        attempt_id = uuid4().hex
+        future: Future[CreateReceipt] = Future()
+        with self._lock:
+            if self._phase is StoragePhase.READY and self._thread is not None \
+                    and self._store_id == command.expected_store_id:
+                self._thread.commands.put(_InspectJob(command, attempt_id, future))
+                return future
+        future.set_result(_receipt(command, self._owner_session_id, attempt_id,
+                                   AttemptDurability.UNKNOWN, CreateEvidence.UNDETERMINED,
+                                   CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
+                                   CreateReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
+        return future
 
     def close(self) -> None:
         if self._thread is not None and QThread.currentThread() == self._thread:
@@ -608,6 +1055,8 @@ class ConversationStore:
                 if not thread.wait():
                     raise RuntimeError("storage thread did not retire")
             with self._lock:
+                if self._create_attempts:
+                    raise RuntimeError("storage result delivery pending")
                 self._phase = StoragePhase.CLOSED
             with _active_store_lock:
                 _active_stores.discard(self)
