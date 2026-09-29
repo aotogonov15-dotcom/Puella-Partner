@@ -203,8 +203,17 @@ def bootstrap(connection: sqlite3.Connection, store_id: str) -> None:
         raise
 
 
-def verify(connection: sqlite3.Connection, expected_store_id: str) -> None:
-    configure(connection)
+def verify(connection: sqlite3.Connection, expected_store_id: str, *, read_only: bool = False) -> None:
+    if read_only:
+        # No journal-mode assignment: a read-only inspection must never ask
+        # SQLite to convert or recover persistent sidecars.
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=1000")
+        _require(connection.execute("PRAGMA journal_mode").fetchone() == ("delete",), "journal mode")
+        _require(connection.execute("PRAGMA foreign_keys").fetchone() == (1,), "foreign keys")
+    else:
+        configure(connection)
     _require(connection.execute("PRAGMA user_version").fetchone()[0] == 1, "user version")
     actual = {row[0]: row[1] for row in connection.execute(
         "SELECT name, sql FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_autoindex_%'"

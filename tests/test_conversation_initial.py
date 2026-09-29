@@ -1,0 +1,663 @@
+"""C1C-I initial Turn persistence in isolated synthetic stores."""
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError, fields, replace
+from pathlib import Path
+import sqlite3
+from threading import Event, Thread, get_ident
+from time import monotonic
+
+import pytest
+
+from app.models.conversation import ConversationId, TurnId
+from app.models.conversation_create import AttemptDurability as Durability, AttemptState, WriteStage
+from app.models.conversation_initial import (
+    InitialEvidence as Evidence, InitialInterpretation as Interpretation,
+    InitialReason as Reason, InitialTurnCommand, ParentObservation, TurnObservation,
+)
+from app.services import conversation_schema as schema
+from app.services import conversation_store as storage
+from app.services.conversation_store import Admission, ConversationStore, StoragePhase
+
+
+CID = ConversationId("a" * 32)
+CID2 = ConversationId("b" * 32)
+TID = TurnId("c" * 32)
+PERSONA = "d" * 64
+MAX = 2**63 - 1
+
+
+def root(tmp_path: Path) -> Path:
+    return tmp_path / "PuellaPartner"
+
+
+def db(app: Path) -> Path:
+    return app / "conversations" / "conversations.sqlite3"
+
+
+def start(app: Path, **kwargs) -> ConversationStore:
+    owner = ConversationStore(app_root=app, **kwargs)
+    assert owner.start().result(10).ready
+    return owner
+
+
+def create(owner: ConversationStore, cid: ConversationId = CID) -> None:
+    from app.models.conversation_create import CreateConversationCommand
+    assert owner.store_id is not None
+    value = CreateConversationCommand(owner.store_id, cid, "character", 100)
+    assert owner.create_conversation(value).future.result(10).attempt_durability is Durability.COMMITTED
+
+
+def command(owner: ConversationStore, *, cid: ConversationId = CID,
+            tid: TurnId = TID, text: str = " こんにちは ", accepted: int = 101) -> InitialTurnCommand:
+    assert owner.store_id is not None
+    return InitialTurnCommand(owner.store_id, cid, "character", tid, accepted, text,
+                              len(text.encode("utf-8")), "recent-pairs-v1", PERSONA)
+
+
+def submit(owner: ConversationStore, value: InitialTurnCommand, *, history: bool = True):
+    submitted = owner.write_initial_turn(value)
+    result = submitted.future.result(10)
+    if history and result.history_input is not None:
+        assert owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+    return result
+
+
+def rows(app: Path):
+    with sqlite3.connect(db(app)) as connection:
+        parent = connection.execute(f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+                                    (CID.value,)).fetchone()
+        turns = connection.execute("SELECT * FROM turns ORDER BY turn_seq").fetchall()
+    return parent, turns
+
+
+def test_command_domain_and_invalid_result_does_not_mutate(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    value.validate()
+    before = rows(app)
+    variants = (
+        replace(value, conversation_id="a" * 32), replace(value, turn_id="c" * 32),
+        replace(value, character_id=""), replace(value, accepted_at_us=True),
+        replace(value, accepted_at_us=-1), replace(value, accepted_at_us=MAX + 1),
+        replace(value, user_text=""), replace(value, user_utf8_bytes=1),
+        replace(value, user_text="x" * 16_385, user_utf8_bytes=16_385),
+        replace(value, persona_sha256="A" * 64), replace(value, context_policy_version="other"),
+    )
+    for invalid in variants:
+        result = submit(owner, invalid)
+        assert result.receipt.reason is Reason.INVALID_COMMAND
+        assert result.receipt.stage is WriteStage.ADMISSION
+        assert rows(app) == before
+    owner.close()
+
+
+def test_new_initial_row_revision_clock_and_history_handoff(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    before, _ = rows(app)
+    submitted = owner.write_initial_turn(value)
+    result = submitted.future.result(10)
+    receipt = result.receipt
+    assert (receipt.attempt_durability, receipt.initial_evidence, receipt.interpretation,
+            receipt.reason, receipt.stage) == (Durability.COMMITTED, Evidence.CONFIRMED,
+                                             Interpretation.NEW_COMMIT, Reason.NEW_COMMIT,
+                                             WriteStage.COMMIT_CONFIRMED)
+    assert (receipt.confirmed_turn_seq, receipt.history_upper_seq) == (1, 0)
+    assert result.observation.parent is ParentObservation.LIVE
+    assert result.observation.turn is TurnObservation.PENDING
+    assert result.history_input is not None
+    assert (result.history_input.snapshot_revision, result.history_input.prior_turns) == (2, ())
+    after, turns = rows(app)
+    assert turns == [(TID.value, CID.value, 1, "PENDING", value.user_text,
+                      value.user_utf8_bytes, None, None, 101, None, None, None,
+                      "recent-pairs-v1", PERSONA, None)]
+    assert after[:5] == before[:5]
+    assert after[5] >= before[5] and after[5] != value.accepted_at_us
+    assert (after[6], after[7], after[8]) == (2, 1, 2)
+    assert owner.initial_attempt_status(submitted.attempt_id)[0] is AttemptState.DELIVERY_SETTLED
+    with pytest.raises(RuntimeError, match="delivery pending"):
+        owner.close()
+    assert owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+    assert owner.initial_attempt_status(submitted.attempt_id) is None
+    owner.close()
+
+
+def test_replay_conflict_and_store_wide_turn_identity(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    create(owner, CID2)
+    value = command(owner)
+    submit(owner, value)
+    baseline = rows(app)
+    replay = submit(owner, value)
+    assert (replay.receipt.attempt_durability, replay.receipt.initial_evidence,
+            replay.receipt.interpretation, replay.receipt.confirmed_turn_seq,
+            replay.history_input) == (Durability.NOT_COMMITTED, Evidence.CONFIRMED,
+                                      Interpretation.EXACT_PRIOR_COMMIT, 1, None)
+    for other in (replace(value, conversation_id=CID2), replace(value, accepted_at_us=102),
+                  replace(value, user_text="other", user_utf8_bytes=5),
+                  replace(value, persona_sha256="e" * 64)):
+        conflict = submit(owner, other)
+        assert conflict.receipt.reason is Reason.INITIAL_PAYLOAD_CONFLICT
+        assert conflict.receipt.initial_evidence is Evidence.IDENTITY_CONFLICT
+        assert rows(app) == baseline
+    owner.close()
+
+
+def test_corrupt_existing_turn_is_recovery_not_replay(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    submit(owner, value)
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("DROP TRIGGER trg_turn_identity")
+        connection.execute("UPDATE turns SET user_utf8_bytes=1 WHERE turn_id=?", (TID.value,))
+        connection.execute(schema.DDL["trg_turn_identity"])
+    result = submit(owner, value)
+    assert result.receipt.initial_evidence is Evidence.UNDETERMINED
+    assert result.receipt.reason is Reason.RECOVERY_REQUIRED
+    assert owner.phase is StoragePhase.FAILED
+    owner.close()
+
+
+def test_parent_absent_and_character_owner_mismatch(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    absent = submit(owner, command(owner, cid=CID2))
+    assert absent.receipt.reason is Reason.PARENT_ABSENT
+    wrong = submit(owner, replace(command(owner), character_id="other"))
+    assert wrong.receipt.reason is Reason.OWNER_MISMATCH
+    assert rows(app)[1] == []
+    owner.close()
+
+
+@pytest.mark.parametrize("status,reason,assistant", [
+    ("SUCCEEDED", None, "answer"), ("FAILED", "provider_error", None),
+    ("CANCELLED", "user_cancelled", None), ("INTERRUPTED", "unclean_exit", None),
+    ("REJECTED", "preparation_failed", None),
+])
+def test_replay_after_terminalization_preserves_state(tmp_path: Path, status: str,
+                                                       reason: str | None, assistant: str | None) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    submit(owner, value)
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute(
+            "UPDATE turns SET status=?, assistant_text=?, assistant_utf8_bytes=?, "
+            "terminal_at_us=200, terminal_op_id=?, reason_code=?, context_sha256=? WHERE turn_id=?",
+            (status, assistant, len(assistant.encode()) if assistant else None,
+             "e" * 32, reason, "f" * 64, TID.value),
+        )
+        connection.execute("UPDATE conversations SET revision=3, updated_at_us=9999999999999999 WHERE conversation_id=?",
+                           (CID.value,))
+    before = rows(app)
+    replay = submit(owner, value)
+    assert replay.receipt.interpretation is Interpretation.EXACT_PRIOR_COMMIT
+    assert replay.observation.turn is TurnObservation(status)
+    assert replay.history_input is None
+    assert rows(app) == before
+    owner.close()
+
+
+def test_seq_boundary_revision_and_deleted_parent(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("UPDATE conversations SET next_turn_seq=?, revision=7 WHERE conversation_id=?",
+                           (MAX - 1, CID.value))
+    value = command(owner)
+    first = submit(owner, value)
+    assert first.receipt.confirmed_turn_seq == MAX - 1
+    assert first.history_input.snapshot_revision == 8
+    assert rows(app)[0][8] == MAX
+    assert submit(owner, value).receipt.interpretation is Interpretation.EXACT_PRIOR_COMMIT
+    exhausted = submit(owner, command(owner, tid=TurnId("e" * 32)))
+    assert exhausted.receipt.reason is Reason.SEQ_EXHAUSTED
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("DELETE FROM turns")
+        connection.execute("UPDATE conversations SET state='DELETED', title=NULL, "
+                           "deleted_at_us=300, delete_op_id=?, revision=9 WHERE conversation_id=?",
+                           ("f" * 32, CID.value))
+    deleted = submit(owner, value)
+    assert (deleted.receipt.attempt_durability, deleted.receipt.initial_evidence,
+            deleted.receipt.interpretation, deleted.receipt.reason,
+            deleted.observation.parent, deleted.observation.turn) == (
+                Durability.NOT_COMMITTED, Evidence.UNDETERMINED, Interpretation.REJECTED,
+                Reason.PARENT_DELETED, ParentObservation.DELETED, TurnObservation.ABSENT)
+    owner.close()
+
+
+def test_revision_overflow_and_mutation_clock_fail_closed(tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("UPDATE conversations SET revision=? WHERE conversation_id=?", (MAX, CID.value))
+    before = rows(app)
+    assert submit(owner, value).receipt.reason is Reason.REVISION_EXHAUSTED
+    assert rows(app) == before
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("UPDATE conversations SET revision=1 WHERE conversation_id=?", (CID.value,))
+    before = rows(app)
+    monkeypatch.setattr(storage, "time_ns", lambda: (MAX + 1) * 1000)
+    assert submit(owner, value).receipt.reason is Reason.MUTATION_CLOCK_INVALID
+    assert rows(app) == before
+    owner.close()
+
+
+def test_history_validation_failure_rolls_back_full_initial(tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    before = rows(app)
+    def broken(*args):
+        raise RuntimeError("synthetic history acquisition failure")
+    monkeypatch.setattr(storage, "_history_rows", broken)
+    result = submit(owner, command(owner))
+    assert result.receipt.attempt_durability is Durability.NOT_COMMITTED
+    assert result.receipt.reason is Reason.SQLITE_PROVEN_NONCOMMIT
+    assert rows(app) == before
+    owner.close()
+
+
+@pytest.mark.parametrize("fault,expected,stage", [
+    ("begin", Durability.NOT_COMMITTED, WriteStage.PRECHECK),
+    ("insert", Durability.NOT_COMMITTED, WriteStage.TRANSACTION_ACTIVE),
+    ("commit_before", Durability.NOT_COMMITTED, WriteStage.COMMIT_ATTEMPTED),
+    ("commit_after", Durability.UNKNOWN, WriteStage.COMMIT_ATTEMPTED),
+    ("rollback", Durability.UNKNOWN, WriteStage.TRANSACTION_ACTIVE),
+])
+def test_initial_fault_classification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                      fault: str, expected: Durability, stage: WriteStage) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    fired = False
+    rollback_failed = False
+    class Fault(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            nonlocal fired
+            if active and not fired and (
+                (fault == "begin" and sql == "BEGIN IMMEDIATE")
+                or (fault in ("insert", "rollback") and sql.startswith("INSERT INTO turns"))
+            ):
+                fired = True
+                raise sqlite3.OperationalError("synthetic write failure")
+            return super().execute(sql, *args, **kwargs)
+
+        def commit(self):
+            nonlocal fired
+            if active and not fired and fault in ("commit_before", "commit_after"):
+                fired = True
+                if fault == "commit_after":
+                    super().commit()
+                raise sqlite3.OperationalError("synthetic commit failure")
+            return super().commit()
+
+        def rollback(self):
+            nonlocal rollback_failed
+            if active and fault == "rollback" and fired and self.in_transaction and not rollback_failed:
+                rollback_failed = True
+                raise sqlite3.OperationalError("synthetic rollback failure")
+            return super().rollback()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=Fault, **kwargs))
+    owner = start(app)
+    create(owner)
+    active = True
+    result = submit(owner, command(owner))
+    assert result.receipt.attempt_durability is expected
+    assert result.receipt.stage is stage
+    assert result.receipt.reason is (Reason.COMMIT_UNKNOWN if fault == "commit_after" else
+                                     Reason.PHYSICAL_SETTLEMENT_FAILED if fault == "rollback" else
+                                     Reason.SQLITE_PROVEN_NONCOMMIT)
+    assert (rows(app)[1] != []) == (fault == "commit_after")
+    owner.close()
+
+
+def test_history_same_transaction_latest_twelve_and_snapshot_revision(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    with sqlite3.connect(db(app)) as connection:
+        for seq in range(1, 17):
+            status = "FAILED" if seq == 7 else "SUCCEEDED"
+            assistant = None if status == "FAILED" else f"answer-{seq}"
+            connection.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (f"{seq:032x}", CID.value, seq, status, f"user-{seq}",
+                                len(f"user-{seq}".encode()), assistant,
+                                len(assistant.encode()) if assistant else None, 101, 200,
+                                f"{seq + 100:032x}", "provider_error" if status == "FAILED" else None,
+                                "recent-pairs-v1", PERSONA, None))
+        connection.execute("UPDATE conversations SET next_turn_seq=20, revision=20 WHERE conversation_id=?",
+                           (CID.value,))
+    value = command(owner)
+    result = submit(owner, value)
+    assert result.receipt.confirmed_turn_seq == 20
+    assert result.history_input.snapshot_revision == 21
+    assert result.history_input.history_upper_seq == 19
+    assert [turn.turn.turn_seq for turn in result.history_input.prior_turns] == list(range(4, 7)) + list(range(8, 17))
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("UPDATE conversations SET revision=22 WHERE conversation_id=?", (CID.value,))
+    assert result.history_input.snapshot_revision == 21
+    assert submit(owner, value).history_input is None
+    owner.close()
+
+
+def test_duplicate_unresolved_cancelled_future_and_close(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    entered, release = Event(), Event()
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    value = command(owner)
+    first = owner.write_initial_turn(value)
+    assert entered.wait(10)
+    assert first.future.cancel()
+    duplicate = submit(owner, value)
+    assert duplicate.receipt.reason is Reason.DUPLICATE_UNRESOLVED
+    release.set()
+    # The owner retains the original even though the public Future is gone.
+    deadline = monotonic() + 10
+    while first.attempt_id not in owner.pending_initial_results() and monotonic() < deadline:
+        Event().wait(0.01)
+    assert first.attempt_id in owner.pending_initial_results()
+    result = owner.collect_initial_result(first.attempt_id)
+    assert result.receipt.attempt_durability is Durability.COMMITTED
+    assert owner.collect_initial_history_input(first.attempt_id) is result.history_input
+    owner.close()
+
+
+def test_close_during_initial_transaction_drains_but_waits_for_history(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    entered, release, closing = Event(), Event(), Event()
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+        elif event == "closing_admitted":
+            closing.set()
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    value = command(owner)
+    submitted = owner.write_initial_turn(value)
+    assert entered.wait(10)
+    errors: list[BaseException] = []
+    def close() -> None:
+        try:
+            owner.close()
+        except BaseException as exc:
+            errors.append(exc)
+    closer = Thread(target=close)
+    closer.start()
+    assert closing.wait(10)
+    assert submit(owner, value).receipt.reason is Reason.ADMISSION_CLOSED
+    release.set()
+    result = submitted.future.result(10)
+    closer.join(10)
+    assert not closer.is_alive()
+    assert result.receipt.attempt_durability is Durability.COMMITTED
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+    owner.close()
+
+
+def test_delivery_failure_keeps_original_result(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    def hook(event: str) -> None:
+        if event == "initial_delivery_pending":
+            raise RuntimeError("synthetic callback failure")
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    submitted = owner.write_initial_turn(command(owner))
+    deadline = monotonic() + 10
+    while submitted.attempt_id not in owner.pending_initial_results() and monotonic() < deadline:
+        Event().wait(0.01)
+    assert owner.initial_attempt_status(submitted.attempt_id)[1] is Reason.RESULT_DELIVERY_FAILED
+    recovered = owner.collect_initial_result(submitted.attempt_id)
+    assert recovered.receipt.attempt_durability is Durability.COMMITTED
+    assert owner.collect_initial_history_input(submitted.attempt_id) is recovered.history_input
+    owner.close()
+
+
+def test_connection_close_failure_after_initial_preserves_owner(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    failures = 1
+    class CloseFault(sqlite3.Connection):
+        def close(self):
+            nonlocal failures
+            if active and failures:
+                failures -= 1
+                raise OSError("synthetic close failure")
+            return super().close()
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=CloseFault, **kwargs))
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    committed = submit(owner, value)
+    active = True
+    with pytest.raises(RuntimeError, match="physical close failed"):
+        owner.close()
+    assert owner.phase is StoragePhase.CLOSING
+    contender = ConversationStore(app_root=app)
+    assert contender.start().result(10).admission is Admission.RECOVERY_BLOCKED
+    contender.close()
+    owner.close()
+    assert committed.receipt.attempt_durability is Durability.COMMITTED
+
+
+def test_unknown_reconcile_residual_pending_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    raised = False
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            nonlocal raised
+            super().commit()
+            if active and not raised:
+                raised = True
+                raise sqlite3.OperationalError("ack lost")
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAck, **kwargs))
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    active = True
+    result = submit(owner, value)
+    assert result.receipt.attempt_durability is Durability.UNKNOWN
+    assert owner.phase is StoragePhase.FAILED
+    owner.close()
+    monkeypatch.undo()
+    normal = ConversationStore(app_root=app)
+    assert normal.start().result(10).admission is Admission.RECOVERY_REQUIRED
+    normal.close()
+    caller_thread = get_ident()
+    inspection_threads: list[int] = []
+    real_inspect = storage._inspect_initial
+    def inspect_on_owner(*args, **kwargs):
+        inspection_threads.append(get_ident())
+        return real_inspect(*args, **kwargs)
+    monkeypatch.setattr(storage, "_inspect_initial", inspect_on_owner)
+    inspection = ConversationStore(app_root=app)
+    startup = inspection.start_initial_inspection(owner, result.receipt).result(10)
+    assert not startup.ready and inspection.phase is StoragePhase.INSPECTION
+    before = rows(app)
+    observed = inspection.reconcile_unknown_initial(value, owner, result.receipt).result(10)
+    assert observed.receipt.initial_evidence is Evidence.CONFIRMED
+    assert observed.receipt.confirmed_turn_seq == 1
+    assert observed.history_input is not None
+    assert observed.history_input.snapshot_revision == 2
+    assert observed.history_input.attempt_id == result.receipt.attempt_id
+    assert inspection_threads and all(tid != caller_thread for tid in inspection_threads)
+    assert submit(inspection, value).receipt.reason is Reason.ADMISSION_CLOSED
+    assert rows(app) == before
+    owner.release_unknown_initial_history(result.receipt.attempt_id)
+    assert inspection.reconcile_unknown_initial(value, owner, result.receipt).result(10).history_input is None
+    inspection.close()
+
+
+@pytest.mark.parametrize("change,evidence,reason,turn", [
+    ("terminal", Evidence.CONFIRMED, Reason.EXACT_REPLAY, TurnObservation.SUCCEEDED),
+    ("conflict", Evidence.IDENTITY_CONFLICT, Reason.INITIAL_PAYLOAD_CONFLICT, TurnObservation.PENDING),
+    ("absence", Evidence.ABSENT_AT_OBSERVATION, Reason.ABSENCE_CONFIRMED, TurnObservation.ABSENT),
+    ("deleted", Evidence.UNDETERMINED, Reason.PARENT_DELETED, TurnObservation.ABSENT),
+])
+def test_unknown_reconciliation_classifies_durable_observation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+        evidence: Evidence, reason: Reason, turn: TurnObservation) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    fired = False
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            nonlocal fired
+            super().commit()
+            if active and not fired:
+                fired = True
+                raise sqlite3.OperationalError("ack lost")
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAck, **kwargs))
+    owner = start(app)
+    create(owner)
+    value = command(owner)
+    active = True
+    unknown = submit(owner, value)
+    assert unknown.receipt.attempt_durability is Durability.UNKNOWN
+    owner.close()
+    monkeypatch.undo()
+    with sqlite3.connect(db(app)) as connection:
+        if change == "terminal":
+            connection.execute(
+                "UPDATE turns SET status='SUCCEEDED', assistant_text='reply', assistant_utf8_bytes=5, "
+                "terminal_at_us=200, terminal_op_id=? WHERE turn_id=?", ("f" * 32, TID.value))
+        elif change == "conflict":
+            connection.execute("DROP TRIGGER trg_turn_identity")
+            connection.execute("UPDATE turns SET user_text='other', user_utf8_bytes=5 WHERE turn_id=?", (TID.value,))
+            connection.execute(schema.DDL["trg_turn_identity"])
+        else:
+            connection.execute("DELETE FROM turns WHERE turn_id=?", (TID.value,))
+            if change == "deleted":
+                connection.execute("UPDATE conversations SET state='DELETED', title=NULL, "
+                                   "deleted_at_us=300, delete_op_id=? WHERE conversation_id=?",
+                                   ("f" * 32, CID.value))
+    if change == "conflict":
+        reopened = ConversationStore(app_root=app)
+        assert reopened.start_initial_inspection(owner, unknown.receipt).result(10).admission is Admission.RECOVERY_REQUIRED
+    else:
+        reopened = start(app)
+    before = rows(app)
+    observed = reopened.reconcile_unknown_initial(value, owner, unknown.receipt).result(10)
+    assert (observed.receipt.attempt_durability, observed.receipt.initial_evidence,
+            observed.receipt.reason, observed.observation.turn) == (
+                Durability.NOT_COMMITTED, evidence, reason, turn)
+    if evidence is Evidence.CONFIRMED:
+        assert observed.history_input is not None
+        assert observed.history_input.snapshot_revision == 2
+    else:
+        assert observed.history_input is None
+    assert rows(app) == before
+    assert unknown.receipt.attempt_durability is Durability.UNKNOWN
+    reopened.close()
+
+
+@pytest.mark.parametrize("artifact", ["conversations.sqlite3-journal", "conversations.sqlite3-wal",
+                                       "conversations.sqlite3-shm", "recovery", "maintenance"])
+def test_inspection_blocks_sidecars_and_recovery_evidence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    fired = False
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            nonlocal fired
+            super().commit()
+            if active and not fired:
+                fired = True
+                raise sqlite3.OperationalError("ack lost")
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAck, **kwargs))
+    owner = start(app)
+    create(owner)
+    active = True
+    unknown = submit(owner, command(owner))
+    owner.close()
+    monkeypatch.undo()
+    evidence = app / "conversations" / artifact
+    if artifact in ("recovery", "maintenance"):
+        evidence.mkdir()
+    else:
+        evidence.write_bytes(b"evidence")
+    inspection = ConversationStore(app_root=app)
+    result = inspection.start_initial_inspection(owner, unknown.receipt).result(10)
+    assert result.admission is Admission.RECOVERY_BLOCKED
+    assert not result.ready
+    assert evidence.exists()
+    inspection.close()
+
+
+def test_inspection_rejects_wal_header_before_sqlite(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    fired = False
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            nonlocal fired
+            super().commit()
+            if active and not fired:
+                fired = True
+                raise sqlite3.OperationalError("ack lost")
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAck, **kwargs))
+    owner = start(app)
+    create(owner)
+    active = True
+    unknown = submit(owner, command(owner))
+    owner.close()
+    monkeypatch.undo()
+    original = db(app).read_bytes()
+    db(app).write_bytes(original[:18] + b"\x02\x02" + original[20:])
+    monkeypatch.setattr(storage, "_connect", lambda *args, **kwargs: pytest.fail("SQLite opened"))
+    inspection = ConversationStore(app_root=app)
+    assert inspection.start_initial_inspection(owner, unknown.receipt).result(10).admission is Admission.RECOVERY_BLOCKED
+    inspection.close()
+    assert db(app).read_bytes()[18:20] == b"\x02\x02"
+
+
+def test_receipt_is_detached_from_history(tmp_path: Path) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    result = submit(owner, command(owner))
+    names = {field.name for field in fields(result.receipt)}
+    assert names.isdisjoint({"user_text", "history_input", "prior_turns", "snapshot_revision", "context_sha256"})
+    with pytest.raises(FrozenInstanceError):
+        result.receipt.reason = Reason.INVALID_COMMAND  # type: ignore[misc]
+    owner.close()
