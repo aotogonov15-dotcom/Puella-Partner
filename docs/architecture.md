@@ -1,6 +1,6 @@
 # Puella-Partner アーキテクチャ
 
-本書は現在承認された設計の入口である。Phase C/D の所有権基盤と、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の有効な統合契約を記す。Phase E の保存会話機能は、この文書を作成した時点では未実装であり、既存テストがその新機能を証明済みという意味ではない。
+本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、および C1A0 で新たに補正した first initialization 判定を記す。Phase E の保存会話機能は、この文書を作成した時点では未実装であり、既存テストがその新機能を証明済みという意味ではない。
 
 ## 正本と矛盾の扱い
 
@@ -50,7 +50,18 @@ Conversation の永続状態は `LIVE` と `DELETED`。`LOADING`、`DELETE_PENDI
 
 **terminal 未 claim 時の順序:** 既決 terminal があれば常にそれを維持する。なければ generic な「結果なし worker 終了」を分類する前に、その時点ですでに観測可能な shutdown latch と exact authority の失効・停止・supersession を確認する。先行 shutdown は entry 前後とも `INTERRUPTED`、activation 失効、明示 cancel、新 message、会話/character 切替、delete 停止は `CANCELLED` とする。これらがなく有効 authority が続く場合に限り、結果なし終了は provider-entry 前 `REJECTED`（`worker_finished_before_entry`）、entry 後 `FAILED`（`worker_finished_without_result`）を claim する。原因不明の generic worker cancelled 通知も、既知の停止原因がなければ同じ entry 前後規則で分類する。既に generic claim が先に成立した後の失効通知は結果を置換しない。`finished` signal は物理 runner 帰還の証明ではない。（E-A1C §7）
 
-原因は発生境界で typed reason code に分類し、raw exception を保存しない。代表的な固定 code は cancel の `user_cancelled`、`superseded`、`conversation_switched`、`character_switched`、`activation_failed`、`activation_revoked`、`conversation_deleted`、pre-entry の `preparation_failed`、`worker_allocation_failed`、`worker_dispatch_failed`、`provider_entry_rejected`、`initial_save_failed`、post-entry の `provider_error`、`provider_incomplete`、`provider_result_invalid`、`provider_empty_result`、`worker_finished_without_result`、entry 前の `worker_finished_before_entry`、shutdown の `app_shutdown`、起動時の `unclean_exit`。既決 terminal は後続の異常終了で置換しない。
+**既存 E-A1C §§7/11 から抽出した完全な v1 `reason_code` 契約:** Turn 状態ごとの許可値は次の表に尽きる。原因は発生境界で typed code に分類する。
+
+| Turn 状態 | 許可される `reason_code` |
+|---|---|
+| `PENDING` | `NULL` のみ |
+| `SUCCEEDED` | `NULL` のみ |
+| `CANCELLED` | `activation_failed`、`activation_revoked`、`user_cancelled`、`superseded`、`conversation_switched`、`character_switched`、`conversation_deleted` |
+| `REJECTED` | `provider_entry_rejected`、`worker_allocation_failed`、`worker_dispatch_failed`、`preparation_failed`、`initial_save_failed`、`worker_finished_before_entry` |
+| `FAILED` | `provider_error`、`provider_incomplete`、`provider_result_invalid`、`provider_empty_result`、`worker_finished_without_result` |
+| `INTERRUPTED` | `app_shutdown`、`unclean_exit` |
+
+照合は状態と code の完全一致で行い、trim、別名への読み替え、case folding をしない。非成功 terminal には、その状態に対応する非 `NULL` の code が必須で、`PENDING` / `SUCCEEDED` は `NULL` のみ。raw exception 文字列、UI 文言、provider message 本文は `reason_code` ではない。v1 の値を増やすには承認済み architecture / schema 変更を要する。最初に成立した semantic terminal とその reason が権威を持ち、後着イベントで置換しない。上記の terminal 未 claim 時の R6 優先順位は維持する。
 
 次の五つを分ける。(1) Turn semantic result、(2) durable write の `COMMITTED` / `NOT_COMMITTED` / `UNKNOWN`、(3) logical persistence-ticket result、(4) attempt/receipt の物理完了、(5) store recovery 責任。`NOT_MATERIALIZED`、`OBSOLETED_BY_DELETION`、`RESOLVED_BY_DISCARD`、`ABANDONED_TO_RECOVERY` は Turn 状態ではない。
 
@@ -123,6 +134,29 @@ delete 受理時に operation epoch/selection を進め、新 submit、context�
 
 通常運用は専用 storage `QThread` 上の単一 SQLite connection。read/write を直列化し、GUI/Chat/TTS worker へ connection を渡さない。同一 store の多重 process 利用は lock で拒否する。SQLite backup API の一時 destination connection だけは同じ maintenance owner が管理する限定例外。DB は固定アプリ名 `PuellaPartner` の Qt `AppLocalDataLocation` 配下 `conversations/conversations.sqlite3` に置き、checkout や Irodori へ fallback しない。
 
+### Genuine First Initialization — C1A0 Amendment
+
+これは E-A1 で未定義だった、genuine first initialization の**正の bootstrap 判定**を解決する新規の最小補正である。`A` は Qt が固定アプリ名 `PuellaPartner` に対して解決した `AppLocalDataLocation` のアプリ root、`C = A/conversations`、`P = C/conversations.sqlite3` とする。解決済みの `A` に `PuellaPartner` を重ねて付加せず、repository 内の代替保存先も設けない。
+
+自動 v1 bootstrap を `GENUINE_FIRST_INITIALIZATION / NEW_STORE_ALLOWED` として許すのは、次の**六条件すべて**が成立するときだけである。
+
+1. canonical location を確実に解決し、対象と同一性・アクセス状態を信頼できる。
+2. canonical store の排他的な process ownership を証拠探索から bootstrap 完了まで保持する。ownership 取得のために判定前の `A` / `C` を作らない。
+3. 今回の初期化試行による作成より前に `A` 自体が存在しなかったことを、必要な親領域の完全な列挙と path 検査で確認する。
+4. 関連する既知の場所・証拠の探索が完了し、過去の store、recovery、migration、初期化を示す証拠がないことを確認する。
+5. 同じ owner が今回、`A` と `C` を排他的に新規作成したことを確認する。既存 directory の受入れや作成競合を成功としない。
+6. SQLite bootstrap の直前に新規作成した namespace を再検査し、`P` が存在せず、今回作成した空 directory 以外に予期しない artifact がないことを確認する。
+
+不確実な結果は fresh としない。`P` または `C` の欠落、既存の空 `C`、既存の空 `A`、最近のインストール、初回起動らしさ、marker の不在のいずれも自動初期化の許可にならない。既存の `A` は `C` がなくても空でも、今回の fresh 経路に入らない。これらは既存 store / recovery として分類する。
+
+bootstrap を妨げる証拠には、rollback journal、WAL/SHM、recovery directory・marker・partial marker、migration directory・manifest・backup、recovery copy・既知 backup、store metadata・過去の初期化記録、読めない/不正な primary、zero-byte primary が含まれる。directory 列挙の未完了、permission/access failure、ownership failure、作成競合、曖昧な filesystem 結果も「見つからなかった」に正規化せず、fresh を拒否する。fresh 判定は起動時の証拠探索を省略しない。
+
+起動時分類は、六条件を満たした場合の `GENUINE_FIRST_INITIALIZATION / NEW_STORE_ALLOWED`、primary が存在する場合の `EXISTING_STORE`、既存・欠落・曖昧な証拠の調査が必要な場合の `RECOVERY_REQUIRED` とする。`EXISTING_STORE` は健全性の認定ではなく、既存の起動時検査を要する。調査が完了できないか C1A の recovery support で扱えない場合は `RECOVERY_BLOCKED` とし、通常 admission を閉じる。unknown は fresh ではない。
+
+部分的な bootstrap を成功した fresh store と報告しない。`A` / `C` の作成後、v1 完了前に失敗・crash したら、次回起動では既存・曖昧な recovery case とする。「前 process が作成した」というメモリ上の事実は再起動後の fresh 許可にならない。partial primary / directory artifact を自動削除・再作成せず、C1A では repair せず `RECOVERY_BLOCKED` となり得る。
+
+アプリデータと関連証拠が外部で完全に消去された場合、ローカル観測だけで過去の未使用を証明することはできない。この判定は、現在検証し今回の owner が作成した namespace を分類するもので、消去済み履歴の検知・復元を保証しない。注入した `tmp_path` / アプリ root のテスト先にも同じ分類を適用し、既存の空 directory を fresh とする例外は設けない。bootstrap 成功を要するテストは六条件を満たす場所を用意する。
+
 設定は `journal_mode=DELETE`、`synchronous=EXTRA`、`foreign_keys=ON`、`busy_timeout=1000`、`secure_delete=ON`。通常 admission 前に検証する。write は明示 `BEGIN IMMEDIATE`、commit/rollback。create、initial append + seq + 履歴候補 read、terminal、rename、delete、startup recovery、migration を各 transaction とする。未知の commit は同じ ID/payload/revision を照合し、盲目的に retry しない。通常自動 retry は noncommit が確認できる BUSY/LOCKED のみ、100ms/500ms の最大二回追加。
 
 v1 schema の意味上の列・制約は次の通り（E-A1C §11）。SQL の書式は固定しない。
@@ -134,7 +168,7 @@ v1 schema の意味上の列・制約は次の通り（E-A1C §11）。SQL の�
 | `conversations` | `conversation_id` TEXT PK（UUID hex、binary 比較）、`character_id` TEXT NOT NULL（不変・binary 比較）、`title`（LIVE で必須、DELETED で NULL）、`created_at_us` INTEGER NOT NULL（不変）、`updated_at_us` INTEGER NOT NULL（created 以上）、`revision`・`title_revision`・`next_turn_seq` INTEGER NOT NULL（各 1 以上）、`deleted_at_us` INTEGER NULL、`last_rename_op_id` TEXT NULL UNIQUE、`delete_op_id` TEXT NULL UNIQUE（DELETED で必須）。CharacterProfile JSON への FK は設けない。 |
 | `turns` | `turn_id` TEXT PK（UUID hex）、`conversation_id` TEXT NOT NULL（FK `ON DELETE CASCADE`）、`turn_seq` INTEGER NOT NULL（1 以上）、`status` TEXT NOT NULL（規定六状態）、`user_text` TEXT NOT NULL（全文・不変）、`user_utf8_bytes` INTEGER NOT NULL（正）、`assistant_text` と `assistant_utf8_bytes`（SUCCEEDED のみ非 NULL、後者は正）、`accepted_at_us` INTEGER NOT NULL、`terminal_at_us` と `terminal_op_id`（terminal のみ非 NULL、後者は UNIQUE）、`reason_code`（非成功 terminal で必須）、`context_policy_version` TEXT NOT NULL、`persona_sha256` TEXT NOT NULL、`context_sha256` TEXT NULL。 |
 
-`UNIQUE(conversation_id, turn_seq)` を設ける。PENDING では assistant・terminal・reason が NULL。SUCCEEDED では非空 assistant と terminal 情報が必須で reason は NULL。非成功 terminal では assistant は NULL、terminal 情報と allowlist reason が必須。所属・seq・user 本文と terminal の意味は delete 以外で変更しない。Repository は byte 数・digest を検証する。LIVE の CharacterId 変更、`DELETED → LIVE`、tombstone 配下の Turn INSERT/UPDATE は transaction 条件と trigger で拒否する。意味を持つ index は CharacterId 別 LIVE 一覧、会話内 seq UNIQUE、SUCCEEDED の降順 seq partial index、PENDING recovery partial index。未知・metadata 欠落 DB を空 store として上書きしない。
+`UNIQUE(conversation_id, turn_seq)` を設ける。PENDING では assistant・terminal・reason が NULL。SUCCEEDED では非空 assistant と terminal 情報が必須で reason は NULL。非成功 terminal では assistant は NULL、terminal 情報と上記の状態別 `reason_code` 表に合う reason が必須。v1 の persistence / schema validation は未知 code、別状態の code、PENDING / SUCCEEDED の非 NULL reason、非成功 terminal の NULL reason を拒否する。所属・seq・user 本文と terminal の意味は delete 以外で変更しない。Repository は byte 数・digest を検証する。LIVE の CharacterId 変更、`DELETED → LIVE`、tombstone 配下の Turn INSERT/UPDATE は transaction 条件と trigger で拒否する。意味を持つ index は CharacterId 別 LIVE 一覧、会話内 seq UNIQUE、SUCCEEDED の降順 seq partial index、PENDING recovery partial index。未知・metadata 欠落 DB を空 store として上書きしない。
 
 conversation `revision` は初回 append/seq 割当、terminal、delete、起動時 PENDING recovery の transaction で更新し、rename は expected `title_revision` を照合して title・title revision と conversation revision を更新する。（E-A1C §§9/11/13）
 
