@@ -226,6 +226,7 @@ def test_corrupt_matching_row_never_counts_as_replay(tmp_path: Path) -> None:
     ("insert", Durability.NOT_COMMITTED),
     ("commit_before", Durability.NOT_COMMITTED),
     ("commit_after", Durability.UNKNOWN),
+    ("commit_rollback", Durability.UNKNOWN),
     ("rollback", Durability.UNKNOWN),
 ])
 def test_transaction_fault_classification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -248,7 +249,7 @@ def test_transaction_fault_classification(tmp_path: Path, monkeypatch: pytest.Mo
 
         def commit(self):
             nonlocal once
-            if active and not once and fault == "commit_before":
+            if active and not once and fault in {"commit_before", "commit_rollback"}:
                 once = True
                 raise sqlite3.OperationalError("commit rejected before application")
             if active and not once and fault == "commit_after":
@@ -258,7 +259,7 @@ def test_transaction_fault_classification(tmp_path: Path, monkeypatch: pytest.Mo
             return super().commit()
 
         def rollback(self):
-            if active and fault == "rollback" and once and self.in_transaction:
+            if active and fault in {"rollback", "commit_rollback"} and once and self.in_transaction:
                 # One settlement attempt fails; the owner thread's mandatory
                 # finalization retries the same connection after result UNKNOWN.
                 nonlocal rollback_failed
@@ -286,6 +287,143 @@ def test_transaction_fault_classification(tmp_path: Path, monkeypatch: pytest.Mo
                             else WriteStage.PRECHECK)
     owner.close()
     assert (row(app) is not None) == (fault == "commit_after")
+
+
+@pytest.mark.parametrize("outer_fallback", [False, True])
+def test_durable_commit_with_failed_transaction_inspection_remains_unknown(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_fallback: bool) -> None:
+    app = app_root(tmp_path)
+    active = False
+    commit_raised = False
+    inspection_failures = 0
+    inserts = 0
+    real_connect = sqlite3.connect
+
+    class LostCommitAndState(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            nonlocal inserts
+            if active and sql.startswith("INSERT INTO conversations"):
+                inserts += 1
+            return super().execute(sql, *args, **kwargs)
+
+        def commit(self):
+            nonlocal commit_raised
+            if active and not commit_raised:
+                super().commit()
+                commit_raised = True
+                raise sqlite3.OperationalError("ack lost after durable commit")
+            return super().commit()
+
+        @property
+        def in_transaction(self):
+            nonlocal inspection_failures
+            if active and commit_raised and not inspection_failures:
+                inspection_failures += 1
+                raise sqlite3.OperationalError("transaction state unavailable")
+            return super().in_transaction
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostCommitAndState, **kwargs))
+    owner = start(app)
+    value = command(owner)
+    if outer_fallback:
+        real_receipt = storage._receipt
+        failed = False
+
+        def fail_inner_receipt(*args, **kwargs):
+            nonlocal failed
+            if not failed and args[7] is Reason.COMMIT_UNKNOWN:
+                failed = True
+                raise RuntimeError("inner receipt construction failed")
+            return real_receipt(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "_receipt", fail_inner_receipt)
+    active = True
+    result = submit(owner, value)
+    assert commit_raised and inspection_failures == 1 and inserts == 1
+    assert (result.attempt_durability, result.create_evidence, result.interpretation,
+            result.observed_state, result.reason, result.stage) == (
+                Durability.UNKNOWN, Evidence.UNDETERMINED, Interpretation.UNRESOLVED,
+                ObservedState.NOT_OBSERVED, Reason.COMMIT_UNKNOWN, WriteStage.COMMIT_ATTEMPTED)
+    assert result.actual_store_id == owner.store_id == value.expected_store_id
+    assert owner.phase is StoragePhase.FAILED
+    assert submit(owner, value).reason is Reason.ADMISSION_CLOSED
+    assert inserts == 1
+    assert row(app) is not None
+    owner.close()
+    assert owner.phase is StoragePhase.CLOSED
+    assert result.attempt_durability is Durability.UNKNOWN
+    monkeypatch.undo()
+    reopened = start(app)
+    observed = reopened.reconcile_unknown_create(value, owner, result).result(10)
+    assert (observed.create_evidence, observed.interpretation, observed.observed_state) == (
+        Evidence.CONFIRMED, Interpretation.EXACT_PRIOR_COMMIT, ObservedState.LIVE)
+    assert observed.attempt_durability is Durability.NOT_COMMITTED
+    assert result.attempt_durability is Durability.UNKNOWN
+    with sqlite3.connect(db(app)) as connection:
+        assert connection.execute("SELECT count(*) FROM conversations").fetchone() == (1,)
+    reopened.close()
+
+
+def test_unknown_cancelled_delivery_survives_failed_physical_close(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = app_root(tmp_path)
+    entered, release = Event(), Event()
+    active = False
+    close_failures = 1
+    inserts = 0
+    real_connect = sqlite3.connect
+
+    class LostAckAndClose(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            nonlocal inserts
+            if active and sql.startswith("INSERT INTO conversations"):
+                inserts += 1
+            return super().execute(sql, *args, **kwargs)
+
+        def commit(self):
+            if active:
+                super().commit()
+                raise sqlite3.OperationalError("commit acknowledgement lost")
+            return super().commit()
+
+        def close(self):
+            nonlocal close_failures
+            if active and close_failures:
+                close_failures -= 1
+                raise OSError("physical close unavailable")
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAckAndClose, **kwargs))
+
+    def hook(event: str) -> None:
+        if event == "before_create_commit":
+            entered.set()
+            assert release.wait(10)
+
+    owner = start(app, _test_hook=hook)
+    value = command(owner)
+    active = True
+    submitted = owner.create_conversation(value)
+    assert entered.wait(10)
+    assert submitted.future.cancel()
+    assert submit(owner, value).reason is Reason.DUPLICATE_UNRESOLVED
+    release.set()
+    with pytest.raises(RuntimeError, match="physical close failed"):
+        owner.close()
+    assert owner.phase is StoragePhase.CLOSING
+    assert owner._thread.isRunning() and owner in storage._active_stores
+    assert owner.create_attempt_status(submitted.attempt_id) == (
+        AttemptState.DELIVERY_PENDING, Reason.RESULT_DELIVERY_FAILED)
+    receipt = owner.collect_create_result(submitted.attempt_id)
+    assert (receipt.attempt_durability, receipt.stage, receipt.reason) == (
+        Durability.UNKNOWN, WriteStage.COMMIT_ATTEMPTED, Reason.COMMIT_UNKNOWN)
+    assert inserts == 1
+    assert row(app) is not None
+    owner.close()
+    assert owner.phase is StoragePhase.CLOSED
+    assert receipt.attempt_durability is Durability.UNKNOWN
 
 
 def _unknown_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

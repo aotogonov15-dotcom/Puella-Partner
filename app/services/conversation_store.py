@@ -454,33 +454,43 @@ def _settle_rollback(connection: sqlite3.Connection) -> bool:
         return False
 
 
+@dataclass(slots=True)
+class _CreateProgress:
+    stage: WriteStage = WriteStage.PRECHECK
+    actual_store_id: str | None = None
+
+    def reach(self, stage: WriteStage) -> None:
+        # A later error path may report only the furthest write boundary.
+        if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
+            self.stage = stage
+
+
 def _execute_create(connection: sqlite3.Connection, command: CreateConversationCommand,
-                    session_id: str, attempt_id: str,
-                    verified_store_id: str, hook: Callable[[str], None],
-                    settling: Callable[[], None]) -> tuple[CreateReceipt, bool]:
+                     session_id: str, attempt_id: str,
+                     verified_store_id: str, hook: Callable[[str], None],
+                     settling: Callable[[], None],
+                     progress: _CreateProgress) -> tuple[CreateReceipt, bool]:
     """Return a durable observation and whether ordinary queue execution must stop."""
-    stage = WriteStage.PRECHECK
-    actual: str | None = None
     began = False
     inspecting_existing = True
     try:
         connection.execute("BEGIN IMMEDIATE")
         began = True
-        stage = WriteStage.TRANSACTION_ACTIVE
+        progress.reach(WriteStage.TRANSACTION_ACTIVE)
         row = connection.execute("SELECT store_id FROM store_meta WHERE singleton=1").fetchone()
         if row is None or type(row[0]) is not str:
             raise schema.StoreVerificationError("store identity unavailable")
-        actual = row[0]
-        if actual != verified_store_id:
+        if row[0] != verified_store_id:
             raise schema.StoreVerificationError("store identity changed")
-        if actual != command.expected_store_id:
+        progress.actual_store_id = row[0]
+        if progress.actual_store_id != command.expected_store_id:
             settling()
             if not _settle_rollback(connection):
                 raise RuntimeError("store mismatch rollback unconfirmed")
             return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
                              CreateEvidence.UNDETERMINED, CreateInterpretation.REJECTED,
                              ObservedState.NOT_OBSERVED, CreateReason.STORE_ID_MISMATCH,
-                             stage, actual), False)
+                             progress.stage, progress.actual_store_id), False)
         row = connection.execute(
             f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
             (command.conversation_id.value,),
@@ -495,10 +505,12 @@ def _execute_create(connection: sqlite3.Connection, command: CreateConversationC
             if same:
                 return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
                                  CreateEvidence.CONFIRMED, CreateInterpretation.EXACT_PRIOR_COMMIT,
-                                 state, CreateReason.EXACT_REPLAY, stage, actual), False)
+                                 state, CreateReason.EXACT_REPLAY,
+                                 progress.stage, progress.actual_store_id), False)
             return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
                              CreateEvidence.IDENTITY_CONFLICT, CreateInterpretation.CONFLICT,
-                             state, CreateReason.IDENTITY_CONFLICT, stage, actual), False)
+                             state, CreateReason.IDENTITY_CONFLICT,
+                             progress.stage, progress.actual_store_id), False)
         inspecting_existing = False
         hook("before_create_insert")
         connection.execute(
@@ -508,40 +520,52 @@ def _execute_create(connection: sqlite3.Connection, command: CreateConversationC
             (command.conversation_id.value, command.character_id, "新しい会話", "LIVE",
              command.created_at_us, command.created_at_us, 1, 1, 1, None, None, None),
         )
-        stage = WriteStage.MUTATION_APPLIED
+        progress.reach(WriteStage.MUTATION_APPLIED)
         hook("before_create_commit")
         settling()
-        stage = WriteStage.COMMIT_ATTEMPTED
+        progress.reach(WriteStage.COMMIT_ATTEMPTED)
         connection.commit()
-        stage = WriteStage.COMMIT_CONFIRMED
+        progress.reach(WriteStage.COMMIT_CONFIRMED)
         return (_receipt(command, session_id, attempt_id, AttemptDurability.COMMITTED,
                          CreateEvidence.CONFIRMED, CreateInterpretation.NEW_COMMIT,
-                         ObservedState.LIVE, CreateReason.NEW_COMMIT, stage, actual), False)
+                         ObservedState.LIVE, CreateReason.NEW_COMMIT,
+                         progress.stage, progress.actual_store_id), False)
     except BaseException as exc:
-        # A COMMIT exception with no active transaction may be a committed write.
-        # Only a completed rollback proves that this attempt did not commit.
-        if stage is WriteStage.COMMIT_ATTEMPTED and not connection.in_transaction:
-            return (_receipt(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
-                             CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
-                             ObservedState.NOT_OBSERVED, CreateReason.COMMIT_UNKNOWN,
-                             stage, actual), True)
+        if progress.stage is WriteStage.COMMIT_CONFIRMED:
+            return (_receipt(command, session_id, attempt_id, AttemptDurability.COMMITTED,
+                             CreateEvidence.CONFIRMED, CreateInterpretation.NEW_COMMIT,
+                             ObservedState.LIVE, CreateReason.NEW_COMMIT,
+                             progress.stage, progress.actual_store_id), True)
+        if progress.stage is WriteStage.COMMIT_ATTEMPTED:
+            # Inactive or unreadable transaction state cannot establish whether
+            # SQLite committed before the API raised. Only an observed active
+            # transaction followed by a completed rollback proves noncommit.
+            try:
+                active_transaction = connection.in_transaction
+            except BaseException:
+                active_transaction = None
+            if active_transaction is not True:
+                return (_receipt(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                                 CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
+                                 ObservedState.NOT_OBSERVED, CreateReason.COMMIT_UNKNOWN,
+                                 progress.stage, progress.actual_store_id), True)
         settling()
         rollback_proven = _settle_rollback(connection)
         if not rollback_proven:
             return (_receipt(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
                              CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
                              ObservedState.NOT_OBSERVED, CreateReason.PHYSICAL_SETTLEMENT_FAILED,
-                             stage, actual), True)
+                             progress.stage, progress.actual_store_id), True)
         if isinstance(exc, schema.StoreVerificationError) or (began and inspecting_existing):
             return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
                              CreateEvidence.UNDETERMINED, CreateInterpretation.UNRESOLVED,
                              ObservedState.NOT_OBSERVED, CreateReason.RECOVERY_REQUIRED,
-                             stage, actual), True)
+                             progress.stage, progress.actual_store_id), True)
         # A failed BEGIN with no transaction or a confirmed rollback is noncommit.
         return (_receipt(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
                          CreateEvidence.UNDETERMINED, CreateInterpretation.REJECTED,
                          ObservedState.NOT_OBSERVED, CreateReason.SQLITE_PROVEN_NONCOMMIT,
-                         stage, actual), False)
+                         progress.stage, progress.actual_store_id), False)
 
 
 def _inspect_create(connection: sqlite3.Connection, command: CreateConversationCommand,
@@ -703,18 +727,43 @@ class _StorageThread(QThread):
                         break
                 elif isinstance(command, _CreateJob):
                     owner._mark_create_state(command.attempt_id, AttemptState.EXECUTING)
+                    progress = _CreateProgress()
                     try:
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                         receipt, incident = _execute_create(connection, command.command,
                                                             owner._owner_session_id, command.attempt_id,
                                                             store_id, owner._hook,
                                                             lambda: owner._mark_create_state(
-                                                                command.attempt_id, AttemptState.SETTLING))
+                                                                command.attempt_id, AttemptState.SETTLING),
+                                                            progress)
                     except BaseException:
+                        if progress.stage is WriteStage.COMMIT_CONFIRMED:
+                            durability = AttemptDurability.COMMITTED
+                            evidence = CreateEvidence.CONFIRMED
+                            interpretation = CreateInterpretation.NEW_COMMIT
+                            observed = ObservedState.LIVE
+                            reason = CreateReason.NEW_COMMIT
+                        elif progress.stage is WriteStage.COMMIT_ATTEMPTED:
+                            durability = AttemptDurability.UNKNOWN
+                            evidence = CreateEvidence.UNDETERMINED
+                            interpretation = CreateInterpretation.UNRESOLVED
+                            observed = ObservedState.NOT_OBSERVED
+                            reason = CreateReason.COMMIT_UNKNOWN
+                        else:
+                            # No COMMIT was attempted. A started transaction
+                            # still needs positive rollback proof.
+                            proven = (progress.stage is WriteStage.PRECHECK
+                                      or _settle_rollback(connection))
+                            durability = (AttemptDurability.NOT_COMMITTED if proven
+                                          else AttemptDurability.UNKNOWN)
+                            evidence = CreateEvidence.UNDETERMINED
+                            interpretation = CreateInterpretation.UNRESOLVED
+                            observed = ObservedState.NOT_OBSERVED
+                            reason = (CreateReason.RECOVERY_BLOCKED if proven
+                                      else CreateReason.PHYSICAL_SETTLEMENT_FAILED)
                         receipt = _receipt(command.command, owner._owner_session_id, command.attempt_id,
-                                           AttemptDurability.NOT_COMMITTED, CreateEvidence.UNDETERMINED,
-                                           CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
-                                           CreateReason.RECOVERY_BLOCKED, WriteStage.PRECHECK)
+                                           durability, evidence, interpretation, observed,
+                                           reason, progress.stage, progress.actual_store_id)
                         incident = True
                     incident = self._retain_create_result(owner, command.attempt_id, receipt) or incident
                     if incident:
