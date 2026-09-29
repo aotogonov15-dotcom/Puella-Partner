@@ -48,7 +48,10 @@ DDL = {
     "conversations": """CREATE TABLE conversations (
         conversation_id TEXT PRIMARY KEY COLLATE BINARY CHECK (length(conversation_id) = 32 AND conversation_id NOT GLOB '*[^0-9a-f]*'),
         character_id TEXT NOT NULL COLLATE BINARY CHECK (length(character_id) > 0),
-        title TEXT CHECK (title IS NULL OR length(title) > 0),
+        title TEXT CHECK (title IS NULL OR (length(trim(title)) BETWEEN 1 AND 80
+            AND instr(title, char(0)) = 0
+            AND instr(title, char(8232)) = 0 AND instr(title, char(8233)) = 0
+            AND title NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*'))),
         state TEXT NOT NULL CHECK (state IN ('LIVE', 'DELETED')),
         created_at_us INTEGER NOT NULL CHECK (created_at_us >= 0),
         updated_at_us INTEGER NOT NULL CHECK (updated_at_us >= created_at_us),
@@ -103,6 +106,10 @@ DDL = {
         WHEN NEW.conversation_id != OLD.conversation_id OR NEW.character_id != OLD.character_id
             OR NEW.created_at_us != OLD.created_at_us OR (OLD.state = 'DELETED' AND NEW.state != 'DELETED')
         BEGIN SELECT RAISE(ABORT, 'conversation identity/tombstone immutable'); END""",
+    "trg_conversation_delete_body": """CREATE TRIGGER trg_conversation_delete_body BEFORE UPDATE ON conversations
+        WHEN NEW.state = 'DELETED' AND EXISTS
+            (SELECT 1 FROM turns WHERE conversation_id = NEW.conversation_id)
+        BEGIN SELECT RAISE(ABORT, 'delete must remove turns first'); END""",
     "trg_turn_tombstone_insert": """CREATE TRIGGER trg_turn_tombstone_insert BEFORE INSERT ON turns
         WHEN (SELECT state FROM conversations WHERE conversation_id = NEW.conversation_id) != 'LIVE'
         BEGIN SELECT RAISE(ABORT, 'tombstoned conversation'); END""",
@@ -127,6 +134,35 @@ class StoreVerificationError(RuntimeError):
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise StoreVerificationError(message)
+
+
+def _valid_title(title: object) -> bool:
+    return (type(title) is str and 1 <= len(title.strip()) <= 80
+            and all(not (ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029")
+                    for char in title))
+
+
+def validate_succeeded_turn(row: tuple[object, ...], conversation_id: str,
+                            before_turn_seq: int) -> None:
+    """Validate every persisted success field before creating a history value."""
+    (tid, cid, seq, state, user, user_bytes, assistant, assistant_bytes,
+     accepted, terminal, op, reason, policy, persona, context) = row
+    _require(type(tid) is str and bool(re.fullmatch(_HEX32, tid))
+             and cid == conversation_id and bool(re.fullmatch(_HEX32, cid)), "history identity")
+    _require(type(seq) is int and 1 <= seq < before_turn_seq and state == "SUCCEEDED",
+             "history sequence/state")
+    _require(type(user) is str and bool(user) and type(user_bytes) is int
+             and user_bytes > 0 and len(user.encode("utf-8")) == user_bytes, "history user")
+    _require(type(assistant) is str and bool(assistant) and type(assistant_bytes) is int
+             and assistant_bytes > 0 and len(assistant.encode("utf-8")) == assistant_bytes,
+             "history assistant")
+    _require(type(accepted) is int and accepted >= 0 and type(terminal) is int
+             and terminal >= accepted and type(op) is str and bool(re.fullmatch(_HEX32, op))
+             and reason is None, "history terminal")
+    _require(policy == "recent-pairs-v1" and type(persona) is str
+             and bool(re.fullmatch(_HEX64, persona)) and
+             (context is None or (type(context) is str and bool(re.fullmatch(_HEX64, context)))),
+             "history context")
 
 
 def configure(connection: sqlite3.Connection) -> None:
@@ -182,9 +218,12 @@ def _verify_domain(connection: sqlite3.Connection) -> None:
         _require(type(created) is int and created >= 0 and type(updated) is int and updated >= created, "conversation time")
         _require(all(type(n) is int and n >= 1 for n in (revision, title_revision, next_seq)), "conversation revision/seq")
         _require(rename_op is None or bool(re.fullmatch(_HEX32, rename_op)), "rename operation identity")
-        _require((state == "LIVE" and bool(title) and deleted is None and delete_op is None)
+        _require((state == "LIVE" and _valid_title(title) and deleted is None and delete_op is None)
                  or (state == "DELETED" and title is None and type(deleted) is int
                      and deleted >= created and bool(re.fullmatch(_HEX32, delete_op or ""))), "conversation state")
+        if state == "DELETED":
+            _require(connection.execute("SELECT 1 FROM turns WHERE conversation_id=? LIMIT 1", (cid,)).fetchone() is None,
+                     "deleted conversation retains turn body")
         maximum = connection.execute("SELECT max(turn_seq) FROM turns WHERE conversation_id=?", (cid,)).fetchone()[0]
         _require(maximum is None or next_seq > maximum, "next sequence")
     for row in connection.execute("SELECT turn_id, conversation_id, turn_seq, status, user_text, user_utf8_bytes, assistant_text, assistant_utf8_bytes, accepted_at_us, terminal_at_us, terminal_op_id, reason_code, context_policy_version, persona_sha256, context_sha256 FROM turns"):

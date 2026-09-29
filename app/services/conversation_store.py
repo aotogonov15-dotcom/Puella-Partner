@@ -18,7 +18,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import sqlite3
-from threading import Lock
+from threading import Event, Lock
 from typing import Callable
 from uuid import uuid4
 
@@ -74,21 +74,47 @@ class _Target:
 
 
 def _production_app_root() -> Path:
-    # On Windows Qt's AppLocalDataLocation for applicationName=PuellaPartner
-    # equals GenericDataLocation/PuellaPartner.  Deriving from the Qt generic
-    # root avoids mutating global QCoreApplication applicationName or creating it.
+    # The fixed application identity is independent of mutable Qt organization
+    # and application metadata. On Windows this is the AppLocalDataLocation for
+    # the fixed application name PuellaPartner with no organization prefix.
     root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
     if not root:
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "Qt app-data root unavailable")
-    return Path(root) / "PuellaPartner"
+    generic = Path(os.path.abspath(root))
+    if os.name != "nt" or generic.name.casefold() != "local" or generic.parent.name.casefold() != "appdata":
+        # Qt normally returns .../AppData/Local on Windows. Unexpected layout
+        # must not silently select a different conversation store.
+        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "unexpected Qt app-data layout")
+    return generic / "PuellaPartner"
+
+
+def _reject_reparse_components(path: Path) -> None:
+    """Reject aliases in every existing component, including junctions."""
+    if os.name != "nt":
+        return
+    for component in (path, *path.parents):
+        try:
+            attributes = component.lstat().st_file_attributes
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "path identity unavailable") from exc
+        if attributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "reparse alias in managed path")
 
 
 def _resolve_target(app_root: Path) -> _Target:
     app = Path(os.path.abspath(app_root))
-    anchor = app.parent
-    if (app.name != "PuellaPartner" or not anchor.is_dir() or anchor.is_symlink()
-            or anchor.resolve(strict=True) != anchor):
+    if app.name.casefold() != "puellapartner":
+        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "canonical application name unavailable")
+    _reject_reparse_components(app / "conversations" / "conversations.sqlite3")
+    try:
+        anchor = app.parent.resolve(strict=True)
+    except OSError as exc:
+        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "canonical control anchor unavailable") from exc
+    if not anchor.is_dir():
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "canonical control anchor unavailable")
+    app = anchor / "PuellaPartner"
     # No listing of H or inspection of A here: first evidence discovery follows
     # successful exclusive ownership acquisition in _StorageThread.run().
     conversations = app / "conversations"
@@ -99,6 +125,10 @@ def _resolve_target(app_root: Path) -> _Target:
 
 _local_owner_lock = Lock()
 _local_owners: set[str] = set()
+# Keep the Python owner and QThread alive even if a caller drops its reference
+# while a physical close is still unsettled.
+_active_store_lock = Lock()
+_active_stores: set[ConversationStore] = set()
 
 
 class _ExclusiveOwner:
@@ -107,12 +137,14 @@ class _ExclusiveOwner:
     def __init__(self, target: _Target) -> None:
         self.key = str(target.database).casefold()
         self.handle: int | None = None
+        self._local_acquired = False
 
     def acquire(self) -> None:
         with _local_owner_lock:
             if self.key in _local_owners:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "store already owned")
             _local_owners.add(self.key)
+            self._local_acquired = True
         try:
             if os.name != "nt":
                 raise OSError("Windows owner primitive unavailable")
@@ -136,12 +168,14 @@ class _ExclusiveOwner:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "exclusive ownership unavailable")
             self.handle = handle
         except BaseException:
-            with _local_owner_lock:
-                _local_owners.discard(self.key)
+            if self._local_acquired:
+                with _local_owner_lock:
+                    _local_owners.discard(self.key)
+                self._local_acquired = False
             raise
 
     def check(self) -> None:
-        if self.handle is None or self.key not in _local_owners:
+        if self.handle is None or not self._local_acquired or self.key not in _local_owners:
             raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "ownership lost")
 
     def release(self) -> None:
@@ -155,8 +189,10 @@ class _ExclusiveOwner:
                 raise RuntimeError("storage mutex release failed")
             kernel.CloseHandle(ctypes.c_void_p(self.handle))
             self.handle = None
-        with _local_owner_lock:
-            _local_owners.discard(self.key)
+        if self._local_acquired:
+            with _local_owner_lock:
+                _local_owners.discard(self.key)
+            self._local_acquired = False
 
 
 def _flush_directory(path: Path) -> None:
@@ -239,9 +275,8 @@ def _list(path: Path) -> tuple[Path, ...]:
 
 def _identity(path: Path) -> tuple[int, int]:
     try:
+        _reject_reparse_components(path)
         stat = path.stat(follow_symlinks=False)
-        if path.is_symlink():
-            raise OSError("symlink")
         return stat.st_dev, stat.st_ino
     except OSError as exc:
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "target identity unavailable") from exc
@@ -249,11 +284,14 @@ def _identity(path: Path) -> tuple[int, int]:
 
 def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: bool = False) -> Admission:
     """Enumerate known canonical control/store locations; unknown means blocked."""
+    _reject_reparse_components(target.database)
     anchor_entries = _list(target.anchor)
     for entry in anchor_entries:
         if entry == target.intent:
             continue
-        if entry.name.startswith(target.intent.name) or entry.name.startswith(".PuellaPartner.conversations."):
+        name = entry.name.casefold() if os.name == "nt" else entry.name
+        namespace = ".puellapartner.conversations" if os.name == "nt" else ".PuellaPartner.conversations"
+        if name.startswith(namespace + "."):
             raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "unexpected control evidence")
     intent_present = target.intent in anchor_entries
     if intent_present:
@@ -311,11 +349,13 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
              before_turn_seq: int) -> tuple[PersistedTurn, ...]:
     connection.execute("BEGIN")
     try:
-        row = connection.execute("SELECT state FROM conversations WHERE conversation_id=?",
+        row = connection.execute("SELECT state, title, next_turn_seq FROM conversations WHERE conversation_id=?",
                                  (conversation_id.value,)).fetchone()
         if row is None or row[0] != "LIVE":
             connection.commit()
             return ()
+        if not schema._valid_title(row[1]) or type(row[2]) is not int or row[2] < 1:
+            raise schema.StoreVerificationError("untrustworthy history conversation")
         # The frozen context policy inspects at most 12 recent successful
         # candidates.  Select only their IDs/seq first, then fetch their bodies
         # within the same committed-store snapshot.
@@ -327,17 +367,16 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
         values: list[PersistedTurn] = []
         for tid, seq in reversed(candidates):
             body = connection.execute(
-                "SELECT conversation_id, turn_seq, status, user_text, assistant_text, "
-                "user_utf8_bytes, assistant_utf8_bytes FROM turns WHERE turn_id=?", (tid,)
+                "SELECT turn_id, conversation_id, turn_seq, status, user_text, user_utf8_bytes, "
+                "assistant_text, assistant_utf8_bytes, accepted_at_us, terminal_at_us, "
+                "terminal_op_id, reason_code, context_policy_version, persona_sha256, context_sha256 "
+                "FROM turns WHERE turn_id=?", (tid,)
             ).fetchone()
             if body is None:
                 raise schema.StoreVerificationError("history candidate vanished")
-            cid, actual_seq, state, user, assistant, user_bytes, assistant_bytes = body
-            if (cid != conversation_id.value or actual_seq != seq or state != "SUCCEEDED"
-                    or type(seq) is not int or seq < 1 or seq >= before_turn_seq
-                    or not isinstance(user, str) or not user or len(user.encode("utf-8")) != user_bytes
-                    or not isinstance(assistant, str) or not assistant
-                    or len(assistant.encode("utf-8")) != assistant_bytes):
+            schema.validate_succeeded_turn(body, conversation_id.value, min(before_turn_seq, row[2]))
+            actual_tid, cid, actual_seq, _, user, _, assistant, *_ = body
+            if actual_tid != tid or actual_seq != seq:
                 raise schema.StoreVerificationError("untrustworthy history row")
             values.append(PersistedTurn(Turn(TurnId(tid), ConversationId(cid), seq, TurnState.SUCCEEDED),
                                         user, assistant))
@@ -448,21 +487,43 @@ class _StorageThread(QThread):
             if not owner._start_future.done():
                 owner._start_future.set_result(StartResult(classification, False, type(exc).__name__))
         finally:
-            try:
-                if connection is not None:
-                    try:
+            # A failed physical close retains the connection, this QThread and
+            # the exclusive owner. A later close() explicitly re-drives the
+            # settlement on this same thread.
+            while True:
+                try:
+                    if connection is not None:
                         if connection.in_transaction:
                             connection.rollback()
-                    finally:
                         connection.close()
-            except BaseException as exc:
-                owner._physical_error = exc
-            finally:
-                if exclusive is not None:
-                    try:
+                        connection = None
+                    if exclusive is not None:
                         exclusive.release()
-                    except BaseException as exc:
+                        exclusive = None
+                    with owner._lock:
+                        owner._physical_error = None
+                        owner._physical_closed = True
+                    owner._settlement_attempt.set()
+                    break
+                except BaseException as exc:
+                    with owner._lock:
                         owner._physical_error = exc
+                    # Drain the original close sentinel and any queued reads
+                    # before waiting for a new, explicit retry request.
+                    while True:
+                        try:
+                            pending = self.commands.get_nowait()
+                        except Empty:
+                            break
+                        if pending is not None and pending[2].set_running_or_notify_cancel():
+                            pending[2].set_exception(StorageClosedError("storage settlement pending"))
+                    owner._settlement_attempt.set()
+                    while True:
+                        retry = self.commands.get()
+                        if retry is None:
+                            break
+                        if retry[2].set_running_or_notify_cancel():
+                            retry[2].set_exception(StorageClosedError("storage settlement pending"))
 
 
 class ConversationStore:
@@ -479,6 +540,9 @@ class ConversationStore:
         self._thread: _StorageThread | None = None
         self._start_future: Future[StartResult] = Future()
         self._physical_error: BaseException | None = None
+        self._physical_closed = False
+        self._settlement_attempt = Event()
+        self._close_serial = Lock()
 
     @property
     def phase(self) -> StoragePhase:
@@ -491,10 +555,16 @@ class ConversationStore:
                 raise RuntimeError("storage already started or closed")
             self._phase = StoragePhase.STARTING
             self._thread = _StorageThread(self)
+            with _active_store_lock:
+                _active_stores.add(self)
             try:
                 self._thread.start()
             except BaseException:
+                with _active_store_lock:
+                    _active_stores.discard(self)
                 self._phase = StoragePhase.FAILED
+                self._physical_closed = True
+                self._settlement_attempt.set()
                 self._start_future.set_result(StartResult(Admission.RECOVERY_BLOCKED, False, "thread start failed"))
         return self._start_future
 
@@ -514,21 +584,28 @@ class ConversationStore:
     def close(self) -> None:
         if self._thread is not None and QThread.currentThread() == self._thread:
             raise RuntimeError("close must be called outside the storage thread")
-        with self._lock:
-            if self._phase == StoragePhase.CLOSED:
-                return
-            if self._phase == StoragePhase.NOT_STARTED:
-                self._phase = StoragePhase.CLOSED
-                return
-            if self._phase != StoragePhase.CLOSING:
+        with self._close_serial:
+            with self._lock:
+                if self._phase == StoragePhase.CLOSED:
+                    return
+                if self._phase == StoragePhase.NOT_STARTED:
+                    self._phase = StoragePhase.CLOSED
+                    return
                 self._phase = StoragePhase.CLOSING
-                if self._thread is not None:
-                    self._thread.commands.put(None)
-            thread = self._thread
-        if thread is not None:
-            if not thread.wait():
-                raise RuntimeError("storage thread did not retire")
-        if self._physical_error is not None:
-            raise RuntimeError("storage physical close failed") from self._physical_error
-        with self._lock:
-            self._phase = StoragePhase.CLOSED
+                thread = self._thread
+                if thread is not None and not self._physical_closed:
+                    self._settlement_attempt.clear()
+                    thread.commands.put(None)
+            self._hook("closing_admitted")
+            if thread is not None:
+                self._settlement_attempt.wait()
+                with self._lock:
+                    error = self._physical_error
+                if error is not None:
+                    raise RuntimeError("storage physical close failed") from error
+                if not thread.wait():
+                    raise RuntimeError("storage thread did not retire")
+            with self._lock:
+                self._phase = StoragePhase.CLOSED
+            with _active_store_lock:
+                _active_stores.discard(self)

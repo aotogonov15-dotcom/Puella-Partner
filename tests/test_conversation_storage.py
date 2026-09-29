@@ -5,12 +5,13 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import FrozenInstanceError
 import json
+import os
 from pathlib import Path
 import sqlite3
 from threading import Event, Lock, Thread, get_ident
 
 import pytest
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QStandardPaths
 
 from app.models.conversation import ConversationId, TurnState
 from app.services import conversation_schema as schema
@@ -105,6 +106,21 @@ def test_close_before_start_and_no_import_side_effect(tmp_path: Path) -> None:
         owner.start()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows production app-data layout required")
+def test_production_root_has_fixed_identity_across_qt_organization_change() -> None:
+    expected = Path(QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.GenericDataLocation)) / "PuellaPartner"
+    previous = QCoreApplication.organizationName()
+    previous_app = QCoreApplication.applicationName()
+    try:
+        QCoreApplication.setOrganizationName("UnrelatedOrganization")
+        QCoreApplication.setApplicationName("OtherApplication")
+        assert storage._production_app_root() == expected
+    finally:
+        QCoreApplication.setOrganizationName(previous)
+        QCoreApplication.setApplicationName(previous_app)
+
+
 @pytest.mark.parametrize("shape", ["empty_a", "known_unrelated"])
 def test_existing_unrelated_a_can_initialize(tmp_path: Path, shape: str) -> None:
     app = _root(tmp_path)
@@ -194,6 +210,120 @@ def test_exclusive_owner_and_evidence_faults(tmp_path: Path, monkeypatch: pytest
     retry, result = _start(app2)
     assert not result.ready
     retry.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction semantics required")
+def test_junction_alias_never_creates_second_store_identity(tmp_path: Path) -> None:
+    import _winapi
+    real_parent = tmp_path / "real"
+    alias_parent = tmp_path / "alias"
+    real_parent.mkdir()
+    alias_parent.mkdir()
+    real = real_parent / "PuellaPartner"
+    alias = alias_parent / "PuellaPartner"
+    _make(real)
+    old_intent = _intent(real).read_bytes()
+    _db(real).unlink()
+    (real / "conversations").rmdir()
+    try:
+        _winapi.CreateJunction(str(real), str(alias))
+    except OSError as exc:
+        pytest.skip(f"junction creation unavailable: {exc}")
+    try:
+        through_alias, result = _start(alias)
+        assert not result.ready and result.admission == Admission.RECOVERY_BLOCKED
+        through_alias.close()
+        assert _intent(real).read_bytes() == old_intent
+        assert not _intent(alias).exists() and not _db(real).exists()
+        real_owner, result = _start(real)
+        assert not result.ready and result.admission == Admission.RECOVERY_REQUIRED
+        real_owner.close()
+    finally:
+        alias.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction semantics required")
+def test_junction_and_real_owner_orders_fail_closed(tmp_path: Path) -> None:
+    import _winapi
+    real = _root(tmp_path)
+    alias_parent = tmp_path / "alias"
+    alias_parent.mkdir()
+    alias = alias_parent / "PuellaPartner"
+    _make(real)
+    try:
+        _winapi.CreateJunction(str(real), str(alias))
+    except OSError as exc:
+        pytest.skip(f"junction creation unavailable: {exc}")
+    try:
+        alias_first, result = _start(alias)
+        assert not result.ready
+        alias_first.close()
+        real_owner, result = _start(real)
+        assert result.ready
+        alias_second, result = _start(alias)
+        assert not result.ready
+        alias_second.close()
+        real_owner.close()
+    finally:
+        alias.rmdir()
+
+
+@pytest.mark.parametrize("variant", ["case", "separator", "dots"])
+def test_path_spelling_uses_one_owner_identity(tmp_path: Path, variant: str) -> None:
+    app = _root(tmp_path)
+    first, result = _start(app)
+    assert result.ready
+    if variant == "case":
+        alternate = Path(str(app).swapcase())
+    elif variant == "separator":
+        alternate = Path(str(app) + os.sep)
+    else:
+        alternate = app.parent / "unused" / ".." / "PuellaPartner"
+    second, result = _start(alternate)
+    assert not result.ready and result.admission == Admission.RECOVERY_BLOCKED
+    second.close()
+    first.close()
+    reopened, result = _start(alternate)
+    assert result.ready and result.admission == Admission.EXISTING_STORE
+    reopened.close()
+
+
+@pytest.mark.parametrize("suffix", [".tmp", ".partial", ""])
+@pytest.mark.parametrize("case", ["canonical", "lower", "upper"])
+def test_case_variant_control_artifact_blocks_fresh(tmp_path: Path, suffix: str, case: str) -> None:
+    app = _root(tmp_path)
+    name = _intent(app).name + suffix
+    if case == "lower":
+        name = name.lower()
+    elif case == "upper":
+        name = name.upper()
+    (tmp_path / name).write_bytes(b"partial")
+    owner, result = _start(app)
+    assert not result.ready and result.admission == Admission.RECOVERY_BLOCKED
+    owner.close()
+    assert not app.exists()
+
+
+def test_similar_unrelated_control_name_does_not_block_fresh(tmp_path: Path) -> None:
+    app = _root(tmp_path)
+    (tmp_path / ".PuellaPartner.conversationsExtra.intent.v1.tmp").write_bytes(b"unrelated")
+    owner, result = _start(app)
+    assert result.ready
+    owner.close()
+
+
+def test_failed_acquisition_cannot_release_other_local_guard(tmp_path: Path) -> None:
+    target = storage._resolve_target(_root(tmp_path))
+    first = storage._ExclusiveOwner(target)
+    second = storage._ExclusiveOwner(target)
+    first.acquire()
+    try:
+        with pytest.raises(storage._AdmissionFailure):
+            second.acquire()
+        second.release()
+        first.check()
+    finally:
+        first.release()
 
 
 def test_publish_faults_preserve_e_and_do_not_mutate_a(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -356,6 +486,63 @@ def test_existing_fk_and_domain_corruption_rejected(tmp_path: Path) -> None:
     owner.close()
 
 
+@pytest.mark.parametrize("title", ["x" * 81, "line\nfeed", "   ", "tab\tinside",
+                                   "line\u2028separator", "line\u2029separator"])
+def test_invalid_title_direct_write_and_existing_store_rejected(tmp_path: Path, title: str) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+        connection.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("UPDATE conversations SET title=? WHERE conversation_id=?", (title, CID))
+        connection.rollback()
+        connection.execute("PRAGMA ignore_check_constraints=ON")
+        connection.execute("UPDATE conversations SET title=? WHERE conversation_id=?", (title, CID))
+    owner, result = _start(app)
+    assert not result.ready and result.admission == Admission.RECOVERY_BLOCKED
+    owner.close()
+
+
+@pytest.mark.parametrize("body", ["user", "assistant"])
+def test_deleted_conversation_cannot_retain_turn_body(tmp_path: Path, body: str) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+        _turn(connection, status="SUCCEEDED" if body == "assistant" else "PENDING",
+              assistant=None if body == "user" else "answer")
+        connection.commit()
+        tombstone = ("e" * 32, CID)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("UPDATE conversations SET state='DELETED', title=NULL, deleted_at_us=2, "
+                               "delete_op_id=? WHERE conversation_id=?", tombstone)
+        connection.rollback()
+        connection.execute("DROP TRIGGER trg_conversation_delete_body")
+        connection.execute("UPDATE conversations SET state='DELETED', title=NULL, deleted_at_us=2, "
+                           "delete_op_id=? WHERE conversation_id=?", tombstone)
+        connection.execute(schema.DDL["trg_conversation_delete_body"])
+    owner, result = _start(app)
+    assert not result.ready and result.admission == Admission.RECOVERY_BLOCKED
+    owner.close()
+
+
+def test_valid_live_and_empty_tombstone_are_admitted(tmp_path: Path) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+        _turn(connection)
+        connection.execute("DELETE FROM turns")
+        connection.execute("UPDATE conversations SET state='DELETED', title=NULL, deleted_at_us=2, "
+                           "delete_op_id=? WHERE conversation_id=?", ("e" * 32, CID))
+        _conversation(connection, cid="f" * 32)
+    owner, result = _start(app)
+    assert result.ready
+    assert owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10) == ()
+    owner.close()
+
+
 @pytest.mark.parametrize("kind", ["duplicate_cid", "duplicate_tid", "duplicate_seq", "invalid_fk",
                                    "bad_conversation_state", "bad_turn_state", "pending_reason",
                                    "success_reason", "terminal_null_reason", "wrong_reason",
@@ -438,6 +625,34 @@ def test_committed_history_boundary_and_order(tmp_path: Path) -> None:
     owner.close()
 
 
+@pytest.mark.parametrize("mutation", [
+    "reason_code='provider_error'", "reason_code='user_cancelled'",
+    "terminal_at_us=NULL", "terminal_op_id=NULL", "assistant_text=NULL",
+    "assistant_utf8_bytes=NULL", "turn_seq=0", "turn_id='invalid'",
+    "context_policy_version='other'", "persona_sha256='bad'",
+])
+def test_post_start_corruption_never_becomes_persisted_turn(tmp_path: Path, mutation: str) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+        _turn(connection)
+    owner, result = _start(app)
+    assert result.ready
+    try:
+        assert len(owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10)) == 1
+        with sqlite3.connect(_db(app)) as connection:
+            connection.execute("PRAGMA ignore_check_constraints=ON")
+            connection.execute("DROP TRIGGER trg_turn_identity")
+            connection.execute(f"UPDATE turns SET {mutation} WHERE turn_id=?", (TID,))
+            connection.execute(schema.DDL["trg_turn_identity"])
+        with pytest.raises(schema.StoreVerificationError):
+            owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10)
+        assert owner.phase == StoragePhase.FAILED
+    finally:
+        owner.close()
+
+
 def test_context_read_caps_candidates_at_twelve(tmp_path: Path) -> None:
     app = _root(tmp_path)
     _make(app)
@@ -463,7 +678,6 @@ def test_pending_recovery_deferred_and_deleted_history_ineligible(tmp_path: Path
     owner.close()
     with sqlite3.connect(_db(app)) as connection:
         connection.execute("DELETE FROM turns")
-        _turn(connection)
         connection.execute("UPDATE conversations SET state='DELETED', title=NULL, deleted_at_us=2, delete_op_id=? WHERE conversation_id=?", ("e" * 32, CID))
     owner, result = _start(app)
     assert result.ready
@@ -494,16 +708,19 @@ def test_uncommitted_turn_is_never_persisted_history(tmp_path: Path) -> None:
 
 def test_close_during_start_and_read_close_barrier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = _root(tmp_path)
-    entered, release = Event(), Event()
+    entered, release, closing = Event(), Event(), Event()
     def hook(event: str) -> None:
         if event == "after_discovery":
             entered.set()
             assert release.wait(10)
+        if event == "closing_admitted":
+            closing.set()
     owner = ConversationStore(app_root=app, _test_hook=hook)
     future = owner.start()
     assert entered.wait(10)
     closer = Thread(target=owner.close)
     closer.start()
+    assert closing.wait(10)
     assert owner.phase == StoragePhase.CLOSING
     release.set()
     closer.join(10)
@@ -514,6 +731,8 @@ def test_close_during_start_and_read_close_barrier(tmp_path: Path, monkeypatch: 
     app2.parent.mkdir()
     owner, result = _start(app2)
     assert result.ready
+    closing.clear()
+    owner._hook = lambda event: closing.set() if event == "closing_admitted" else None
     original = storage._history
     entered.clear(); release.clear()
     def held(*args):
@@ -525,6 +744,7 @@ def test_close_during_start_and_read_close_barrier(tmp_path: Path, monkeypatch: 
     assert entered.wait(10)
     closer = Thread(target=owner.close)
     closer.start()
+    assert closing.wait(10)
     assert owner.phase == StoragePhase.CLOSING
     with pytest.raises(StorageClosedError):
         owner.read_context_history(ConversationId(CID), before_turn_seq=100)
@@ -532,6 +752,57 @@ def test_close_during_start_and_read_close_barrier(tmp_path: Path, monkeypatch: 
     assert read.result(10) == ()
     closer.join(10)
     assert owner.phase == StoragePhase.CLOSED
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_physical_close_failure_retains_owner_until_retry(tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch,
+                                                          failures: int) -> None:
+    app = _root(tmp_path)
+    remaining = failures
+    close_threads: list[int] = []
+    usable_after_failed_close: list[bool] = []
+    real_connect = storage.sqlite3.connect
+    class FailingClose(sqlite3.Connection):
+        def close(self):
+            nonlocal remaining
+            close_threads.append(get_ident())
+            if remaining:
+                remaining -= 1
+                usable_after_failed_close.append(self.execute("SELECT 1").fetchone() == (1,))
+                raise OSError("injected close failure")
+            return super().close()
+    def connect(*args, **kwargs):
+        return real_connect(*args, factory=FailingClose, **kwargs)
+    monkeypatch.setattr(storage.sqlite3, "connect", connect)
+    owner, result = _start(app)
+    assert result.ready
+    try:
+        for _ in range(failures):
+            with pytest.raises(RuntimeError, match="physical close failed"):
+                owner.close()
+            assert owner.phase == StoragePhase.CLOSING
+            assert owner._thread.isRunning()
+            assert owner in storage._active_stores
+            with pytest.raises(StorageClosedError):
+                owner.read_context_history(ConversationId(CID), before_turn_seq=2)
+            second, second_result = _start(app)
+            assert not second_result.ready and second_result.admission == Admission.RECOVERY_BLOCKED
+            second.close()
+            assert owner._thread.isRunning()
+        owner.close()
+        assert owner.phase == StoragePhase.CLOSED
+        assert not owner._thread.isRunning()
+        assert owner not in storage._active_stores
+        assert usable_after_failed_close == [True] * failures
+        assert len(set(close_threads)) == 1 and close_threads[0] != get_ident()
+        reopened, result = _start(app)
+        assert result.ready
+        reopened.close()
+    finally:
+        remaining = 0
+        if owner.phase != StoragePhase.CLOSED:
+            owner.close()
 
 
 def test_connection_creation_use_close_on_one_storage_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
