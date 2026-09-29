@@ -1,6 +1,6 @@
 # Puella-Partner アーキテクチャ
 
-本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、および C1A0 で新たに補正した first initialization 判定を記す。Phase E の保存会話機能は、この文書を作成した時点では未実装であり、既存テストがその新機能を証明済みという意味ではない。
+本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、および C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約を記す。Phase E の保存会話機能は、この文書を作成した時点では未実装であり、既存テストがその新機能を証明済みという意味ではない。
 
 ## 正本と矛盾の扱い
 
@@ -134,28 +134,53 @@ delete 受理時に operation epoch/selection を進め、新 submit、context�
 
 通常運用は専用 storage `QThread` 上の単一 SQLite connection。read/write を直列化し、GUI/Chat/TTS worker へ connection を渡さない。同一 store の多重 process 利用は lock で拒否する。SQLite backup API の一時 destination connection だけは同じ maintenance owner が管理する限定例外。DB は固定アプリ名 `PuellaPartner` の Qt `AppLocalDataLocation` 配下 `conversations/conversations.sqlite3` に置き、checkout や Irodori へ fallback しない。
 
-### Genuine First Initialization — C1A0 Amendment
+### Genuine First Initialization — C1A0A2 による C1A0 の限定改訂
 
-これは E-A1 で未定義だった、genuine first initialization の**正の bootstrap 判定**を解決する新規の最小補正である。`A` は Qt が固定アプリ名 `PuellaPartner` に対して解決した `AppLocalDataLocation` のアプリ root、`C = A/conversations`、`P = C/conversations.sqlite3` とする。解決済みの `A` に `PuellaPartner` を重ねて付加せず、repository 内の代替保存先も設けない。
+E-A1 で未定義だった正の bootstrap 判定を C1A0 で補正し、その fresh 境界だけを C1A0A2 で改訂する。`A` は Qt が固定アプリ名 `PuellaPartner` に対して解決した `AppLocalDataLocation` のアプリ root、`C = A/conversations`、`P = C/conversations.sqlite3` とする。`E` は canonical 会話 store に対応する、耐久的で本文を含まない bootstrap intent/control 証拠、`H = parent(A)` はその発見に使う既存の安定した control anchor とする。解決済みの `A` に `PuellaPartner` を重ねて付加せず、repository 内の代替保存先も設けない。「ここで会話保存の初期化または試行が既に始まったか」は `C` に対応する会話 store と関連 control/recovery 証拠について判定し、`A` 自体の存在を過去の会話使用とはみなさない。
 
 自動 v1 bootstrap を `GENUINE_FIRST_INITIALIZATION / NEW_STORE_ALLOWED` として許すのは、次の**六条件すべて**が成立するときだけである。
 
-1. canonical location を確実に解決し、対象と同一性・アクセス状態を信頼できる。
-2. canonical store の排他的な process ownership を証拠探索から bootstrap 完了まで保持する。ownership 取得のために判定前の `A` / `C` を作らない。
-3. 今回の初期化試行による作成より前に `A` 自体が存在しなかったことを、必要な親領域の完全な列挙と path 検査で確認する。
-4. 関連する既知の場所・証拠の探索が完了し、過去の store、recovery、migration、初期化を示す証拠がないことを確認する。
-5. 同じ owner が今回、`A` と `C` を排他的に新規作成したことを確認する。既存 directory の受入れや作成競合を成功としない。
-6. SQLite bootstrap の直前に新規作成した namespace を再検査し、`P` が存在せず、今回作成した空 directory 以外に予期しない artifact がないことを確認する。
+1. canonical な `A/C/P` と `E` の control slot を filesystem を変更せず解決でき、同一性・アクセスが明確である。
+2. canonical 会話 store の排他的 ownership を最初の証拠探索前に取得し、bootstrap、完全検証、必要な物理 settlement まで途切れず保持する。ownership 取得のために判定前の `A/C` を作らない。
+3. 変更前の完全な探索で `C/P/E`、partial `E`、公開用一時 artifact、recovery/migration/backup/copy/過去使用の関連証拠が存在しない。既存 `A` の内容は、既知の用途・配置契約に基づき、会話保存と無関係な正当なアプリデータとしてすべて確実に分類できる。名前や拡張子だけでは分類しない。
+4. 今回の exact な `E` を排他的に耐久公開し、内容・対象との対応・存在の耐久性を検証した後で初めて `A/C/P` を作成・変更する。
+5. 継続して所有する同じ操作が `C` を排他的に新規作成する。`A` は既存でよく、不在なら `E` 公開後に作成する。既存 `C` の受入れ、作成競合、不確定結果は成功としない。
+6. SQLite bootstrap 直前に ownership と対象の同一性、exact な今回の `E`、同じ途切れない操作が作成した `C`、`P` の不在、予期しない証拠の不在、既存 `A` 内容の無関係性を再確認する。
 
-不確実な結果は fresh としない。`P` または `C` の欠落、既存の空 `C`、既存の空 `A`、最近のインストール、初回起動らしさ、marker の不在のいずれも自動初期化の許可にならない。既存の `A` は `C` がなくても空でも、今回の fresh 経路に入らない。これらは既存 store / recovery として分類する。
+条件1～3は `E` 公開へ進むための候補判定であり、条件4～6の成立前に SQLite bootstrap は許されない。`P`/`C` の不在、空の `A`、marker 不在、最近のインストール、初回起動らしさは単独では許可にならない。既存 `A` が空、または既知の無関係な settings/cache/config のみを含み、`C` が不在なら、全六条件の下で fresh に進める。用途不明・分類不能な `A` の artifact は `RECOVERY_BLOCKED` とする。
 
-bootstrap を妨げる証拠には、rollback journal、WAL/SHM、recovery directory・marker・partial marker、migration directory・manifest・backup、recovery copy・既知 backup、store metadata・過去の初期化記録、読めない/不正な primary、zero-byte primary が含まれる。directory 列挙の未完了、permission/access failure、ownership failure、作成競合、曖昧な filesystem 結果も「見つからなかった」に正規化せず、fresh を拒否する。fresh 判定は起動時の証拠探索を省略しない。
+#### Bootstrap intent と control slot
 
-起動時分類は、六条件を満たした場合の `GENUINE_FIRST_INITIALIZATION / NEW_STORE_ALLOWED`、primary が存在する場合の `EXISTING_STORE`、既存・欠落・曖昧な証拠の調査が必要な場合の `RECOVERY_REQUIRED` とする。`EXISTING_STORE` は健全性の認定ではなく、既存の起動時検査を要する。調査が完了できないか C1A の recovery support で扱えない場合は `RECOVERY_BLOCKED` とし、通常 admission を閉じる。unknown は fresh ではない。
+`E` が示すのは「この canonical 対象の会話 store bootstrap を耐久的に開始した」という事実だけである。保存・recovery の成功、ユーザー同意、実行・runtime 権限、再起動後の継続権限ではない。最低限、記録種別/format version、`bootstrap_attempt_id`、canonical target との相関、将来の `store_meta.store_id` と照合する事前割当て `store_id`、固定の作成 phase `INTENT` を含む。任意の timestamp は診断専用で、順序や権限を決めない。会話本文、title、preview、user/assistant message、本文入り SQL 値、credential、replay payload、Runtime/Activation capability を含めない。
 
-部分的な bootstrap を成功した fresh store と報告しない。`A` / `C` の作成後、v1 完了前に失敗・crash したら、次回起動では既存・曖昧な recovery case とする。「前 process が作成した」というメモリ上の事実は再起動後の fresh 許可にならない。partial primary / directory artifact を自動削除・再作成せず、C1A では repair せず `RECOVERY_BLOCKED` となり得る。
+`E` は同じ store owner が管理し、`A/C/P` が未存在でも canonical target から決定的に導出・発見できる単一 control slot に置く。最小の概念配置は既存の `H = parent(A)` にある、`C/P` 専用の `A` 外 slot であり、`E` 自身を読まなければ位置が分からない方式、最寄りの既存 ancestor によって位置が変わる方式を使わない。`H` は既存かつ使用可能でなければならず、`E` のために新しい ancestor を作らない。`H` が未存在・不明・使用不能なら `RECOVERY_BLOCKED`。公開用一時 artifact も同じ発見範囲に置き、成功後も `E` を `A` 内へ移動しない。literal なファイル名や OS API はここでは固定しない。
 
-アプリデータと関連証拠が外部で完全に消去された場合、ローカル観測だけで過去の未使用を証明することはできない。この判定は、現在検証し今回の owner が作成した namespace を分類するもので、消去済み履歴の検知・復元を保証しない。注入した `tmp_path` / アプリ root のテスト先にも同じ分類を適用し、既存の空 directory を fresh とする例外は設けない。bootstrap 成功を要するテストは六条件を満たす場所を用意する。
+`E` は既存記録を上書きせず排他的に作成し、`A/C/P` の変更前に内容と存在の耐久公開を検証する。partial、zero-byte、不正形式、未知 version、対象・`store_id` の不一致は「不在」ではなく証拠である。公開失敗または耐久性不明なら `RECOVERY_BLOCKED` とし、`A/C/P` を変更せず残存 artifact を保全する。失敗した `E` を削除して fresh を再試行しない。成功後も `E` は不変の開始履歴として保持し、completion/disposition 状態へ書き換えない。対応する検証済み `P` と `E` の共存だけで未解決 incident とはしない。将来 `E` を除去するなら、代替の耐久履歴を先に確立する別途承認済み契約を要する。
+
+#### 探索、同一操作の継続、起動時分類
+
+探索対象は `C/P`、rollback journal、WAL/SHM、`E` と partial/一時公開 artifact、recovery directory/marker/partial marker、migration directory/manifest/backup、recovery copy/既知 backup、store metadata、既知の過去使用/control 証拠とその参照先を含む。`C/P` が不在でも `E` と関連場所を調べる。列挙・アクセス・参照先確認・相関が失敗すれば `RECOVERY_BLOCKED` とし、unknown を absent に正規化しない。探索範囲は canonical 管理領域と既知の関連場所であり、全ディスクの未知コピーの発見までは保証しない。
+
+探索開始時に既存の `C` は空でも fresh ではなく、再起動後も同じである。例外 `CURRENT_BOOTSTRAP_CONTINUES` は、今回の操作が `C` 不在を観測し、exact な `E` を耐久公開し、自ら `C` を排他的に作成し、ownership を一度も失わず、同一性と証拠の再検査に成功した場合だけに使う。process restart、操作終了、ownership 喪失・再取得、同じ `bootstrap_attempt_id` の再読込では継続しない。
+
+順序は **canonical location/control slot 解決 → exclusive ownership 取得 → 通常 admission 閉鎖維持 → 全証拠探索 → exact `E` の排他的耐久公開・検証 → 必要なら `A` 作成 → `C` の排他的新規作成 → ownership/identity/evidence/`P` 不在の直前再検査 → SQLite v1 bootstrap → 完全な v1 検証 → 残りの startup/admission 条件** とする。再検査だけを原子的保護とみなさない。作成競合、対象差替え、予期しない artifact、ownership 喪失、不明な race 結果は fail closed とする。
+
+起動時分類は上記の `NEW_STORE_ALLOWED`、同一操作内だけの `CURRENT_BOOTSTRAP_CONTINUES`、`P` がある場合の `EXISTING_STORE`、欠落・partial・曖昧な証拠の調査を要する `RECOVERY_REQUIRED`、調査不能または C1A の recovery support 外の `RECOVERY_BLOCKED` に限る。`EXISTING_STORE` は利用許可ではなく無条件の起動時検査へ進む。既存 `C`、`E`、journal、recovery/migration 証拠は fresh にしない。partial/zero-byte/不正な `P` は既存 store の recovery 対象であり、自動上書きしない。
+
+#### Crash 境界と履歴の限界
+
+| crash 境界 | 次回起動時の扱い |
+|---|---|
+| `E` の耐久公開前、store/control 残存物なし | 新しい操作が全条件を独立に再評価できる。partial `E`/公開 artifact が残れば `RECOVERY_REQUIRED`、調査不能なら `RECOVERY_BLOCKED`。 |
+| `E` 公開後、`C` 作成前（`A` 作成直後を含む） | `RECOVERY_REQUIRED`。`A` の有無によらず fresh 不可。 |
+| `C` 作成後、`P` 作成前 | `RECOVERY_REQUIRED`。旧操作の継続権限は失効。 |
+| partial `P` 作成後、schema commit 前 | `EXISTING_STORE` の recovery 経路。新規上書き不可。 |
+| schema commit 後、完全検証前 | `EXISTING_STORE`。現在の store を完全検証する。 |
+| v1 完全検証後 | `EXISTING_STORE`。`E` を保持し、次回も全 startup gate を通す。 |
+
+部分的な bootstrap を成功と報告しない。`E` や partial primary/directory を自動削除・再作成せず、前 process の検証結果・所有権を復元しない。成功には schema、metadata、設定、integrity、FK、domain と残りの gate の検証が必要で、`E` や schema commit だけでは足りない。`P` が消えれば `C/E`、`C/P` が消えても `E` が prior-use 証拠となる。会話固有の artifact、control 記録、recovery/migration/copy が**すべて外部で消去**されれば、ローカル観測では過去使用と初利用を区別できず、全正条件が再成立した場合に fresh が可能となり得る。tamper-proof な履歴検知は主張せず、この限界を証拠探索の省略理由にしない。
+
+注入した一時 root にも同じ規則を適用する。例えば既存の `H` の下に `A` を置き、`A` 不在、空の `A`、既知の無関係なデータを持つ `A`、未知の `C`、exact な同一操作の `E/C` 継続、partial/invalid `E`、公開・ownership・作成競合の失敗、各 crash 境界、`P` のみまたは `C/P` の削除、会話証拠の完全消去を検証する。テスト専用の fresh bypass は設けない。
 
 設定は `journal_mode=DELETE`、`synchronous=EXTRA`、`foreign_keys=ON`、`busy_timeout=1000`、`secure_delete=ON`。通常 admission 前に検証する。write は明示 `BEGIN IMMEDIATE`、commit/rollback。create、initial append + seq + 履歴候補 read、terminal、rename、delete、startup recovery、migration を各 transaction とする。未知の commit は同じ ID/payload/revision を照合し、盲目的に retry しない。通常自動 retry は noncommit が確認できる BUSY/LOCKED のみ、100ms/500ms の最大二回追加。
 
@@ -200,7 +225,7 @@ owner は attempt/receipt/transaction/connection/thread と marker I/O を物理
 
 ## 起動時 recovery
 
-既存 store は marker の有無に関係なく、通常 storage mutation/Chat admission 前に検査する。単独 ownership を取り、primary、rollback journal/WAL 等、recovery marker、migration manifest/backup/copy を **潜在的に変更を起こす SQLite access より先に**発見する。任意の recovery access が証拠を消費し得るなら、影響する整合した集合を事前に保全し、できなければ `RECOVERY_BLOCKED` のまま延期する。曖昧な primary 欠落を新規 DB 作成へ置き換えない。marker 不在や構造上の健全性から歴史的な abandoned operation の結果を推定しない。
+既存 store は marker の有無に関係なく、通常 storage mutation/Chat admission 前に検査する。単独 ownership を取り、primary、rollback journal/WAL 等、recovery marker、migration manifest/backup/copy に加え、上記の `E` と partial/一時公開 artifact を、`C/P` が不在でも **潜在的に変更を起こす SQLite access より先に**発見する。任意の recovery access が証拠を消費し得るなら、影響する整合した集合を事前に保全し、できなければ `RECOVERY_BLOCKED` のまま延期する。曖昧な primary 欠落を新規 DB 作成へ置き換えない。`E` は B1 recovery marker でも migration `COMPLETE` でもなく、保存成功・実行権限・旧 payload replay を与えない。marker 不在や構造上の健全性から歴史的な abandoned operation の結果を推定しない。
 
 identity/format、完全な `integrity_check`、`foreign_key_check`、schema の table/column/index/trigger、user/schema version、migration checksum、Turn 状態・NULL・seq・next_seq・byte 数、title/deleted/tombstone domain を検証する。利用可能な store の残存 `PENDING` だけを `INTERRUPTED` / `unclean_exit` に transaction で移す。書けなければ admission は閉じる。旧 ticket/payload の replay、provider/TTS 再実行、Activation/Session/Runtime authority の復元は行わない。解決済み incident は本文なしの resolution generation で閉じ、失敗すれば blocked。利用可能な現在状態は、失われた歴史的 outcome の証明ではない。
 
