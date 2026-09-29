@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, fields, replace
+import gc
 from pathlib import Path
 import sqlite3
 from threading import Event, Thread, get_ident
 from time import monotonic
+import weakref
 
 import pytest
 
-from app.models.conversation import ConversationId, TurnId
+from app.models.conversation import ConversationId, PersistedTurn, TurnId
 from app.models.conversation_create import AttemptDurability as Durability, AttemptState, WriteStage
 from app.models.conversation_initial import (
     InitialEvidence as Evidence, InitialInterpretation as Interpretation,
@@ -439,6 +441,115 @@ def test_delivery_failure_keeps_original_result(tmp_path: Path) -> None:
     owner.close()
 
 
+def test_initial_result_allocation_failure_rolls_back_before_commit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    before = rows(app)
+    real_result = storage._initial_result
+    fault_active = True
+    def fail_committed_result(*args, **kwargs):
+        if fault_active and args[3] is Durability.COMMITTED:
+            raise MemoryError("synthetic result allocation failure")
+        return real_result(*args, **kwargs)
+    monkeypatch.setattr(storage, "_initial_result", fail_committed_result)
+    value = command(owner)
+    failed = submit(owner, value)
+    assert failed.receipt.attempt_durability is Durability.NOT_COMMITTED
+    assert failed.receipt.reason is Reason.SQLITE_PROVEN_NONCOMMIT
+    assert rows(app) == before
+    assert owner.phase is StoragePhase.READY
+    fault_active = False
+    committed = submit(owner, value)
+    assert committed.receipt.attempt_durability is Durability.COMMITTED
+    assert committed.history_input.snapshot_revision == before[0][6] + 1
+    owner.close()
+
+
+def test_postcommit_allocation_fault_and_delivery_failure_keep_prepared_result(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    real_result = storage._initial_result
+    active = False
+    committed = False
+    class CommitTracker(sqlite3.Connection):
+        def commit(self):
+            nonlocal committed
+            super().commit()
+            if active:
+                committed = True
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=CommitTracker, **kwargs))
+    def fail_late_allocation(*args, **kwargs):
+        if committed and args[3] is Durability.COMMITTED:
+            raise MemoryError("persistent postcommit allocation fault")
+        return real_result(*args, **kwargs)
+    monkeypatch.setattr(storage, "_initial_result", fail_late_allocation)
+    def hook(event: str) -> None:
+        if event == "initial_delivery_pending":
+            raise MemoryError("synthetic delivery failure")
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    active = True
+    submitted = owner.write_initial_turn(command(owner))
+    deadline = monotonic() + 10
+    while (owner.initial_attempt_status(submitted.attempt_id) is None
+           or owner.initial_attempt_status(submitted.attempt_id)[1] is None) and monotonic() < deadline:
+        Event().wait(0.01)
+    assert committed
+    assert owner.initial_attempt_status(submitted.attempt_id)[1] is Reason.RESULT_DELIVERY_FAILED
+    result = owner.collect_initial_result(submitted.attempt_id)
+    assert result.receipt.attempt_durability is Durability.COMMITTED
+    assert result.receipt.stage is WriteStage.COMMIT_CONFIRMED
+    assert result.history_input.snapshot_revision == 2
+    assert rows(app)[1][0][3] == "PENDING"
+    assert owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+    owner.close()
+
+
+def test_history_body_released_after_handoff_while_worker_idle(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = root(tmp_path)
+    owner = start(app)
+    create(owner)
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ("1" * 32, CID.value, 1, "SUCCEEDED", "prior user", 10,
+                            "prior answer", 12, 101, 200, "2" * 32, None,
+                            "recent-pairs-v1", PERSONA, None))
+        connection.execute("UPDATE conversations SET next_turn_seq=2, revision=2 WHERE conversation_id=?",
+                           (CID.value,))
+    real_history = storage._history_rows
+    tracked_ref = None
+    class TrackedTurn(PersistedTurn):
+        pass
+    def tracked_history(*args):
+        nonlocal tracked_ref
+        original = real_history(*args)
+        tracked = TrackedTurn(original[0].turn, original[0].user_text,
+                              original[0].assistant_text)
+        tracked_ref = weakref.ref(tracked)
+        return (tracked,)
+    monkeypatch.setattr(storage, "_history_rows", tracked_history)
+    submitted = owner.write_initial_turn(command(owner))
+    attempt_id = submitted.attempt_id
+    result = submitted.future.result(10)
+    assert result.history_input.prior_turns[0].user_text == "prior user"
+    result = None
+    submitted = None
+    gc.collect()
+    assert tracked_ref() is not None  # owner still owes the original body
+    history = owner.collect_initial_history_input(attempt_id)
+    assert history.prior_turns[0].assistant_text == "prior answer"
+    assert owner.initial_attempt_status(attempt_id) is None
+    history = None
+    gc.collect()
+    assert tracked_ref() is None  # no next job or shutdown was needed
+    owner.close()
+
+
 def test_connection_close_failure_after_initial_preserves_owner(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = root(tmp_path)
@@ -509,14 +620,65 @@ def test_unknown_reconcile_residual_pending_read_only(tmp_path: Path, monkeypatc
     observed = inspection.reconcile_unknown_initial(value, owner, result.receipt).result(10)
     assert observed.receipt.initial_evidence is Evidence.CONFIRMED
     assert observed.receipt.confirmed_turn_seq == 1
-    assert observed.history_input is not None
-    assert observed.history_input.snapshot_revision == 2
-    assert observed.history_input.attempt_id == result.receipt.attempt_id
+    assert observed.history_input is None
     assert inspection_threads and all(tid != caller_thread for tid in inspection_threads)
     assert submit(inspection, value).receipt.reason is Reason.ADMISSION_CLOSED
     assert rows(app) == before
-    owner.release_unknown_initial_history(result.receipt.attempt_id)
     assert inspection.reconcile_unknown_initial(value, owner, result.receipt).result(10).history_input is None
+    inspection.close()
+
+
+@pytest.mark.parametrize("observe_absence_first", [False, True])
+def test_unknown_old_attempt_cannot_supply_later_attempt_history(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        observe_absence_first: bool) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    rollback_failed = False
+    class RollbackFault(sqlite3.Connection):
+        def rollback(self):
+            nonlocal rollback_failed
+            if active and self.in_transaction and not rollback_failed:
+                rollback_failed = True
+                raise sqlite3.OperationalError("synthetic unsettled rollback")
+            return super().rollback()
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=RollbackFault, **kwargs))
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            raise RuntimeError("synthetic precommit failure")
+    first_owner = start(app, _test_hook=hook)
+    create(first_owner)
+    value = command(first_owner)
+    active = True
+    first = submit(first_owner, value)
+    assert first.receipt.attempt_durability is Durability.UNKNOWN
+    assert rollback_failed
+    first_owner.close()
+    monkeypatch.undo()
+    assert rows(app)[1] == []
+
+    second_owner = start(app)
+    if observe_absence_first:
+        absent = second_owner.reconcile_unknown_initial(value, first_owner, first.receipt).result(10)
+        assert absent.receipt.initial_evidence is Evidence.ABSENT_AT_OBSERVATION
+        assert absent.history_input is None
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("UPDATE conversations SET revision=revision+1 WHERE conversation_id=?",
+                           (CID.value,))
+    second = submit(second_owner, value)
+    assert second.receipt.attempt_durability is Durability.COMMITTED
+    assert second.history_input.snapshot_revision == 3
+    assert second.history_input.turn_seq == 1
+    second_owner.close()
+
+    inspection = ConversationStore(app_root=app)
+    assert inspection.start_initial_inspection(first_owner, first.receipt).result(10).admission is Admission.RECOVERY_REQUIRED
+    confirmed = inspection.reconcile_unknown_initial(value, first_owner, first.receipt).result(10)
+    assert confirmed.receipt.initial_evidence is Evidence.CONFIRMED
+    assert confirmed.receipt.confirmed_turn_seq == 1
+    assert confirmed.history_input is None
     inspection.close()
 
 
@@ -575,11 +737,7 @@ def test_unknown_reconciliation_classifies_durable_observation(
     assert (observed.receipt.attempt_durability, observed.receipt.initial_evidence,
             observed.receipt.reason, observed.observation.turn) == (
                 Durability.NOT_COMMITTED, evidence, reason, turn)
-    if evidence is Evidence.CONFIRMED:
-        assert observed.history_input is not None
-        assert observed.history_input.snapshot_revision == 2
-    else:
-        assert observed.history_input is None
+    assert observed.history_input is None
     assert rows(app) == before
     assert unknown.receipt.attempt_durability is Durability.UNKNOWN
     reopened.close()

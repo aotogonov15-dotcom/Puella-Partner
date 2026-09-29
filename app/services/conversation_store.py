@@ -677,8 +677,7 @@ def _initial_result(command: InitialTurnCommand, session_id: str, attempt_id: st
 class _InitialProgress:
     stage: WriteStage = WriteStage.PRECHECK
     actual_store_id: str | None = None
-    history: InitialHistoryInput | None = None
-    seq: int | None = None
+    prepared_result: InitialResult | None = None
 
     def reach(self, stage: WriteStage) -> None:
         if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
@@ -858,24 +857,26 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
             raise schema.StoreVerificationError("parent changed during initial write")
         hook("before_initial_history")
         history = _history_rows(connection, command.conversation_id, seq)
-        progress.seq = seq
-        progress.history = InitialHistoryInput(
+        history_input = InitialHistoryInput(
             verified_store_id, command.conversation_id, command.character_id,
             command.turn_id, attempt_id, seq, seq - 1, revision + 1,
             command.context_policy_version, command.persona_sha256, history,
+        )
+        # Reserve the complete immutable result before the transaction can
+        # commit. The attempt holder already exists from admission.
+        progress.prepared_result = _initial_result(
+            command, session_id, attempt_id, AttemptDurability.COMMITTED,
+            InitialEvidence.CONFIRMED, InitialInterpretation.NEW_COMMIT,
+            InitialReason.NEW_COMMIT, WriteStage.COMMIT_CONFIRMED,
+            actual_store_id=verified_store_id, parent=ParentObservation.LIVE,
+            turn=TurnObservation.PENDING, seq=seq, history=history_input,
         )
         hook("before_initial_commit")
         settling()
         progress.reach(WriteStage.COMMIT_ATTEMPTED)
         connection.commit()
-        progress.reach(WriteStage.COMMIT_CONFIRMED)
-        return _initial_result(
-            command, session_id, attempt_id, AttemptDurability.COMMITTED,
-            InitialEvidence.CONFIRMED, InitialInterpretation.NEW_COMMIT,
-            InitialReason.NEW_COMMIT, progress.stage, actual_store_id=verified_store_id,
-            parent=ParentObservation.LIVE, turn=TurnObservation.PENDING,
-            seq=seq, history=progress.history,
-        ), False
+        progress.stage = WriteStage.COMMIT_CONFIRMED
+        return progress.prepared_result, False
     except _InitialRejection as rejected:
         settling()
         if not _settle_rollback(connection):
@@ -890,12 +891,8 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
                                parent=rejected.parent, turn=rejected.turn), False
     except BaseException as exc:
         if progress.stage is WriteStage.COMMIT_CONFIRMED:
-            return _initial_result(command, session_id, attempt_id, AttemptDurability.COMMITTED,
-                                   InitialEvidence.CONFIRMED, InitialInterpretation.NEW_COMMIT,
-                                   InitialReason.NEW_COMMIT, progress.stage,
-                                   actual_store_id=progress.actual_store_id,
-                                   parent=ParentObservation.LIVE, turn=TurnObservation.PENDING,
-                                   seq=progress.seq, history=progress.history), True
+            assert progress.prepared_result is not None
+            return progress.prepared_result, True
         if progress.stage is WriteStage.COMMIT_ATTEMPTED:
             try:
                 active = connection.in_transaction
@@ -967,8 +964,6 @@ class _InspectInitialJob:
     command: InitialTurnCommand
     attempt_id: str
     future: Future[InitialResult]
-    prior_store: ConversationStore
-    original_attempt_id: str
 
 
 class _StorageThread(QThread):
@@ -1147,47 +1142,8 @@ class _StorageThread(QThread):
                         self._drain_unexecuted(owner)
                         break
                 elif isinstance(command, _InitialJob):
-                    owner._mark_initial_state(command.attempt_id, AttemptState.EXECUTING)
-                    progress = _InitialProgress()
-                    try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
-                        result, incident = _execute_initial(
-                            connection, command.command, owner._owner_session_id, command.attempt_id,
-                            store_id, owner._hook,
-                            lambda: owner._mark_initial_state(command.attempt_id, AttemptState.SETTLING),
-                            progress)
-                    except BaseException:
-                        if progress.stage is WriteStage.COMMIT_CONFIRMED:
-                            result = _initial_result(
-                                command.command, owner._owner_session_id, command.attempt_id,
-                                AttemptDurability.COMMITTED, InitialEvidence.CONFIRMED,
-                                InitialInterpretation.NEW_COMMIT, InitialReason.NEW_COMMIT,
-                                progress.stage, actual_store_id=progress.actual_store_id,
-                                parent=ParentObservation.LIVE, turn=TurnObservation.PENDING,
-                                seq=progress.seq, history=progress.history)
-                        else:
-                            proven = progress.stage is WriteStage.PRECHECK or (
-                                progress.stage is not WriteStage.COMMIT_ATTEMPTED
-                                and _settle_rollback(connection))
-                            result = _initial_result(
-                                command.command, owner._owner_session_id, command.attempt_id,
-                                AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
-                                InitialEvidence.UNDETERMINED, InitialInterpretation.UNRESOLVED,
-                                InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN,
-                                progress.stage, actual_store_id=progress.actual_store_id)
-                        incident = True
-                    if (result.receipt.attempt_durability is AttemptDurability.UNKNOWN
-                            and progress.history is not None):
-                        # The immutable input was captured in the original
-                        # transaction, but is not exposed as confirmed until
-                        # a later read proves this very Turn committed.
-                        with owner._lock:
-                            owner._unknown_initial_history[command.attempt_id] = progress.history
-                    incident = self._retain_initial_result(owner, command.attempt_id, result) or incident
-                    if incident:
-                        owner._fail_closed()
-                    owner._deliver_initial_result(command.attempt_id)
-                    if incident:
+                    if self._process_initial_job(owner, command, connection, target, exclusive,
+                                                 identities, intent_bytes, store_id):
                         self._drain_unexecuted(owner)
                         break
                 elif isinstance(command, _InspectInitialJob):
@@ -1197,13 +1153,6 @@ class _StorageThread(QThread):
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                         result = _inspect_initial(connection, command.command,
                                                   owner._owner_session_id, command.attempt_id, store_id)
-                        if result.receipt.initial_evidence is InitialEvidence.CONFIRMED:
-                            with command.prior_store._lock:
-                                history = command.prior_store._unknown_initial_history.get(
-                                    command.original_attempt_id)
-                            if (history is not None and history.turn_seq == result.receipt.confirmed_turn_seq
-                                    and history.store_id == store_id and history.turn_id == command.command.turn_id):
-                                result = InitialResult(result.receipt, result.observation, history)
                     except BaseException:
                         result = _initial_result(
                             command.command, owner._owner_session_id, command.attempt_id,
@@ -1277,6 +1226,42 @@ class _StorageThread(QThread):
                         if retry is None:
                             break
                         self._fail_unexecuted(owner, retry)
+
+    def _process_initial_job(self, owner: ConversationStore, job: _InitialJob,
+                             connection: sqlite3.Connection, target: _Target,
+                             exclusive: _ExclusiveOwner, identities: tuple[object, ...],
+                             intent_bytes: bytes, store_id: str) -> bool:
+        # A separate call frame releases result/progress history references as
+        # soon as delivery and handoff finish, even while this thread stays idle.
+        owner._mark_initial_state(job.attempt_id, AttemptState.EXECUTING)
+        progress = _InitialProgress()
+        try:
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+            result, incident = _execute_initial(
+                connection, job.command, owner._owner_session_id, job.attempt_id,
+                store_id, owner._hook,
+                lambda: owner._mark_initial_state(job.attempt_id, AttemptState.SETTLING),
+                progress)
+        except BaseException:
+            if progress.stage is WriteStage.COMMIT_CONFIRMED:
+                assert progress.prepared_result is not None
+                result = progress.prepared_result
+            else:
+                proven = progress.stage is WriteStage.PRECHECK or (
+                    progress.stage is not WriteStage.COMMIT_ATTEMPTED
+                    and _settle_rollback(connection))
+                result = _initial_result(
+                    job.command, owner._owner_session_id, job.attempt_id,
+                    AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
+                    InitialEvidence.UNDETERMINED, InitialInterpretation.UNRESOLVED,
+                    InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN,
+                    progress.stage, actual_store_id=progress.actual_store_id)
+            incident = True
+        incident = self._retain_initial_result(owner, job.attempt_id, result) or incident
+        if incident:
+            owner._fail_closed()
+        owner._deliver_initial_result(job.attempt_id)
+        return incident
 
     def _fail_unexecuted(self, owner: ConversationStore,
                          job: _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob) -> None:
@@ -1399,7 +1384,6 @@ class ConversationStore:
         self._initial_by_logical: dict[tuple[InitialCommandKind, TurnId], str] = {}
         self._unknown_initial_receipts: dict[str, InitialReceipt] = {}
         self._unknown_initial_commands: dict[str, InitialTurnCommand] = {}
-        self._unknown_initial_history: dict[str, InitialHistoryInput] = {}
         self._inspection_source: str | None = None
 
     @property
@@ -1703,20 +1687,13 @@ class ConversationStore:
             if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
                     and self._thread is not None and self._store_id == command.expected_store_id):
                 self._thread.commands.put(_InspectInitialJob(
-                    command, attempt_id, future, prior_store, prior_receipt.attempt_id))
+                    command, attempt_id, future))
                 return future
         future.set_result(_initial_result(
             command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
             InitialEvidence.UNDETERMINED, InitialInterpretation.UNRESOLVED,
             InitialReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
         return future
-
-    def release_unknown_initial_history(self, attempt_id: str) -> None:
-        """Release original body references after the upper owner resolves them."""
-        with self._lock:
-            if attempt_id not in self._unknown_initial_receipts:
-                raise LookupError("unknown initial operation not held")
-            self._unknown_initial_history.pop(attempt_id, None)
 
     def reconcile_unknown_create(self, command: CreateConversationCommand,
                                  prior_store: ConversationStore, prior_receipt: CreateReceipt) -> Future[CreateReceipt]:
