@@ -541,6 +541,7 @@ def test_history_body_released_after_handoff_while_worker_idle(
     submitted = None
     gc.collect()
     assert tracked_ref() is not None  # owner still owes the original body
+    assert owner._private_initial_history == {}  # confirmed result uses result ownership
     history = owner.collect_initial_history_input(attempt_id)
     assert history.prior_turns[0].assistant_text == "prior answer"
     assert owner.initial_attempt_status(attempt_id) is None
@@ -548,6 +549,189 @@ def test_history_body_released_after_handoff_while_worker_idle(
     gc.collect()
     assert tracked_ref() is None  # no next job or shutdown was needed
     owner.close()
+
+
+def _track_captured_body(app: Path, monkeypatch: pytest.MonkeyPatch):
+    """Observe a prior history body without retaining it in the test."""
+    with sqlite3.connect(db(app)) as connection:
+        connection.execute("INSERT INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ("1" * 32, CID.value, 1, "SUCCEEDED", "prior user", 10,
+                            "prior answer", 12, 101, 200, "2" * 32, None,
+                            "recent-pairs-v1", PERSONA, None))
+        connection.execute("UPDATE conversations SET next_turn_seq=2, revision=2 WHERE conversation_id=?",
+                           (CID.value,))
+    original_history = storage._history_rows
+    captured: list[weakref.ReferenceType[PersistedTurn]] = []
+
+    class TrackedTurn(PersistedTurn):
+        pass
+
+    def tracked_history(*args):
+        rows = original_history(*args)
+        body = TrackedTurn(rows[0].turn, rows[0].user_text, rows[0].assistant_text)
+        captured.append(weakref.ref(body))
+        return (body,)
+
+    monkeypatch.setattr(storage, "_history_rows", tracked_history)
+    return captured
+
+
+@pytest.mark.parametrize(("fault", "blocked_at"), [
+    ("precommit", "rollback"),
+    ("precommit", "close"),
+    ("allocation", "rollback"),
+])
+def test_unknown_private_history_survives_settlement_and_close_boundaries(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fault: str, blocked_at: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    first_rollback = True
+    rollback_finished, blocked, release = Event(), Event(), Event()
+
+    class SettlementFault(sqlite3.Connection):
+        def rollback(self):
+            nonlocal first_rollback
+            if active and self.in_transaction:
+                if first_rollback:
+                    first_rollback = False
+                    raise sqlite3.OperationalError("first rollback failed")
+                if blocked_at == "rollback":
+                    blocked.set()
+                    assert release.wait(30)
+            result = super().rollback()
+            if active:
+                rollback_finished.set()
+            return result
+
+        def close(self):
+            if active and blocked_at == "close":
+                blocked.set()
+                assert release.wait(30)
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=SettlementFault, **kwargs))
+
+    def hook(event: str) -> None:
+        if fault == "precommit" and event == "before_initial_commit":
+            raise RuntimeError("precommit failure")
+
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    if fault == "allocation":
+        real_result = storage._initial_result
+
+        def fail_prepared_result(*args, **kwargs):
+            if active and args[3] is Durability.COMMITTED:
+                raise MemoryError("prepared result allocation failed")
+            return real_result(*args, **kwargs)
+
+        monkeypatch.setattr(storage, "_initial_result", fail_prepared_result)
+    active = True
+    submitted = owner.write_initial_turn(command(owner))
+    attempt_id = submitted.attempt_id
+    result = submitted.future.result(10)
+    receipt = result.receipt
+    assert receipt.attempt_durability is Durability.UNKNOWN
+    assert result.history_input is None
+    assert blocked.wait(10)
+    if blocked_at == "close":
+        assert rollback_finished.is_set()
+    result = submitted = None
+    gc.collect()
+    assert len(captured) == 1 and captured[0]() is not None
+    assert owner._private_initial_history[attempt_id].history.attempt_id == attempt_id
+    assert not owner._physical_closed
+    release.set()
+    assert owner._settlement_attempt.wait(10)
+    gc.collect()
+    assert captured[0]() is None  # both obligations ended without a close() call
+    assert attempt_id in owner._unknown_initial_receipts
+    owner.close()
+    assert [row[0] for row in rows(app)[1]] == ["1" * 32]  # no initial mutation committed
+    gc.collect()
+    assert captured[0]() is None  # receipt and store still exist
+    assert receipt.attempt_durability is Durability.UNKNOWN
+    assert owner._private_initial_history == {}
+
+
+@pytest.mark.parametrize("handoff", ["cancel", "delivery_failure", "after_ack_failure", "drop"])
+def test_unknown_private_history_ignores_future_and_delivery_lifetime(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handoff: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    first_rollback = True
+    blocked, release = Event(), Event()
+
+    class CloseGate(sqlite3.Connection):
+        def rollback(self):
+            nonlocal first_rollback
+            if active and self.in_transaction and first_rollback:
+                first_rollback = False
+                raise sqlite3.OperationalError("first rollback failed")
+            return super().rollback()
+
+        def close(self):
+            if active:
+                blocked.set()
+                assert release.wait(30)
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=CloseGate, **kwargs))
+
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            raise RuntimeError("precommit failure")
+        if handoff == "delivery_failure" and event == "initial_delivery_pending":
+            raise RuntimeError("delivery failed")
+
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    if handoff == "after_ack_failure":
+        real_set_result = storage._InitialFuture.set_result
+
+        def fail_after_ack(self, result):
+            real_set_result(self, result)
+            self.result()  # receipt was seen, but delivery processing then failed
+            raise RuntimeError("post-ack delivery failed")
+
+        monkeypatch.setattr(storage._InitialFuture, "set_result", fail_after_ack)
+    active = True
+    submitted = owner.write_initial_turn(command(owner))
+    attempt_id = submitted.attempt_id
+    if handoff == "cancel":
+        assert submitted.future.cancel()
+    assert blocked.wait(10)
+    submitted = None  # caller no longer owns the Future
+    gc.collect()
+    assert captured[0]() is not None
+    assert attempt_id in owner._private_initial_history
+    if handoff in ("drop", "after_ack_failure"):
+        release.set()
+        assert owner._settlement_attempt.wait(10)
+        with pytest.raises(RuntimeError, match="result delivery pending"):
+            owner.close()
+        gc.collect()
+        assert captured[0]() is not None
+    recovered = owner.collect_initial_result(attempt_id)
+    assert recovered.receipt.attempt_durability is Durability.UNKNOWN
+    assert recovered.history_input is None
+    recovered = None
+    gc.collect()
+    if handoff in ("drop", "after_ack_failure"):
+        assert captured[0]() is None  # physical close and delivery are now settled
+    else:
+        assert captured[0]() is not None  # handoff alone cannot release physical ownership
+    release.set()
+    owner.close()
+    gc.collect()
+    assert captured[0]() is None
 
 
 def test_connection_close_failure_after_initial_preserves_owner(

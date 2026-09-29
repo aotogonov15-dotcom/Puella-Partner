@@ -18,6 +18,7 @@ receipt、handle、connection、thread、worker、source/WAV の exact 所有権
 
 - 物理処理が未完了なら `ABANDONED_TO_RECOVERY`、payload 解放、storage-settled、safe exit は成立しない。
 - 必須 settlement の完了は保存成功や任意 recovery mutation の許可を意味しない。
+- `UNKNOWN` の公開用 result で original history が unavailable でも、捕捉済み本文の private retention 責任は独立して残る。exact physical attempt の settlement／owner release と result／history 責任の解消まで保持し、責任解消後は receipt のためだけに本文を残さない。
 - `AppCloseCoordinator` は storage 以外の全 owner を quit 直前に再確認する。
 
 ## Affected subsystems

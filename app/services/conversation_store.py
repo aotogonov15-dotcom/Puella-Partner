@@ -133,6 +133,14 @@ class _InitialAttempt:
     history_handed_off: bool = False
 
 
+@dataclass(slots=True)
+class _PrivateInitialHistory:
+    history: InitialHistoryInput
+    result_handed_off: bool = False
+    delivery_settled: bool = False
+    physical_settled: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _Target:
     app: Path
@@ -678,6 +686,7 @@ class _InitialProgress:
     stage: WriteStage = WriteStage.PRECHECK
     actual_store_id: str | None = None
     prepared_result: InitialResult | None = None
+    captured_history: InitialHistoryInput | None = None
 
     def reach(self, stage: WriteStage) -> None:
         if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
@@ -857,7 +866,7 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
             raise schema.StoreVerificationError("parent changed during initial write")
         hook("before_initial_history")
         history = _history_rows(connection, command.conversation_id, seq)
-        history_input = InitialHistoryInput(
+        progress.captured_history = InitialHistoryInput(
             verified_store_id, command.conversation_id, command.character_id,
             command.turn_id, attempt_id, seq, seq - 1, revision + 1,
             command.context_policy_version, command.persona_sha256, history,
@@ -869,7 +878,7 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
             InitialEvidence.CONFIRMED, InitialInterpretation.NEW_COMMIT,
             InitialReason.NEW_COMMIT, WriteStage.COMMIT_CONFIRMED,
             actual_store_id=verified_store_id, parent=ParentObservation.LIVE,
-            turn=TurnObservation.PENDING, seq=seq, history=history_input,
+            turn=TurnObservation.PENDING, seq=seq, history=progress.captured_history,
         )
         hook("before_initial_commit")
         settling()
@@ -1206,6 +1215,7 @@ class _StorageThread(QThread):
                     with owner._lock:
                         owner._physical_error = None
                         owner._physical_closed = True
+                        owner._settle_private_initial_history_locked()
                     owner._settlement_attempt.set()
                     break
                 except BaseException as exc:
@@ -1257,6 +1267,11 @@ class _StorageThread(QThread):
                     InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN,
                     progress.stage, actual_store_id=progress.actual_store_id)
             incident = True
+        # UNKNOWN cannot publish the captured body without physical COMMIT
+        # provenance. Its private lifetime is independent of this job frame,
+        # the public result, and the attempt registry.
+        if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
+            owner._retain_private_initial_history(job.attempt_id, progress.captured_history)
         incident = self._retain_initial_result(owner, job.attempt_id, result) or incident
         if incident:
             owner._fail_closed()
@@ -1384,6 +1399,7 @@ class ConversationStore:
         self._initial_by_logical: dict[tuple[InitialCommandKind, TurnId], str] = {}
         self._unknown_initial_receipts: dict[str, InitialReceipt] = {}
         self._unknown_initial_commands: dict[str, InitialTurnCommand] = {}
+        self._private_initial_history: dict[str, _PrivateInitialHistory] = {}
         self._inspection_source: str | None = None
 
     @property
@@ -1423,6 +1439,36 @@ class ConversationStore:
                 self._unknown_initial_receipts[attempt_id] = result.receipt
                 self._unknown_initial_commands[attempt_id] = attempt.command
 
+    def _retain_private_initial_history(self, attempt_id: str,
+                                        history: InitialHistoryInput | None) -> None:
+        if history is not None:
+            with self._lock:
+                self._private_initial_history[attempt_id] = _PrivateInitialHistory(history)
+
+    def _settle_private_initial_history_locked(self) -> None:
+        # Called only after the connection and exclusive owner are released.
+        for attempt_id, holder in tuple(self._private_initial_history.items()):
+            holder.physical_settled = True
+            self._release_private_initial_history_locked(attempt_id)
+
+    def _release_private_initial_history_locked(self, attempt_id: str) -> None:
+        holder = self._private_initial_history.get(attempt_id)
+        if (holder is not None and holder.physical_settled
+                and holder.delivery_settled and holder.result_handed_off):
+            del self._private_initial_history[attempt_id]
+
+    def _handoff_private_initial_history_locked(self, attempt_id: str) -> None:
+        holder = self._private_initial_history.get(attempt_id)
+        if holder is not None:
+            holder.result_handed_off = True
+            self._release_private_initial_history_locked(attempt_id)
+
+    def _settle_private_initial_delivery_locked(self, attempt_id: str) -> None:
+        holder = self._private_initial_history.get(attempt_id)
+        if holder is not None:
+            holder.delivery_settled = True
+            self._release_private_initial_history_locked(attempt_id)
+
     def _retire_initial_locked(self, attempt_id: str) -> None:
         attempt = self._initial_attempts.pop(attempt_id)
         attempt.state = AttemptState.RETIRED
@@ -1440,6 +1486,7 @@ class ConversationStore:
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is not None:
                 attempt.receipt_handed_off = True
+                self._handoff_private_initial_history_locked(attempt_id)
                 self._try_retire_initial_locked(attempt_id)
 
     def _deliver_initial_result(self, attempt_id: str) -> None:
@@ -1458,6 +1505,7 @@ class ConversationStore:
             return
         with self._lock:
             attempt.state = AttemptState.DELIVERY_SETTLED
+            self._settle_private_initial_delivery_locked(attempt_id)
             self._try_retire_initial_locked(attempt_id)
 
     def collect_initial_result(self, attempt_id: str) -> InitialResult:
@@ -1473,6 +1521,8 @@ class ConversationStore:
             result = attempt.result
             attempt.state = AttemptState.DELIVERY_SETTLED
             attempt.receipt_handed_off = True
+            self._handoff_private_initial_history_locked(attempt_id)
+            self._settle_private_initial_delivery_locked(attempt_id)
             self._try_retire_initial_locked(attempt_id)
             return result
 
@@ -1749,6 +1799,8 @@ class ConversationStore:
             with self._lock:
                 if self._create_attempts or self._initial_attempts:
                     raise RuntimeError("storage result delivery pending")
+                if self._private_initial_history:
+                    raise RuntimeError("private initial history ownership pending")
                 self._phase = StoragePhase.CLOSED
             with _active_store_lock:
                 _active_stores.discard(self)
