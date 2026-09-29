@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import closing
 from dataclasses import FrozenInstanceError
 import json
 import os
@@ -504,6 +505,30 @@ def test_invalid_title_direct_write_and_existing_store_rejected(tmp_path: Path, 
     owner.close()
 
 
+@pytest.mark.parametrize(("title", "expected"), [
+    ("normal title", True), ("x" * 80, True), ("x" * 81, False),
+    ("", False), ("   ", False), ("\t", False), ("line\nfeed", False),
+    ("line\rfeed", False), ("nul\x00byte", False), ("c0\x1f", False),
+    ("c1\x85", False), ("\u00a0", False), ("\u3000", False),
+    ("\u00a0" + "x" * 80 + "\u00a0", True),
+    ("\u3000" + "x" * 80 + "\u3000", True),
+    ("\u00a0\u3000title\u2003", True),
+    ("界" * 80, True), ("界" * 81, False),
+    ("line\u2028separator", False), ("line\u2029separator", False),
+])
+def test_title_sql_python_domain_parity(title: str, expected: bool) -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(schema.DDL["conversations"])
+        _conversation(connection)
+        try:
+            connection.execute("UPDATE conversations SET title=? WHERE conversation_id=?", (title, CID))
+        except sqlite3.IntegrityError:
+            sql_accepts = False
+        else:
+            sql_accepts = True
+    assert sql_accepts == schema._valid_title(title) == expected
+
+
 @pytest.mark.parametrize("body", ["user", "assistant"])
 def test_deleted_conversation_cannot_retain_turn_body(tmp_path: Path, body: str) -> None:
     app = _root(tmp_path)
@@ -623,6 +648,69 @@ def test_committed_history_boundary_and_order(tmp_path: Path) -> None:
         rows[0].user_text = "changed"
     assert not any(isinstance(item, sqlite3.Connection) for item in rows)
     owner.close()
+
+
+@pytest.mark.parametrize(("column", "value"), [
+    ("deleted_at_us", 2), ("delete_op_id", "e" * 32), ("revision", 0),
+    ("updated_at_us", 0), ("character_id", ""), ("title", "\u00a0"),
+    ("next_turn_seq", 0), ("next_turn_seq", 1), ("state", "OTHER"),
+    ("title_revision", 0), ("created_at_us", -1),
+    ("last_rename_op_id", "invalid"),
+])
+def test_post_start_parent_corruption_never_becomes_persisted_turn(
+        tmp_path: Path, column: str, value: object) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+        _turn(connection)
+    owner, result = _start(app)
+    assert result.ready
+    try:
+        assert len(owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10)) == 1
+        with sqlite3.connect(_db(app)) as connection:
+            connection.execute("PRAGMA ignore_check_constraints=ON")
+            if column in ("character_id", "created_at_us"):
+                connection.execute("DROP TRIGGER trg_conversation_identity")
+            connection.execute(f"UPDATE conversations SET {column}=? WHERE conversation_id=?", (value, CID))
+            if column in ("character_id", "created_at_us"):
+                connection.execute(schema.DDL["trg_conversation_identity"])
+        with pytest.raises(schema.StoreVerificationError):
+            owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10)
+        assert owner.phase == StoragePhase.FAILED
+    finally:
+        owner.close()
+    assert owner.phase == StoragePhase.CLOSED and not owner._thread.isRunning()
+    assert owner not in storage._active_stores
+    assert storage._ExclusiveOwner(storage._resolve_target(app)).key not in storage._local_owners
+
+
+def test_valid_live_without_succeeded_turns_and_corrupt_deleted_parent(tmp_path: Path) -> None:
+    app = _root(tmp_path)
+    _make(app)
+    with sqlite3.connect(_db(app)) as connection:
+        _conversation(connection)
+    owner, result = _start(app)
+    assert result.ready
+    try:
+        assert owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10) == ()
+    finally:
+        owner.close()
+    with sqlite3.connect(_db(app)) as connection:
+        connection.execute("UPDATE conversations SET state='DELETED', title=NULL, deleted_at_us=2, "
+                           "delete_op_id=? WHERE conversation_id=?", ("e" * 32, CID))
+    owner, result = _start(app)
+    assert result.ready
+    try:
+        assert owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10) == ()
+        with sqlite3.connect(_db(app)) as connection:
+            connection.execute("PRAGMA ignore_check_constraints=ON")
+            connection.execute("UPDATE conversations SET revision=0 WHERE conversation_id=?", (CID,))
+        with pytest.raises(schema.StoreVerificationError):
+            owner.read_context_history(ConversationId(CID), before_turn_seq=2).result(10)
+        assert owner.phase == StoragePhase.FAILED
+    finally:
+        owner.close()
 
 
 @pytest.mark.parametrize("mutation", [

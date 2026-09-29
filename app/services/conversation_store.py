@@ -349,13 +349,15 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
              before_turn_seq: int) -> tuple[PersistedTurn, ...]:
     connection.execute("BEGIN")
     try:
-        row = connection.execute("SELECT state, title, next_turn_seq FROM conversations WHERE conversation_id=?",
+        row = connection.execute(f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
                                  (conversation_id.value,)).fetchone()
-        if row is None or row[0] != "LIVE":
+        if row is None:
             connection.commit()
             return ()
-        if not schema._valid_title(row[1]) or type(row[2]) is not int or row[2] < 1:
-            raise schema.StoreVerificationError("untrustworthy history conversation")
+        state = schema._validate_conversation(connection, row)
+        if state == "DELETED":
+            connection.commit()
+            return ()
         # The frozen context policy inspects at most 12 recent successful
         # candidates.  Select only their IDs/seq first, then fetch their bodies
         # within the same committed-store snapshot.
@@ -374,7 +376,7 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
             ).fetchone()
             if body is None:
                 raise schema.StoreVerificationError("history candidate vanished")
-            schema.validate_succeeded_turn(body, conversation_id.value, min(before_turn_seq, row[2]))
+            schema.validate_succeeded_turn(body, conversation_id.value, min(before_turn_seq, row[8]))
             actual_tid, cid, actual_seq, _, user, _, assistant, *_ = body
             if actual_tid != tid or actual_seq != seq:
                 raise schema.StoreVerificationError("untrustworthy history row")

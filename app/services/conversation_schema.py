@@ -15,6 +15,15 @@ FORMAT_TAG = "puella-partner-conversations"
 SCHEMA_VERSION = 1
 _HEX32 = "[0-9a-f]{32}"
 _HEX64 = "[0-9a-f]{64}"
+# The title policy trims Unicode whitespace. Freeze the code points used by
+# Python's strip() and express that same set in SQLite's two-argument trim().
+_TITLE_TRIM_CODEPOINTS = (9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160,
+                          5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288)
+_TITLE_TRIM_CHARS = "".join(map(chr, _TITLE_TRIM_CODEPOINTS))
+_TITLE_TRIM_SQL = "char(" + ",".join(map(str, _TITLE_TRIM_CODEPOINTS)) + ")"
+_CONVERSATION_COLUMNS = ("conversation_id, character_id, title, state, created_at_us, "
+                         "updated_at_us, revision, title_revision, next_turn_seq, deleted_at_us, "
+                         "last_rename_op_id, delete_op_id")
 
 REASON_CODES = {
     "CANCELLED": ("activation_failed", "activation_revoked", "user_cancelled", "superseded",
@@ -45,10 +54,10 @@ DDL = {
         migration_sha256 TEXT NOT NULL CHECK (length(migration_sha256) = 64 AND migration_sha256 NOT GLOB '*[^0-9a-f]*'),
         maintenance_id TEXT CHECK (maintenance_id IS NULL OR (length(maintenance_id) = 32 AND maintenance_id NOT GLOB '*[^0-9a-f]*'))
     )""",
-    "conversations": """CREATE TABLE conversations (
+    "conversations": f"""CREATE TABLE conversations (
         conversation_id TEXT PRIMARY KEY COLLATE BINARY CHECK (length(conversation_id) = 32 AND conversation_id NOT GLOB '*[^0-9a-f]*'),
         character_id TEXT NOT NULL COLLATE BINARY CHECK (length(character_id) > 0),
-        title TEXT CHECK (title IS NULL OR (length(trim(title)) BETWEEN 1 AND 80
+        title TEXT CHECK (title IS NULL OR (length(trim(title, {_TITLE_TRIM_SQL})) BETWEEN 1 AND 80
             AND instr(title, char(0)) = 0
             AND instr(title, char(8232)) = 0 AND instr(title, char(8233)) = 0
             AND title NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*'))),
@@ -137,7 +146,7 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _valid_title(title: object) -> bool:
-    return (type(title) is str and 1 <= len(title.strip()) <= 80
+    return (type(title) is str and 1 <= len(title.strip(_TITLE_TRIM_CHARS)) <= 80
             and all(not (ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029")
                     for char in title))
 
@@ -212,20 +221,8 @@ def verify(connection: sqlite3.Connection, expected_store_id: str) -> None:
 
 
 def _verify_domain(connection: sqlite3.Connection) -> None:
-    for row in connection.execute("SELECT conversation_id, character_id, title, state, created_at_us, updated_at_us, revision, title_revision, next_turn_seq, deleted_at_us, last_rename_op_id, delete_op_id FROM conversations"):
-        cid, character, title, state, created, updated, revision, title_revision, next_seq, deleted, rename_op, delete_op = row
-        _require(bool(re.fullmatch(_HEX32, cid)) and bool(character), "conversation identity")
-        _require(type(created) is int and created >= 0 and type(updated) is int and updated >= created, "conversation time")
-        _require(all(type(n) is int and n >= 1 for n in (revision, title_revision, next_seq)), "conversation revision/seq")
-        _require(rename_op is None or bool(re.fullmatch(_HEX32, rename_op)), "rename operation identity")
-        _require((state == "LIVE" and _valid_title(title) and deleted is None and delete_op is None)
-                 or (state == "DELETED" and title is None and type(deleted) is int
-                     and deleted >= created and bool(re.fullmatch(_HEX32, delete_op or ""))), "conversation state")
-        if state == "DELETED":
-            _require(connection.execute("SELECT 1 FROM turns WHERE conversation_id=? LIMIT 1", (cid,)).fetchone() is None,
-                     "deleted conversation retains turn body")
-        maximum = connection.execute("SELECT max(turn_seq) FROM turns WHERE conversation_id=?", (cid,)).fetchone()[0]
-        _require(maximum is None or next_seq > maximum, "next sequence")
+    for row in connection.execute(f"SELECT {_CONVERSATION_COLUMNS} FROM conversations"):
+        _validate_conversation(connection, row)
     for row in connection.execute("SELECT turn_id, conversation_id, turn_seq, status, user_text, user_utf8_bytes, assistant_text, assistant_utf8_bytes, accepted_at_us, terminal_at_us, terminal_op_id, reason_code, context_policy_version, persona_sha256, context_sha256 FROM turns"):
         tid, cid, seq, state, user, user_bytes, assistant, assistant_bytes, accepted, terminal, op, reason, policy, persona, context = row
         _require(bool(re.fullmatch(_HEX32, tid)) and bool(re.fullmatch(_HEX32, cid)), "turn identity")
@@ -246,3 +243,26 @@ def _verify_domain(connection: sqlite3.Connection) -> None:
                  or (state != "PENDING" and type(terminal) is int and terminal >= accepted
                      and bool(re.fullmatch(_HEX32, op or "")) and (reason is None if state == "SUCCEEDED" else reason is not None)),
                  "turn terminal")
+
+
+def _validate_conversation(connection: sqlite3.Connection, row: tuple[object, ...]) -> str:
+    """Check the canonical parent domain within the caller's read snapshot."""
+    cid, character, title, state, created, updated, revision, title_revision, next_seq, deleted, rename_op, delete_op = row
+    _require(type(cid) is str and bool(re.fullmatch(_HEX32, cid))
+             and type(character) is str and bool(character), "conversation identity")
+    _require(type(created) is int and created >= 0 and type(updated) is int and updated >= created,
+             "conversation time")
+    _require(all(type(n) is int and n >= 1 for n in (revision, title_revision, next_seq)),
+             "conversation revision/seq")
+    _require(rename_op is None or (type(rename_op) is str and bool(re.fullmatch(_HEX32, rename_op))),
+             "rename operation identity")
+    _require((state == "LIVE" and _valid_title(title) and deleted is None and delete_op is None)
+             or (state == "DELETED" and title is None and type(deleted) is int
+                 and deleted >= created and type(delete_op) is str
+                 and bool(re.fullmatch(_HEX32, delete_op))), "conversation state")
+    if state == "DELETED":
+        _require(connection.execute("SELECT 1 FROM turns WHERE conversation_id=? LIMIT 1", (cid,)).fetchone() is None,
+                 "deleted conversation retains turn body")
+    maximum = connection.execute("SELECT max(turn_seq) FROM turns WHERE conversation_id=?", (cid,)).fetchone()[0]
+    _require(maximum is None or (type(maximum) is int and next_seq > maximum), "next sequence")
+    return state
