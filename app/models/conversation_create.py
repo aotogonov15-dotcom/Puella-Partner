@@ -131,5 +131,7 @@ class AttemptState(str, Enum):
     SETTLING = "SETTLING"
     RESULT_HELD = "RESULT_HELD"
     DELIVERY_PENDING = "DELIVERY_PENDING"
+    # Worker hooks and Future publication/callbacks returned, successfully or
+    # with failure. Result/history handoff is a separate retirement condition.
     DELIVERY_SETTLED = "DELIVERY_SETTLED"
     RETIRED = "RETIRED"

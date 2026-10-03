@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -108,6 +108,251 @@ def _durable_rows(op: _Operation):
     with sqlite3.connect(database) as connection:
         return (connection.execute("SELECT * FROM conversations").fetchall(),
                 connection.execute("SELECT * FROM turns").fetchall())
+
+
+@pytest.mark.parametrize("blocked_at, outcome", [
+    ("hook", "normal"), ("hook", "cancelled"), ("hook", "hook_failure"),
+    ("publication", "normal"), ("publication", "publication_failure"),
+    ("callback", "normal"), ("callback", "callback_failure"),
+])
+def test_holding_failure_collection_keeps_delivery_owner_until_worker_returns(
+        operation: _Operation, monkeypatch: pytest.MonkeyPatch,
+        blocked_at: str, outcome: str) -> None:
+    op = operation
+    prepared, execute = Event(), Event()
+    entered, release, closing = Event(), Event(), Event()
+    delivery_calls, publications, callbacks, close_errors = [], [], [], []
+    real_hold = getattr(op.owner, f"_hold_{op.kind}_result")
+    holding_failed = False
+
+    def fail_holding_once(*args):
+        nonlocal holding_failed
+        if not holding_failed:
+            holding_failed = True
+            raise MemoryError("single-shot result holding failure")
+        return real_hold(*args)
+
+    def block_delivery():
+        entered.set()
+        assert release.wait(10)
+
+    def hook(event: str) -> None:
+        if event == f"before_{op.kind}_insert":
+            prepared.set()
+            assert execute.wait(10)
+        elif event == f"{op.kind}_delivery_pending":
+            delivery_calls.append(event)
+            if blocked_at == "hook":
+                block_delivery()
+                if outcome == "hook_failure":
+                    raise RuntimeError("synthetic delivery hook failure")
+        elif event == "closing_admitted":
+            closing.set()
+
+    monkeypatch.setattr(op.owner, f"_hold_{op.kind}_result", fail_holding_once)
+    monkeypatch.setattr(op.owner, "_hook", hook)
+    submitted = op.submit(op.command)
+    assert prepared.wait(10)
+    real_publish = submitted.future.set_result
+
+    def publish(value):
+        publications.append(value)
+        if blocked_at == "publication":
+            block_delivery()
+            if outcome == "publication_failure":
+                raise MemoryError("synthetic Future publication failure")
+        real_publish(value)
+
+    def callback(future):
+        # Future.done() and even acknowledgement are not callback return proof.
+        if future.cancelled():
+            return
+        callbacks.append(future.result())
+        if blocked_at == "callback":
+            block_delivery()
+            if outcome == "callback_failure":
+                raise SystemExit("synthetic callback failure")
+
+    monkeypatch.setattr(submitted.future, "set_result", publish)
+    submitted.future.add_done_callback(callback)
+    if outcome == "cancelled":
+        assert submitted.future.cancel()
+
+    def close():
+        try:
+            op.owner.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    closer = Thread(target=close)
+    execute.set()
+    try:
+        assert entered.wait(10)
+        owned = op.attempts[submitted.attempt_id]
+        original = owned.result if op.kind == "initial" else owned.receipt
+        before = _durable_rows(op)
+        assert op.receipt(original).attempt_durability is AttemptDurability.COMMITTED
+        assert op.status(submitted.attempt_id)[1].value == "RESULT_HOLDING_FAILED"
+        recovered = op.collect(submitted.attempt_id)  # this thread is not the worker
+        assert recovered is original
+        assert owned.state is AttemptState.DELIVERY_PENDING
+        assert op.attempts[submitted.attempt_id] is owned
+        assert op.index[op.command.logical_identity] == submitted.attempt_id
+        assert submitted.attempt_id in op.pending()
+        if op.kind == "initial":
+            assert op.owner.collect_initial_history_input(submitted.attempt_id) is original.history_input
+            assert owned.receipt_handed_off and owned.history_handed_off
+        else:
+            assert owned.handed_off
+        assert op.collect(submitted.attempt_id) is recovered  # idempotent pending handoff
+        closer.start()
+        assert closing.wait(10)
+        assert closer.is_alive() and not op.owner._physical_closed
+        assert op.owner.phase is StoragePhase.CLOSING
+        assert op.attempts[submitted.attempt_id] is owned
+    finally:
+        execute.set()
+        release.set()
+        if closer.ident is not None:
+            closer.join(10)
+    assert not closer.is_alive() and close_errors == []
+    assert op.owner.phase is StoragePhase.CLOSED
+    assert owned.state is AttemptState.RETIRED
+    assert owned.delivery_failure.value == (
+        "RESULT_DELIVERY_FAILED" if outcome in (
+            "cancelled", "hook_failure", "publication_failure", "callback_failure")
+        else "RESULT_HOLDING_FAILED")
+    assert op.attempts == {} and op.index == {}
+    assert op.owner._private_initial_history == {}
+    assert _durable_rows(op) == before
+    assert len(delivery_calls) == 1
+    assert len(publications) == (0 if outcome == "hook_failure" else 1)
+    assert len(callbacks) == (0 if outcome in ("cancelled", "hook_failure", "publication_failure") else 1)
+    if callbacks:
+        assert submitted.future.result(10) is recovered
+
+
+def test_holding_failure_cannot_make_incident_drain_skip_undelivered_result(
+        operation: _Operation, monkeypatch: pytest.MonkeyPatch) -> None:
+    op = operation
+    real_deliver = getattr(op.owner, f"_deliver_{op.kind}_result")
+    delivery_entries = []
+
+    def fail_holding(*args):
+        raise MemoryError("synthetic holder failure")
+
+    def interrupted_delivery_entry(attempt_id):
+        delivery_entries.append(attempt_id)
+        if len(delivery_entries) == 1:
+            with op.owner._lock:
+                op.attempts[attempt_id].state = AttemptState.DELIVERY_PENDING
+            raise MemoryError("synthetic interrupted delivery entry")
+        real_deliver(attempt_id)
+
+    monkeypatch.setattr(op.owner, f"_hold_{op.kind}_result", fail_holding)
+    monkeypatch.setattr(op.owner, f"_deliver_{op.kind}_result", interrupted_delivery_entry)
+    submitted = op.submit(op.command)
+    assert op.owner._settlement_attempt.wait(10)
+    assert len(delivery_entries) == 2
+    result = submitted.future.result(10)
+    assert op.receipt(result).attempt_durability is AttemptDurability.COMMITTED
+    if op.kind == "initial":
+        assert op.owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+    op.owner.close()
+    assert op.owner.phase is StoragePhase.CLOSED
+    assert op.attempts == {} and op.index == {}
+
+
+@pytest.mark.parametrize("callback_failure", [False, True])
+def test_future_acknowledgement_keeps_owner_through_blocked_callback(
+        operation: _Operation, callback_failure: bool,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    op = operation
+    prepared, execute, entered, release = Event(), Event(), Event(), Event()
+    callbacks = []
+
+    def hook(event: str) -> None:
+        if event == f"before_{op.kind}_insert":
+            prepared.set()
+            assert execute.wait(10)
+
+    monkeypatch.setattr(op.owner, "_hook", hook)
+    submitted = op.submit(op.command)
+    assert prepared.wait(10)
+
+    def callback(future):
+        callbacks.append(future.result())
+        entered.set()
+        assert release.wait(10)
+        if callback_failure:
+            raise SystemExit("synthetic callback escape after acknowledgement")
+
+    submitted.future.add_done_callback(callback)
+    execute.set()
+    try:
+        assert entered.wait(10)
+        assert submitted.future.done()
+        result = submitted.future.result(10)
+        assert result is callbacks[0]
+        owned = op.attempts[submitted.attempt_id]
+        assert op.status(submitted.attempt_id) == (AttemptState.DELIVERY_PENDING, None)
+        if op.kind == "initial":
+            assert op.owner.collect_initial_history_input(submitted.attempt_id) is result.history_input
+        assert op.attempts[submitted.attempt_id] is owned
+        assert op.index[op.command.logical_identity] == submitted.attempt_id
+        assert owned.state is AttemptState.DELIVERY_PENDING
+    finally:
+        release.set()
+    op.owner.close()
+    assert op.owner.phase is StoragePhase.CLOSED
+    assert owned.state is AttemptState.RETIRED
+    assert (owned.delivery_failure.value if owned.delivery_failure else None) == (
+        "RESULT_DELIVERY_FAILED" if callback_failure else None)
+    assert len(callbacks) == 1
+    assert submitted.future.result(10) is result
+    assert op.attempts == {} and op.index == {}
+
+
+@pytest.mark.parametrize("delivery_failure", [False, True])
+def test_worker_retirement_retry_after_collection_during_holding_failure(
+        operation: _Operation, monkeypatch: pytest.MonkeyPatch,
+        delivery_failure: bool) -> None:
+    op = operation
+    entered, release = Event(), Event()
+
+    def fail_holding(*args):
+        raise MemoryError("synthetic holding failure")
+
+    def hook(event: str) -> None:
+        if event == f"{op.kind}_delivery_pending":
+            entered.set()
+            assert release.wait(10)
+            if delivery_failure:
+                raise RuntimeError("synthetic delivery failure after collection")
+
+    monkeypatch.setattr(op.owner, f"_hold_{op.kind}_result", fail_holding)
+    monkeypatch.setattr(op.owner, "_hook", hook)
+    submitted = op.submit(op.command)
+    try:
+        assert entered.wait(10)
+        owned = op.attempts[submitted.attempt_id]
+        original = op.collect(submitted.attempt_id)
+        if op.kind == "initial":
+            assert op.owner.collect_initial_history_input(submitted.attempt_id) is original.history_input
+        _single_hash_failure(op, monkeypatch, fail_on=2)
+    finally:
+        release.set()
+    assert op.owner._settlement_attempt.wait(10)
+    assert owned.state is AttemptState.DELIVERY_SETTLED
+    assert op.attempts[submitted.attempt_id] is owned
+    assert op.index[op.command.logical_identity] == submitted.attempt_id
+    with pytest.raises(RuntimeError, match="result delivery pending"):
+        op.owner.close()
+    assert op.collect(submitted.attempt_id) is original
+    assert op.attempts == {} and op.index == {}
+    assert owned.state is AttemptState.RETIRED
+    op.owner.close()
+    assert op.owner.phase is StoragePhase.CLOSED
 
 
 @pytest.mark.parametrize("delivery", ["normal", "cancelled", "failed", "replay"])

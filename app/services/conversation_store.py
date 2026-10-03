@@ -102,6 +102,7 @@ class _CreateAttempt:
     logical_identity: tuple[object, ConversationId]
     state: AttemptState = AttemptState.ADMITTED
     receipt: CreateReceipt | None = None
+    # Diagnostic only: holding/publication failure is not delivery return proof.
     delivery_failure: CreateReason | None = None
     handed_off: bool = False
 
@@ -130,6 +131,7 @@ class _InitialAttempt:
     logical_identity: tuple[InitialCommandKind, TurnId]
     state: AttemptState = AttemptState.ADMITTED
     result: InitialResult | None = None
+    # Diagnostic only: holding/publication failure is not delivery return proof.
     delivery_failure: InitialReason | None = None
     receipt_handed_off: bool = False
     history_handed_off: bool = False
@@ -147,6 +149,8 @@ def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
     # its result are still registered and retryable. A failure must not mark
     # the attempt RETIRED or discard its duplicate-admission reservation.
     attempt = attempts[attempt_id]
+    if attempt.state is not AttemptState.DELIVERY_SETTLED:
+        raise RuntimeError("storage delivery responsibility is still executing")
     if by_logical.get(logical_identity) != attempt_id:
         raise RuntimeError("storage logical identity ownership mismatch")
     del by_logical[logical_identity]
@@ -1389,9 +1393,7 @@ class _StorageThread(QThread):
                 if attempt is None:
                     return
                 receipt = attempt.receipt
-                if (attempt.state is AttemptState.DELIVERY_SETTLED or
-                        (attempt.state is AttemptState.DELIVERY_PENDING
-                         and attempt.delivery_failure is not None)):
+                if attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
             if receipt is None:
                 receipt = job.fallback
@@ -1408,9 +1410,7 @@ class _StorageThread(QThread):
                 if attempt is None:
                     return
                 result = attempt.result
-                if (attempt.state is AttemptState.DELIVERY_SETTLED or
-                        (attempt.state is AttemptState.DELIVERY_PENDING
-                         and attempt.delivery_failure is not None)):
+                if attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
             if result is None:
                 result = job.fallback
@@ -1613,8 +1613,7 @@ class ConversationStore:
                      or attempt.history_handed_off or history_handoff)):
             self._retire_initial_locked(attempt_id)
 
-    def _handoff_initial_receipt_locked(self, attempt: _InitialAttempt, *,
-                                       settle_delivery: bool = False) -> None:
+    def _handoff_initial_receipt_locked(self, attempt: _InitialAttempt) -> None:
         assert attempt.result is not None
         # Bind the holder and canonical str ID while the exact owner is still
         # registered. Never run a caller-supplied ID's hash after retirement.
@@ -1626,8 +1625,6 @@ class ConversationStore:
         # of these successful-handoff effects, leaving result/history retryable.
         attempt.receipt_handed_off = True
         if holder is not None:
-            if settle_delivery:
-                holder.delivery_settled = True
             holder.result_handed_off = True
             if holder.physical_settled and holder.delivery_settled:
                 del self._private_initial_history[attempt_id]
@@ -1651,11 +1648,13 @@ class ConversationStore:
         except BaseException:
             with self._lock:
                 attempt.delivery_failure = InitialReason.RESULT_DELIVERY_FAILED
-            return
-        with self._lock:
-            attempt.state = AttemptState.DELIVERY_SETTLED
-            self._settle_private_initial_delivery_locked(attempt_id)
-            self._try_retire_initial_locked(attempt_id)
+        finally:
+            # Only the worker returning from hooks/publication/callbacks can
+            # settle delivery, including failure. Collection is independent.
+            with self._lock:
+                attempt.state = AttemptState.DELIVERY_SETTLED
+                self._settle_private_initial_delivery_locked(attempt_id)
+                self._try_retire_initial_locked(attempt_id)
 
     def collect_initial_result(self, attempt_id: str) -> InitialResult:
         """Recover a cancelled/lost Future and hand off its detached receipt."""
@@ -1665,11 +1664,10 @@ class ConversationStore:
                 raise LookupError("initial result is not held")
             if not (attempt.state is AttemptState.DELIVERY_SETTLED or
                     (attempt.state is AttemptState.DELIVERY_PENDING
-                     and attempt.delivery_failure is not None)):
+                     and attempt.delivery_failure is InitialReason.RESULT_HOLDING_FAILED)):
                 raise RuntimeError("initial delivery is still executing")
             result = attempt.result
-            attempt.state = AttemptState.DELIVERY_SETTLED
-            self._handoff_initial_receipt_locked(attempt, settle_delivery=True)
+            self._handoff_initial_receipt_locked(attempt)
             return result
 
     def collect_initial_history_input(self, attempt_id: str) -> InitialHistoryInput:
@@ -1678,7 +1676,8 @@ class ConversationStore:
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is None or attempt.result is None or attempt.result.history_input is None:
                 raise LookupError("original history input is not held")
-            if attempt.state is not AttemptState.DELIVERY_SETTLED:
+            if (attempt.state is not AttemptState.DELIVERY_SETTLED
+                    and not attempt.receipt_handed_off):
                 raise RuntimeError("initial result delivery is unsettled")
             history = attempt.result.history_input
             self._try_retire_initial_locked(attempt.result.receipt.attempt_id,
@@ -1717,9 +1716,14 @@ class ConversationStore:
             attempt = self._create_attempts.get(attempt_id)
             if attempt is None:
                 return
-            if attempt.state is AttemptState.DELIVERY_SETTLED:
-                self._retire_create_locked(attempt_id)
-            attempt.handed_off = True
+            self._handoff_create_result_locked(attempt)
+
+    def _handoff_create_result_locked(self, attempt: _CreateAttempt) -> None:
+        assert attempt.receipt is not None
+        if attempt.state is AttemptState.DELIVERY_SETTLED:
+            self._retire_create_locked(attempt.receipt.attempt_id)
+        # Preserve retryability if the fallible retirement above did not finish.
+        attempt.handed_off = True
 
     def _deliver_create_result(self, attempt_id: str) -> None:
         with self._lock:
@@ -1735,11 +1739,11 @@ class ConversationStore:
         except BaseException:
             with self._lock:
                 attempt.delivery_failure = CreateReason.RESULT_DELIVERY_FAILED
-            return
-        with self._lock:
-            attempt.state = AttemptState.DELIVERY_SETTLED
-            if attempt.handed_off:
-                self._retire_create_locked(attempt_id)
+        finally:
+            with self._lock:
+                attempt.state = AttemptState.DELIVERY_SETTLED
+                if attempt.handed_off:
+                    self._retire_create_locked(attempt_id)
 
     def collect_create_result(self, attempt_id: str) -> CreateReceipt:
         """Explicit handoff when the public Future was cancelled or delivery failed."""
@@ -1749,11 +1753,10 @@ class ConversationStore:
                 raise LookupError("create result is not held")
             if not (attempt.state is AttemptState.DELIVERY_SETTLED or
                     (attempt.state is AttemptState.DELIVERY_PENDING
-                     and attempt.delivery_failure is not None)):
+                     and attempt.delivery_failure is CreateReason.RESULT_HOLDING_FAILED)):
                 raise RuntimeError("create delivery is still executing")
             receipt = attempt.receipt
-            attempt.state = AttemptState.DELIVERY_SETTLED
-            self._retire_create_locked(attempt_id)
+            self._handoff_create_result_locked(attempt)
             return receipt
 
     def create_attempt_status(self, attempt_id: str) -> tuple[AttemptState, CreateReason | None] | None:

@@ -415,7 +415,7 @@ def test_unknown_cancelled_delivery_survives_failed_physical_close(
     assert owner.phase is StoragePhase.CLOSING
     assert owner._thread.isRunning() and owner in storage._active_stores
     assert owner.create_attempt_status(submitted.attempt_id) == (
-        AttemptState.DELIVERY_PENDING, Reason.RESULT_DELIVERY_FAILED)
+        AttemptState.DELIVERY_SETTLED, Reason.RESULT_DELIVERY_FAILED)
     receipt = owner.collect_create_result(submitted.attempt_id)
     assert (receipt.attempt_durability, receipt.stage, receipt.reason) == (
         Durability.UNKNOWN, WriteStage.COMMIT_ATTEMPTED, Reason.COMMIT_UNKNOWN)
@@ -713,7 +713,7 @@ def test_durable_result_held_when_public_delivery_fails(
         owner.close()
     assert owner.phase is StoragePhase.CLOSING
     assert owner.create_attempt_status(created.attempt_id) == (
-        AttemptState.DELIVERY_PENDING, Reason.RESULT_DELIVERY_FAILED)
+        AttemptState.DELIVERY_SETTLED, Reason.RESULT_DELIVERY_FAILED)
     receipt = owner.collect_create_result(created.attempt_id)
     assert receipt.attempt_durability is Durability.COMMITTED
     assert receipt.reason is Reason.NEW_COMMIT

@@ -654,7 +654,7 @@ def test_incident_drain_mixed_accepted_work_preserves_delivery_responsibility(
         assert second.future.done()
     else:
         assert owner.initial_attempt_status(second.attempt_id) == (
-            AttemptState.DELIVERY_PENDING, Reason.RESULT_DELIVERY_FAILED)
+            AttemptState.DELIVERY_SETTLED, Reason.RESULT_DELIVERY_FAILED)
     with pytest.raises(storage.StorageClosedError):
         history.result(10)
     for job in [first, second, last]:
@@ -963,6 +963,112 @@ def _track_captured_body(app: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(storage, "_history_rows", tracked_history)
     return captured
+
+
+@pytest.mark.parametrize("delivery", ["normal", "cancelled", "failed"])
+def test_unknown_holding_failure_collection_waits_for_delivery_and_physical_close(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+    entered, release = Event(), Event()
+    physical_entered, physical_release, closing = Event(), Event(), Event()
+    close_errors = []
+
+    class LostAckCloseGate(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            if active:
+                raise sqlite3.OperationalError("synthetic initial commit ack loss")
+
+        def close(self):
+            if active:
+                physical_entered.set()
+                assert physical_release.wait(10)
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect", lambda *args, **kwargs:
+                        real_connect(*args, factory=LostAckCloseGate, **kwargs))
+
+    def hook(event: str) -> None:
+        if event == "initial_delivery_pending":
+            entered.set()
+            assert release.wait(10)
+            if delivery == "failed":
+                raise RuntimeError("synthetic failed initial delivery")
+        elif event == "closing_admitted":
+            closing.set()
+
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    real_hold = owner._hold_initial_result
+    failed = False
+
+    def fail_holding_once(*args):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise MemoryError("single-shot UNKNOWN holding failure")
+        return real_hold(*args)
+
+    monkeypatch.setattr(owner, "_hold_initial_result", fail_holding_once)
+    active = True
+    submitted = owner.write_initial_turn(command(owner))
+
+    def close():
+        try:
+            owner.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    closer = Thread(target=close)
+    try:
+        assert entered.wait(10)
+        if delivery == "cancelled":
+            assert submitted.future.cancel()
+        owned = owner._initial_attempts[submitted.attempt_id]
+        holder = owner._private_initial_history[submitted.attempt_id]
+        recovered = owner.collect_initial_result(submitted.attempt_id)
+        assert recovered is owned.result
+        assert recovered.receipt.attempt_durability is Durability.UNKNOWN
+        assert recovered.history_input is None
+        assert owned.receipt_handed_off and holder.result_handed_off
+        assert owned.state is AttemptState.DELIVERY_PENDING
+        assert not holder.delivery_settled and not holder.physical_settled
+        assert owner._initial_by_logical[owned.logical_identity] == submitted.attempt_id
+        gc.collect()
+        assert captured[0]() is not None
+        closer.start()
+        assert closing.wait(10) and closer.is_alive()
+        release.set()
+        assert physical_entered.wait(10)
+        assert owned.state is AttemptState.RETIRED
+        assert owner._initial_attempts == {} and owner._initial_by_logical == {}
+        assert holder.delivery_settled and not holder.physical_settled
+        assert owner._private_initial_history[submitted.attempt_id] is holder
+        assert closer.is_alive() and not owner._physical_closed
+        holder = None
+        gc.collect()
+        assert captured[0]() is not None  # delivery return alone cannot release UNKNOWN history
+    finally:
+        release.set()
+        physical_release.set()
+        if closer.ident is not None:
+            closer.join(10)
+        else:
+            # Ensure a RED assertion cannot strand this synthetic owner.
+            try:
+                owner.close()
+            except RuntimeError:
+                owner.collect_initial_result(submitted.attempt_id)
+                owner.close()
+    assert not closer.is_alive() and close_errors == []
+    assert owner.phase is StoragePhase.CLOSED
+    assert owner._private_initial_history == {}
+    assert owner._unknown_initial_receipts[submitted.attempt_id] is recovered.receipt
+    gc.collect()
+    assert captured[0]() is None  # result/Future/receipt still exist without the private body
 
 
 @pytest.mark.parametrize("component", ["private holder", "progress holder"])
@@ -1414,7 +1520,21 @@ def test_unknown_private_history_ignores_future_and_delivery_lifetime(
     gc.collect()
     assert captured[0]() is not None
     assert attempt_id in owner._private_initial_history
-    if handoff in ("drop", "after_ack_failure"):
+    if handoff == "after_ack_failure":
+        # The successful acknowledgement and returned delivery end result
+        # responsibility, but UNKNOWN's body still waits for physical close.
+        assert owner.initial_attempt_status(attempt_id) is None
+        holder = owner._private_initial_history[attempt_id]
+        assert holder.result_handed_off and holder.delivery_settled
+        assert not holder.physical_settled
+        holder = None
+        release.set()
+        owner.close()
+        gc.collect()
+        assert captured[0]() is None
+        assert owner._private_initial_history == {}
+        return
+    if handoff == "drop":
         release.set()
         assert owner._settlement_attempt.wait(10)
         with pytest.raises(RuntimeError, match="result delivery pending"):
@@ -1426,7 +1546,7 @@ def test_unknown_private_history_ignores_future_and_delivery_lifetime(
     assert recovered.history_input is None
     recovered = None
     gc.collect()
-    if handoff in ("drop", "after_ack_failure"):
+    if handoff == "drop":
         assert captured[0]() is None  # physical close and delivery are now settled
     else:
         assert captured[0]() is not None  # handoff alone cannot release physical ownership
