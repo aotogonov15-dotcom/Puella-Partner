@@ -1,4 +1,4 @@
-"""C1B/C1C-I retirement ownership in isolated synthetic stores."""
+"""C1B/C1C-I/C1C-T retirement ownership in isolated synthetic stores."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ from threading import Event, Thread
 
 import pytest
 
-from app.models.conversation import ConversationId, TurnId
+from app.models.conversation import ConversationId, TurnId, TurnState
 from app.models.conversation_create import (
     AttemptDurability, AttemptState, CreateConversationCommand,
 )
 from app.models.conversation_initial import InitialTurnCommand
+from app.models.conversation_terminal import TerminalCommandKind, TerminalTurnCommand
 from app.services.conversation_store import ConversationStore, StoragePhase
 
 
@@ -26,19 +27,30 @@ class _Operation:
         self.owner = owner
         self.kind = kind
         assert owner.store_id is not None
-        if kind == "initial":
+        self.mutation_event = f"before_{kind}_insert" if kind != "terminal" else "before_terminal_update"
+        if kind in ("initial", "terminal"):
             owner.create_conversation(CreateConversationCommand(
                 owner.store_id, CID, "character", 100)).future.result(10)
-            self.command = InitialTurnCommand(
+            initial = InitialTurnCommand(
                 owner.store_id, CID, "character", TID, 101,
                 "synthetic user", 14, "recent-pairs-v1", "c" * 64)
-            self.identity = TID
-            self.attempts = owner._initial_attempts
-            self.index = owner._initial_by_logical
-            self.submit = owner.write_initial_turn
-            self.collect = owner.collect_initial_result
-            self.status = owner.initial_attempt_status
-            self.pending = owner.pending_initial_results
+            if kind == "initial":
+                self.command = initial
+                self.identity = TID
+            else:
+                first = owner.write_initial_turn(initial)
+                first.future.result(10)
+                owner.collect_initial_history_input(first.attempt_id)
+                self.command = TerminalTurnCommand(owner.store_id, CID, "character", TID,
+                    "d" * 32, TurnState.SUCCEEDED, 200, None, "reply", 5, "e" * 64)
+                # Hash fault injection at the namespace part of the logical key.
+                self.identity = TerminalCommandKind.TERMINAL_TURN
+            self.attempts = getattr(owner, f"_{kind}_attempts")
+            self.index = getattr(owner, f"_{kind}_by_logical")
+            self.submit = getattr(owner, f"write_{kind}_turn")
+            self.collect = getattr(owner, f"collect_{kind}_result")
+            self.status = getattr(owner, f"{kind}_attempt_status")
+            self.pending = getattr(owner, f"pending_{kind}_results")
         else:
             self.command = CreateConversationCommand(owner.store_id, CID, "character", 100)
             self.identity = CID
@@ -50,7 +62,7 @@ class _Operation:
             self.pending = owner.pending_create_results
 
     def receipt(self, result):
-        return result.receipt if self.kind == "initial" else result
+        return result.receipt if self.kind != "create" else result
 
     def collector(self, attempt_id: str):
         # Confirmed new initial results have two independent handoffs. Exercise
@@ -66,7 +78,7 @@ class _Operation:
         self.owner.read_context_history(CID, before_turn_seq=1).result(10)
 
 
-@pytest.fixture(params=["create", "initial"])
+@pytest.fixture(params=["create", "initial", "terminal"])
 def operation(tmp_path: Path, request):
     owner = ConversationStore(app_root=tmp_path / "PuellaPartner")
     assert owner.start().result(10).ready
@@ -84,6 +96,8 @@ def operation(tmp_path: Path, request):
                 owner._create_by_logical.clear()
                 owner._initial_attempts.clear()
                 owner._initial_by_logical.clear()
+                owner._terminal_attempts.clear()
+                owner._terminal_by_logical.clear()
             owner.close()
 
 
@@ -137,7 +151,7 @@ def test_holding_failure_collection_keeps_delivery_owner_until_worker_returns(
         assert release.wait(10)
 
     def hook(event: str) -> None:
-        if event == f"before_{op.kind}_insert":
+        if event == op.mutation_event:
             prepared.set()
             assert execute.wait(10)
         elif event == f"{op.kind}_delivery_pending":
@@ -189,7 +203,7 @@ def test_holding_failure_collection_keeps_delivery_owner_until_worker_returns(
     try:
         assert entered.wait(10)
         owned = op.attempts[submitted.attempt_id]
-        original = owned.result if op.kind == "initial" else owned.receipt
+        original = owned.result if op.kind != "create" else owned.receipt
         before = _durable_rows(op)
         assert op.receipt(original).attempt_durability is AttemptDurability.COMMITTED
         assert op.status(submitted.attempt_id)[1].value == "RESULT_HOLDING_FAILED"
@@ -272,7 +286,7 @@ def test_future_acknowledgement_keeps_owner_through_blocked_callback(
     callbacks = []
 
     def hook(event: str) -> None:
-        if event == f"before_{op.kind}_insert":
+        if event == op.mutation_event:
             prepared.set()
             assert execute.wait(10)
 
@@ -395,7 +409,7 @@ def test_collection_failure_keeps_exact_owner_and_allows_retry_and_resubmission(
     before = _durable_rows(op)
     collect = op.collector(submitted.attempt_id)
     owned = op.attempts[submitted.attempt_id]
-    original = owned.result if op.kind == "initial" else owned.receipt
+    original = owned.result if op.kind != "create" else owned.receipt
     _single_hash_failure(op, monkeypatch, fail_on)
     with pytest.raises(MemoryError, match="single-shot logical identity"):
         collect()
@@ -403,7 +417,7 @@ def test_collection_failure_keeps_exact_owner_and_allows_retry_and_resubmission(
     assert op.status(submitted.attempt_id)[0] is AttemptState.DELIVERY_SETTLED
     assert submitted.attempt_id in op.pending()
     assert op.index[op.command.logical_identity] == submitted.attempt_id
-    assert (owned.result if op.kind == "initial" else owned.receipt) is original
+    assert (owned.result if op.kind != "create" else owned.receipt) is original
     if op.kind == "initial":
         assert not owned.history_handed_off  # the final history call failed before return
     duplicate = op.receipt(op.submit(op.command).future.result(10))
@@ -447,14 +461,14 @@ def test_close_waits_for_collection_retry_after_retirement_failure(
 def test_future_acknowledgement_failure_can_retry_same_published_result(
         operation: _Operation, monkeypatch: pytest.MonkeyPatch) -> None:
     op = operation
-    if op.kind == "initial":
+    if op.kind != "create":
         first = op.submit(op.command)
         op.barrier()
         op.collector(first.attempt_id)()
     submitted = op.submit(op.command)
     op.barrier()
     owned = op.attempts[submitted.attempt_id]
-    original = owned.result if op.kind == "initial" else owned.receipt
+    original = owned.result if op.kind != "create" else owned.receipt
     _single_hash_failure(op, monkeypatch, fail_on=2)
     with pytest.raises(MemoryError, match="single-shot logical identity"):
         submitted.future.result(10)
@@ -477,7 +491,7 @@ def test_future_acknowledgement_failure_can_retry_same_published_result(
 def test_worker_retirement_failure_preserves_owner_and_drains_cancelled_successor(
         operation: _Operation, monkeypatch: pytest.MonkeyPatch) -> None:
     op = operation
-    if op.kind == "initial":
+    if op.kind != "create":
         first = op.submit(op.command)
         op.barrier()
         op.collector(first.attempt_id)()
@@ -495,6 +509,7 @@ def test_worker_retirement_failure_preserves_owner_and_drains_cancelled_successo
     try:
         successor_command = (replace(op.command, turn_id=TurnId("d" * 32))
                              if op.kind == "initial" else
+                             replace(op.command, terminal_op_id="f" * 32) if op.kind == "terminal" else
                              replace(op.command, conversation_id=ConversationId("d" * 32)))
         successor = op.submit(successor_command)
         assert successor.future.cancel()
@@ -516,7 +531,7 @@ def test_worker_retirement_failure_preserves_owner_and_drains_cancelled_successo
     assert unexecuted.reason.value == "RECOVERY_REQUIRED"
     assert unexecuted.attempt_durability is AttemptDurability.NOT_COMMITTED
     after = _durable_rows(op)
-    if op.kind == "initial":
+    if op.kind != "create":
         assert after == before
     else:
         assert len(after[0]) == 1 and after[1] == []
@@ -545,7 +560,7 @@ def test_final_owner_removal_uses_registered_id_without_caller_hash(
         result = op.collect(submitted.attempt_id)
         assert op.owner.collect_initial_history_input(caller_id) is result.history_input
     else:
-        assert op.collect(caller_id).attempt_durability is AttemptDurability.COMMITTED
+        assert op.receipt(op.collect(caller_id)).attempt_durability is AttemptDurability.COMMITTED
     assert op.attempts == {} and op.index == {}
     op.owner.close()
     assert op.owner.phase is StoragePhase.CLOSED

@@ -8,11 +8,12 @@ from threading import Event, get_ident
 
 import pytest
 
-from app.models.conversation import ConversationId, TurnId
+from app.models.conversation import ConversationId, TurnId, TurnState
 from app.models.conversation_create import (
     AttemptDurability, AttemptState, CreateConversationCommand, CreateReason, WriteStage,
 )
 from app.models.conversation_initial import InitialReason, InitialTurnCommand
+from app.models.conversation_terminal import TerminalReason, TerminalTurnCommand
 from app.services import conversation_schema as schema
 from app.services import conversation_store as storage
 
@@ -45,6 +46,13 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
     assert owner.start().result(10).ready
     parent = CreateConversationCommand(owner.store_id, CID, "character", 100)
     assert owner.create_conversation(parent).future.result(10).attempt_durability is AttemptDurability.COMMITTED
+    if kind == "terminal":
+        for digit in ("0", "1", "2"):
+            initial = owner.write_initial_turn(InitialTurnCommand(
+                owner.store_id, CID, "character", TurnId(digit * 32), 101,
+                "synthetic", 9, "recent-pairs-v1", "d" * 64))
+            initial.future.result(10)
+            owner.collect_initial_history_input(initial.attempt_id)
     monkeypatch.setattr(storage, "_history", hold_worker)
     blocker = owner.read_context_history(CID, before_turn_seq=1)
     assert entered.wait(10)
@@ -52,6 +60,10 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
     queue = thread.commands
 
     def submit(job_kind: str, digit: str):
+        if job_kind == "terminal":
+            return owner.write_terminal_turn(TerminalTurnCommand(
+                owner.store_id, CID, "character", TurnId(digit * 32), digit * 32,
+                TurnState.SUCCEEDED, 200, None, "reply", 5, "e" * 64))
         if job_kind == "initial":
             command = InitialTurnCommand(owner.store_id, CID, "character", TurnId(digit * 32),
                                          101, "synthetic", 9, "recent-pairs-v1", "d" * 64)
@@ -75,9 +87,10 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
         target = accepted[index][1]
         with queue.mutex:
             exact_jobs = {job.attempt_id: job for job in queue.queue
-                          if isinstance(job, (storage._InitialJob, storage._CreateJob))}
+                          if isinstance(job, (storage._InitialJob, storage._CreateJob, storage._TerminalJob))}
             puts_before_fault = queue.unfinished_tasks
         assert all((owner.initial_attempt_status(sub.attempt_id) if job_kind == "initial"
+                    else owner.terminal_attempt_status(sub.attempt_id) if job_kind == "terminal"
                     else owner.create_attempt_status(sub.attempt_id))[0] is AttemptState.QUEUED
                    for job_kind, sub in accepted)
         if delivery == "cancelled":
@@ -182,6 +195,10 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
             if result.history_input is not None:
                 assert owner.collect_initial_history_input(sub.attempt_id) is result.history_input
             assert owner.initial_attempt_status(sub.attempt_id) is None
+        elif job_kind == "terminal":
+            result = owner.collect_terminal_result(sub.attempt_id)
+            receipt = result.receipt
+            assert owner.terminal_attempt_status(sub.attempt_id) is None
         else:
             result = receipt = owner.collect_create_result(sub.attempt_id)
             assert owner.create_attempt_status(sub.attempt_id) is None
@@ -196,6 +213,7 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
         if not executed:
             assert receipt.stage is WriteStage.ADMISSION
             assert receipt.reason is (InitialReason.RECOVERY_REQUIRED if job_kind == "initial"
+                                      else TerminalReason.RECOVERY_REQUIRED if job_kind == "terminal"
                                       else CreateReason.RECOVERY_REQUIRED)
             if job_kind == "initial":
                 assert result.history_input is None
@@ -204,13 +222,15 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
     assert owner._initial_by_logical == owner._create_by_logical == {}
     assert owner._private_initial_history == {}
     assert owner._unknown_initial_receipts == owner._unknown_initial_commands == owner._unknown_receipts == {}
+    assert owner._terminal_attempts == owner._terminal_by_logical == {}
+    assert owner._unknown_terminal_receipts == owner._unknown_terminal_commands == {}
     owner.close()
     owner.close()
     assert owner.phase is storage.StoragePhase.CLOSED
     assert owner not in storage._active_stores
 
 
-@pytest.mark.parametrize("kind", ["initial", "create"])
+@pytest.mark.parametrize("kind", ["initial", "create", "terminal"])
 @pytest.mark.parametrize("route", ["normal", "incident"])
 @pytest.mark.parametrize("index", [0, 1, 2], ids=["head", "middle", "tail"])
 @pytest.mark.parametrize("boundary", ["notify", "get-postprocess"])
@@ -220,7 +240,7 @@ def test_accepted_dequeue_failure_preserves_exact_job_and_successors(
     _exercise_fault(tmp_path, monkeypatch, kind=kind, route=route, boundary=boundary, index=index)
 
 
-@pytest.mark.parametrize("kind", ["initial", "create"])
+@pytest.mark.parametrize("kind", ["initial", "create", "terminal"])
 @pytest.mark.parametrize("route", ["normal", "incident"])
 @pytest.mark.parametrize("delivery", ["normal", "cancelled", "failed"])
 def test_dequeue_failure_with_close_retry_and_delivery_fault(
@@ -229,7 +249,7 @@ def test_dequeue_failure_with_close_retry_and_delivery_fault(
                     delivery=delivery, close_retry=True)
 
 
-@pytest.mark.parametrize("kind", ["initial", "create"])
+@pytest.mark.parametrize("kind", ["initial", "create", "terminal"])
 @pytest.mark.parametrize("boundary", ["notify", "get-postprocess"])
 @pytest.mark.parametrize("fault_type", [MemoryError, storage.Empty])
 def test_finalizer_dequeue_fault_cannot_claim_physical_close_with_an_active_job(

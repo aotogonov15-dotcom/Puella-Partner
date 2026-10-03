@@ -1,4 +1,4 @@
-"""C1A storage ownership with C1B typed Conversation-create writes.
+"""C1A storage ownership with typed create, initial and terminal writes.
 
 Importing this module has no filesystem, Qt application, thread, or SQLite effect.
 The control slot is ``parent(A)/.PuellaPartner.conversations.intent.v1``.  Its
@@ -35,6 +35,11 @@ from app.models.conversation_initial import (
     InitialTurnCommand, InitialCommandKind, InitialEvidence, InitialHistoryInput,
     InitialInterpretation, InitialObservation, InitialReason, InitialReceipt,
     InitialResult, InvalidInitialCommand, ParentObservation, TurnObservation,
+)
+from app.models.conversation_terminal import (
+    InvalidTerminalCommand, TerminalCommandKind, TerminalEvidence,
+    TerminalInterpretation, TerminalObservation, TerminalReason, TerminalReceipt,
+    TerminalResult, TerminalTurnCommand,
 )
 from app.services import conversation_schema as schema
 
@@ -137,12 +142,40 @@ class _InitialAttempt:
     history_handed_off: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class TerminalSubmission:
+    attempt_id: str
+    future: Future[TerminalResult]
+
+
+class _TerminalFuture(Future[TerminalResult]):
+    def __init__(self, acknowledge: Callable[[], None]) -> None:
+        super().__init__()
+        self._acknowledge = acknowledge
+
+    def result(self, timeout: float | None = None) -> TerminalResult:
+        result = super().result(timeout)
+        self._acknowledge()
+        return result
+
+
+@dataclass(slots=True)
+class _TerminalAttempt:
+    command: TerminalTurnCommand
+    future: Future[TerminalResult]
+    logical_identity: tuple[TerminalCommandKind, str]
+    state: AttemptState = AttemptState.ADMITTED
+    result: TerminalResult | None = None
+    delivery_failure: TerminalReason | None = None
+    handed_off: bool = False
+
+
 @dataclass(slots=True)
 class _WriteAdmission:
     # This exact owner is registered before any attempt/index/reservation is
     # changed. It survives failed rollback AND failed Future publication.
     attempt_id: str
-    attempt: _CreateAttempt | _InitialAttempt
+    attempt: _CreateAttempt | _InitialAttempt | _TerminalAttempt
     attempts: dict
     by_logical: dict
     reservations: tuple[tuple[dict, object], ...]
@@ -156,7 +189,7 @@ class _WriteAdmission:
     completion_failure: BaseException | None = None
 
 
-_RetiringAttempt = TypeVar("_RetiringAttempt", _CreateAttempt, _InitialAttempt)
+_RetiringAttempt = TypeVar("_RetiringAttempt", _CreateAttempt, _InitialAttempt, _TerminalAttempt)
 _LogicalKey = TypeVar("_LogicalKey")
 
 
@@ -795,7 +828,7 @@ def _validated_turn(row: tuple[object, ...], parent: tuple[object, ...]) -> Turn
     return state
 
 
-def _initial_snapshot(connection: sqlite3.Connection, command: InitialTurnCommand,
+def _initial_snapshot(connection: sqlite3.Connection, command: InitialTurnCommand | TerminalTurnCommand,
                       verified_store_id: str) -> tuple[tuple[object, ...] | None,
                                                        tuple[object, ...] | None,
                                                        ParentObservation, TurnObservation]:
@@ -1009,6 +1042,224 @@ def _inspect_initial(connection: sqlite3.Connection, command: InitialTurnCommand
         raise
 
 
+def _terminal_result(command: TerminalTurnCommand, session_id: str, attempt_id: str,
+                     durability: AttemptDurability, evidence: TerminalEvidence,
+                     interpretation: TerminalInterpretation, reason: TerminalReason,
+                     stage: WriteStage, *, actual_store_id: str | None = None,
+                     parent: ParentObservation = ParentObservation.NOT_OBSERVED,
+                     turn: TurnObservation = TurnObservation.NOT_OBSERVED) -> TerminalResult:
+    return TerminalResult(TerminalReceipt(
+        command.kind, command.logical_identity, command.expected_store_id,
+        actual_store_id, session_id, attempt_id, command.conversation_id,
+        command.character_id, command.turn_id, command.terminal_op_id,
+        command.terminal_state, command.terminal_at_us, command.reason_code,
+        command.assistant_utf8_bytes, command.context_sha256, durability, evidence,
+        interpretation, reason, stage), TerminalObservation(parent, turn))
+
+
+@dataclass(slots=True)
+class _TerminalProgress:
+    stage: WriteStage = WriteStage.PRECHECK
+    actual_store_id: str | None = None
+    prepared_result: TerminalResult | None = None
+
+    def reach(self, stage: WriteStage) -> None:
+        if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
+            self.stage = stage
+
+
+class _TerminalRejection(Exception):
+    def __init__(self, reason: TerminalReason, parent: ParentObservation,
+                 turn: TurnObservation):
+        self.reason, self.parent, self.turn = reason, parent, turn
+
+
+def _classify_terminal(connection: sqlite3.Connection, command: TerminalTurnCommand,
+                       session_id: str, attempt_id: str, verified_store_id: str,
+                       stage: WriteStage, *, reconciliation: bool = False
+                       ) -> tuple[TerminalResult | None, tuple | None, tuple | None]:
+    parent, turn, parent_state, turn_state = _initial_snapshot(connection, command, verified_store_id)
+    # Validate a store-wide operation binding independently of the requested
+    # target. A malformed bound row is recovery, never an ordinary conflict.
+    bound = connection.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE terminal_op_id=?",
+                               (command.terminal_op_id,)).fetchone()
+    bound_parent = None
+    if bound is not None:
+        bound_parent = connection.execute(
+            f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+            (bound[1],)).fetchone()
+        if bound_parent is None:
+            raise schema.StoreVerificationError("terminal operation parent missing")
+        schema._validate_conversation(connection, bound_parent)
+        _validated_turn(bound, bound_parent)
+
+    def result(evidence: TerminalEvidence, interpretation: TerminalInterpretation,
+               reason: TerminalReason) -> tuple[TerminalResult, tuple | None, tuple | None]:
+        return (_terminal_result(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                                 evidence, interpretation, reason, stage,
+                                 actual_store_id=verified_store_id, parent=parent_state,
+                                 turn=turn_state), parent, turn)
+
+    if bound is not None and (bound[0] != command.turn_id.value
+            or bound[1] != command.conversation_id.value or bound_parent[1] != command.character_id):
+        return result(TerminalEvidence.OPERATION_CONFLICT, TerminalInterpretation.CONFLICT,
+                      TerminalReason.TERMINAL_OP_TARGET_CONFLICT)
+    if parent is None:
+        return result(TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+                      TerminalReason.PARENT_ABSENT)
+    if parent[1] != command.character_id or (turn is not None and turn[1] != parent[0]):
+        return result(TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+                      TerminalReason.OWNER_MISMATCH)
+    if parent_state is ParentObservation.DELETED:
+        return result(TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+                      TerminalReason.PARENT_DELETED)
+    if turn is None:
+        return result(TerminalEvidence.ABSENT_AT_OBSERVATION if reconciliation else TerminalEvidence.UNDETERMINED,
+                      TerminalInterpretation.ABSENCE_CONFIRMED if reconciliation else TerminalInterpretation.REJECTED,
+                      TerminalReason.ABSENCE_CONFIRMED if reconciliation else TerminalReason.TARGET_ABSENT)
+    if turn_state is not TurnObservation.PENDING:
+        if turn[10] != command.terminal_op_id:
+            return result(TerminalEvidence.OPERATION_CONFLICT, TerminalInterpretation.CONFLICT,
+                          TerminalReason.TERMINAL_DECISION_CONFLICT)
+        same = (turn[3] == command.terminal_state.value and turn[9] == command.terminal_at_us
+                and turn[11] == command.reason_code and turn[6] == command.assistant_text
+                and turn[7] == command.assistant_utf8_bytes and turn[14] == command.context_sha256)
+        return result(TerminalEvidence.CONFIRMED if same else TerminalEvidence.OPERATION_CONFLICT,
+                      TerminalInterpretation.EXACT_PRIOR_COMMIT if same else TerminalInterpretation.CONFLICT,
+                      TerminalReason.EXACT_REPLAY if same else TerminalReason.TERMINAL_PAYLOAD_CONFLICT)
+    if reconciliation:
+        return result(TerminalEvidence.PENDING_AT_OBSERVATION, TerminalInterpretation.PENDING_OBSERVED,
+                      TerminalReason.PENDING_OBSERVED)
+    return None, parent, turn
+
+
+def _execute_terminal(connection: sqlite3.Connection, command: TerminalTurnCommand,
+                      session_id: str, attempt_id: str, verified_store_id: str,
+                      hook: Callable[[str], None], settling: Callable[[], None],
+                      progress: _TerminalProgress) -> tuple[TerminalResult, bool]:
+    began, inspecting = False, True
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        began = True
+        progress.reach(WriteStage.TRANSACTION_ACTIVE)
+        actual = connection.execute("SELECT store_id FROM store_meta WHERE singleton=1").fetchone()
+        if actual is not None and len(actual) == 1 and type(actual[0]) is str:
+            progress.actual_store_id = actual[0]
+        if actual != (verified_store_id,):
+            raise schema.StoreVerificationError("store identity changed")
+        if actual[0] != command.expected_store_id:
+            raise _TerminalRejection(TerminalReason.STORE_ID_MISMATCH, ParentObservation.NOT_OBSERVED,
+                                     TurnObservation.NOT_OBSERVED)
+        classified, parent, turn = _classify_terminal(
+            connection, command, session_id, attempt_id, verified_store_id, progress.stage)
+        if classified is not None:
+            settling()
+            if not _settle_rollback(connection):
+                raise RuntimeError("terminal classification rollback unconfirmed")
+            return classified, False
+        assert parent is not None and turn is not None
+        inspecting = False
+        if (command.terminal_at_us < turn[8]
+                or (turn[14] is not None and command.context_sha256 != turn[14])
+                or (command.terminal_state in (TurnState.SUCCEEDED, TurnState.FAILED)
+                    and command.context_sha256 is None)):
+            raise _TerminalRejection(TerminalReason.INVALID_COMMAND, ParentObservation.LIVE,
+                                     TurnObservation.PENDING)
+        revision = parent[6]
+        if type(revision) is not int or not 1 <= revision <= 2**63 - 1:
+            raise schema.StoreVerificationError("revision domain")
+        if revision == 2**63 - 1:
+            raise _TerminalRejection(TerminalReason.REVISION_EXHAUSTED, ParentObservation.LIVE,
+                                     TurnObservation.PENDING)
+        hook("before_terminal_update")
+        now = time_ns() // 1000
+        if type(now) is not int or not 0 <= now <= 2**63 - 1:
+            raise _TerminalRejection(TerminalReason.MUTATION_CLOCK_INVALID, ParentObservation.LIVE,
+                                     TurnObservation.PENDING)
+        changed = connection.execute(
+            "UPDATE turns SET status=?, assistant_text=?, assistant_utf8_bytes=?, terminal_at_us=?, "
+            "terminal_op_id=?, reason_code=?, context_sha256=? "
+            "WHERE turn_id=? AND conversation_id=? AND status='PENDING'",
+            (command.terminal_state.value, command.assistant_text, command.assistant_utf8_bytes,
+             command.terminal_at_us, command.terminal_op_id, command.reason_code, command.context_sha256,
+             command.turn_id.value, command.conversation_id.value))
+        progress.reach(WriteStage.MUTATION_APPLIED)
+        if changed.rowcount != 1:
+            raise schema.StoreVerificationError("terminal target changed")
+        hook("before_terminal_parent_update")
+        changed = connection.execute(
+            "UPDATE conversations SET revision=?, updated_at_us=? "
+            "WHERE conversation_id=? AND character_id=? AND state='LIVE' AND revision=?",
+            (revision + 1, max(parent[5], now), command.conversation_id.value,
+             command.character_id, revision))
+        if changed.rowcount != 1:
+            raise schema.StoreVerificationError("parent changed during terminal write")
+        # Reserve the complete success value before COMMIT. No allocation after
+        # a confirmed commit may lose its durable evidence.
+        progress.prepared_result = _terminal_result(
+            command, session_id, attempt_id, AttemptDurability.COMMITTED, TerminalEvidence.CONFIRMED,
+            TerminalInterpretation.NEW_COMMIT, TerminalReason.NEW_COMMIT, WriteStage.COMMIT_CONFIRMED,
+            actual_store_id=verified_store_id, parent=ParentObservation.LIVE,
+            turn=TurnObservation(command.terminal_state.value))
+        hook("before_terminal_commit")
+        settling()
+        progress.reach(WriteStage.COMMIT_ATTEMPTED)
+        connection.commit()
+        progress.stage = WriteStage.COMMIT_CONFIRMED
+        return progress.prepared_result, False
+    except _TerminalRejection as rejected:
+        settling()
+        if not _settle_rollback(connection):
+            return _terminal_result(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                                    TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
+                                    TerminalReason.PHYSICAL_SETTLEMENT_FAILED, progress.stage,
+                                    actual_store_id=progress.actual_store_id), True
+        return _terminal_result(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                                TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+                                rejected.reason, progress.stage, actual_store_id=progress.actual_store_id,
+                                parent=rejected.parent, turn=rejected.turn), False
+    except BaseException as exc:
+        if progress.stage is WriteStage.COMMIT_CONFIRMED:
+            assert progress.prepared_result is not None
+            return progress.prepared_result, True
+        if progress.stage is WriteStage.COMMIT_ATTEMPTED:
+            try:
+                active = connection.in_transaction
+            except BaseException:
+                active = None
+            if active is not True:
+                return _terminal_result(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                                        TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
+                                        TerminalReason.COMMIT_UNKNOWN, progress.stage,
+                                        actual_store_id=progress.actual_store_id), True
+        settling()
+        if not _settle_rollback(connection):
+            return _terminal_result(command, session_id, attempt_id, AttemptDurability.UNKNOWN,
+                                    TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
+                                    TerminalReason.PHYSICAL_SETTLEMENT_FAILED, progress.stage,
+                                    actual_store_id=progress.actual_store_id), True
+        recovery = isinstance(exc, schema.StoreVerificationError) or (began and inspecting)
+        return _terminal_result(command, session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                                TerminalEvidence.UNDETERMINED,
+                                TerminalInterpretation.UNRESOLVED if recovery else TerminalInterpretation.REJECTED,
+                                TerminalReason.RECOVERY_REQUIRED if recovery else TerminalReason.SQLITE_PROVEN_NONCOMMIT,
+                                progress.stage, actual_store_id=progress.actual_store_id), recovery
+
+
+def _inspect_terminal(connection: sqlite3.Connection, command: TerminalTurnCommand,
+                      session_id: str, attempt_id: str, verified_store_id: str) -> TerminalResult:
+    connection.execute("BEGIN")
+    try:
+        result, _, _ = _classify_terminal(connection, command, session_id, attempt_id,
+                                         verified_store_id, WriteStage.PRECHECK, reconciliation=True)
+        assert result is not None
+        connection.rollback()
+        return result
+    except BaseException:
+        _settle_rollback(connection)
+        raise
+
+
 @dataclass(frozen=True, slots=True)
 class _HistoryJob:
     conversation_id: ConversationId
@@ -1051,6 +1302,35 @@ class _InspectInitialJob:
     fallback: InitialResult
 
 
+@dataclass(frozen=True, slots=True)
+class _TerminalJob:
+    command: TerminalTurnCommand
+    attempt_id: str
+    progress: _TerminalProgress
+    fallback: TerminalResult
+    admission: _WriteAdmission
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectTerminalJob:
+    command: TerminalTurnCommand
+    attempt_id: str
+    future: Future[TerminalResult]
+    fallback: TerminalResult
+
+
+def _terminal_fallback(job: _TerminalJob, durability: AttemptDurability,
+                       reason: TerminalReason) -> TerminalResult:
+    # Finalize only the private, pre-admission reservation.
+    receipt = job.fallback.receipt
+    object.__setattr__(receipt, "attempt_durability", durability)
+    object.__setattr__(receipt, "interpretation", TerminalInterpretation.UNRESOLVED)
+    object.__setattr__(receipt, "reason", reason)
+    object.__setattr__(receipt, "stage", job.progress.stage)
+    object.__setattr__(receipt, "actual_store_id", job.progress.actual_store_id)
+    return job.fallback
+
+
 def _initial_fallback(job: _InitialJob, durability: AttemptDurability,
                       reason: InitialReason) -> InitialResult:
     # Admission reserves this body-free result. Finalize only the private,
@@ -1081,7 +1361,8 @@ def _create_fallback(job: _CreateJob, durability: AttemptDurability,
     return receipt
 
 
-_StorageJob = _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+_StorageJob = (_HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+               | _TerminalJob | _InspectTerminalJob)
 
 
 class _OwnedCommandQueue(Queue[_StorageJob | None]):
@@ -1096,7 +1377,7 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         # transfer before Queue.put's accounting/notify/return can fail. The
         # store lock prevents the worker from executing a write before this
         # admission frame releases it.
-        admission = job.admission if isinstance(job, (_CreateJob, _InitialJob)) else None
+        admission = job.admission if isinstance(job, (_CreateJob, _InitialJob, _TerminalJob)) else None
         self.queue.append(job)
         if admission is not None:
             admission.accepted = True
@@ -1303,6 +1584,29 @@ class _StorageThread(QThread):
                     if incident:
                         self._drain_unexecuted(owner)
                         break
+                elif isinstance(command, _TerminalJob):
+                    incident = self._process_terminal_job(owner, command, connection, target, exclusive,
+                                                          identities, intent_bytes, store_id)
+                    command = None
+                    self._active_job = None
+                    if incident:
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _InspectTerminalJob):
+                    if command.future.cancelled():
+                        self._active_job = None
+                        continue
+                    try:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        result = _inspect_terminal(connection, command.command,
+                                                   owner._owner_session_id, command.attempt_id, store_id)
+                    except BaseException:
+                        owner._fail_closed()
+                        self._complete_terminal_inspection(command.future, command.fallback)
+                        self._active_job = None
+                        self._drain_unexecuted(owner)
+                        break
+                    self._complete_terminal_inspection(command.future, result)
                 elif isinstance(command, _InspectInitialJob):
                     if command.future.cancelled():
                         self._active_job = None
@@ -1420,8 +1724,36 @@ class _StorageThread(QThread):
         owner._deliver_initial_result(job.attempt_id)
         return incident
 
-    def _fail_unexecuted(self, owner: ConversationStore,
-                         job: _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob) -> None:
+    def _process_terminal_job(self, owner: ConversationStore, job: _TerminalJob,
+                              connection: sqlite3.Connection, target: _Target,
+                              exclusive: _ExclusiveOwner, identities: tuple[object, ...],
+                              intent_bytes: bytes, store_id: str) -> bool:
+        owner._mark_terminal_state(job.attempt_id, AttemptState.EXECUTING)
+        progress = job.progress
+        try:
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+            result, incident = _execute_terminal(
+                connection, job.command, owner._owner_session_id, job.attempt_id,
+                store_id, owner._hook,
+                lambda: owner._mark_terminal_state(job.attempt_id, AttemptState.SETTLING), progress)
+        except BaseException:
+            if progress.stage is WriteStage.COMMIT_CONFIRMED:
+                assert progress.prepared_result is not None
+                result = progress.prepared_result
+            else:
+                proven = progress.stage is WriteStage.PRECHECK or (
+                    progress.stage is not WriteStage.COMMIT_ATTEMPTED and _settle_rollback(connection))
+                result = _terminal_fallback(
+                    job, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
+                    TerminalReason.RECOVERY_BLOCKED if proven else TerminalReason.COMMIT_UNKNOWN)
+            incident = True
+        incident = self._retain_terminal_result(owner, job.attempt_id, result) or incident
+        if incident:
+            owner._fail_closed()
+        owner._deliver_terminal_result(job.attempt_id)
+        return incident
+
+    def _fail_unexecuted(self, owner: ConversationStore, job: _StorageJob) -> None:
         if isinstance(job, _HistoryJob):
             if not job.future.done():
                 job.future.set_exception(job.closed_error)
@@ -1463,6 +1795,23 @@ class _StorageThread(QThread):
                 if result.receipt.attempt_durability is not AttemptDurability.UNKNOWN:
                     owner._private_initial_history.pop(job.attempt_id, None)
             owner._deliver_initial_result(job.attempt_id)
+        elif isinstance(job, _TerminalJob):
+            with owner._lock:
+                attempt = owner._terminal_attempts.get(job.attempt_id)
+                if attempt is None or attempt.state is AttemptState.DELIVERY_SETTLED:
+                    return
+                result = attempt.result
+            if result is None:
+                result = job.fallback
+                if job.progress.stage is WriteStage.COMMIT_CONFIRMED:
+                    result = job.progress.prepared_result
+                    assert result is not None
+                elif job.progress.stage is not WriteStage.PRECHECK:
+                    result = _terminal_fallback(job, AttemptDurability.UNKNOWN, TerminalReason.COMMIT_UNKNOWN)
+                self._retain_terminal_result(owner, job.attempt_id, result)
+            owner._deliver_terminal_result(job.attempt_id)
+        elif isinstance(job, _InspectTerminalJob):
+            self._complete_terminal_inspection(job.future, job.fallback)
         elif isinstance(job, _InspectInitialJob):
             self._complete_initial_inspection(job.future, job.fallback)
         else:
@@ -1489,6 +1838,35 @@ class _StorageThread(QThread):
             except BaseException:
                 if not future.done():
                     raise
+
+    @staticmethod
+    def _complete_terminal_inspection(future: Future[TerminalResult], result: TerminalResult) -> None:
+        if not future.done():
+            try:
+                future.set_result(result)
+            except BaseException:
+                if not future.done():
+                    raise
+
+    def _retain_terminal_result(self, owner: ConversationStore,
+                                attempt_id: str, result: TerminalResult) -> bool:
+        try:
+            owner._hold_terminal_result(attempt_id, result)
+            return False
+        except BaseException:
+            with owner._lock:
+                attempt = owner._terminal_attempts[attempt_id]
+                attempt.result = result
+                attempt.state = AttemptState.RESULT_HELD
+                attempt.delivery_failure = TerminalReason.RESULT_HOLDING_FAILED
+                if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
+                    owner._unknown_terminal_receipts[attempt_id] = result.receipt
+                    owner._unknown_terminal_commands[attempt_id] = attempt.command
+                else:
+                    owner._unknown_terminal_receipts.pop(attempt_id, None)
+                    owner._unknown_terminal_commands.pop(attempt_id, None)
+            owner._fail_closed()
+            return True
 
     def _retain_initial_result(self, owner: ConversationStore,
                                attempt_id: str, result: InitialResult) -> bool:
@@ -1573,6 +1951,10 @@ class ConversationStore:
         self._unknown_initial_receipts: dict[str, InitialReceipt | None] = {}
         self._unknown_initial_commands: dict[str, InitialTurnCommand | None] = {}
         self._private_initial_history: dict[str, _PrivateInitialHistory] = {}
+        self._terminal_attempts: dict[str, _TerminalAttempt] = {}
+        self._terminal_by_logical: dict[tuple[TerminalCommandKind, str], str] = {}
+        self._unknown_terminal_receipts: dict[str, TerminalReceipt | None] = {}
+        self._unknown_terminal_commands: dict[str, TerminalTurnCommand | None] = {}
         self._write_admissions: dict[str, _WriteAdmission] = {}
         self._inspection_source: str | None = None
 
@@ -1597,7 +1979,7 @@ class ConversationStore:
                 self._phase = StoragePhase.FAILED
 
     def _register_write_admission_locked(self, admission: _WriteAdmission,
-                                         job: _CreateJob | _InitialJob) -> None:
+                                         job: _CreateJob | _InitialJob | _TerminalJob) -> None:
         # If this first allocation fails, no registration has started. After
         # it succeeds, every exit has an exact store-owned retry path.
         attempt_id = admission.attempt_id
@@ -1834,6 +2216,82 @@ class ConversationStore:
             else:
                 self._unknown_receipts.pop(attempt_id, None)
 
+    def _mark_terminal_state(self, attempt_id: str, state: AttemptState) -> None:
+        with self._lock:
+            self._terminal_attempts[attempt_id].state = state
+
+    def _hold_terminal_result(self, attempt_id: str, result: TerminalResult) -> None:
+        with self._lock:
+            attempt = self._terminal_attempts[attempt_id]
+            attempt.state = AttemptState.RESULT_HELD
+            attempt.result = result
+            if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
+                self._unknown_terminal_receipts[attempt_id] = result.receipt
+                self._unknown_terminal_commands[attempt_id] = attempt.command
+            else:
+                self._unknown_terminal_receipts.pop(attempt_id, None)
+                self._unknown_terminal_commands.pop(attempt_id, None)
+
+    def _retire_terminal_locked(self, attempt_id: str) -> None:
+        attempt = self._terminal_attempts[attempt_id]
+        assert attempt.result is not None
+        _retire_attempt_locked(self._terminal_attempts, self._terminal_by_logical,
+                               attempt.result.receipt.attempt_id, attempt.logical_identity)
+
+    def _handoff_terminal_result_locked(self, attempt: _TerminalAttempt) -> None:
+        assert attempt.result is not None
+        if attempt.state is AttemptState.DELIVERY_SETTLED:
+            self._retire_terminal_locked(attempt.result.receipt.attempt_id)
+        attempt.handed_off = True
+
+    def _acknowledge_terminal_result(self, attempt_id: str) -> None:
+        with self._lock:
+            attempt = self._terminal_attempts.get(attempt_id)
+            if attempt is not None:
+                self._handoff_terminal_result_locked(attempt)
+
+    def _deliver_terminal_result(self, attempt_id: str) -> None:
+        with self._lock:
+            attempt = self._terminal_attempts[attempt_id]
+            attempt.state = AttemptState.DELIVERY_PENDING
+            result, future = attempt.result, attempt.future
+        assert result is not None
+        try:
+            self._hook("terminal_result_held")
+            self._hook("terminal_delivery_pending")
+            future.set_result(result)
+        except BaseException:
+            with self._lock:
+                attempt.delivery_failure = TerminalReason.RESULT_DELIVERY_FAILED
+        finally:
+            with self._lock:
+                attempt.state = AttemptState.DELIVERY_SETTLED
+                if attempt.handed_off:
+                    self._retire_terminal_locked(attempt_id)
+
+    def collect_terminal_result(self, attempt_id: str) -> TerminalResult:
+        """Recover a lost/cancelled Future without losing delivery ownership."""
+        with self._lock:
+            attempt = self._terminal_attempts.get(attempt_id)
+            if attempt is None or attempt.result is None:
+                raise LookupError("terminal result is not held")
+            if not (attempt.state is AttemptState.DELIVERY_SETTLED or
+                    (attempt.state is AttemptState.DELIVERY_PENDING
+                     and attempt.delivery_failure is TerminalReason.RESULT_HOLDING_FAILED)):
+                raise RuntimeError("terminal delivery is still executing")
+            result = attempt.result
+            self._handoff_terminal_result_locked(attempt)
+            return result
+
+    def terminal_attempt_status(self, attempt_id: str) -> tuple[AttemptState, TerminalReason | None] | None:
+        with self._lock:
+            attempt = self._terminal_attempts.get(attempt_id)
+            return None if attempt is None else (attempt.state, attempt.delivery_failure)
+
+    def pending_terminal_results(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(aid for aid, attempt in self._terminal_attempts.items() if attempt.result is not None)
+
     def _retire_create_locked(self, attempt_id: str) -> None:
         attempt = self._create_attempts[attempt_id]
         assert attempt.receipt is not None
@@ -1925,6 +2383,19 @@ class ConversationStore:
                 or prior_store._unknown_initial_receipts.get(prior_receipt.attempt_id) != prior_receipt
                 or self._app_root != prior_store._app_root):
             raise ValueError("prior initial operation is not settled UNKNOWN")
+        with self._lock:
+            if self._phase is not StoragePhase.NOT_STARTED:
+                raise RuntimeError("storage already started")
+            self._inspection_source = prior_receipt.expected_store_id
+        return self.start()
+
+    def start_terminal_inspection(self, prior_store: ConversationStore,
+                                  prior_receipt: TerminalReceipt) -> Future[StartResult]:
+        """Inspect residual PENDING after an exact UNKNOWN terminal settles."""
+        if (prior_store is self or prior_store.phase is not StoragePhase.CLOSED
+                or prior_store._unknown_terminal_receipts.get(prior_receipt.attempt_id) != prior_receipt
+                or self._app_root != prior_store._app_root):
+            raise ValueError("prior terminal operation is not settled UNKNOWN")
         with self._lock:
             if self._phase is not StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started")
@@ -2063,6 +2534,92 @@ class ConversationStore:
             reason, WriteStage.ADMISSION, actual_store_id=actual))
         return submission
 
+    def write_terminal_turn(self, command: TerminalTurnCommand) -> TerminalSubmission:
+        if type(command) is not TerminalTurnCommand:
+            raise InvalidTerminalCommand("command must be TerminalTurnCommand")
+        self._retry_pending_write_admissions()
+        attempt_id = uuid4().hex
+        future: Future[TerminalResult] = _TerminalFuture(
+            lambda: self._acknowledge_terminal_result(attempt_id))
+        submission = TerminalSubmission(attempt_id, future)
+        try:
+            command.validate()
+        except InvalidTerminalCommand:
+            future.set_result(_terminal_result(
+                command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+                TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+                TerminalReason.INVALID_COMMAND, WriteStage.ADMISSION))
+            return submission
+        logical_identity = command.logical_identity
+        admission_failure: BaseException | None = None
+        pending_admission: _WriteAdmission | None = None
+        with self._lock:
+            if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
+                reason = TerminalReason.ADMISSION_CLOSED
+            elif command.expected_store_id != self._store_id:
+                reason = TerminalReason.STORE_ID_MISMATCH
+            elif logical_identity in self._terminal_by_logical:
+                reason = TerminalReason.DUPLICATE_UNRESOLVED
+            else:
+                try:
+                    fallback = _terminal_result(
+                        command, self._owner_session_id, attempt_id,
+                        AttemptDurability.NOT_COMMITTED, TerminalEvidence.UNDETERMINED,
+                        TerminalInterpretation.REJECTED, TerminalReason.RECOVERY_REQUIRED, WriteStage.ADMISSION)
+                    attempt = _TerminalAttempt(command, future, logical_identity)
+                    admission = _WriteAdmission(
+                        attempt_id, attempt, self._terminal_attempts, self._terminal_by_logical,
+                        ((self._unknown_terminal_receipts, None),
+                         (self._unknown_terminal_commands, None)), self._thread.commands)
+                    job = _TerminalJob(command, attempt_id, _TerminalProgress(), fallback, admission)
+                    self._register_write_admission_locked(admission, job)
+                except BaseException as exc:
+                    admission_failure = exc
+                else:
+                    if attempt_id not in self._write_admissions:
+                        return submission
+                    pending_admission = admission
+            actual = (self._store_id if pending_admission is None and admission_failure is None
+                      and reason is TerminalReason.STORE_ID_MISMATCH else None)
+        if pending_admission is not None:
+            self._retry_write_admission(pending_admission)
+            return submission
+        if admission_failure is not None:
+            future.set_exception(admission_failure)
+            return submission
+        future.set_result(_terminal_result(
+            command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
+            TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
+            reason, WriteStage.ADMISSION, actual_store_id=actual))
+        return submission
+
+    def reconcile_unknown_terminal(self, command: TerminalTurnCommand,
+                                   prior_store: ConversationStore,
+                                   prior_receipt: TerminalReceipt) -> Future[TerminalResult]:
+        if type(command) is not TerminalTurnCommand:
+            raise InvalidTerminalCommand("command must be TerminalTurnCommand")
+        command.validate()
+        if (prior_store is self or prior_store.phase is not StoragePhase.CLOSED
+                or prior_store._unknown_terminal_receipts.get(prior_receipt.attempt_id) != prior_receipt
+                or prior_store._unknown_terminal_commands.get(prior_receipt.attempt_id) != command):
+            raise ValueError("unknown receipt does not bind to original terminal command")
+        attempt_id = uuid4().hex
+        future: Future[TerminalResult] = Future()
+        with self._lock:
+            if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
+                    and self._thread is not None and self._store_id == command.expected_store_id):
+                self._thread.commands.put(_InspectTerminalJob(
+                    command, attempt_id, future, _terminal_result(
+                        command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
+                        TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
+                        TerminalReason.RECOVERY_REQUIRED, WriteStage.PRECHECK)))
+                return future
+        future.set_result(_terminal_result(
+            command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
+            TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
+            TerminalReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
+        return future
+
     def reconcile_unknown_initial(self, command: InitialTurnCommand,
                                   prior_store: ConversationStore,
                                   prior_receipt: InitialReceipt) -> Future[InitialResult]:
@@ -2155,9 +2712,9 @@ class ConversationStore:
             with self._lock:
                 if self._write_admissions:
                     raise RuntimeError("storage admission rollback pending")
-                if self._create_attempts or self._initial_attempts:
+                if self._create_attempts or self._initial_attempts or self._terminal_attempts:
                     raise RuntimeError("storage result delivery pending")
-                if self._create_by_logical or self._initial_by_logical:
+                if self._create_by_logical or self._initial_by_logical or self._terminal_by_logical:
                     raise RuntimeError("storage logical identity retirement pending")
                 if self._private_initial_history:
                     raise RuntimeError("private initial history ownership pending")

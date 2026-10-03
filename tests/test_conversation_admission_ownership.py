@@ -9,9 +9,10 @@ from threading import Event, Thread
 
 import pytest
 
-from app.models.conversation import ConversationId, TurnId
+from app.models.conversation import ConversationId, TurnId, TurnState
 from app.models.conversation_create import AttemptDurability, AttemptState, CreateConversationCommand
 from app.models.conversation_initial import InitialTurnCommand
+from app.models.conversation_terminal import TerminalCommandKind, TerminalTurnCommand
 from app.services import conversation_store as storage
 
 
@@ -21,16 +22,26 @@ CID = ConversationId("a" * 32)
 class _Operation:
     def __init__(self, owner, kind):
         self.owner, self.kind = owner, kind
-        if kind == "initial":
+        if kind in ("initial", "terminal"):
             owner.create_conversation(CreateConversationCommand(
                 owner.store_id, CID, "character", 100)).future.result(10)
-            self.command = InitialTurnCommand(
+            initial = InitialTurnCommand(
                 owner.store_id, CID, "character", TurnId("b" * 32), 101,
                 "synthetic", 9, "recent-pairs-v1", "c" * 64)
-            self.submit = owner.write_initial_turn
-            self.attempts = owner._initial_attempts
-            self.index = owner._initial_by_logical
-            self.identity = self.command.turn_id
+            if kind == "initial":
+                self.command = initial
+                self.identity = initial.turn_id
+            else:
+                for tid in (TurnId("b" * 32), TurnId("e" * 32)):
+                    first = owner.write_initial_turn(replace(initial, turn_id=tid))
+                    first.future.result(10)
+                    owner.collect_initial_history_input(first.attempt_id)
+                self.command = TerminalTurnCommand(owner.store_id, CID, "character", initial.turn_id,
+                    "d" * 32, TurnState.SUCCEEDED, 200, None, "reply", 5, "f" * 64)
+                self.identity = TerminalCommandKind.TERMINAL_TURN
+            self.submit = getattr(owner, f"write_{kind}_turn")
+            self.attempts = getattr(owner, f"_{kind}_attempts")
+            self.index = getattr(owner, f"_{kind}_by_logical")
         else:
             self.command = CreateConversationCommand(owner.store_id, CID, "character", 100)
             self.submit = owner.create_conversation
@@ -39,6 +50,8 @@ class _Operation:
             self.identity = CID
 
     def different_command(self):
+        if self.kind == "terminal":
+            return replace(self.command, turn_id=TurnId("e" * 32), terminal_op_id="e" * 32)
         if self.kind == "initial":
             return replace(self.command, turn_id=TurnId("e" * 32))
         return replace(self.command, conversation_id=ConversationId("e" * 32))
@@ -52,10 +65,12 @@ class _Operation:
             if result.history_input is not None:
                 assert self.owner.collect_initial_history_input(submission.attempt_id) is result.history_input
             return result.receipt
+        if self.kind == "terminal":
+            return result.receipt
         return result
 
 
-@pytest.fixture(params=["initial", "create"])
+@pytest.fixture(params=["initial", "create", "terminal"])
 def operation(tmp_path, request, monkeypatch):
     owner = storage.ConversationStore(app_root=tmp_path / "PuellaPartner")
     assert owner.start().result(10).ready
@@ -74,6 +89,8 @@ def operation(tmp_path, request, monkeypatch):
                 owner._initial_by_logical.clear()
                 owner._create_attempts.clear()
                 owner._create_by_logical.clear()
+                owner._terminal_attempts.clear()
+                owner._terminal_by_logical.clear()
                 owner._private_initial_history.clear()
                 getattr(owner, "_write_admissions", {}).clear()
             owner.close()
@@ -158,7 +175,7 @@ def _reject_before_enqueue(op, monkeypatch):
     real_put = queue.put
 
     def put(job, *args, **kwargs):
-        if isinstance(job, (storage._CreateJob, storage._InitialJob)) \
+        if isinstance(job, (storage._CreateJob, storage._InitialJob, storage._TerminalJob)) \
                 and job.command.logical_identity == op.command.logical_identity:
             raise MemoryError("pre-enqueue admission fault")
         return real_put(job, *args, **kwargs)
@@ -175,6 +192,8 @@ def test_registration_boundaries_fail_before_mutation_and_cleanup_is_retryable(
     op = operation
     if op.kind == "create" and boundary in ("private_history", "unknown_command"):
         pytest.skip("initial-only reservations")
+    if op.kind == "terminal" and boundary == "private_history":
+        pytest.skip("initial-only history reservation")
     previous = op.submit(op.different_command())
     op.barrier()
     before = _snapshot(op)
@@ -187,8 +206,8 @@ def test_registration_boundaries_fail_before_mutation_and_cleanup_is_retryable(
     names = {
         "owner": "_write_admissions", "attempt": f"_{op.kind}_attempts",
         "logical": f"_{op.kind}_by_logical", "private_history": "_private_initial_history",
-        "unknown_receipt": "_unknown_initial_receipts" if op.kind == "initial" else "_unknown_receipts",
-        "unknown_command": "_unknown_initial_commands",
+        "unknown_receipt": f"_unknown_{op.kind}_receipts" if op.kind != "create" else "_unknown_receipts",
+        "unknown_command": f"_unknown_{op.kind}_commands",
     }
     if boundary == "queue":
         queue, real_put = _reject_before_enqueue(op, monkeypatch)
@@ -248,7 +267,7 @@ def test_multistage_cleanup_and_close_retry_do_not_double_remove(operation, monk
     index = _PopFault(op.index, after_removal=True)
     monkeypatch.setattr(op.owner, f"_{op.kind}_by_logical", index)
     op.index = index
-    reservation_name = "_unknown_initial_receipts" if op.kind == "initial" else "_unknown_receipts"
+    reservation_name = f"_unknown_{op.kind}_receipts" if op.kind != "create" else "_unknown_receipts"
     reservation = _PopFault(getattr(op.owner, reservation_name))
     monkeypatch.setattr(op.owner, reservation_name, reservation)
     attempts = _PopFault(op.attempts, after_removal=True)
@@ -282,7 +301,8 @@ def test_failure_future_publication_is_owned_until_settled(operation, monkeypatc
     op = operation
     before = _snapshot(op)
     queue, real_put = _reject_before_enqueue(op, monkeypatch)
-    future_type = storage._InitialFuture if op.kind == "initial" else storage._CreateFuture
+    future_type = {"initial": storage._InitialFuture, "create": storage._CreateFuture,
+                   "terminal": storage._TerminalFuture}[op.kind]
     real_set_exception = future_type.set_exception
     calls = []
     blocked = True
@@ -328,7 +348,8 @@ def test_failure_future_publication_is_owned_until_settled(operation, monkeypatc
 def test_concurrent_retry_and_close_keep_inflight_failure_delivery_owner(operation, monkeypatch):
     op = operation
     queue, real_put = _reject_before_enqueue(op, monkeypatch)
-    future_type = storage._InitialFuture if op.kind == "initial" else storage._CreateFuture
+    future_type = {"initial": storage._InitialFuture, "create": storage._CreateFuture,
+                   "terminal": storage._TerminalFuture}[op.kind]
     real_set_exception = future_type.set_exception
 
     def fail_publication(*args):
@@ -402,7 +423,7 @@ def test_post_enqueue_failure_keeps_accepted_job_and_retries_notification(
 
     def append(job):
         real_append(job)
-        if isinstance(job, (storage._CreateJob, storage._InitialJob)):
+        if isinstance(job, (storage._CreateJob, storage._InitialJob, storage._TerminalJob)):
             exact_jobs.append(job)
             if boundary == "append":
                 raise MemoryError("post-append fault")
@@ -420,7 +441,7 @@ def test_post_enqueue_failure_keeps_accepted_job_and_retries_notification(
     else:
         def put_then_fault(job, *args, **kwargs):
             real_put(job, *args, **kwargs)
-            if isinstance(job, (storage._CreateJob, storage._InitialJob)):
+            if isinstance(job, (storage._CreateJob, storage._InitialJob, storage._TerminalJob)):
                 monkeypatch.setattr(queue.not_empty, "notify", notify)
                 raise MemoryError("post-put return fault")
         monkeypatch.setattr(queue, "put", put_then_fault)
@@ -526,7 +547,7 @@ def test_close_latches_admission_before_failure_callbacks_and_reentrant_close(
     op = operation
     before = _snapshot(op)
     queue, real_put = _reject_before_enqueue(op, monkeypatch)
-    future_type = storage._InitialFuture if op.kind == "initial" else storage._CreateFuture
+    future_type = {"initial": storage._InitialFuture, "create": storage._CreateFuture, "terminal": storage._TerminalFuture}[op.kind]
     real_set_exception = future_type.set_exception
 
     def fail_publication(*args):
@@ -545,7 +566,7 @@ def test_close_latches_admission_before_failure_callbacks_and_reentrant_close(
             assert op.owner.phase is storage.StoragePhase.CLOSING
             rejected = op.submit(op.command)
             result = rejected.future.result(10)
-            receipt = result.receipt if op.kind == "initial" else result
+            receipt = result.receipt if op.kind != "create" else result
             observed.append(receipt.reason.value)
             with pytest.raises(RuntimeError, match="admission rollback pending"):
                 op.owner.close()
