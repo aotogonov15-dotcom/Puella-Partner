@@ -137,6 +137,25 @@ class _InitialAttempt:
     history_handed_off: bool = False
 
 
+@dataclass(slots=True)
+class _WriteAdmission:
+    # This exact owner is registered before any attempt/index/reservation is
+    # changed. It survives failed rollback AND failed Future publication.
+    attempt_id: str
+    attempt: _CreateAttempt | _InitialAttempt
+    attempts: dict
+    by_logical: dict
+    reservations: tuple[tuple[dict, object], ...]
+    queue: _OwnedCommandQueue
+    accepted: bool = False
+    failure: BaseException | None = None
+    cleanup_done: bool = False
+    cleanup_failure: BaseException | None = None
+    completion_active: bool = False
+    completion_settled: bool = False
+    completion_failure: BaseException | None = None
+
+
 _RetiringAttempt = TypeVar("_RetiringAttempt", _CreateAttempt, _InitialAttempt)
 _LogicalKey = TypeVar("_LogicalKey")
 
@@ -1004,6 +1023,7 @@ class _CreateJob:
     attempt_id: str
     progress: _CreateProgress
     fallback: CreateReceipt
+    admission: _WriteAdmission
 
 
 @dataclass(frozen=True, slots=True)
@@ -1020,6 +1040,7 @@ class _InitialJob:
     attempt_id: str
     progress: _InitialProgress
     fallback: InitialResult
+    admission: _WriteAdmission
 
 
 @dataclass(frozen=True, slots=True)
@@ -1069,6 +1090,23 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
     def __init__(self, worker: _StorageThread) -> None:
         super().__init__()
         self._worker = worker
+
+    def _put(self, job: _StorageJob | None) -> None:
+        # The built-in deque append is the acceptance boundary. Publish the
+        # transfer before Queue.put's accounting/notify/return can fail. The
+        # store lock prevents the worker from executing a write before this
+        # admission frame releases it.
+        admission = job.admission if isinstance(job, (_CreateJob, _InitialJob)) else None
+        self.queue.append(job)
+        if admission is not None:
+            admission.accepted = True
+            admission.attempt.state = AttemptState.QUEUED
+
+    def _wake_accepted(self) -> None:
+        # A post-append Queue.put failure may precede consumer notification.
+        # Retry notification without enqueueing the accepted job a second time.
+        with self.not_empty:
+            self.not_empty.notify()
 
     def _get(self) -> _StorageJob | None:
         # Queue.get/get_nowait hold the queue mutex here. Peek and establish
@@ -1535,6 +1573,7 @@ class ConversationStore:
         self._unknown_initial_receipts: dict[str, InitialReceipt | None] = {}
         self._unknown_initial_commands: dict[str, InitialTurnCommand | None] = {}
         self._private_initial_history: dict[str, _PrivateInitialHistory] = {}
+        self._write_admissions: dict[str, _WriteAdmission] = {}
         self._inspection_source: str | None = None
 
     @property
@@ -1556,6 +1595,96 @@ class ConversationStore:
         with self._lock:
             if self._phase != StoragePhase.CLOSING:
                 self._phase = StoragePhase.FAILED
+
+    def _register_write_admission_locked(self, admission: _WriteAdmission,
+                                         job: _CreateJob | _InitialJob) -> None:
+        # If this first allocation fails, no registration has started. After
+        # it succeeds, every exit has an exact store-owned retry path.
+        attempt_id = admission.attempt_id
+        self._write_admissions[attempt_id] = admission
+        try:
+            admission.attempts[attempt_id] = admission.attempt
+            admission.by_logical[admission.attempt.logical_identity] = attempt_id
+            for registry, value in admission.reservations:
+                registry[attempt_id] = value
+            admission.queue.put(job)
+        except BaseException as exc:
+            if not admission.accepted:
+                admission.failure = exc
+                admission.attempt.state = AttemptState.SETTLING
+            else:
+                # The queue already owns this job; rollback would orphan it.
+                admission.cleanup_failure = exc
+        else:
+            del self._write_admissions[attempt_id]
+
+    def _retry_write_admission(self, admission: _WriteAdmission) -> None:
+        publish = False
+        with self._lock:
+            attempt_id = admission.attempt_id
+            if self._write_admissions.get(attempt_id) is not admission:
+                return
+            if admission.accepted:
+                try:
+                    admission.queue._wake_accepted()
+                except BaseException as exc:
+                    admission.cleanup_failure = exc
+                else:
+                    del self._write_admissions[attempt_id]
+                return
+            try:
+                if not admission.cleanup_done:
+                    # Hash/equality and removal can fail, even after removal.
+                    # Repeat exact-owner checks; never remove a successor's
+                    # logical reservation when retrying an older admission.
+                    logical_identity = admission.attempt.logical_identity
+                    if admission.by_logical.get(logical_identity) == attempt_id:
+                        admission.by_logical.pop(logical_identity)
+                    for registry, _ in admission.reservations:
+                        registry.pop(attempt_id, None)
+                    admission.attempts.pop(attempt_id, None)
+                    admission.cleanup_done = True
+                    admission.cleanup_failure = None
+            except BaseException as exc:
+                admission.cleanup_failure = exc
+            # Cleanup failure must not skip Future completion. Callbacks run
+            # outside the store lock; an in-flight publisher is itself owned.
+            if not admission.completion_settled and not admission.completion_active:
+                admission.completion_active = True
+                publish = True
+        if publish:
+            failure = None
+            try:
+                if not admission.attempt.future.done():
+                    assert admission.failure is not None
+                    admission.attempt.future.set_exception(admission.failure)
+            except BaseException as exc:
+                failure = exc
+            finally:
+                with self._lock:
+                    admission.completion_active = False
+                    admission.completion_settled = admission.attempt.future.done()
+                    admission.completion_failure = failure
+        with self._lock:
+            if (self._write_admissions.get(attempt_id) is admission
+                    and admission.cleanup_done and admission.completion_settled):
+                admission.attempt.state = AttemptState.RETIRED
+                del self._write_admissions[attempt_id]
+
+    def _retry_pending_write_admissions(self) -> None:
+        with self._lock:
+            pending = tuple(self._write_admissions.values())
+        for admission in pending:
+            self._retry_write_admission(admission)
+
+    def retry_admission_rollbacks(self) -> None:
+        """Re-drive partial write admission cleanup and failure publication."""
+        self._retry_pending_write_admissions()
+        with self._lock:
+            if self._write_admissions:
+                admission = next(iter(self._write_admissions.values()))
+                raise RuntimeError("storage admission rollback pending") from (
+                    admission.cleanup_failure or admission.completion_failure)
 
     def _mark_create_state(self, attempt_id: str, state: AttemptState) -> None:
         with self._lock:
@@ -1821,12 +1950,14 @@ class ConversationStore:
         if type(command) is not CreateConversationCommand:
             raise InvalidCreateCommand("command must be CreateConversationCommand")
         command.validate()
+        self._retry_pending_write_admissions()
         attempt_id = uuid4().hex
         future: Future[CreateReceipt] = _CreateFuture(
             lambda: self._acknowledge_create_result(attempt_id))
         submission = CreateSubmission(attempt_id, future)
         logical_identity = command.logical_identity
         admission_failure: BaseException | None = None
+        pending_admission: _WriteAdmission | None = None
         with self._lock:
             if self._phase != StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = CreateReason.ADMISSION_CLOSED
@@ -1841,21 +1972,23 @@ class ConversationStore:
                         AttemptDurability.NOT_COMMITTED, CreateEvidence.UNDETERMINED,
                         CreateInterpretation.REJECTED, ObservedState.NOT_OBSERVED,
                         CreateReason.RECOVERY_REQUIRED, WriteStage.ADMISSION)
-                    job = _CreateJob(command, attempt_id, _CreateProgress(), fallback)
-                    self._create_attempts[attempt_id] = _CreateAttempt(
-                        command, future, logical_identity, AttemptState.QUEUED)
-                    self._create_by_logical[logical_identity] = attempt_id
-                    self._unknown_receipts[attempt_id] = None
-                    self._thread.commands.put(job)
+                    attempt = _CreateAttempt(command, future, logical_identity)
+                    admission = _WriteAdmission(
+                        attempt_id, attempt, self._create_attempts, self._create_by_logical,
+                        ((self._unknown_receipts, None),), self._thread.commands)
+                    job = _CreateJob(command, attempt_id, _CreateProgress(), fallback, admission)
+                    self._register_write_admission_locked(admission, job)
                 except BaseException as exc:
-                    self._unknown_receipts.pop(attempt_id, None)
-                    self._create_by_logical.pop(logical_identity, None)
-                    self._create_attempts.pop(attempt_id, None)
                     admission_failure = exc
                 else:
-                    return submission
-            actual = (self._store_id if admission_failure is None
+                    if attempt_id not in self._write_admissions:
+                        return submission
+                    pending_admission = admission
+            actual = (self._store_id if pending_admission is None and admission_failure is None
                       and reason is CreateReason.STORE_ID_MISMATCH else None)
+        if pending_admission is not None:
+            self._retry_write_admission(pending_admission)
+            return submission
         if admission_failure is not None:
             future.set_exception(admission_failure)
             return submission
@@ -1868,6 +2001,7 @@ class ConversationStore:
     def write_initial_turn(self, command: InitialTurnCommand) -> InitialSubmission:
         if type(command) is not InitialTurnCommand:
             raise InvalidInitialCommand("command must be InitialTurnCommand")
+        self._retry_pending_write_admissions()
         attempt_id = uuid4().hex
         future: Future[InitialResult] = _InitialFuture(
             lambda: self._acknowledge_initial_receipt(attempt_id))
@@ -1882,6 +2016,7 @@ class ConversationStore:
             return submission
         logical_identity = command.logical_identity
         admission_failure: BaseException | None = None
+        pending_admission: _WriteAdmission | None = None
         with self._lock:
             if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = InitialReason.ADMISSION_CLOSED
@@ -1898,29 +2033,27 @@ class ConversationStore:
                         AttemptDurability.NOT_COMMITTED, InitialEvidence.UNDETERMINED,
                         InitialInterpretation.REJECTED, InitialReason.RECOVERY_REQUIRED,
                         WriteStage.ADMISSION)
-                    attempt = _InitialAttempt(command, future, logical_identity, AttemptState.QUEUED)
-                    job = _InitialJob(command, attempt_id, progress, fallback)
-                    self._initial_attempts[attempt_id] = attempt
-                    self._initial_by_logical[logical_identity] = attempt_id
-                    self._private_initial_history[attempt_id] = private_history
+                    attempt = _InitialAttempt(command, future, logical_identity)
                     # Reserve reconciliation slots too: later UNKNOWN retention
                     # only replaces values in existing entries, never grows maps.
-                    self._unknown_initial_receipts[attempt_id] = None
-                    self._unknown_initial_commands[attempt_id] = None
-                    self._thread.commands.put(job)
+                    admission = _WriteAdmission(
+                        attempt_id, attempt, self._initial_attempts, self._initial_by_logical,
+                        ((self._private_initial_history, private_history),
+                         (self._unknown_initial_receipts, None),
+                         (self._unknown_initial_commands, None)), self._thread.commands)
+                    job = _InitialJob(command, attempt_id, progress, fallback, admission)
+                    self._register_write_admission_locked(admission, job)
                 except BaseException as exc:
-                    # No mutation or capture can begin before the job is
-                    # queued. Undo any partial registration and settle Future.
-                    self._private_initial_history.pop(attempt_id, None)
-                    self._unknown_initial_receipts.pop(attempt_id, None)
-                    self._unknown_initial_commands.pop(attempt_id, None)
-                    self._initial_by_logical.pop(logical_identity, None)
-                    self._initial_attempts.pop(attempt_id, None)
                     admission_failure = exc
                 else:
-                    return submission
-            actual = (self._store_id if admission_failure is None
+                    if attempt_id not in self._write_admissions:
+                        return submission
+                    pending_admission = admission
+            actual = (self._store_id if pending_admission is None and admission_failure is None
                       and reason is InitialReason.STORE_ID_MISMATCH else None)
+        if pending_admission is not None:
+            self._retry_write_admission(pending_admission)
+            return submission
         if admission_failure is not None:
             future.set_exception(admission_failure)
             return submission
@@ -1990,6 +2123,13 @@ class ConversationStore:
     def close(self) -> None:
         if self._thread is not None and QThread.currentThread() == self._thread:
             raise RuntimeError("close must be called outside the storage thread")
+        with self._lock:
+            if self._phase not in (StoragePhase.NOT_STARTED, StoragePhase.CLOSED):
+                self._phase = StoragePhase.CLOSING
+        # Publication can invoke caller callbacks, so re-drive it before taking
+        # the close-serialization lock, after latching admission closed. Active
+        # publication remains a barrier, including a callback's reentrant close.
+        self._retry_pending_write_admissions()
         with self._close_serial:
             with self._lock:
                 if self._phase == StoragePhase.CLOSED:
@@ -2013,6 +2153,8 @@ class ConversationStore:
                 if not thread.wait():
                     raise RuntimeError("storage thread did not retire")
             with self._lock:
+                if self._write_admissions:
+                    raise RuntimeError("storage admission rollback pending")
                 if self._create_attempts or self._initial_attempts:
                     raise RuntimeError("storage result delivery pending")
                 if self._create_by_logical or self._initial_by_logical:
