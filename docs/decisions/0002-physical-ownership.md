@@ -29,6 +29,8 @@ Storage owner と recovery/maintenance、Chat worker、Speech、Playback、Chara
 
 [Architecture: storage](../architecture.md#storage-architecture)、[B1-F1](../architecture.md#b1-f1-必須の物理-settlement)、[終了](../architecture.md#終了)。検証では transaction/receipt/thread 回収、worker runner 帰還、source/WAV 解放、終了 barrier を扱う。
 
+[ADR-0003](0003-persistence-orchestration.md) はこの物理境界を維持したまま、ticket の論理解消・retirement、receipt/history handoff、AppClose 向け observation を定める。UNKNOWN の private retention と必須 settlement の責任は引き続き独立して残る。
+
 ## Change policy
 
 安全終了の物理条件や settlement と任意修復の境界を変更する場合は承認済み設計変更と本 ADR の改訂または新 ADR を要する。

@@ -28,6 +28,8 @@ Conversation domain/service、MainWindow の request registry、Chat worker の 
 
 [Architecture: Phase C/D](../architecture.md#phase-cd-の実行基盤)、[Phase E identity](../architecture.md#phase-e-の-identity-と-authority)、[会話操作](../architecture.md#会話操作と切替)。検証では exact Chat authority、provider-entry、古い load/selection callback、UNBOUND の履歴操作を扱う。
 
+[ADR-0003](0003-persistence-orchestration.md) はこの authority 分離を維持したまま、Turn lifecycle owner と snapshot/provider-entry への handoff を定める。volatile ticket、persistent ID、receipt から runtime authority を与えない。
+
 ## Change policy
 
 実行権限の根拠を変更する場合は承認済み設計変更と本 ADR の改訂または新 ADR を要する。テストと実装も同じ判断へ揃える。

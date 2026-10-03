@@ -1,6 +1,6 @@
 # Puella-Partner アーキテクチャ
 
-本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、および C1C0 の Turn write 契約を記す。Phase E の保存会話機能全体が実装済みという意味ではなく、既存テストが未実装機能を証明済みという意味でもない。
+本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、C1C0 の Turn write 契約、および [ADR-0003](decisions/0003-persistence-orchestration.md) の persistence orchestration 契約を記す。承認済み設計と実装状況は分けて読む。
 
 ## 正本と矛盾の扱い
 
@@ -9,7 +9,29 @@
 3. 過去の Phase 報告、prompt、会話 transcript は履歴資料であり、現在の設計を自動的に上書きしない。
 4. 文書・テスト・実装に食い違いがあれば黙って一方を選ばない。矛盾と承認済み判断・変更履歴を記録し、意図した動作を確定してから設計、テスト、実装を必要に応じて一緒に更新する。
 
-検証は exact Chat authority、保存待ち、context、tombstone、storage settlement、startup recovery、AppClose barrier などの契約単位で行う。現在の Phase C/D テストは既存所有権の証拠であり、例えば [activation/Chat authority](../tests/test_chat_activation_ownership.py)、[Session](../tests/test_character_session.py)、[終了 barrier](../tests/test_app_close_coordinator.py) がある。Phase E の保存機能は未実装であり、後続実装では対応する fake/fault-injection テストを追加する。
+検証は exact Chat authority、保存待ち、context、tombstone、storage settlement、startup recovery、AppClose barrier などの契約単位で行う。Phase C/D テストは既存所有権の証拠であり、例えば [activation/Chat authority](../tests/test_chat_activation_ownership.py)、[Session](../tests/test_character_session.py)、[終了 barrier](../tests/test_app_close_coordinator.py) がある。以下の Phase E primitive のテストは persistence orchestration や製品統合まで証明するものではなく、後続実装には対応する fake/fault-injection 検証が必要である。
+
+## 実装状況と依存境界
+
+照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`（C1C-T）。本 canonicalization は文書のみを変更し、次の実装状況を変えない。
+
+| Slice | 状況と証拠 |
+|---|---|
+| C1A | 実装済み。bootstrap、startup validation、単一 storage owner、history read、physical close。[storage](../app/services/conversation_store.py)、[schema](../app/services/conversation_schema.py)、[tests](../tests/test_conversation_storage.py)。導入 `a58c1d8` と後続修正。 |
+| C1B | 実装済み。typed Conversation create、replay、UNKNOWN 照合、結果所有権。[command/receipt](../app/models/conversation_create.py)、[tests](../tests/test_conversation_create.py)。導入 `ba4a782` と後続修正。 |
+| C1C-I | 実装済み。initial PENDING、original history、独立した receipt/history handoff、inspection-only。[model](../app/models/conversation_initial.py)、[tests](../tests/test_conversation_initial.py)。導入 `2445c51` と provenance／retention／delivery／retirement 修正。 |
+| C1C-T | 実装済み。terminal write、replay/conflict、UNKNOWN 非変更照合。[model](../app/models/conversation_terminal.py)、[tests](../tests/test_conversation_terminal.py)。導入 `d170cba`。 |
+| pure context builder | 実装済み。`build_recent_pairs_context` と immutable snapshot。[builder](../app/models/chat_context.py)、[tests](../tests/test_chat_context.py)。導入 `cdd3183`。storage からの製品 handoff は含まない。 |
+| persistence orchestration / ticket core | 未実装。本書で論理責任、semantic winner、handoff、retry policy、終了 observation を固定する。 |
+| R1 / provider・UI integration | 未実装。save-wait、held request/draft と storage の接続、snapshot を使う provider-entry は後続。既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
+| storage-integrated AppClose | 未実装。既存 AppClose の runtime barrier と C1C の storage close は存在するが、ticket と storage をアプリ終了へ合成する層は後続。 |
+| R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
+| B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
+| C1AX | `StartResult` の詳細な typed failure classification／startup・inspection stage は独立した未実装 slice。B1/R5 の具体分岐前に必須だが ticket core の前提ではない。 |
+
+storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。`SQLITE_PROVEN_NONCOMMIT` 等の現行 reason は後述する BUSY/LOCKED category の公開を意味しない。typed write-failure evidence の補完は自動 write retry を有効にする前に必要であり、C1AX の startup 分類とは別である。
+
+ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring、storage-integrated AppClose はその契約を利用する後続 slice とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
 
 ## Phase C/D の実行基盤
 
@@ -76,6 +98,8 @@ Conversation の永続状態は `LIVE` と `DELETED`。`LOADING`、`DELETE_PENDI
 - held B 中の C は B を live `CANCELLED` / 準備 `NOT_MATERIALIZED` とし、C を未受理 draft にする。既に A が terminal 保存待ちなら新規入力は draft。held request は全体で最大一件、draft は最新一件。切替や shutdown は held を materialize せず終了し、draft を新会話へ転用しない。
 - 依存待ちは storage command queue の外で保持する。先行 retry/照合を後続の待機 command が塞がない。retry backoff も transaction や worker を占有しない。隠れた無制限 queue、phantom Turn、自動再送は禁止。degraded storage では新 durable preparation を閉じる。
 
+ここで TurnId のない held request の `NOT_MATERIALIZED` は準備結果であり、まだ存在しない Turn ticket を完了させる操作ではない。held request owner が未保存入力の保持・引渡しを担う。durable preparation 開始後の ticket の `NOT_MATERIALIZED` には、後述する全 attempt の commit possibility 解消と明示的な non-materialized-data owner への handoff が必要である。最新 draft への上書きや callback の完了を handoff の証明にしない。
+
 ## Immutable ChatContextSnapshot と recent-pairs-v1
 
 一つの exact request に、deeply immutable な snapshot を一度だけ結び付ける。捕捉するのは `conversation_id`、`character_id`、今回の `turn_id`/`turn_seq`、`current_user_text` 全文、accepted plan の `instructions` 全文、古い順の historical pair（TurnId、seq、user、assistant 全文）、`conversation_revision`、`history_upper_seq = current seq - 1`、`policy_version`、budget metadata、`persona_sha256`、`context_sha256`。snapshot は capability ではなく、全文を別保存しない。
@@ -103,7 +127,7 @@ persona と current user は全文を先に確保。候補は同一会話、curr
 
 ## C1C — Initial／Terminal Turn write 契約
 
-C1C-I は initial durable PENDING write、TurnId による replay、seq 割当、親 revision／timestamp、元履歴入力の原子的取得、初回 result／receipt と UNKNOWN 照合、および照合に必要な inspection-only 経路を実装する。続く C1C-T は別の terminal write、operation replay、payload／digest 保存、親 revision／timestamp、終端 result／receipt と UNKNOWN 照合を実装する。initial と terminal を一 transaction に結合しない。C1C-I だけでは製品の provider／UI 送信を開始しない。
+C1C-I は initial durable PENDING write、TurnId による replay、seq 割当、親 revision／timestamp、元履歴入力の原子的取得、初回 result／receipt と UNKNOWN 照合、および照合に必要な inspection-only 経路を実装済み。C1C-T も別の terminal write、operation replay、payload／digest 保存、親 revision／timestamp、終端 result／receipt と UNKNOWN 照合を実装済み。initial と terminal を一 transaction に結合しない。両 primitive が実装済みでも製品の provider／UI 送信との保存統合は未実装である。
 
 ### Initial identity、command、replay
 
@@ -193,7 +217,7 @@ C1C-I は、有効な残存 PENDING が通常 READY を妨げる場合だけの 
 
 ### 物理所有権、close、失敗分類
 
-C1C は C1B の owner_session_id／attempt_id、admission と close の順序、FIFO、transaction settlement、durable 判定、completion holder、result delivery／handoff／retirement、UNKNOWN ownership、physical close 失敗時の owner 保持を共有する。共通化は C1C-I で必要に応じて行い、create 固有の command／evidence／receipt の意味を Turn に流用しない。同じ logical initial または terminal operation の先行 attempt が未解決／未回収なら、新しい成功目的の physical attempt を始めず `DUPLICATE_UNRESOLVED` とする。異なる terminal op ID が同じ Turn を狙う場合は queue で直列化し、後続 transaction が durable state を見て conflict にする。先行 incident が後続開始前に起きたら、後続は新規 mutation をせず typed unexecuted completion で回収する。
+C1C は C1B の owner_session_id／attempt_id、admission と close の順序、FIFO、transaction settlement、durable 判定、completion holder、result delivery／handoff／retirement、UNKNOWN ownership、physical close 失敗時の owner 保持を共有する。物理所有権の共通化でも、create 固有の command／evidence／receipt の意味を Turn に流用しない。同じ logical initial または terminal operation の先行 attempt が未解決／未回収なら、新しい成功目的の physical attempt を始めず `DUPLICATE_UNRESOLVED` とする。異なる terminal op ID が同じ Turn を狙う場合は queue で直列化し、後続 transaction が durable state を見て conflict にする。先行 incident が後続開始前に起きたら、後続は新規 mutation をせず typed unexecuted completion で回収する。
 
 通常 close は受理済み initial／terminal FIFO work を drain し、active transaction は必要な settlement を行う。確認済み `COMMITTED` は delivery failure 後も維持し、`UNKNOWN` は physical close 後も未知として保持する。Future cancellation は受理済み責任を消さない。初回 history_input 未引渡しのまま receipt 配送だけで attempt を retire しない。connection の物理 close が owner release の前提であり、close failure で責任を手放さない。これらは ticket、R3、AppClose の方針を実装しない。
 
@@ -204,6 +228,124 @@ Turn write の typed reason／classification は少なくとも command の `INV
 C1B の最大 write stage `ADMISSION`／`PRECHECK`／`TRANSACTION_ACTIVE`／`MUTATION_APPLIED`／`COMMIT_ATTEMPTED`／`COMMIT_CONFIRMED` を Turn にも使う。stage は transaction の最大進捗であり、`MUTATION_APPLIED` は最初の DML 後で親更新完了を証明しない。exact replay は新規 mutation の `COMMIT_CONFIRMED` ではない。history input の保持、delivery、retirement は別の physical lifecycle であり、追加の context-provenance write stage はない。
 
 後続の provider entry には、初回 durable COMMIT 確認、original initial result／history_input、そこから作った immutable snapshot、persona／policy／target／seq／snapshot revision の一致、現在の exact Activation／request authority、request 非終端、shutdown／stop／switch／delete／storage gate の通過が少なくとも必要である。TurnId、receipt、digest は単独で provider 実行を許可しない。C1C は provider entry を実装しない。初回 PENDING COMMIT 後に process death した場合、揮発性の元履歴／snapshot は失われ、PENDING は残る。現行の通常 admission は recovery rules で閉じ、provider を再開せず、将来の B1 が `INTERRUPTED / unclean_exit` に terminal 化する。元 context の再構築や runtime authority 復元は行わない。
+
+## Persistence orchestration — Turn lifecycle ticket
+
+この節は未実装の owner core に対する canonical contract である。判断理由と承認済み三選択は [ADR-0003](decisions/0003-persistence-orchestration.md) に記す。ticket、receipt、Future、SQL transaction を同一視せず、initial operation と terminal operation の間も同じ lifecycle owner が責任を持つ。
+
+### Identity、creation、owner
+
+一つの durable preparation に一つの Turn lifecycle ticket を作る。ticket identity は orchestration session 内で一意な不活性値であり、概念上 `(orchestration_session_id, ticket_id)` で識別する。正確な型・採番方法は実装選択だが、同一 session で再利用せず、exact owner record と対応させる。ticket は `(expected_store_id, ConversationId, CharacterId, TurnId)` に不変に結び付き、同じ logical Turn の競合する lifecycle owner を作らない。
+
+durable preparation で TurnId を生成し、最初の storage submission **前**に ticket と original user body／accepted persona／initial command の所有責任を登録する。登録が完了しなければ storage に submit せず、入力は直前の request/preparation owner が保持する。未受理 draft と `WAIT_PREDECESSOR_STORAGE` の held request にはまだ TurnId/ticket を作らない。
+
+相関する operation は既存の `(INITIAL_TURN, TurnId)` と、semantic claim 後の `(TERMINAL_TURN, terminal_op_id)`。store をまたぐ場合は store ID を含める。各 physical attempt は storage の `(owner_session_id, attempt_id)` と command kind/logical identity/target を照合して ticket に結び付ける。照合用の新 owner session も同じ logical ticket に接続できるが、古い session/attempt の receipt はそのまま保持する。現在 UI selection から対象を引き直さない。
+
+exact Turn lifecycle owner は initial 保存、snapshot handoff、semantic claim、terminal 保存・照合までの論理責任を連続して持つ。initial COMMIT や initial attempt retirement で ticket を捨てて terminal 用 owner を後から作らない。storage owner は各 attempt と SQLite／result の物理責任を持ち、registry の request owner は runtime authority を提供する。これらの役割を同じ class に置くかは固定しないが、所有者間の確実な handoff と責任の空白がないことは必須である。
+
+ticket は volatile な process/session 内の管理情報であり、DB、marker、receipt ledger に永続化しない。receipt も ticket state を含まない。restart で ticket、runtime authority、元 history/snapshot を復元せず、残存 durable PENDING は startup recovery の責任になる。store ID、TurnId、ticket ID、Future を capability として扱わない。
+
+### 独立する状態と完了
+
+以下は概念上の状態軸であり、単一 enum の直線的な遷移へ潰さない。名称の実装上の綴りは固定しない。`BLOCKED` は未解消責任を保持して進行を止める状態であり、論理 outcome でも物理終了でもない。
+
+| 軸 | 状態・責任 |
+|---|---|
+| Materialization evidence | initial COMMIT 未確認／logical initial COMMIT 確認済み／initial COMMIT 不在を十分に証明済みを区別する。attempt の `UNKNOWN` は独立に残る。単なる観測時点の不在は十分な不在証明とは限らない。 |
+| Semantic state | terminal 未 claim、または一度だけ claim した terminal state/reason と凍結 payload。live `REJECTED` でも initial durability は `UNKNOWN` のままになり得る。 |
+| Persistence progress | initial 待ち、history/snapshot handoff 待ち、実行結果待ち、terminal 保存待ち、retry 待ち、非変更照合待ち、`BLOCKED`、論理解消を区別する。initial/terminal の command・budget・証拠を別に追跡し、semantic claim は initial 完了前にも起こり得る。 |
+| Physical responsibilities | admission rollback、未開始/実行中 job、SQL settlement、result holding/publication/callback 帰還、receipt/history handoff、private retention、attempt/index retirement、connection/owner/thread close を各 exact owner で追跡する。 |
+| Logical outcome | 未解決、凍結した terminal operation の COMMIT 確認による保存義務完了、条件付き `NOT_MATERIALIZED`、将来の R2/R3/B1 による解決を区別する。initial COMMIT だけでは lifecycle 完了にならない。 |
+
+通常の論理完了は凍結した terminal payload と一致する durable COMMIT の確認による。Turn が非成功 terminal でも、その terminal の保存義務は完了し得る。逆に live `SUCCEEDED` claim は保存済みを意味しない。exact replay は新 mutation の `NOT_COMMITTED` と prior logical COMMIT 確認を両立するため、attempt durability だけで logical outcome を決めない。
+
+ticket の retirement は論理 outcome の確定に加えて、その ticket に属する全 attempt の物理回収、未完 handoff/private retention、retry timer・照合・callback の義務を解消または明示的な次 owner に確実に移管した後に限る。移管先の未完義務は全体 barrier に残す。attempt は logical ticket が未解決でも retire でき、logical ticket が解消しても attempt が未回収なら physical unsettled である。単一 connection の共有寿命は store owner が追跡し、個別 ticket の retirement だけで storage physical close を主張しない。
+
+同じ結果の再配送は同じ attempt、write retry は同じ immutable command に新 attempt ID を与える。重複 callback/replay で ticket、terminal_op_id、retry budget、表示の成功通知を二重生成しない。同じ operation の先行 attempt が未解決・未回収なら `DUPLICATE_UNRESOLVED` を尊重する。既知 COMMIT は後着の失敗・不在・delete 観測で消さない。矛盾する証拠は `BLOCKED` として責任を保持し、行を上書きして解消しない。
+
+late evidence を受け取れる exact owner record は、その evidence が新たな義務を生み得る間保持する。late initial COMMIT は同じ ticket の terminal 保存義務へ接続し、必要なら終了 observation の generation を進める。retirement 済みとみなして旧 callback を新 ticket に retarget しない。将来の R2/R3/B1 outcome 適用時にも各契約の late COMMIT・consent 範囲を再確認し、単なる「解決済み」フラグで証拠を捨てない。
+
+### 承認選択1 — Initial noncommit と NOT_MATERIALIZED
+
+initial 保存を継続しない ticket を `NOT_MATERIALIZED` にできるのは、次の全条件を満たす場合だけである。
+
+1. 関連する全 initial attempt を照合し、未解決の commit possibility がない。未開始 job、進行中 commit、未回収の結果に残る可能性も見落とさない。
+2. 同じ logical initial COMMIT の不在を十分に証明できる。全 submission/attempt の証拠、未開始 work の解消、既知 prior COMMIT の有無、必要な非変更照合と信頼できる lineage を併せて判断する。exact replay の `NOT_COMMITTED + CONFIRMED`、delete 後の証拠消失、`ABSENT_AT_OBSERVATION` 単独を不在証明にしない。
+3. 保存継続を終了してよいと orchestration policy が判断しており、継続すべき retry／照合責任を黙って消さない。
+4. original user body／unsaved data の責任を、exact target と入力を保持する明示的な **non-materialized-data owner** が確実に受領済みである。
+
+non-materialized-data owner は単なる変数名や receipt ではなく、入力を保持し、後続のユーザー操作や必要な終了判断まで責任を持つ owner である。具体的な UI/service 配置は後続で決める。最新 draft で古い unsaved body を上書きすること、handoff の通知だけを出すこと、Future を完了させることは確実な移管ではない。移管失敗なら元 ticket/owner が保持する。`NOT_MATERIALIZED` は破棄同意・本文解放・safe exit を自動的に許可せず、移管先の義務を終了 barrier に含める。
+
+単なる write failure、retry budget 枯渇、一つの `NOT_COMMITTED` receipt ではこの outcome にしない。条件が一つでも欠ければ ticket/responsibility を保持する。initial 未 materialize のため terminal INSERT を行わず、semantic result と logical outcome を別に扱う。
+
+### Semantic terminal winner と承認選択2 — Initial UNKNOWN
+
+exact Turn lifecycle owner が terminal winner を一度だけ claim する。provider result、cancel、supersession、character/conversation switch、shutdown は claim の候補・原因であり、storage writer や callback の配送順だけで winner を決めない。claim 時に terminal state、reason、terminal_op_id、時刻、assistant 全文/bytes、snapshot が既にあれば context digest を一体として凍結し、callback/描画へ進む前に所有する。確保・引渡し失敗を別 winner の生成で回避しない。
+
+未 claim 時の reason domain、provider-entry 前後分類、generic worker 終了より先に既知 shutdown/停止を見る R6 規則は [Conversation と Turn](#conversation-と-turn) のまま維持する。valid な完全・非空の provider result の exact live 受理だけが `SUCCEEDED` 候補になる。claim 後は late provider result、cancel、supersession、switch、shutdown、late initial COMMIT、terminal `UNKNOWN`、delivery failure、後から完成した snapshot のどれも winner/payload を置換しない。storage は凍結 command の検証・保存・照合のみを行う。
+
+**通常保存を継続できない initial `UNKNOWN` の live request** は provider entry を閉じ、未 claim なら `REJECTED / initial_save_failed` を一度だけ claim する。既に claim 済みの terminal があればそれを維持する。これは live semantic decision であり、storage durability は `UNKNOWN`、元 receipt も `UNKNOWN` のままである。semantic `NOT_COMMITTED` へ読み替えたり `NOT_MATERIALIZED` を自動確定したりしない。
+
+後から logical initial COMMIT を確認したら、既に凍結した `REJECTED`（または先行 winner）の terminal 保存義務へ接続する。initial COMMIT が確認されるまでは terminal write を送らない。確認後も write admission/recovery gate を満たせなければ義務を保持して `BLOCKED` とする。late initial COMMIT から provider/Chat/Speech を再開せず、original history が unavailable なら現在 DB から snapshot を再構築しない。terminal `UNKNOWN` も winner を保って非変更照合し、照合先に PENDING があるだけでは新しい terminal 決定や write 許可にならない。
+
+### Original history、snapshot、command の handoff と retention
+
+handoff は **storage attempt owner → exact orchestration owner → immutable snapshot を所有する exact request** の順に行う。receipt の確実な回収と history の確実な受領を別々に記録する。現行 C1C-I の `Future.result()`／`collect_initial_result()` による receipt 回収だけで history handoff 完了とはしない。original history は `collect_initial_history_input()` による明示 handoff の対象であり、値が見えたこと、result publication、callback 帰還、attempt retirement は互いの代用ではない。
+
+orchestration owner は immutable initial command、receipt、original history を照合し、verified store、ConversationId/CharacterId/TurnId、original physical attempt の provenance、confirmed seq、`history_upper_seq = seq - 1`、元 post-initial `snapshot_revision`、accepted persona digest、policy が一致することを確認する。instructions/current user は元の accepted input を使う。pure builder は transaction 外で一度だけ snapshot を作り、snapshot の target/seq/persona/policy/revision を再照合して exact request に結び付ける。現在 revision が進んだからと元 snapshot revision を更新しない。
+
+元 attempt の COMMIT provenance が証明できない `UNKNOWN` では public history は unavailable のままである。後日の exact row の一致は logical COMMIT を確認するが、元 attempt の captured history を provider 用に昇格させない。現在 DB の履歴・revision、別 attempt の履歴、digest から original input を捏造しない。同一 process 内の単なる配送失敗なら保持済み original result の確実な handoff を行い、二度目の write/history read で代用しない。
+
+| Owned data | 解放条件・独立して残る責任 |
+|---|---|
+| 公開可能な original raw history | storage から確実に handoff 済みで、snapshot の構築・検証・所有が完了し、元 raw input を要する残りの責任がない時に重複参照を解放する。terminal が先に claim され snapshot が不要になった場合も、必要な handoff/使用責任の解消を確認する。terminal COMMIT まで機械的に全候補本文を保持しない。 |
+| UNKNOWN の private captured history | storage の exact attempt が保持し、必須 settlement、必要な connection close/owner release、result/history 責任と delivery の解消を満たしてから解放する。`history_input=None`、receipt 回収、logical COMMIT 照合だけでは解放しない。provider 入力として利用しない。 |
+| immutable snapshot | exact request の実行・result 受理等、snapshot を要する責任が終わるまで保持する。raw history の参照解放は snapshot の履歴 pair を消す意味ではない。全文 snapshot を別途永続化しない。 |
+| initial/terminal command | replay 比較、retry、UNKNOWN 照合、未完 attempt/handoff に必要な間、元の全文を含む immutable payload を保持する。terminal 保存には凍結 command/digest を用い、raw history や snapshot 全文を再取得しない。不要になれば receipt 存続のためだけには保持しない。 |
+| non-materialized unsaved data | 明示 owner への移管後もその owner の責任として残り、`NOT_MATERIALIZED` や raw history 解放から破棄を推定しない。 |
+
+### Typed failure facts と自動 write retry
+
+storage が公開する **事実** と orchestration が選ぶ **policy** を分離する。将来の typed failure evidence は exact operation/session/attempt に相関し、本文・SQL parameter・raw exception message を含めず、少なくとも次の情報を失わない契約とする。具体的な dataclass/enum 名や配置は実装 slice で決める。
+
+| Evidence | 意味 |
+|---|---|
+| failure category | `BUSY`、`LOCKED`、`OTHER_SQLITE`、`NON_SQLITE`、`UNCLASSIFIED` を区別できる分類。BUSY/LOCKED は SQLite の numeric code に基づく。SQLite 由来と確認できる他エラーは OTHER_SQLITE、非 SQLite と確認できるものは NON_SQLITE、由来/分類を証明できなければ UNCLASSIFIED。 |
+| numeric SQLite code / extended code | 取得できた primary code と extended code を欠落と区別して保持する。取得不能なら absent とし、detail/message/error-name の文字列から補完しない。extended code の primary family と full code を混同しない。 |
+| durability / logical evidence / write stage | 当該 attempt の COMMITTED/NOT_COMMITTED/UNKNOWN、operation 固有の既存 COMMIT 証拠、最大到達 stage。error category 単独で noncommit を証明しない。 |
+| settlement / retirement observation | 同じ attempt の transaction settlement、delivery 帰還、receipt/history handoff、private retention、retirement の typed な観測。receipt の immutable durability と進行する物理状態を分ける。欠落・観測失敗は完了としない。 |
+
+現行 C1B/C1C は reason と stage を持つが、BUSY/LOCKED category と numeric SQLite code を receipt に公開していない。`SQLITE_PROVEN_NONCOMMIT` という既存 reason は BUSY/LOCKED の証明にならず、その名前から SQLite error category を逆算しない。typed evidence を補完するまではこの条件による自動 write retry を開けない。delivery/handoff/retirement の再駆動は結果回収であり、新しい business write retry とは分ける。
+
+自動 write retry は次の**全条件**を満たす場合に限る。
+
+1. 先行 write attempt の noncommit が積極的に証明されている。
+2. typed failure category が `BUSY` または `LOCKED`。
+3. 同じ logical operation の COMMIT が未確認であり、他の関連 attempt に未解決の commit possibility を残さない。
+4. 先行 attempt の settlement、必要な result/history handoff と retirement が完了し、重複 admission の所有権が解消している。
+5. exact target と元の immutable command を保持している。
+6. 当該 logical operation の使用済み追加 retry 回数が **2 未満**。
+7. 再実行時点で admission/recovery gate が許可している。shutdown 中なら新 user work ではなく既存 obligation の継続として許可され、storage close 開始後の gate を越えない。
+
+backoff は追加一回目 **100ms**、二回目 **500ms**。initial と terminal は別 operation なので budget も別、再配送・同じ obligation の再観測で budget を reset しない。待機は transaction/storage worker/依存 command queue の外で保持し、timer 発火時に条件を再確認する。UNKNOWN は自動 write retry せず、settlement 後の非変更 reconciliation とする。照合 result の `NOT_COMMITTED` はその非変更 attempt の値であり、元 write の UNKNOWN を retry 可能な noncommit に変えない。照合で logical COMMIT が確認できれば retry せず、その義務を完了へ進める。retry 不可・予算枯渇は discard、NOT_MATERIALIZED、別 terminal への変更を許可せず、必要なら `BLOCKED` のまま責任を持つ。raw exception message、SQLite message、`StartResult.detail` の parsing による分岐は禁止する。
+
+### R1 と provider-entry の依存契約
+
+R1 の durable preparation は ticket core を使い、initial COMMIT 確認前には **ChatWorker、provider、Speech interaction のいずれも開始しない**。initial primitive の完了だけで product dispatch へ進めない。snapshot 構築後と provider-entry の最終境界で少なくとも次を確認する。
+
+- exact logical initial COMMIT が確認済みである。
+- 正しい original-history provenance から構築した immutable snapshot が exact request に結び付いている。
+- store/target、confirmed seq、history upper bound、accepted persona、policy、元 snapshot revision が一致する。
+- exact Activation/request/registry/worker の runtime authority が有効で、semantic terminal は未 claim である。
+- shutdown、stop、switch、selection/load、delete fence、storage admission/recovery gate が許可している。
+
+これらの検査と provider-entry commit は既存の stop/fence ordering を守る。receipt/snapshot/digest による runtime authority の復元はない。R1 の held request 最大一件・最新 draft 一件、ack からの自動送信禁止、先行成功 terminal 保存を context が飛ばさない規則は [保存待ちと R1 admission](#保存待ちと-r1-admission) に従う。R1 と product wiring の実装はこの core 契約の後続である。
+
+### 承認選択3 — Inspection-only PENDING は BLOCKED
+
+inspection-only で residual PENDING を確認しても、最初の owner core は orchestration の state を `BLOCKED` とし、read-only を維持する。現行 storage の `StoragePhase.INSPECTION`／`ready=False` と、orchestration の `BLOCKED` は別の層の状態である。通常 READY、write admission、provider authority を開かず、PENDING terminalization を inspection の続きとして submit しない。
+
+late initial COMMIT で terminal 保存義務が判明してもこの境界を越えない。terminal UNKNOWN の照合で PENDING が残っていても同じである。physical close や結果回収は進められるが、未解決 logical obligation は残る。same-session terminalization／limited write recovery を将来導入するには **別 ADR** で write authority、startup/recovery gate、証拠・所有権境界を承認する。core への暗黙の recovery mutation は採用しない。
 
 ## 会話操作と切替
 
@@ -406,7 +548,7 @@ owner は attempt/receipt/transaction/connection/thread と marker I/O を物理
 
 identity/format、完全な `integrity_check`、`foreign_key_check`、schema の table/column/index/trigger、user/schema version、migration checksum、Turn 状態・NULL・seq・next_seq・byte 数、title/deleted/tombstone domain を検証する。利用可能な store の残存 `PENDING` だけを `INTERRUPTED` / `unclean_exit` に transaction で移す。書けなければ admission は閉じる。旧 ticket/payload の replay、provider/TTS 再実行、Activation/Session/Runtime authority の復元は行わない。解決済み incident は本文なしの resolution generation で閉じ、失敗すれば blocked。利用可能な現在状態は、失われた歴史的 outcome の証明ではない。
 
-C1AX の追跡事項として、具体的な B1／R5 分岐の実装前に startup failure の安定した typed failure classification と到達した startup／inspection stage を提供する。C1B はその追加を前提とせず、非 READY を fail closed とする。`StartResult.detail` を parse して分岐しない。上記 C1C の inspection-only 経路は、残存 PENDING の通常起動時 terminal 化に先立つ非変更照合専用であり、この追跡事項や通常 READY の代替ではない。
+C1AX は独立 slice として、具体的な B1／R5 分岐の実装前に startup failure の安定した typed failure classification と到達した startup／inspection stage を提供する。C1B と ticket core はその追加を前提とせず、非 READY を fail closed とする。`StartResult.detail` を parse して分岐しない。上記の起動時 PENDING terminal 化は未実装の B1 recovery mutation に属する。C1C の inspection-only 経路は非変更照合専用であり、通常 READY や write recovery の代替ではない。inspection-only から write 復帰を導入する場合は ADR-0003 のとおり別 ADR を要する。
 
 ## R5 migration composition
 
@@ -422,14 +564,43 @@ general integrity quarantine は任意の migration SQL retry と破壊的 backu
 
 ## 終了
 
-shutdown latch は新 submission/会話操作/通常 read-write admission を閉じる。未終端 materialized Turn は `INTERRUPTED` を claim し、既決 terminal は維持し、TurnId のない held request は `NOT_MATERIALIZED` で回収する。受理済み保存責任の照合・retry・delete・同意処理は必要な範囲で続ける。
+shutdown latch は新 submission/会話操作/通常 read-write admission を閉じる。未終端 materialized Turn は `INTERRUPTED` を claim し、既決 terminal は維持し、TurnId のない held request は準備 `NOT_MATERIALIZED` として入力の所有責任を保持・引渡しする。initial COMMIT 未確認の ticket も追跡を続け、late COMMIT が判明すれば同じ winner の terminal 保存義務へ接続する。受理済み保存責任の照合・許可された retry は続ける。delete・同意処理は R2/R3/B1 の後続実装がそれぞれの契約を満たした場合に限る。
 
 storage-settled には全 ticket の定義済み論理結果、未開始/実行中 command と全 attempt/receipt の回収、transaction/commit/rollback 終了、全 connection の owner による安全な close、marker/evidence I/O の完了、storage QThread の物理終了、新しい義務が生まれないことが必要。`finished` signal、queue 空、timeout、consent、marker のいずれも単独では足りない。
 
 storage-settled はアプリ全体の barrier の一つにすぎない。`AppCloseCoordinator` は quit 直前に Chat、Speech、Playback、CharacterSession、Runtime、worker、WAV/source release の全 owner を再確認する。論理 ticket 結果を未解決の物理所有権の代わりに使わない。
 
+### Ticket core が公開する typed observation
+
+次は将来の storage-integrated AppClose が読む最小の observation 契約であり、現在の `AppCloseCoordinator` に接続済みの API ではない。core は関係する storage owner・handoff 先の観測を合成し、本文、SQL、raw exception を公開せず、同じ observation generation に対する整合した値を返す。取得失敗・不明値をゼロ/完了へ正規化しない。
+
+| Field | 型と意味 |
+|---|---|
+| `new_admission_closed` | bool。新しい user intent の受理と durable preparation が閉じ、reentrant callback でも開かない。既存 obligation の完了許可とは別。 |
+| `unresolved_logical_tickets` | 非負件数。terminal 保存、不在証明、明示的な解決を待つ logical ticket。`BLOCKED` も含む。 |
+| `pending_physical_work` | 非負件数。未開始/実行中 job、admission rollback、transaction/attempt、delivery callback、retirement 等の未回収責任。queue 長や Future 状態だけで算出しない。 |
+| `pending_handoffs` | 非負件数。receipt/history、frozen command、unsaved-data 等の受領未確認の移管責任。 |
+| `pending_private_retention` | 非負件数。UNKNOWN captured history と、未解消責任のために保持する private payload／unsaved data。non-materialized-data owner に移管しただけで全体から消さない。 |
+| `retry_or_reconciliation_pending` | bool。許可された retry timer、非変更照合、その結果の取り込み等が残っている。 |
+| `storage_physically_closed` | bool。全 connection の owner-thread close、exclusive owner release、storage QThread の物理帰還が確認済み。logical outcome や `finished` signal だけでは true にしない。 |
+| `obligation_generation` | session 内の単調な世代値。新義務、late evidence、handoff、各完了/閉鎖観測など barrier を変える更新で進め、古い終了判定を失効させる。不活性な相関値であり authority ではない。 |
+
+通常の shutdown は次の順序を守る。
+
+1. 新規 user admission を閉じ、shutdown と exact runtime stop/fence を確立する。
+2. 既存 ticket の semantic payload と保存責任を保持したまま、許可された write／retry／照合／handoff を完了させる。必要な義務の登録前に storage の physical close を開始して terminal submission を締め出さない。
+3. late evidence を取り込み、新たな terminal 義務や移管先責任を observation/generation に反映する。再び義務が増えれば完了処理へ戻る。
+4. 新しい保存義務が生まれないことを確認して storage physical close を完了させる。close が生成する最終 completion/handoff も回収する。
+5. quit 直前に最新 generation と全 barrier を再確認する。新 admission は閉鎖、logical/physical/handoff/private-retention 件数は全てゼロ、retry/照合なし、storage physical close 済み、かつ既存の全 runtime owner が終了済みであることを要する。queued quit 前の snapshot だけでは終了しない。
+
+generation の比較だけでは安全を証明せず、owner の predicate を再評価して notification/再入 race を閉じる。逆に物理終了しても logical ticket が残れば storage-settled ではない。incident/UNKNOWN の必須 settlement では、非変更照合の前提として logical resolution より先に元 connection/owner を close することがある。この場合も責任を保持して再観測し、通常 shutdown が完了したとはしない。
+
+R3/B1 が未実装の段階では、retry 不可・枯渇、解消できない UNKNOWN、inspection-only PENDING、handoff/physical close の失敗等で安全に `BLOCKED` のままとなる場合がある。timeout、close 操作、cancelled Future、marker の存在を未実装の discard/abandonment の代わりにしない。BLOCKED 中も実行可能な必須物理回収は続ける。
+
 ## 本書が固定しないもの
 
 class/module の配置、正確な UI 文言、OS 固有の durable publication 手段、個々の race-test 関数名、内部 helper 名は、別途承認されなければ実装選択である。全 race matrix を逐語転載しないが、上記の順序・結果・数値・状態・物理境界を満たすテストで検証する。
 
-C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定した。実装順序は C1C-I → C1C-T とし、C1C-I 単独で製品の送信経路を有効化しない。persistence ticket、R1 の held request／save-wait、R2 の delete／ticket 不要化、R3 の破棄、B1 recovery mutation、R5 migration、AppClose、provider／UI／runtime 接続と Phase C の実行権限は後続の実装対象である。既存の正の一意 seq、provider-entry 前の PENDING commit、terminal の一回限りの意味、v1 reason domain、immutable snapshot を維持する。
+C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 は persistence ticket の所有権・状態軸・handoff・retry・AppClose observation を固定するが、その core、R1、provider/UI wiring、storage-integrated AppClose の実装は後続である。既存の Phase C/D runtime authority／AppClose と、未実装の保存統合を区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
+
+ticket の具象 API/class 配置、non-materialized-data owner の UI/service への配置、typed failure/observation の具象型と通知手段は実装時に定める。inspection-only からの same-session terminalization／limited write recovery は採用せず、導入するなら別 ADR が必要である。これらの未決事項を、既存の正の一意 seq、provider-entry 前の PENDING COMMIT、terminal の一回限りの意味、v1 reason domain、immutable snapshot、物理所有権の緩和に使わない。
