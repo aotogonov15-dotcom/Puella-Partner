@@ -20,7 +20,7 @@ import re
 import sqlite3
 from threading import Event, Lock
 from time import time_ns
-from typing import Callable
+from typing import Callable, TypeVar
 from uuid import uuid4
 
 from PySide6.QtCore import QStandardPaths, QThread
@@ -133,6 +133,27 @@ class _InitialAttempt:
     delivery_failure: InitialReason | None = None
     receipt_handed_off: bool = False
     history_handed_off: bool = False
+
+
+_RetiringAttempt = TypeVar("_RetiringAttempt", _CreateAttempt, _InitialAttempt)
+_LogicalKey = TypeVar("_LogicalKey")
+
+
+def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
+                           by_logical: dict[_LogicalKey, str],
+                           attempt_id: str, logical_identity: _LogicalKey) -> None:
+    # Both registries are protected by the store lock. Logical key hashing /
+    # equality can fail: finish that responsibility while the exact owner and
+    # its result are still registered and retryable. A failure must not mark
+    # the attempt RETIRED or discard its duplicate-admission reservation.
+    attempt = attempts[attempt_id]
+    if by_logical.get(logical_identity) != attempt_id:
+        raise RuntimeError("storage logical identity ownership mismatch")
+    del by_logical[logical_identity]
+    # Final removal uses an already registered exact str key in a built-in
+    # dict: no allocation or user-defined hash/equality runs after index cleanup.
+    del attempts[attempt_id]
+    attempt.state = AttemptState.RETIRED
 
 
 @dataclass(slots=True)
@@ -1554,9 +1575,10 @@ class ConversationStore:
             self._release_private_initial_history_locked(attempt_id)
 
     def _retire_initial_locked(self, attempt_id: str) -> None:
-        attempt = self._initial_attempts.pop(attempt_id)
-        attempt.state = AttemptState.RETIRED
-        self._initial_by_logical.pop(attempt.logical_identity, None)
+        attempt = self._initial_attempts[attempt_id]
+        assert attempt.result is not None
+        _retire_attempt_locked(self._initial_attempts, self._initial_by_logical,
+                               attempt.result.receipt.attempt_id, attempt.logical_identity)
 
     def _try_retire_initial_locked(self, attempt_id: str) -> None:
         attempt = self._initial_attempts[attempt_id]
@@ -1644,9 +1666,10 @@ class ConversationStore:
                 self._unknown_receipts.pop(attempt_id, None)
 
     def _retire_create_locked(self, attempt_id: str) -> None:
-        attempt = self._create_attempts.pop(attempt_id)
-        attempt.state = AttemptState.RETIRED
-        self._create_by_logical.pop(attempt.logical_identity, None)
+        attempt = self._create_attempts[attempt_id]
+        assert attempt.receipt is not None
+        _retire_attempt_locked(self._create_attempts, self._create_by_logical,
+                               attempt.receipt.attempt_id, attempt.logical_identity)
 
     def _acknowledge_create_result(self, attempt_id: str) -> None:
         with self._lock:
@@ -1948,6 +1971,8 @@ class ConversationStore:
             with self._lock:
                 if self._create_attempts or self._initial_attempts:
                     raise RuntimeError("storage result delivery pending")
+                if self._create_by_logical or self._initial_by_logical:
+                    raise RuntimeError("storage logical identity retirement pending")
                 if self._private_initial_history:
                     raise RuntimeError("private initial history ownership pending")
                 self._phase = StoragePhase.CLOSED
