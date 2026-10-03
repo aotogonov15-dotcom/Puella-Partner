@@ -159,6 +159,8 @@ def test_collection_failure_keeps_exact_owner_and_allows_retry_and_resubmission(
     assert submitted.attempt_id in op.pending()
     assert op.index[op.command.logical_identity] == submitted.attempt_id
     assert (owned.result if op.kind == "initial" else owned.receipt) is original
+    if op.kind == "initial":
+        assert not owned.history_handed_off  # the final history call failed before return
     duplicate = op.receipt(op.submit(op.command).future.result(10))
     assert duplicate.reason.value == "DUPLICATE_UNRESOLVED"
 
@@ -214,6 +216,10 @@ def test_future_acknowledgement_failure_can_retry_same_published_result(
     assert submitted.future.done()
     assert op.attempts[submitted.attempt_id] is owned
     assert op.index[op.command.logical_identity] == submitted.attempt_id
+    if op.kind == "initial":
+        assert not owned.receipt_handed_off
+    else:
+        assert not owned.handed_off
     assert submitted.future.result(10) is original
     assert owned.state is AttemptState.RETIRED
     # Re-reading a handed-off Future must not perform a second cleanup.

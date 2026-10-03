@@ -1225,6 +1225,141 @@ def test_unknown_private_history_survives_settlement_and_close_boundaries(
     assert owner._private_initial_history == {}
 
 
+@pytest.mark.parametrize("collection", ["future", "explicit", "cancelled", "delivery_failure"])
+@pytest.mark.parametrize("fail_on", [1, 2], ids=["logical-lookup", "logical-delete"])
+@pytest.mark.parametrize("physical", ["settled", "close_retry"])
+@pytest.mark.parametrize("failure", [MemoryError, RuntimeError])
+def test_unknown_collection_retirement_failure_retains_private_history_for_retry(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collection: str,
+        fail_on: int, physical: str, failure: type[Exception]) -> None:
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    first_rollback = True
+    close_failures = int(physical == "close_retry")
+    entered, release = Event(), Event()
+
+    class SettlementFault(sqlite3.Connection):
+        def rollback(self):
+            nonlocal first_rollback
+            if self.in_transaction and first_rollback:
+                first_rollback = False
+                raise sqlite3.OperationalError("first rollback failed")
+            return super().rollback()
+
+        def close(self):
+            nonlocal close_failures
+            if close_failures:
+                close_failures -= 1
+                raise OSError("single-shot physical close failure")
+            return super().close()
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=SettlementFault, **kwargs))
+
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            raise RuntimeError("synthetic precommit failure")
+        if event == "initial_delivery_pending":
+            entered.set()
+            assert release.wait(10)
+
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    value = command(owner)
+    submitted = owner.write_initial_turn(value)
+    assert entered.wait(10)
+    try:
+        if collection == "cancelled":
+            assert submitted.future.cancel()
+        elif collection == "delivery_failure":
+            def fail_delivery(result):
+                raise RuntimeError("synthetic result publication failure")
+            monkeypatch.setattr(submitted.future, "set_result", fail_delivery)
+    finally:
+        release.set()
+    assert owner._settlement_attempt.wait(10)
+
+    try:
+        attempt_id = submitted.attempt_id
+        owned = owner._initial_attempts[attempt_id]
+        original = owned.result
+        assert original.receipt.attempt_durability is Durability.UNKNOWN
+        assert original.history_input is None
+        assert not owned.receipt_handed_off
+        holder = owner._private_initial_history[attempt_id]
+        assert not holder.result_handed_off
+        assert holder.history.prior_turns[0] is captured[0]()
+        assert holder.physical_settled is (physical == "settled")
+        if collection in ("cancelled", "delivery_failure"):
+            assert owned.delivery_failure is Reason.RESULT_DELIVERY_FAILED
+        else:
+            assert owned.state is AttemptState.DELIVERY_SETTLED
+
+        original_hash = TurnId.__hash__
+        remaining = fail_on
+
+        def fail_once(identity):
+            nonlocal remaining
+            if identity == value.turn_id:
+                remaining -= 1
+                if remaining == 0:
+                    raise failure("single-shot logical retirement failure")
+            return original_hash(identity)
+
+        monkeypatch.setattr(TurnId, "__hash__", fail_once)
+
+        class CallerAttemptId(str):
+            def __hash__(self):
+                if not owner._initial_by_logical:
+                    raise RuntimeError("caller hash after logical retirement")
+                return super().__hash__()
+
+        caller_id = CallerAttemptId(attempt_id)
+        collect = (lambda: submitted.future.result(10)) if collection == "future" else (
+            lambda: owner.collect_initial_result(caller_id))
+        with pytest.raises(failure, match="single-shot logical retirement failure"):
+            collect()
+        assert owner._initial_attempts[attempt_id] is owned
+        assert owned.result is original
+        assert owned.state is AttemptState.DELIVERY_SETTLED
+        assert not owned.receipt_handed_off  # a failed call did not hand off its result
+        assert owner._initial_by_logical[value.logical_identity] == attempt_id
+        assert owner._private_initial_history[attempt_id] is holder
+        assert not holder.result_handed_off
+        gc.collect()
+        assert captured[0]() is not None
+
+        # Close may retry physical settlement, but cannot consume a failed
+        # collection's history or declare the exact result retired.
+        with pytest.raises(RuntimeError, match="result delivery pending"):
+            owner.close()
+        assert owner._physical_closed and holder.physical_settled
+        assert owner._private_initial_history[attempt_id] is holder
+        gc.collect()
+        assert captured[0]() is not None
+        holder = None
+
+        assert collect() is original
+        assert owned.receipt_handed_off and owned.state is AttemptState.RETIRED
+        assert owner._initial_attempts == {} and owner._initial_by_logical == {}
+        assert owner._private_initial_history == {}
+        gc.collect()
+        assert captured[0]() is None  # release while receipt/result/store still exist
+        assert owner._unknown_initial_receipts[attempt_id] is original.receipt
+        if collection in ("future", "explicit"):
+            assert submitted.future.result(10) is original  # repeated Future collection
+        with pytest.raises(LookupError, match="initial result is not held"):
+            owner.collect_initial_result(attempt_id)
+        owner.close()
+        assert owner.phase is StoragePhase.CLOSED
+    finally:
+        # Release the synthetic store even when running this regression RED.
+        if submitted.attempt_id in owner._initial_attempts:
+            owner.collect_initial_result(submitted.attempt_id)
+        owner.close()
+
+
 @pytest.mark.parametrize("handoff", ["cancel", "delivery_failure", "after_ack_failure", "drop"])
 def test_unknown_private_history_ignores_future_and_delivery_lifetime(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handoff: str) -> None:

@@ -1589,12 +1589,6 @@ class ConversationStore:
                 and holder.delivery_settled and holder.result_handed_off):
             del self._private_initial_history[attempt_id]
 
-    def _handoff_private_initial_history_locked(self, attempt_id: str) -> None:
-        holder = self._private_initial_history.get(attempt_id)
-        if holder is not None:
-            holder.result_handed_off = True
-            self._release_private_initial_history_locked(attempt_id)
-
     def _settle_private_initial_delivery_locked(self, attempt_id: str) -> None:
         holder = self._private_initial_history.get(attempt_id)
         if holder is not None:
@@ -1607,20 +1601,42 @@ class ConversationStore:
         _retire_attempt_locked(self._initial_attempts, self._initial_by_logical,
                                attempt.result.receipt.attempt_id, attempt.logical_identity)
 
-    def _try_retire_initial_locked(self, attempt_id: str) -> None:
+    def _try_retire_initial_locked(self, attempt_id: str, *,
+                                   receipt_handoff: bool = False,
+                                   history_handoff: bool = False) -> None:
         attempt = self._initial_attempts[attempt_id]
-        if (attempt.state is AttemptState.DELIVERY_SETTLED and attempt.receipt_handed_off
+        # Proposed handoffs make this call eligible for retirement; they are
+        # not successful handoffs until its fallible logical cleanup returns.
+        if (attempt.state is AttemptState.DELIVERY_SETTLED
+                and (attempt.receipt_handed_off or receipt_handoff)
                 and (attempt.result is None or attempt.result.history_input is None
-                     or attempt.history_handed_off)):
+                     or attempt.history_handed_off or history_handoff)):
             self._retire_initial_locked(attempt_id)
+
+    def _handoff_initial_receipt_locked(self, attempt: _InitialAttempt, *,
+                                       settle_delivery: bool = False) -> None:
+        assert attempt.result is not None
+        # Bind the holder and canonical str ID while the exact owner is still
+        # registered. Never run a caller-supplied ID's hash after retirement.
+        attempt_id = attempt.result.receipt.attempt_id
+        holder = self._private_initial_history.get(attempt_id)
+        self._try_retire_initial_locked(attempt_id, receipt_handoff=True)
+        # From here to return, only slot assignments and built-in dict removal
+        # with the registered str key remain. A failed retirement reaches none
+        # of these successful-handoff effects, leaving result/history retryable.
+        attempt.receipt_handed_off = True
+        if holder is not None:
+            if settle_delivery:
+                holder.delivery_settled = True
+            holder.result_handed_off = True
+            if holder.physical_settled and holder.delivery_settled:
+                del self._private_initial_history[attempt_id]
 
     def _acknowledge_initial_receipt(self, attempt_id: str) -> None:
         with self._lock:
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is not None:
-                attempt.receipt_handed_off = True
-                self._handoff_private_initial_history_locked(attempt_id)
-                self._try_retire_initial_locked(attempt_id)
+                self._handoff_initial_receipt_locked(attempt)
 
     def _deliver_initial_result(self, attempt_id: str) -> None:
         with self._lock:
@@ -1653,10 +1669,7 @@ class ConversationStore:
                 raise RuntimeError("initial delivery is still executing")
             result = attempt.result
             attempt.state = AttemptState.DELIVERY_SETTLED
-            attempt.receipt_handed_off = True
-            self._handoff_private_initial_history_locked(attempt_id)
-            self._settle_private_initial_delivery_locked(attempt_id)
-            self._try_retire_initial_locked(attempt_id)
+            self._handoff_initial_receipt_locked(attempt, settle_delivery=True)
             return result
 
     def collect_initial_history_input(self, attempt_id: str) -> InitialHistoryInput:
@@ -1668,8 +1681,9 @@ class ConversationStore:
             if attempt.state is not AttemptState.DELIVERY_SETTLED:
                 raise RuntimeError("initial result delivery is unsettled")
             history = attempt.result.history_input
+            self._try_retire_initial_locked(attempt.result.receipt.attempt_id,
+                                            history_handoff=True)
             attempt.history_handed_off = True
-            self._try_retire_initial_locked(attempt_id)
             return history
 
     def initial_attempt_status(self, attempt_id: str) -> tuple[AttemptState, InitialReason | None] | None:
@@ -1703,9 +1717,9 @@ class ConversationStore:
             attempt = self._create_attempts.get(attempt_id)
             if attempt is None:
                 return
-            attempt.handed_off = True
             if attempt.state is AttemptState.DELIVERY_SETTLED:
                 self._retire_create_locked(attempt_id)
+            attempt.handed_off = True
 
     def _deliver_create_result(self, attempt_id: str) -> None:
         with self._lock:
