@@ -1498,7 +1498,11 @@ class _StorageThread(QThread):
                 try:
                     self.commands.get_nowait()  # _get already established _active_job
                 except Empty:
-                    return
+                    # Empty can also escape fallible post-removal processing.
+                    # An already transferred job still needs completion before
+                    # this drain (especially the finalizer) may claim success.
+                    if self._active_job is None:
+                        return
             if self._active_job is not None:
                 self._fail_unexecuted(owner, self._active_job)
                 self._active_job = None

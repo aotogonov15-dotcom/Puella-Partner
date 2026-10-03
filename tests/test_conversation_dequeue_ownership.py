@@ -28,7 +28,8 @@ def _snapshot(app: Path):
 
 def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: str,
                     route: str, boundary: str, index: int,
-                    delivery: str = "normal", close_retry: bool = False) -> None:
+                    delivery: str = "normal", close_retry: bool = False,
+                    fault_type: type[Exception] = MemoryError) -> None:
     app = tmp_path / "PuellaPartner"
     entered, release = Event(), Event()
     real_history = storage._history
@@ -36,7 +37,7 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
     def hold_worker(*args):
         entered.set()
         assert release.wait(10)
-        if route == "incident":
+        if route != "normal":
             raise schema.StoreVerificationError("synthetic read incident")
         return real_history(*args)
 
@@ -59,6 +60,14 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
         return owner.create_conversation(command)
 
     try:
+        if route == "finalizer":
+            real_set_exception = blocker.set_exception
+
+            def escape_read_completion(error):
+                real_set_exception(error)
+                raise MemoryError("single read completion escape to finalizer")
+
+            monkeypatch.setattr(blocker, "set_exception", escape_read_completion)
         accepted = [(kind, submit(kind, digit)) for digit in ("0", "1", "2")]
         # Mixed successors exercise the same transfer and accepted drain.
         accepted += [("initial", submit("initial", "3")), ("create", submit("create", "4"))]
@@ -96,7 +105,7 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
                 fault_pending = False
                 observations.append((job, thread._active_job, tuple(queue.queue), get_ident()))
                 snapshot_at_fault = _snapshot(app)
-                raise MemoryError("single post-removal dequeue failure")
+                raise fault_type("single post-removal dequeue failure")
 
         def get():
             nonlocal last_removed
@@ -133,7 +142,8 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
         release.set()
 
     assert owner._settlement_attempt.wait(10)
-    if close_retry:
+    needs_close_retry = close_retry or (route == "finalizer" and fault_type is MemoryError)
+    if needs_close_retry:
         assert isinstance(owner._physical_error, MemoryError)
         assert thread.isRunning() and not owner._physical_closed
         assert thread._active_job is exact_jobs[target.attempt_id]
@@ -150,18 +160,18 @@ def _exercise_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kind: st
     assert thread._active_job is None and queue.empty() and owner._physical_closed
     # No compensating put, skipped item or double dequeue. Queue's original
     # unfinished-task bookkeeping is untouched (this lifecycle uses no join).
-    assert queue.unfinished_tasks == puts_before_fault + int(close_retry)
+    assert queue.unfinished_tasks == puts_before_fault + int(needs_close_retry)
     assert all(sum(job is exact for job in removals) == 1 for exact in exact_jobs.values())
-    assert sum(job is None for job in removals) == int(close_retry)
+    assert sum(job is None for job in removals) == int(needs_close_retry)
     assert all(sub.future.done() for _, sub in accepted)
-    if route == "incident":
+    if route != "normal":
         with pytest.raises(schema.StoreVerificationError):
             blocker.result(10)
     else:
         assert blocker.result(10) == ()
     with pytest.raises(storage.StorageClosedError):
         trailing_read.result(10)
-    if not close_retry:
+    if not needs_close_retry:
         with pytest.raises(RuntimeError, match="result delivery pending"):
             owner.close()
 
@@ -217,3 +227,13 @@ def test_dequeue_failure_with_close_retry_and_delivery_fault(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, route: str, delivery: str) -> None:
     _exercise_fault(tmp_path, monkeypatch, kind=kind, route=route, boundary="notify", index=1,
                     delivery=delivery, close_retry=True)
+
+
+@pytest.mark.parametrize("kind", ["initial", "create"])
+@pytest.mark.parametrize("boundary", ["notify", "get-postprocess"])
+@pytest.mark.parametrize("fault_type", [MemoryError, storage.Empty])
+def test_finalizer_dequeue_fault_cannot_claim_physical_close_with_an_active_job(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, boundary: str,
+        fault_type: type[Exception]) -> None:
+    _exercise_fault(tmp_path, monkeypatch, kind=kind, route="finalizer", boundary=boundary,
+                    index=0, fault_type=fault_type)
