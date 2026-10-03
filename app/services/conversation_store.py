@@ -1056,14 +1056,38 @@ def _create_fallback(job: _CreateJob, durability: AttemptDurability,
     return receipt
 
 
+_StorageJob = _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+
+
+class _OwnedCommandQueue(Queue[_StorageJob | None]):
+    """Single-consumer FIFO that publishes ownership before physical removal."""
+
+    def __init__(self, worker: _StorageThread) -> None:
+        super().__init__()
+        self._worker = worker
+
+    def _get(self) -> _StorageJob | None:
+        # Queue.get/get_nowait hold the queue mutex here. Peek and establish
+        # the exact owner while the deque still owns the job; only then use
+        # the built-in deque removal. No callback/allocation runs between
+        # these steps. Queue's notify/return/context-exit can subsequently
+        # fail without orphaning the job, and the finalizer can drain it.
+        # A successor must never overwrite an unsettled worker-owned job.
+        if self._worker._active_job is not None:
+            raise RuntimeError("storage dequeue over an active job")
+        job = self.queue[0]
+        self._worker._active_job = job
+        return self.queue.popleft()
+
+
 class _StorageThread(QThread):
     def __init__(self, owner: ConversationStore) -> None:
         super().__init__()
         self._owner = owner
-        self.commands: Queue[_HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob | None] = Queue()
-        # A dequeue transfers ownership here, not to an ephemeral drain frame.
+        # The queue establishes this owner before removing the accepted job.
         # Keep it until completion so finalization/close can retry on this thread.
-        self._active_job: _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob | None = None
+        self._active_job: _StorageJob | None = None
+        self.commands = _OwnedCommandQueue(self)
         self._settlement_retry = Event()
 
     def run(self) -> None:
@@ -1177,7 +1201,6 @@ class _StorageThread(QThread):
                 command = self.commands.get()
                 if command is None:
                     break
-                self._active_job = command
                 if isinstance(command, _HistoryJob):
                     if not command.future.set_running_or_notify_cancel():
                         self._active_job = None
@@ -1473,7 +1496,7 @@ class _StorageThread(QThread):
         while True:
             if self._active_job is None:
                 try:
-                    self._active_job = self.commands.get_nowait()
+                    self.commands.get_nowait()  # _get already established _active_job
                 except Empty:
                     return
             if self._active_job is not None:
