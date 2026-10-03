@@ -441,6 +441,395 @@ def test_delivery_failure_keeps_original_result(tmp_path: Path) -> None:
     owner.close()
 
 
+@pytest.mark.parametrize("fault_index", [0, 1, 2], ids=["head-B", "middle-C", "tail-D"])
+def test_incident_drain_result_allocation_fault_cannot_orphan_accepted_jobs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault_index: int) -> None:
+    """N1: A incidents at precommit while B/C/D are accepted, then drain."""
+    app = root(tmp_path)
+    entered, release = Event(), Event()
+    draining = False
+    fault_once = True
+    late_allocations = []
+    tids = [TurnId(digit * 32) for digit in ("e", "f", "0")]
+    real_result = storage._initial_result
+
+    def allocate_result(*args, **kwargs):
+        nonlocal fault_once
+        if (draining and args[0].turn_id == tids[fault_index]
+                and args[6] is Reason.RECOVERY_REQUIRED and args[7] is WriteStage.ADMISSION):
+            late_allocations.append(args[2])
+            if fault_once:
+                fault_once = False
+                raise MemoryError("single-shot unexecuted completion allocation failure")
+        return real_result(*args, **kwargs)
+
+    def hook(event: str) -> None:
+        nonlocal draining
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+            draining = True
+            raise schema.StoreVerificationError("synthetic precommit incident")
+
+    monkeypatch.setattr(storage, "_initial_result", allocate_result)
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    baseline = rows(app)
+    first = owner.write_initial_turn(command(owner))
+    assert entered.wait(10)
+    queued = [owner.write_initial_turn(command(owner, tid=tid)) for tid in tids]
+    try:
+        assert all(owner.initial_attempt_status(job.attempt_id)[0] is AttemptState.QUEUED
+                   for job in queued)
+    finally:
+        release.set()
+    assert owner._thread.wait(10_000)
+    assert all(job.future.done() for job in [first, *queued])
+    assert owner._thread._active_job is None
+    assert owner._thread.commands.empty()
+    assert owner._physical_closed
+    assert set(owner.pending_initial_results()) == {job.attempt_id for job in [first, *queued]}
+    # The armed single-shot fault reproduces the old path. The fix eliminates
+    # that post-admission allocation altogether, including middle/tail jobs.
+    assert late_allocations == [] and fault_once
+    with pytest.raises(RuntimeError, match="delivery pending"):
+        owner.close()
+    for job in [first, *queued]:
+        result = owner.collect_initial_result(job.attempt_id)
+        assert job.future.result(10) is result
+        assert result.receipt.attempt_id == job.attempt_id
+        assert result.receipt.attempt_durability is Durability.NOT_COMMITTED
+        assert result.receipt.reason is Reason.RECOVERY_REQUIRED
+        assert result.history_input is None
+        if job is not first:
+            assert result.receipt.stage is WriteStage.ADMISSION
+            assert result.observation.turn is TurnObservation.NOT_OBSERVED
+        assert owner.initial_attempt_status(job.attempt_id) is None
+    assert rows(app) == baseline
+    assert owner._private_initial_history == {}
+    assert owner._unknown_initial_receipts == owner._unknown_initial_commands == {}
+    owner.close()
+    assert owner.phase is StoragePhase.CLOSED
+
+
+@pytest.mark.parametrize("faults", [1, 2], ids=["finalizer-retry", "close-retry"])
+@pytest.mark.parametrize("boundary", ["dequeued", "result-held", "delivered"])
+def test_incident_drain_keeps_dequeued_job_across_completion_and_retry_faults(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, faults: int, boundary: str) -> None:
+    app = root(tmp_path)
+    entered, release = Event(), Event()
+    target = TurnId("e" * 32)
+    remaining = faults
+    visits = []
+    completion_threads = []
+    delivered = []
+    real_fail = storage._StorageThread._fail_unexecuted
+
+    def fail_completion(thread, owner, job):
+        nonlocal remaining
+        if isinstance(job, storage._InitialJob) and job.command.turn_id == target:
+            assert thread._active_job is job
+            visits.append(job.attempt_id)
+            completion_threads.append(get_ident())
+            if remaining:
+                remaining -= 1
+                if boundary == "result-held":
+                    thread._retain_initial_result(owner, job.attempt_id, job.fallback)
+                elif boundary == "delivered":
+                    real_fail(thread, owner, job)
+                    delivered.append(job.fallback)
+                raise MemoryError("single completion transfer fault")
+        return real_fail(thread, owner, job)
+
+    def hook(event: str) -> None:
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+            raise schema.StoreVerificationError("synthetic precommit incident")
+
+    monkeypatch.setattr(storage._StorageThread, "_fail_unexecuted", fail_completion)
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    first = owner.write_initial_turn(command(owner))
+    assert entered.wait(10)
+    queued = [owner.write_initial_turn(command(owner, tid=tid))
+              for tid in [target, TurnId("f" * 32)]]
+    release.set()
+    assert owner._settlement_attempt.wait(10)
+    if faults == 2:
+        assert isinstance(owner._physical_error, MemoryError)
+        assert owner._thread.isRunning() and not owner._physical_closed
+        assert owner._thread._active_job.attempt_id == queued[0].attempt_id
+        assert not queued[1].future.done()
+        with pytest.raises(RuntimeError, match="delivery pending"):
+            owner.close()  # re-drives the same job and successor on the owner QThread
+    assert owner._thread.wait(10_000)
+    assert remaining == 0 and visits == [queued[0].attempt_id] * (faults + 1)
+    assert len(set(completion_threads)) == 1 and completion_threads[0] != get_ident()
+    assert owner._thread._active_job is None and owner._thread.commands.empty()
+    for job in [first, *queued]:
+        assert job.future.done()
+        result = owner.collect_initial_result(job.attempt_id)
+        assert job.future.result(10) is result
+        assert result.receipt.attempt_durability is Durability.NOT_COMMITTED
+        assert result.receipt.reason is Reason.RECOVERY_REQUIRED
+        if job is queued[0] and delivered:
+            assert all(value is result for value in delivered)
+    owner.close()
+    assert owner.phase is StoragePhase.CLOSED
+
+
+def test_failure_result_reservation_fails_before_initial_admission(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = start(root(tmp_path))
+    create(owner)
+    real_result = storage._initial_result
+    fail_once = True
+
+    def allocate(*args, **kwargs):
+        nonlocal fail_once
+        if fail_once and args[6] is Reason.RECOVERY_REQUIRED:
+            fail_once = False
+            raise MemoryError("fallback reservation failed")
+        return real_result(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "_initial_result", allocate)
+    value = command(owner)
+    failed = owner.write_initial_turn(value)
+    assert failed.future.done()
+    with pytest.raises(MemoryError, match="fallback reservation failed"):
+        failed.future.result(10)
+    assert owner.initial_attempt_status(failed.attempt_id) is None
+    assert owner._private_initial_history == {}
+    assert owner._unknown_initial_receipts == owner._unknown_initial_commands == {}
+    assert owner._initial_by_logical == {}
+    assert submit(owner, value).receipt.attempt_durability is Durability.COMMITTED
+    assert owner._unknown_initial_receipts == owner._unknown_initial_commands == {}
+    owner.close()
+
+
+@pytest.mark.parametrize("delivery", ["normal", "cancelled", "failed"])
+def test_incident_drain_mixed_accepted_work_preserves_delivery_responsibility(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str) -> None:
+    from app.models.conversation_create import CreateConversationCommand, CreateReason
+
+    app = root(tmp_path)
+    entered, release = Event(), Event()
+    draining = False
+    real_receipt = storage._receipt
+
+    def allocate_receipt(*args, **kwargs):
+        if draining:
+            raise MemoryError("no late create completion allocation available")
+        return real_receipt(*args, **kwargs)
+
+    def hook(event: str) -> None:
+        nonlocal draining
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+            draining = True
+            raise schema.StoreVerificationError("synthetic precommit incident")
+
+    monkeypatch.setattr(storage, "_receipt", allocate_receipt)
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    first = owner.write_initial_turn(command(owner))
+    assert entered.wait(10)
+    second = owner.write_initial_turn(command(owner, tid=TurnId("e" * 32)))
+    created = owner.create_conversation(CreateConversationCommand(owner.store_id, CID2, "character", 100))
+    history = owner.read_context_history(CID, before_turn_seq=1)
+    last = owner.write_initial_turn(command(owner, tid=TurnId("f" * 32)))
+    if delivery == "cancelled":
+        assert second.future.cancel()
+    elif delivery == "failed":
+        def fail_delivery(result):
+            raise MemoryError("synthetic Future delivery failure")
+        monkeypatch.setattr(second.future, "set_result", fail_delivery)
+    release.set()
+    assert owner._thread.wait(10_000)
+    assert owner._thread._active_job is None and owner._thread.commands.empty()
+    assert first.future.done() and last.future.done() and created.future.done() and history.done()
+    if delivery == "normal":
+        assert second.future.done()
+    else:
+        assert owner.initial_attempt_status(second.attempt_id) == (
+            AttemptState.DELIVERY_PENDING, Reason.RESULT_DELIVERY_FAILED)
+    with pytest.raises(storage.StorageClosedError):
+        history.result(10)
+    for job in [first, second, last]:
+        recovered = owner.collect_initial_result(job.attempt_id)
+        assert recovered.receipt.attempt_durability is Durability.NOT_COMMITTED
+        assert recovered.history_input is None
+    receipt = owner.collect_create_result(created.attempt_id)
+    assert receipt.attempt_durability is Durability.NOT_COMMITTED
+    assert receipt.reason is CreateReason.RECOVERY_REQUIRED
+    assert owner._unknown_receipts == {}
+    assert rows(app)[1] == []
+    owner.close()
+
+
+@pytest.mark.parametrize("fault", ["precommit-rollback", "commit-ack"])
+def test_initial_execution_failure_completion_needs_no_new_result_allocation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    app = root(tmp_path)
+    real_connect, real_result = sqlite3.connect, storage._initial_result
+    active = False
+    failures = []
+    first_rollback = True
+
+    class FaultConnection(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            if active and fault == "commit-ack":
+                raise sqlite3.OperationalError("synthetic commit ack loss")
+
+        def rollback(self):
+            nonlocal first_rollback
+            if active and fault == "precommit-rollback" and self.in_transaction and first_rollback:
+                first_rollback = False
+                raise sqlite3.OperationalError("synthetic rollback failure")
+            return super().rollback()
+
+    def hook(event: str) -> None:
+        if event == "before_initial_commit" and fault == "precommit-rollback":
+            raise RuntimeError("synthetic precommit failure")
+
+    def allocate_result(*args, **kwargs):
+        if active and args[3] is Durability.UNKNOWN:
+            failures.append(args[6])
+            raise MemoryError("failure result allocation unavailable")
+        return real_result(*args, **kwargs)
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=FaultConnection, **kwargs))
+    monkeypatch.setattr(storage, "_initial_result", allocate_result)
+    owner = start(app, _test_hook=hook)
+    create(owner)
+    captured = _track_captured_body(app, monkeypatch)
+    active = True
+    job = owner.write_initial_turn(command(owner))
+    assert owner._thread.wait(10_000)
+    assert failures  # the inner result builder failed, the reserved fallback did not
+    assert job.future.done()
+    result = owner.collect_initial_result(job.attempt_id)
+    assert job.future.result(10) is result
+    assert result.history_input is None
+    # A proven second rollback may establish noncommit; lost COMMIT ack remains UNKNOWN.
+    expected = Durability.UNKNOWN if fault == "commit-ack" else Durability.NOT_COMMITTED
+    assert result.receipt.attempt_durability is expected
+    with pytest.raises(FrozenInstanceError):
+        result.receipt.reason = Reason.NEW_COMMIT
+    assert owner._private_initial_history == {}
+    gc.collect()
+    assert captured[0]() is None
+    if expected is Durability.UNKNOWN:
+        assert owner._unknown_initial_receipts[job.attempt_id] is result.receipt
+    owner.close()
+    assert result.receipt.attempt_durability is expected
+
+
+@pytest.mark.parametrize("kind", ["initial", "create"])
+@pytest.mark.parametrize("delivery_boundary", ["before-publication", "after-publication"])
+def test_incident_drain_inspection_completion_retains_owner_until_future_done(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        kind: str, delivery_boundary: str) -> None:
+    from app.models.conversation_create import CreateConversationCommand, CreateReason
+
+    app = root(tmp_path)
+    real_connect = sqlite3.connect
+    active = False
+
+    class LostAck(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            if active:
+                raise sqlite3.OperationalError("synthetic commit ack loss")
+
+    monkeypatch.setattr(storage.sqlite3, "connect",
+                        lambda *args, **kwargs: real_connect(*args, factory=LostAck, **kwargs))
+    prior = start(app)
+    if kind == "initial":
+        create(prior)
+        value = command(prior)
+        active = True
+        receipt = submit(prior, value).receipt
+    else:
+        value = CreateConversationCommand(prior.store_id, CID, "character", 100)
+        active = True
+        receipt = prior.create_conversation(value).future.result(10)
+    assert receipt.attempt_durability is Durability.UNKNOWN
+    prior.close()
+    active = False
+    inspection = ConversationStore(app_root=app)
+    if kind == "initial":
+        inspection.start_initial_inspection(prior, receipt).result(10)
+        assert inspection.phase is StoragePhase.INSPECTION
+    else:
+        assert inspection.start().result(10).ready
+    baseline = rows(app)
+    entered, release = Event(), Event()
+    draining = False
+    fault_once = True
+    delivery_threads = []
+
+    def fail_inspection(*args, **kwargs):
+        nonlocal draining
+        entered.set()
+        assert release.wait(10)
+        draining = True
+        raise schema.StoreVerificationError("synthetic inspection incident")
+
+    def reconcile():
+        if kind == "initial":
+            return inspection.reconcile_unknown_initial(value, prior, receipt)
+        return inspection.reconcile_unknown_create(value, prior, receipt)
+
+    builder_name = "_initial_result" if kind == "initial" else "_receipt"
+    real_builder = getattr(storage, builder_name)
+
+    def allocate(*args, **kwargs):
+        if draining:
+            raise MemoryError("late inspection completion allocation unavailable")
+        return real_builder(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "_inspect_initial" if kind == "initial" else "_inspect_create",
+                        fail_inspection)
+    monkeypatch.setattr(storage, builder_name, allocate)
+    first = reconcile()
+    assert entered.wait(10)
+    second, third = reconcile(), reconcile()
+    real_delivery = second.set_result
+
+    def deliver(result):
+        nonlocal fault_once
+        delivery_threads.append(get_ident())
+        if fault_once:
+            fault_once = False
+            if delivery_boundary == "after-publication":
+                real_delivery(result)
+            raise MemoryError("single-shot inspection delivery failure")
+        return real_delivery(result)
+
+    monkeypatch.setattr(second, "set_result", deliver)
+    release.set()
+    assert inspection._thread.wait(10_000)
+    assert first.done() and second.done() and third.done()
+    assert len(delivery_threads) == (2 if delivery_boundary == "before-publication" else 1)
+    assert len(set(delivery_threads)) == 1 and delivery_threads[0] != get_ident()
+    for future in (first, second, third):
+        result = future.result(10)
+        observed = result.receipt if kind == "initial" else result
+        assert observed.attempt_durability is Durability.UNKNOWN
+        assert observed.reason is (Reason.RECOVERY_REQUIRED if kind == "initial"
+                                   else CreateReason.RECOVERY_REQUIRED)
+        if kind == "initial":
+            assert result.history_input is None
+    assert inspection._thread._active_job is None and inspection._thread.commands.empty()
+    assert rows(app) == baseline
+    inspection.close()
+
+
 def test_initial_result_allocation_failure_rolls_back_before_commit(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = root(tmp_path)
