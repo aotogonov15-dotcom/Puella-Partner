@@ -8,6 +8,7 @@ JSON contains only type/version, attempt ID, canonical P, store ID and INTENT.
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 from enum import Enum
@@ -151,6 +152,7 @@ class _InitialAttempt:
     delivery_failure: InitialReason | None = None
     receipt_handed_off: bool = False
     history_handed_off: bool = False
+    evidence_mismatch: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +181,7 @@ class _TerminalAttempt:
     result: TerminalResult | None = None
     delivery_failure: TerminalReason | None = None
     handed_off: bool = False
+    evidence_mismatch: bool = False
 
 
 @dataclass(slots=True)
@@ -247,6 +250,18 @@ class _TurnTracking:
     durability: AttemptDurability | None = None
     result_owner: object | None = None
     evidence_mismatch: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnValidation:
+    # Exact source/owner identities, independent of barrier bookkeeping.
+    attempt: _InitialAttempt | _TerminalAttempt
+    tracking: _TurnTracking
+    result: InitialResult | TerminalResult
+    future: Future
+    published: object
+    holder_future: Future
+    holder_published: object
 
 
 def _write_failure_facts(exc: BaseException) -> WriteFailureFacts:
@@ -2017,8 +2032,8 @@ class ConversationStore:
         self._obligation_generation_pending = False
         self._thread_returned = False
         self._turn_tracking: dict[str, _TurnTracking] = {}
-        # Body-free contradiction memory survives even a missing/restored
-        # tracking registration. It never grants result or runtime authority.
+        # Auxiliary body-free memory. The preallocated attempt/tracking slots
+        # below are authoritative even when growing this set fails.
         self._turn_evidence_mismatches: set[str] = set()
         self._store_id: str | None = None
         self._create_attempts: dict[str, _CreateAttempt] = {}
@@ -2132,16 +2147,39 @@ class ConversationStore:
             raise LookupError("Turn result is not held")
         if tracking.result_owner is not result_owner:
             raise ResultCollectionDenied("result belongs to an exact lifecycle recipient")
-        if tracking.evidence_mismatch or attempt_id in self._turn_evidence_mismatches:
+        attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+        if (tracking.evidence_mismatch or (attempt is not None and attempt.evidence_mismatch)
+                or attempt_id in self._turn_evidence_mismatches):
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
 
     def _latch_turn_evidence_mismatch_locked(self, attempt_id: str) -> None:
+        # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
+        # generation failure may downgrade the contradiction or allow repair to
+        # erase it. The exact attempt covers a missing tracking registration;
+        # tracking continues to own this fact after physical retirement.
+        attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+        if attempt is not None:
+            attempt.evidence_mismatch = True
         tracking = self._turn_tracking.get(attempt_id)
         if tracking is not None:
             tracking.evidence_mismatch = True
-        self._turn_evidence_mismatches.add(attempt_id)
+        try:
+            self._turn_evidence_mismatches.add(attempt_id)
+        except MemoryError:
+            pass
         self._advance_obligation_generation_locked()
+
+    def check_turn_evidence(self, attempt_id, logical_identity, *, result_owner=None) -> None:
+        """Read the persistent evidence fact, including after physical retirement."""
+        with self._lock:
+            self._require_result_owner_locked(attempt_id, result_owner)
+            if self._turn_tracking[attempt_id].logical_identity != logical_identity:
+                self._latch_turn_evidence_mismatch_locked(attempt_id)
+                raise StorageEvidenceMismatch("Turn tracking provenance changed")
+            attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+            if attempt is not None:
+                self._validate_turn_owner_locked(attempt_id, attempt)
 
     def _validate_turn_owner_locked(self, attempt_id: str, attempt) -> None:
         tracking = self._turn_tracking.get(attempt_id)
@@ -2174,7 +2212,7 @@ class ConversationStore:
         if tracking is None:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise StorageEvidenceMismatch("unknown Turn attempt provenance")
-        if tracking.evidence_mismatch or attempt_id in self._turn_evidence_mismatches:
+        if tracking.evidence_mismatch or attempt.evidence_mismatch or attempt_id in self._turn_evidence_mismatches:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
         try:
@@ -2203,7 +2241,7 @@ class ConversationStore:
             raise
 
     def validate_turn_result_sources(self, attempt_id: str, sources, *,
-                                     result_owner=None, history=_NO_DELIVERY, submission=None) -> None:
+                                     result_owner=None, history=_NO_DELIVERY, submission=None) -> _TurnValidation:
         """Compare staged collection/cache values without acknowledging them."""
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
@@ -2220,6 +2258,53 @@ class ConversationStore:
                     sources = (*sources, Future.result(future, 0))
             self._validate_turn_handoff_locked(attempt_id, attempt,
                                                additional_sources=sources, history=history)
+            return self._turn_validation_locked(attempt_id, attempt, submission)
+
+    def _turn_validation_locked(self, attempt_id, attempt, submission):
+        future = attempt.future if submission is None else submission.future
+        def published(source):
+            if source.done() and not source.cancelled() and source.exception(0) is None:
+                return Future.result(source, 0)
+            return _NO_DELIVERY
+        return _TurnValidation(attempt, self._turn_tracking[attempt_id], attempt.result,
+                               future, published(future), attempt.future, published(attempt.future))
+
+    @contextmanager
+    def turn_result_ingestion(self, submission, result, validation, *, result_owner=None,
+                              history=_NO_DELIVERY):
+        """Final freshness check and callback-free semantic commit share a lock.
+
+        The caller may only assign precomputed owner fields inside this scope:
+        no clocks, adapters, observers, generation updates or external callbacks.
+        Delivery/queue progress does not invalidate immutable evidence. Source
+        replacement and a persistent contradiction do, even after repair.
+        """
+        with self._lock:
+            aid = submission.attempt_id
+            self._require_result_owner_locked(aid, result_owner)
+            attempt = self._initial_attempts.get(aid) or self._terminal_attempts.get(aid)
+            if attempt is None:
+                self._latch_turn_evidence_mismatch_locked(aid)
+                raise StorageEvidenceMismatch("validated Turn holder disappeared")
+            # Publication itself is separately synchronized from the store.
+            with attempt.future._condition, submission.future._condition:
+                sources = (result,)
+                future = submission.future
+                if future.done() and not future.cancelled() and future.exception(0) is None:
+                    sources = (*sources, Future.result(future, 0))
+                self._validate_turn_handoff_locked(aid, attempt, additional_sources=sources, history=history)
+                current = self._turn_validation_locked(aid, attempt, submission)
+                if (type(validation) is not _TurnValidation or current.attempt is not validation.attempt
+                        or current.tracking is not validation.tracking or current.result is not validation.result
+                        or current.future is not validation.future
+                        or current.holder_future is not validation.holder_future
+                        or (validation.published is not _NO_DELIVERY
+                            and current.published is not validation.published)
+                        or (validation.holder_published is not _NO_DELIVERY
+                            and current.holder_published is not validation.holder_published)):
+                    self._latch_turn_evidence_mismatch_locked(aid)
+                    raise StorageEvidenceMismatch("validated Turn source set changed")
+                yield
 
     def read_turn_result(self, submission: InitialSubmission | TerminalSubmission, *,
                          result_owner=None, handoff=True):

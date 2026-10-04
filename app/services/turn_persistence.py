@@ -113,6 +113,7 @@ class _Write:
     history_required: bool = False
     history_received: bool = False
     complete: bool = False
+    validation: object = None
 
 
 @dataclass(slots=True)
@@ -125,6 +126,7 @@ class _Reconciliation:
     failed: bool = False
     complete: bool = False
     validated: bool = False
+    validation: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -158,6 +160,7 @@ class _Ticket:
     progress: PersistenceProgress = PersistenceProgress.INITIAL
     block: PersistenceBlock | None = None
     retired: bool = False
+    ingesting: _Write | _Reconciliation | None = None
 
 
 def _set_block(record: _Ticket, block: PersistenceBlock | None) -> None:
@@ -240,6 +243,8 @@ class TurnPersistenceOwner:
         return record.terminal_command
 
     def _submit(self, record: _Ticket, operation: PersistenceOperation) -> None:
+        if not self._check_ticket_evidence(record):
+            return
         op = self._op(record, operation)
         command = self._command(record, operation)
         assert command is not None
@@ -285,8 +290,12 @@ class TurnPersistenceOwner:
         with self._lock:
             record = self._record(ticket)
             if (record.request_owner is not request_owner or record.semantic is not None or self._shutdown
+                    or not record.initial.confirmed or record.snapshot is None or record.block is not None):
+                return False
+            gate = record.store.observe()
+            if (record.request_owner is not request_owner or record.semantic is not None or self._shutdown
                     or not record.initial.confirmed or record.snapshot is None or record.block is not None
-                    or not record.store.observe().write_admission_open):
+                    or not gate.write_admission_open or not self._check_ticket_evidence(record)):
                 return False
             if not record.entered:
                 record.entered = True
@@ -322,6 +331,8 @@ class TurnPersistenceOwner:
                                     command.assistant_utf8_bytes, command.context_sha256)
         if record.semantic is not None:
             return record.semantic
+        if state is TurnState.SUCCEEDED and not self._check_ticket_evidence(record):
+            raise _EvidenceMismatch("result acceptance has contradictory evidence")
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
@@ -450,6 +461,35 @@ class TurnPersistenceOwner:
                 run.store.collect_terminal_result(run.submission.attempt_id, result_owner=run.result_owner, handoff=False))
 
     def _apply_evidence(self, record: _Ticket, operation: PersistenceOperation, result) -> None:
+        # Keep this final check inside the ingestion entry point: an adapter or
+        # reentrant callback can run after the outer validation returns.
+        if not self._check_ticket_evidence(record):
+            if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                raise _EvidenceMismatch("ticket has contradictory attempt evidence")
+            raise RuntimeError("ticket evidence temporarily unavailable")
+        run = record.ingesting
+        if isinstance(run, _Write):
+            kwargs = {"history": result.history_input} if run.history_required else {}
+            with run.store.turn_result_ingestion(run.submission, result, run.validation,
+                                                result_owner=run.result_owner, **kwargs):
+                self._ingest_evidence(record, operation, result)
+                run.ingested = True
+        elif isinstance(run, _Reconciliation):
+            # Inspection has no storage holder. Lock its canonical publication
+            # through the same callback-free semantic commit instead.
+            with run.future._condition:
+                current = Future.result(run.future, 0)
+                if run.validation is None or run.future is not run.validation[0] or current is not run.validation[1]:
+                    raise _EvidenceMismatch("validated inspection source changed")
+                validate_turn_result_agreement(result, current)
+                self._ingest_evidence(record, operation, result)
+                run.ingested = True
+        else:
+            raise _EvidenceMismatch("ingestion has no validated source owner")
+
+    def _ingest_evidence(self, record: _Ticket, operation: PersistenceOperation, result) -> None:
+        # Only validation of immutable typed values and assignments belong here.
+        # In particular UNKNOWN's semantic clock runs AFTER this commit scope.
         if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
             raise _EvidenceMismatch("ticket already has contradictory evidence")
         op = self._op(record, operation)
@@ -494,8 +534,6 @@ class TurnPersistenceOwner:
         if receipt.attempt_durability is D.UNKNOWN and not op.confirmed:
             op.reconciliation_required = True
             _set_block(record, PersistenceBlock.UNKNOWN)
-            if operation is PersistenceOperation.INITIAL:
-                self._claim(record, TurnState.REJECTED, "initial_save_failed")
 
     def _consume_write(self, record: _Ticket, operation: PersistenceOperation, run: _Write) -> None:
         if run.submission is None:
@@ -542,7 +580,7 @@ class TurnPersistenceOwner:
                 sources.append(result)
                 # Adapters can change their returned value. Compare it and the
                 # cache while storage still retains every canonical source.
-                run.store.validate_turn_result_sources(run.submission.attempt_id, sources,
+                run.validation = run.store.validate_turn_result_sources(run.submission.attempt_id, sources,
                     result_owner=run.result_owner, submission=run.submission)
                 for source in sources:
                     self._validate_result(record, operation, source, run)
@@ -552,7 +590,7 @@ class TurnPersistenceOwner:
                 if run.history_required:
                     history = run.store.collect_initial_history_input(run.submission.attempt_id,
                         result_owner=run.result_owner, handoff=False)
-                    run.store.validate_turn_result_sources(run.submission.attempt_id, sources,
+                    run.validation = run.store.validate_turn_result_sources(run.submission.attempt_id, sources,
                         result_owner=run.result_owner, history=history, submission=run.submission)
                     validate_initial_history(self._command(record, operation), run.result, history)
                     if not run.history_received:
@@ -572,12 +610,21 @@ class TurnPersistenceOwner:
             if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
                 return
             try:
-                self._apply_evidence(record, operation, run.result)
-                run.ingested = True
+                record.ingesting = run
+                try:
+                    self._apply_evidence(record, operation, run.result)
+                finally:
+                    record.ingesting = None
                 _advance_generation_locked(self)
             except _EvidenceMismatch:
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                 return
+            except Exception:
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+                return
+        if operation is PersistenceOperation.INITIAL and self._op(record, operation).reconciliation_required:
+            try:
+                self._claim(record, TurnState.REJECTED, "initial_save_failed")
             except Exception:
                 _set_block(record, PersistenceBlock.HANDOFF_FAILED)
                 return
@@ -609,6 +656,7 @@ class TurnPersistenceOwner:
                 # Future's public result can contain history; release it as soon
                 # as its physical/delivery/handoff responsibilities end.
                 run.submission = None
+                run.validation = None
                 if record.block is PersistenceBlock.HANDOFF_FAILED:
                     _set_block(record, None)
                 _advance_generation_locked(self)
@@ -643,16 +691,23 @@ class TurnPersistenceOwner:
             raise _EvidenceMismatch("snapshot binding mismatch")
         if record.snapshot is not None and record.snapshot != snapshot:
             raise _EvidenceMismatch("snapshot is already bound")
-        record.snapshot = snapshot
+        kwargs = {"history": history} if run.history_required else {}
+        with run.store.turn_result_ingestion(run.submission, run.result, run.validation,
+                                            result_owner=run.result_owner, **kwargs):
+            if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                raise _EvidenceMismatch("ticket already has contradictory evidence")
+            if record.semantic is None:
+                record.snapshot = snapshot
 
     def _retry_allowed(self, record: _Ticket, operation: PersistenceOperation) -> bool:
+        gate = record.store.observe()
         op = self._op(record, operation)
         if (record.retired or (record.saving_stopped and operation is PersistenceOperation.INITIAL)
                 or op.confirmed or op.reconciliation_required
                 or op.additional_retries >= 2 or not op.writes or self._command(record, operation) is None
                 or record.block in (PersistenceBlock.EVIDENCE_MISMATCH, PersistenceBlock.SNAPSHOT_FAILED,
                                     PersistenceBlock.SUBMISSION_FAILED)
-                or not record.store.observe().write_admission_open):
+                or not gate.write_admission_open or not self._check_ticket_evidence(record)):
             return False
         for run in op.writes:
             if not run.complete or run.receipt is None or run.receipt.attempt_durability is not D.NOT_COMMITTED:
@@ -668,6 +723,26 @@ class TurnPersistenceOwner:
                 or (failure.category is WriteFailureCategory.LOCKED and failure.sqlite_primary_code == 6)) \
             and type(failure.sqlite_extended_code) is int \
             and failure.sqlite_extended_code & 0xff == failure.sqlite_primary_code
+
+    def _check_ticket_evidence(self, record: _Ticket) -> bool:
+        if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+            return False
+        try:
+            for operation, op in ((PersistenceOperation.INITIAL, record.initial),
+                                  (PersistenceOperation.TERMINAL, record.terminal)):
+                for run in op.writes:
+                    aid = (run.submission.attempt_id if run.submission is not None else
+                           run.receipt.attempt_id if run.receipt is not None else None)
+                    if aid is not None:
+                        command = self._command(record, operation)
+                        run.store.check_turn_evidence(aid, command.logical_identity, result_owner=run.result_owner)
+        except _EvidenceMismatch:
+            _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+            return False
+        except Exception:
+            _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+            return False
+        return record.block is not PersistenceBlock.EVIDENCE_MISMATCH
 
     def _drive_operation(self, record: _Ticket, operation: PersistenceOperation) -> None:
         op = self._op(record, operation)
@@ -796,9 +871,13 @@ class TurnPersistenceOwner:
                     raise _EvidenceMismatch("inspection cannot supply original history")
             validate_turn_result_agreement(reconciliation.result, current)
             reconciliation.validated = True
+            reconciliation.validation = (reconciliation.future, current)
             if not reconciliation.ingested:
-                self._apply_evidence(record, operation, reconciliation.result)
-                reconciliation.ingested = True
+                record.ingesting = reconciliation
+                try:
+                    self._apply_evidence(record, operation, reconciliation.result)
+                finally:
+                    record.ingesting = None
                 record.store = reconciliation.store
                 # INSPECTION retains a terminal obligation without any write
                 # recovery authority. Even confirmed initial rows cannot open it.
@@ -808,8 +887,11 @@ class TurnPersistenceOwner:
                                          or record.store.observe().write_admission_open)
                                     else PersistenceBlock.STORAGE_GATE))
                 _advance_generation_locked(self)
+            if operation is PersistenceOperation.INITIAL and self._op(record, operation).reconciliation_required:
+                self._claim(record, TurnState.REJECTED, "initial_save_failed")
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
+                reconciliation.validation = None
                 reconciliation.complete = True
                 _advance_generation_locked(self)
         except Exception as exc:
@@ -826,6 +908,7 @@ class TurnPersistenceOwner:
             # observation before allowing a new mutation-free inspection.
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
+                reconciliation.validation = None
                 reconciliation.complete = True
                 _advance_generation_locked(self)
 
@@ -887,6 +970,7 @@ class TurnPersistenceOwner:
         finally:
             with self._lock:
                 record.handoff_active = False
+                success = success and self._nonmaterialization_proven(record) and self._check_ticket_evidence(record)
                 if success:
                     record.materialization = Materialization.PROVEN_ABSENT
                     record.outcome = LogicalOutcome.NOT_MATERIALIZED
@@ -916,6 +1000,8 @@ class TurnPersistenceOwner:
             return
         except Exception:
             _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+            return
+        if not self._check_ticket_evidence(record):
             return
         record.retired = True
         record.data = None

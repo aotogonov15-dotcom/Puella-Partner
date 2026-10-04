@@ -1,6 +1,7 @@
 """Observable lifecycle ownership, using synthetic stores and controllable facts."""
 
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import replace
 from itertools import permutations
 from threading import Barrier, Event, Thread
@@ -178,6 +179,14 @@ class FakeStore:
             validate_turn_result_agreement(held, source)
         if "history" in kwargs:
             validate_initial_history(self.initial_commands[-1], held, kwargs["history"])
+        return held
+
+    @contextmanager
+    def turn_result_ingestion(self, submission, result, validation, **kwargs):
+        self.validate_turn_result_sources(submission.attempt_id, (result,), submission=submission, **kwargs)
+        if self.runs[submission.attempt_id]["result"] is not validation:
+            raise StorageEvidenceMismatch("validated source changed")
+        yield
 
     def acknowledge_turn_result(self, submission, result, **kwargs):
         self.validate_turn_result_sources(submission.attempt_id, (result,), **kwargs)
@@ -237,6 +246,10 @@ class FakeStore:
 
     def release_unknown_turn_command(self, receipt, **kwargs):
         assert self.closed and receipt.owner_session_id == self.owner_session_id
+
+    def check_turn_evidence(self, attempt_id, logical_identity, **kwargs):
+        if self.runs[attempt_id]["command"].logical_identity != logical_identity:
+            raise StorageEvidenceMismatch("tracking provenance mismatch")
 
 
 def facts(category):
@@ -2705,7 +2718,8 @@ def test_staged_history_adapter_contradiction_latches_before_any_handoff(stores,
 
 
 @pytest.mark.parametrize("kind", ["initial", "terminal"])
-def test_cached_inspection_redrive_compares_current_publication_before_completion(monkeypatch, kind):
+@pytest.mark.parametrize("boundary", ["cached", "reentrant"])
+def test_cached_inspection_redrive_compares_current_publication_before_completion(monkeypatch, kind, boundary):
     initial = kind == "initial"
     source = FakeStore(initial=[(D.UNKNOWN, None)] if initial else (),
                        terminal=() if initial else [(D.UNKNOWN, None)])
@@ -2739,9 +2753,10 @@ def test_cached_inspection_redrive_compares_current_publication_before_completio
     def fail(*args):
         raise MemoryError("synthetic inspection ingestion allocation failure")
 
-    monkeypatch.setattr(core, "_apply_evidence", fail)
-    core.advance()
-    assert reconciliation.result is original and not reconciliation.ingested
+    if boundary == "cached":
+        monkeypatch.setattr(core, "_apply_evidence", fail)
+        core.advance()
+        assert reconciliation.result is original and not reconciliation.ingested
     changes = {"initial_evidence" if initial else "terminal_evidence": IE.ABSENT_AT_OBSERVATION if initial else TE.ABSENT_AT_OBSERVATION,
                "interpretation": II.ABSENCE_CONFIRMED if initial else TI.ABSENCE_CONFIRMED,
                "reason": IR.ABSENCE_CONFIRMED if initial else TR.ABSENCE_CONFIRMED}
@@ -2750,8 +2765,15 @@ def test_cached_inspection_redrive_compares_current_publication_before_completio
     absent = replace(original, receipt=replace(original.receipt, **changes),
                      observation=replace(original.observation, turn=TurnObservation.ABSENT))
     validate_turn_result(core._command(core._record(ticket), operation), absent, reconciliation=True)
-    future._result = absent
-    monkeypatch.setattr(core, "_apply_evidence", apply)
+    if boundary == "cached":
+        future._result = absent
+        monkeypatch.setattr(core, "_apply_evidence", apply)
+    else:
+        def reenter(record, operation, result):
+            assert reconciliation.validated and not reconciliation.ingested
+            future._result = absent
+            return apply(record, operation, result)
+        monkeypatch.setattr(core, "_apply_evidence", reenter)
     core.advance()
     future._result = original
     core.advance()
@@ -2786,3 +2808,284 @@ def test_remaining_publication_is_compared_after_retirement_with_private_work_pe
     assert view.block is B.EVIDENCE_MISMATCH and view.progress is P.BLOCKED and not view.retired
     assert core.observe().unresolved_logical_tickets == 1 and core.next_retry_at() is None
     assert len(store.initial_commands) == len(store.terminal_commands) == 1
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("tracking_present", [True, False])
+@pytest.mark.parametrize("corruption", ["logical_index", "held_result"])
+@pytest.mark.parametrize("generation_failure", [False, True])
+def test_contradiction_latch_allocation_failure_cannot_downgrade_or_clear(
+        stores, monkeypatch, kind, tracking_present, corruption, generation_failure):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    aid = run.submission.attempt_id
+    tracking = store._turn_tracking[aid]
+    index = getattr(store, f"_{kind}_by_logical")
+    original = attempt.result
+    before = store.observe_turn_attempt(aid)
+
+    class FailingLatch(set):
+        failures = 1
+
+        def add(self, value):
+            if self.failures:
+                self.failures -= 1
+                raise MemoryError("single-shot contradiction record allocation failure")
+            return super().add(value)
+
+    latch = FailingLatch()
+    monkeypatch.setattr(store, "_turn_evidence_mismatches", latch)
+    if generation_failure:
+        class FailingGeneration(int):
+            failures = 1
+
+            def __add__(self, value):
+                if self.failures:
+                    self.failures -= 1
+                    raise MemoryError("single-shot latch observation allocation failure")
+                return int(self) + value
+
+        store._obligation_generation = FailingGeneration(store._obligation_generation)
+    with store._lock:
+        if not tracking_present:
+            del store._turn_tracking[aid]
+        if corruption == "logical_index":
+            index[attempt.logical_identity] = "0" * 32
+        else:
+            attempt.result = replace(original, receipt=replace(original.receipt, attempt_id="0" * 32))
+    # The typed contradiction, rather than its failed auxiliary allocation,
+    # must escape even when no tracking slot is currently registered.
+    with pytest.raises(StorageEvidenceMismatch):
+        store.observe_turn_attempt(aid)
+    assert not latch.failures and aid not in latch and attempt.evidence_mismatch
+    with store._lock:
+        index[attempt.logical_identity] = aid
+        attempt.result = original
+        store._turn_tracking[aid] = tracking
+    for _ in range(3):
+        core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.progress is P.BLOCKED
+    assert view.logical_outcome is L.UNRESOLVED and not view.retired and not run.ingested
+    assert not core.record_provider_entry(ticket, request) and core.next_retry_at() is None
+    assert core.observe().unresolved_logical_tickets == 1
+    assert not view.initial_additional_retries and not view.terminal_additional_retries
+    assert len(core._record(ticket).terminal.writes) == (kind == "terminal")
+    assert store.observe_turn_attempt(aid) == before
+    if kind == "initial":
+        assert view.materialization is M.UNCONFIRMED and view.semantic is None
+    with pytest.raises(RuntimeError):
+        store.close()
+    assert store.observe().physically_closed
+    assert core.observe().unresolved_logical_tickets == 1
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("callback", ["contradiction", "source_replaced", "no_op", "generation", "duplicate", "mechanical", "publication", "publication_contradiction"])
+def test_final_ingestion_freshness_survives_reentrancy(stores, monkeypatch, kind, callback):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    aid = run.submission.attempt_id
+    original = attempt.result
+    if callback in ("publication", "publication_contradiction"):
+        # A temporarily unavailable adapter publication can legitimately join
+        # the already validated canonical held/publication sources later.
+        run.submission = type(run.submission)(aid, Future())
+    apply = core._apply_evidence
+    calls = []
+
+    def reenter(record, operation, result):
+        # At this entry point all sources and required history were validated
+        # and a token captured, but no semantic ingestion has occurred.
+        assert run.validation is not None and not run.ingested
+        assert not (record.initial if kind == "initial" else record.terminal).confirmed
+        calls.append(operation)
+        if len(calls) == 1:
+            if callback == "contradiction":
+                index = getattr(store, f"_{kind}_by_logical")
+                with store._lock:
+                    index[attempt.logical_identity] = "0" * 32
+                with pytest.raises(StorageEvidenceMismatch):
+                    store.observe_turn_attempt(aid)
+                with store._lock:
+                    index[attempt.logical_identity] = aid
+            elif callback == "source_replaced":
+                current = replace(original)  # equal content, a different source
+                with store._lock:
+                    attempt.result = current
+                with attempt.future._condition:
+                    attempt.future._result = current
+            elif callback == "generation":
+                with store._lock:
+                    store._advance_obligation_generation_locked()
+            elif callback == "duplicate":
+                core.advance()
+                core.advance()
+            elif callback == "no_op":
+                core.inspect(ticket)
+                store.observe_turn_attempt(aid)
+            elif callback == "publication":
+                run.submission.future.set_result(original)
+            elif callback == "publication_contradiction":
+                run.submission.future.set_result(contradictory_valid_results(original, kind, "durability")[1])
+            else:
+                raise MemoryError("single-shot pre-ingestion mechanical failure")
+        return apply(record, operation, result)
+
+    monkeypatch.setattr(core, "_apply_evidence", reenter)
+    core.advance()
+    if callback in ("contradiction", "source_replaced", "publication_contradiction"):
+        with store._lock:
+            attempt.result = original
+        with attempt.future._condition:
+            attempt.future._result = original
+        with run.submission.future._condition:
+            run.submission.future._result = original
+        for _ in range(3):
+            core.advance()
+        view = core.inspect(ticket)
+        assert not run.ingested and not (core._record(ticket).initial if kind == "initial" else core._record(ticket).terminal).confirmed
+        assert view.logical_outcome is L.UNRESOLVED and view.block is B.EVIDENCE_MISMATCH
+        assert view.progress is P.BLOCKED and not view.retired
+        assert core.observe().unresolved_logical_tickets == 1
+        assert not core.record_provider_entry(ticket, request) and core.next_retry_at() is None
+        assert not store.observe_turn_attempt(aid).receipt_handed_off
+        assert len(core._record(ticket).terminal.writes) == (kind == "terminal")
+        if kind == "initial":
+            assert view.materialization is M.UNCONFIRMED and view.semantic is None
+    else:
+        if callback == "mechanical":
+            assert not run.ingested and core.inspect(ticket).block is B.HANDOFF_FAILED
+        drive(core, lambda: run.complete)
+        assert run.ingested and core.inspect(ticket).block is None
+        if kind == "initial":
+            assert core.snapshot_for(ticket, request) is not None
+        else:
+            assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+
+
+def latch_repaired_tracking_contradiction(store, run):
+    aid = run.submission.attempt_id if run.submission is not None else run.receipt.attempt_id
+    tracking = store._turn_tracking[aid]
+    original = tracking.logical_identity
+    with store._lock:
+        tracking.logical_identity = (original[0], "wrong")
+    with pytest.raises(StorageEvidenceMismatch):
+        store.check_turn_evidence(aid, original, result_owner=run.result_owner)
+    with store._lock:
+        tracking.logical_identity = original
+
+
+@pytest.mark.parametrize("boundary", ["provider_entry", "success_claim"])
+def test_reentrant_observer_or_claim_clock_cannot_use_repaired_contradiction(stores, monkeypatch, boundary):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    drive(core, lambda: core._record(ticket).initial.writes[0].complete)
+    run = core._record(ticket).initial.writes[0]
+    if boundary == "provider_entry":
+        observe = store.observe
+
+        def reenter():
+            value = observe()
+            latch_repaired_tracking_contradiction(store, run)
+            return value
+
+        monkeypatch.setattr(store, "observe", reenter)
+        assert not core.record_provider_entry(ticket, request)
+        monkeypatch.setattr(store, "observe", observe)
+    else:
+        assert core.record_provider_entry(ticket, request)
+
+        def clock():
+            latch_repaired_tracking_contradiction(store, run)
+            return 200
+
+        core._utc = clock
+        with pytest.raises(StorageEvidenceMismatch):
+            core.complete_final(ticket, request, "answer", complete=True, exact_live=True)
+    core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.semantic is None
+    assert view.logical_outcome is L.UNRESOLVED and not view.retired
+    assert not core._record(ticket).terminal.writes and core.observe().unresolved_logical_tickets == 1
+
+
+@pytest.mark.parametrize("callback", ["contradiction", "cancel"])
+def test_snapshot_builder_reentrancy_checks_freshness_and_preserves_winner(stores, monkeypatch, callback):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, _ = pending_managed_write(store, core, "initial")
+    build = persistence.build_recent_pairs_context
+
+    def reenter(**kwargs):
+        snapshot = build(**kwargs)
+        if callback == "contradiction":
+            latch_repaired_tracking_contradiction(store, run)
+        else:
+            core.cancel(ticket)
+        return snapshot
+
+    monkeypatch.setattr(persistence, "build_recent_pairs_context", reenter)
+    core.advance()
+    assert core._record(ticket).snapshot is None and not core.record_provider_entry(ticket, request)
+    if callback == "contradiction":
+        assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+        assert core.inspect(ticket).semantic is None and not core._record(ticket).terminal.writes
+        assert not store.observe_turn_attempt(run.submission.attempt_id).history_handed_off
+    else:
+        drive(core, lambda: core.inspect(ticket).retired)
+        assert core.inspect(ticket).semantic.state is TurnState.CANCELLED
+        assert core.inspect(ticket).semantic.context_sha256 is None
+
+
+@pytest.mark.parametrize("boundary", ["retry_gate", "unsaved_handoff"])
+def test_post_callback_retry_and_nonmaterialization_recheck_persistent_evidence(stores, monkeypatch, boundary):
+    def hook(event):
+        if event == "before_initial_insert":
+            error = sqlite3.OperationalError("synthetic BUSY")
+            error.sqlite_errorcode = 261
+            raise error
+
+    make, _ = stores
+    store = make(hook=hook)
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: 0.0)
+    ticket, _ = prepare(core)
+    drive(core, lambda: core.next_retry_at() is not None)
+    run = core._record(ticket).initial.writes[0]
+    assert run.complete
+    if boundary == "retry_gate":
+        observe = store.observe
+
+        def reenter():
+            value = observe()
+            latch_repaired_tracking_contradiction(store, run)
+            return value
+
+        monkeypatch.setattr(store, "observe", reenter)
+        core.advance()
+        monkeypatch.setattr(store, "observe", observe)
+    else:
+        core.stop_saving(ticket)
+
+        class Recipient(NonMaterializedDataOwner):
+            def accept(self, data):
+                receipt = super().accept(data)
+                latch_repaired_tracking_contradiction(store, run)
+                return receipt
+
+        recipient = Recipient()
+        assert not core.resolve_not_materialized(ticket, recipient)
+        assert recipient.retained(ticket).initial_command.user_text == "synthetic user"
+    core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.logical_outcome is L.UNRESOLVED and not view.retired
+    assert view.materialization is M.UNCONFIRMED and not view.initial_additional_retries
+    assert len(core._record(ticket).initial.writes) == 1 and core.next_retry_at() is None
+    assert core.observe().unresolved_logical_tickets == 1
