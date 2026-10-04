@@ -14,7 +14,7 @@ from threading import RLock
 from time import monotonic, time_ns
 from uuid import uuid4
 
-from app.models.chat_context import ChatContextSnapshot, build_recent_pairs_context
+from app.models.chat_context import ChatContextSnapshot, ContextValidationError, build_recent_pairs_context
 from app.models.conversation import Conversation, ConversationId, ConversationState, Turn, TurnId, TurnState
 from app.models.conversation_create import AttemptDurability as D, WriteStage
 from app.models.conversation_initial import (
@@ -39,6 +39,10 @@ class PersistenceAdmissionClosed(RuntimeError):
 
 class PersistenceObservationUnavailable(RuntimeError):
     """Owners changed during collection; unknown is never normalized to zero."""
+
+
+class _EvidenceMismatch(ValueError):
+    """A proven contradiction, distinct from failures of owner machinery."""
 
 
 def _advance_generation_locked(owner) -> None:
@@ -155,6 +159,12 @@ class _Ticket:
     retired: bool = False
 
 
+def _set_block(record: _Ticket, block: PersistenceBlock | None) -> None:
+    # Mechanical recovery and later observations cannot erase a contradiction.
+    if record.block is not PersistenceBlock.EVIDENCE_MISMATCH:
+        record.block = block
+
+
 class TurnPersistenceOwner:
     """One exact owner from pre-submission registration through retirement."""
 
@@ -242,7 +252,7 @@ class TurnPersistenceOwner:
             # An adapter exception is not proof of non-admission/noncommit.
             # The reserved obligation remains; no automatic resubmission.
             run.submission_failed = True
-            record.block = PersistenceBlock.SUBMISSION_FAILED
+            _set_block(record, PersistenceBlock.SUBMISSION_FAILED)
         _advance_generation_locked(self)
 
     def initial_command(self, ticket: TurnTicket) -> InitialTurnCommand | None:
@@ -404,7 +414,7 @@ class TurnPersistenceOwner:
                           store: ConversationStore, attempt_id: str | None) -> None:
         command = self._command(record, operation)
         if command is None:
-            raise ValueError("completion command is unavailable")
+            raise _EvidenceMismatch("completion command is unavailable")
         common = ("kind", "logical_identity", "expected_store_id", "conversation_id", "character_id", "turn_id")
         specific = (("accepted_at_us", "user_utf8_bytes", "context_policy_version", "persona_sha256")
                     if operation is PersistenceOperation.INITIAL else
@@ -415,7 +425,36 @@ class TurnPersistenceOwner:
                 or (attempt_id is not None and receipt.attempt_id != attempt_id)
                 or any(getattr(receipt, name) != getattr(command, name) for name in common + specific)
                 or (receipt.actual_store_id is not None and receipt.actual_store_id != command.expected_store_id)):
-            raise ValueError("receipt provenance mismatch")
+            raise _EvidenceMismatch("receipt provenance mismatch")
+
+    def _validate_result(self, record: _Ticket, operation: PersistenceOperation, result,
+                         run: _Write) -> None:
+        expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
+        if type(result) is not expected:
+            raise _EvidenceMismatch("completion result type mismatch")
+        self._validate_receipt(record, operation, result.receipt, run.store, run.submission.attempt_id)
+        if run.receipt is not None and (result.receipt != run.receipt
+                or result.observation != run.result.observation
+                or (operation is PersistenceOperation.INITIAL
+                    and result.history_input is not run.result.history_input)):
+            raise _EvidenceMismatch("held result contradicts ingested result")
+
+    def _observe_write(self, record: _Ticket, operation: PersistenceOperation,
+                       run: _Write) -> TurnAttemptObservation:
+        physical = run.store.observe_turn_attempt(run.submission.attempt_id)
+        command = self._command(record, operation)
+        if (physical.owner_session_id != run.store.owner_session_id
+                or (run.receipt is not None and physical.owner_session_id != run.receipt.owner_session_id)
+                or physical.attempt_id != run.submission.attempt_id
+                or physical.logical_identity != command.logical_identity):
+            raise _EvidenceMismatch("physical observation mismatch")
+        return physical
+
+    @staticmethod
+    def _collect_write(operation: PersistenceOperation, run: _Write) -> InitialResult | TerminalResult:
+        return (run.store.collect_initial_result(run.submission.attempt_id)
+                if operation is PersistenceOperation.INITIAL else
+                run.store.collect_terminal_result(run.submission.attempt_id))
 
     def _apply_evidence(self, record: _Ticket, operation: PersistenceOperation, result) -> None:
         op = self._op(record, operation)
@@ -433,33 +472,33 @@ class TurnPersistenceOwner:
                                 or (prior_commit and receipt.interpretation is InitialInterpretation.EXACT_PRIOR_COMMIT))
                         or result.observation.turn in (TurnObservation.ABSENT, TurnObservation.NOT_OBSERVED)
                         or (record.confirmed_seq is not None and record.confirmed_seq != receipt.confirmed_turn_seq)):
-                    raise ValueError("inconsistent logical initial commit")
+                    raise _EvidenceMismatch("inconsistent logical initial commit")
                 op.confirmed = True
                 op.reconciliation_required = False
                 record.confirmed_seq = receipt.confirmed_turn_seq
                 record.materialization = Materialization.CONFIRMED
             elif receipt.initial_evidence is InitialEvidence.IDENTITY_CONFLICT:
-                raise ValueError("initial identity conflict")
+                raise _EvidenceMismatch("initial identity conflict")
             elif op.confirmed and receipt.initial_evidence is InitialEvidence.ABSENT_AT_OBSERVATION:
-                raise ValueError("absence contradicts confirmed initial commit")
+                raise _EvidenceMismatch("absence contradicts confirmed initial commit")
         else:
             if receipt.terminal_evidence is TerminalEvidence.CONFIRMED:
                 if (receipt.actual_store_id != record.ticket.store_id
                         or not ((new_commit and receipt.interpretation is TerminalInterpretation.NEW_COMMIT)
                                 or (prior_commit and receipt.interpretation is TerminalInterpretation.EXACT_PRIOR_COMMIT))
                         or result.observation.turn.value != record.semantic.state.value):
-                    raise ValueError("inconsistent logical terminal commit")
+                    raise _EvidenceMismatch("inconsistent logical terminal commit")
                 op.confirmed = True
                 op.reconciliation_required = False
                 record.outcome = LogicalOutcome.TERMINAL_COMMITTED
             elif receipt.terminal_evidence is TerminalEvidence.OPERATION_CONFLICT:
-                raise ValueError("terminal decision conflict")
+                raise _EvidenceMismatch("terminal decision conflict")
             elif op.confirmed and receipt.terminal_evidence in (TerminalEvidence.ABSENT_AT_OBSERVATION,
                                                                TerminalEvidence.PENDING_AT_OBSERVATION):
-                raise ValueError("observation contradicts confirmed terminal commit")
+                raise _EvidenceMismatch("observation contradicts confirmed terminal commit")
         if receipt.attempt_durability is D.UNKNOWN and not op.confirmed:
             op.reconciliation_required = True
-            record.block = PersistenceBlock.UNKNOWN
+            _set_block(record, PersistenceBlock.UNKNOWN)
             if operation is PersistenceOperation.INITIAL:
                 self._claim(record, TurnState.REJECTED, "initial_save_failed")
 
@@ -468,36 +507,50 @@ class TurnPersistenceOwner:
             return
         if run.receipt is None:
             try:
-                if not run.submission.future.done():
-                    return
-                try:
-                    result = run.submission.future.result(0)
-                except Exception:
-                    # A cancelled/lost Future does not cancel the accepted job.
-                    result = (run.store.collect_initial_result(run.submission.attempt_id)
-                              if operation is PersistenceOperation.INITIAL else
-                              run.store.collect_terminal_result(run.submission.attempt_id))
-                run.result = result  # own before validation or further fallible work
-                expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
-                if type(result) is not expected:
-                    raise ValueError("completion result type mismatch")
-                self._validate_receipt(record, operation, result.receipt, run.store, run.submission.attempt_id)
-                run.receipt = result.receipt
-                run.history_required = isinstance(result, InitialResult) and result.history_input is not None
-                _advance_generation_locked(self)
-            except (LookupError, RuntimeError):
-                record.block = PersistenceBlock.HANDOFF_FAILED
+                if run.result is None:
+                    if run.submission.future.done():
+                        try:
+                            result = run.submission.future.result(0)
+                        except Exception:
+                            # A cancelled/lost Future or failed acknowledgement
+                            # leaves the same storage-owned result collectible.
+                            result = self._collect_write(operation, run)
+                    else:
+                        # Publication can fail after durable COMMIT. Only the
+                        # exact storage owner can prove delivery has returned;
+                        # its collection API performs the canonical handoff.
+                        physical = self._observe_write(record, operation, run)
+                        if not physical.delivery_settled:
+                            return
+                        result = self._collect_write(operation, run)
+                    run.result = result  # own before validation/allocation
+            except _EvidenceMismatch:
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                 return
             except Exception:
-                record.block = PersistenceBlock.EVIDENCE_MISMATCH
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+                return
+            try:
+                self._validate_result(record, operation, run.result, run)
+                run.receipt = run.result.receipt
+                run.history_required = isinstance(run.result, InitialResult) and run.result.history_input is not None
+                _advance_generation_locked(self)
+            except _EvidenceMismatch:
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                return
+            except Exception:
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
                 return
         if not run.ingested:
             try:
                 self._apply_evidence(record, operation, run.result)
                 run.ingested = True
                 _advance_generation_locked(self)
+            except _EvidenceMismatch:
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                return
             except Exception:
-                record.block = PersistenceBlock.EVIDENCE_MISMATCH
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
                 return
         if run.history_required and not run.history_received:
             try:
@@ -505,40 +558,30 @@ class TurnPersistenceOwner:
                 run.history_received = True
                 _advance_generation_locked(self)
             except Exception:
-                record.block = PersistenceBlock.HANDOFF_FAILED
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
                 return
         if operation is PersistenceOperation.INITIAL and record.raw_history is not None:
             try:
                 self._build_snapshot(record, run)
                 record.raw_history = None
                 if record.block in (PersistenceBlock.HANDOFF_FAILED, PersistenceBlock.SNAPSHOT_FAILED):
-                    record.block = None
+                    _set_block(record, None)
                 _advance_generation_locked(self)
-            except (ValueError, AssertionError):
-                record.block = PersistenceBlock.EVIDENCE_MISMATCH
+            except _EvidenceMismatch:
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                 return
             except Exception:
-                record.block = PersistenceBlock.SNAPSHOT_FAILED
+                _set_block(record, PersistenceBlock.SNAPSHOT_FAILED)
                 return
         try:
-            physical = run.store.observe_turn_attempt(run.receipt.attempt_id)
-            if (physical.owner_session_id != run.receipt.owner_session_id
-                    or physical.attempt_id != run.receipt.attempt_id
-                    or physical.logical_identity != run.receipt.logical_identity):
-                raise ValueError("physical observation mismatch")
+            physical = self._observe_write(record, operation, run)
             if physical.delivery_settled and not physical.retired:
                 # Handoff and physical retirement are distinct. Re-collect the
                 # exact held result to redrive retirement even after ingestion
                 # and original-history handoff. This never submits a new write.
-                result = (run.store.collect_initial_result(run.receipt.attempt_id)
-                          if operation is PersistenceOperation.INITIAL else
-                          run.store.collect_terminal_result(run.receipt.attempt_id))
-                self._validate_receipt(record, operation, result.receipt, run.store, run.receipt.attempt_id)
-                physical = run.store.observe_turn_attempt(run.receipt.attempt_id)
-                if (physical.owner_session_id != run.receipt.owner_session_id
-                        or physical.attempt_id != run.receipt.attempt_id
-                        or physical.logical_identity != run.receipt.logical_identity):
-                    raise ValueError("physical observation mismatch")
+                result = self._collect_write(operation, run)
+                self._validate_result(record, operation, result, run)
+                physical = self._observe_write(record, operation, run)
             if physical != run.physical:
                 run.physical = physical
                 _advance_generation_locked(self)
@@ -549,14 +592,17 @@ class TurnPersistenceOwner:
                 # as its physical/delivery/handoff responsibilities end.
                 run.submission = None
                 if record.block is PersistenceBlock.HANDOFF_FAILED:
-                    record.block = None
+                    _set_block(record, None)
                 _advance_generation_locked(self)
+        except _EvidenceMismatch:
+            _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
         except Exception:
-            record.block = PersistenceBlock.HANDOFF_FAILED
+            _set_block(record, PersistenceBlock.HANDOFF_FAILED)
 
     def _build_snapshot(self, record: _Ticket, run: _Write) -> None:
         history, receipt = record.raw_history, run.receipt
-        assert history is not None and isinstance(receipt, InitialReceipt) and record.data is not None
+        if type(history) is not InitialHistoryInput or type(receipt) is not InitialReceipt or record.data is None:
+            raise _EvidenceMismatch("original history ownership mismatch")
         command = record.data.initial_command
         if (run.result is None or history is not run.result.history_input
                 or receipt.attempt_durability is not D.COMMITTED or receipt.stage is not WriteStage.COMMIT_CONFIRMED
@@ -574,22 +620,25 @@ class TurnPersistenceOwner:
                        or not row.user_text or not row.assistant_text for row in history.prior_turns)
                 or any(left.turn.turn_seq >= right.turn.turn_seq
                        for left, right in zip(history.prior_turns, history.prior_turns[1:]))):
-            raise ValueError("original history provenance mismatch")
+            raise _EvidenceMismatch("original history provenance mismatch")
         if record.semantic is not None:
             return  # already frozen; a late snapshot must not change its digest
-        snapshot = build_recent_pairs_context(
-            conversation=Conversation(command.conversation_id, command.character_id, ConversationState.LIVE),
-            current_turn=Turn(command.turn_id, command.conversation_id, history.turn_seq, TurnState.PENDING),
-            current_user_text=command.user_text, instructions=record.data.instructions,
-            conversation_revision=history.snapshot_revision, persisted_turns=history.prior_turns)
+        try:
+            snapshot = build_recent_pairs_context(
+                conversation=Conversation(command.conversation_id, command.character_id, ConversationState.LIVE),
+                current_turn=Turn(command.turn_id, command.conversation_id, history.turn_seq, TurnState.PENDING),
+                current_user_text=command.user_text, instructions=record.data.instructions,
+                conversation_revision=history.snapshot_revision, persisted_turns=history.prior_turns)
+        except ContextValidationError as exc:
+            raise _EvidenceMismatch("invalid snapshot evidence") from exc
         if (snapshot.conversation_id != command.conversation_id or snapshot.character_id != command.character_id
                 or snapshot.turn_id != command.turn_id or snapshot.turn_seq != history.turn_seq
                 or snapshot.history_upper_seq != history.history_upper_seq
                 or snapshot.conversation_revision != history.snapshot_revision
                 or snapshot.persona_sha256 != command.persona_sha256 or snapshot.policy_version != command.context_policy_version):
-            raise ValueError("snapshot binding mismatch")
+            raise _EvidenceMismatch("snapshot binding mismatch")
         if record.snapshot is not None and record.snapshot != snapshot:
-            raise ValueError("snapshot is already bound")
+            raise _EvidenceMismatch("snapshot is already bound")
         record.snapshot = snapshot
 
     def _retry_allowed(self, record: _Ticket, operation: PersistenceOperation) -> bool:
@@ -637,12 +686,12 @@ class TurnPersistenceOwner:
         if op.retry_at is not None:
             if not allowed:
                 op.retry_at = None
-                record.block = PersistenceBlock.WRITE_FAILED
+                _set_block(record, PersistenceBlock.WRITE_FAILED)
                 _advance_generation_locked(self)
             elif now >= op.retry_at:
                 op.retry_at = None
                 op.additional_retries += 1
-                record.block = None
+                _set_block(record, None)
                 self._submit(record, operation)
             return
         if allowed:
@@ -650,7 +699,7 @@ class TurnPersistenceOwner:
             _advance_generation_locked(self)
         elif not op.reconciliation_required:
             if record.block is None:
-                record.block = PersistenceBlock.WRITE_FAILED
+                _set_block(record, PersistenceBlock.WRITE_FAILED)
             if operation is PersistenceOperation.INITIAL:
                 self._claim(record, TurnState.REJECTED, "initial_save_failed")
 
@@ -676,7 +725,7 @@ class TurnPersistenceOwner:
                         elif record.store.observe().write_admission_open:
                             self._submit(record, PersistenceOperation.TERMINAL)
                         else:
-                            record.block = PersistenceBlock.STORAGE_GATE
+                            _set_block(record, PersistenceBlock.STORAGE_GATE)
                     self._drive_operation(record, PersistenceOperation.TERMINAL)
                     self._finish(record)
                     self._refresh_progress(record)
@@ -708,27 +757,27 @@ class TurnPersistenceOwner:
                     inspection_store.reconcile_unknown_terminal(command, prior.store, prior.receipt))
             except Exception:
                 reconciliation.failed = True
-                record.block = PersistenceBlock.HANDOFF_FAILED
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
             _advance_generation_locked(self)
 
     def _consume_reconciliation(self, record: _Ticket, operation: PersistenceOperation,
                                 reconciliation: _Reconciliation) -> None:
         if reconciliation.future is None:
             return
-        if not reconciliation.future.done():
-            return
         try:
+            if not reconciliation.future.done():
+                return
             if reconciliation.result is None:
                 reconciliation.result = reconciliation.future.result(0)
             if not reconciliation.validated:
                 expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
                 if type(reconciliation.result) is not expected:
-                    raise ValueError("inspection result type mismatch")
+                    raise _EvidenceMismatch("inspection result type mismatch")
                 self._validate_receipt(record, operation, reconciliation.result.receipt, reconciliation.store, None)
                 if reconciliation.result.receipt.attempt_id == reconciliation.prior.receipt.attempt_id:
-                    raise ValueError("inspection reused original attempt provenance")
+                    raise _EvidenceMismatch("inspection reused original attempt provenance")
                 if isinstance(reconciliation.result, InitialResult) and reconciliation.result.history_input is not None:
-                    raise ValueError("inspection cannot supply original history")
+                    raise _EvidenceMismatch("inspection cannot supply original history")
                 reconciliation.validated = True
             if not reconciliation.ingested:
                 self._apply_evidence(record, operation, reconciliation.result)
@@ -737,10 +786,10 @@ class TurnPersistenceOwner:
                 # INSPECTION retains a terminal obligation without any write
                 # recovery authority. Even confirmed initial rows cannot open it.
                 if record.block is not PersistenceBlock.EVIDENCE_MISMATCH:
-                    record.block = (None if self._op(record, operation).confirmed
+                    _set_block(record, (None if self._op(record, operation).confirmed
                                     and (operation is PersistenceOperation.TERMINAL
                                          or record.store.observe().write_admission_open)
-                                    else PersistenceBlock.STORAGE_GATE)
+                                    else PersistenceBlock.STORAGE_GATE))
                 _advance_generation_locked(self)
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
@@ -748,8 +797,14 @@ class TurnPersistenceOwner:
                 _advance_generation_locked(self)
         except Exception as exc:
             reconciliation.failed = True
-            record.block = (PersistenceBlock.EVIDENCE_MISMATCH if isinstance(exc, ValueError)
-                            else PersistenceBlock.HANDOFF_FAILED)
+            _set_block(record, (PersistenceBlock.EVIDENCE_MISMATCH if isinstance(exc, _EvidenceMismatch)
+                               else PersistenceBlock.HANDOFF_FAILED))
+            if not isinstance(exc, _EvidenceMismatch) and (reconciliation.result is not None
+                    or (not reconciliation.future.cancelled() and reconciliation.future.exception(0) is None)):
+                # An allocation/acknowledgement/observation failure does not
+                # consume a valid inspection result. Retry its exact evidence
+                # without starting another read or inventing write authority.
+                return
             # Cancellation loses a read, not a write; wait for its physical
             # observation before allowing a new mutation-free inspection.
             if reconciliation.store.observe().pending_physical_work == 0:
@@ -782,6 +837,7 @@ class TurnPersistenceOwner:
         # its writes must be positively noncommitting and physically retired.
         # UNKNOWN, conflicts, replay and deletion evidence never prove absence.
         if (not record.saving_stopped or record.initial.confirmed or record.retired
+                or record.block is PersistenceBlock.EVIDENCE_MISMATCH
                 or record.initial.reconciliation_required or record.initial.retry_at is not None
                 or not record.initial.writes or record.terminal.writes or record.handoff_active):
             return False
@@ -817,10 +873,10 @@ class TurnPersistenceOwner:
                 if success:
                     record.materialization = Materialization.PROVEN_ABSENT
                     record.outcome = LogicalOutcome.NOT_MATERIALIZED
-                    record.block = None
+                    _set_block(record, None)
                     self._finish(record)
                 else:
-                    record.block = PersistenceBlock.HANDOFF_FAILED
+                    _set_block(record, PersistenceBlock.HANDOFF_FAILED)
                 self._refresh_progress(record)
                 _advance_generation_locked(self)
         return success
@@ -839,13 +895,14 @@ class TurnPersistenceOwner:
                     if run.receipt is not None and run.receipt.attempt_durability is D.UNKNOWN:
                         run.store.release_unknown_turn_command(run.receipt)
         except Exception:
-            record.block = PersistenceBlock.HANDOFF_FAILED
+            _set_block(record, PersistenceBlock.HANDOFF_FAILED)
             return
         record.retired = True
         record.data = None
         record.terminal_command = None
         record.snapshot = None
         record.request_owner = None
+        _set_block(record, None)
         _advance_generation_locked(self)
 
     def _refresh_progress(self, record: _Ticket) -> None:
