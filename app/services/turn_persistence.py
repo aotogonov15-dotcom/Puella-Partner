@@ -41,6 +41,17 @@ class PersistenceObservationUnavailable(RuntimeError):
     """Owners changed during collection; unknown is never normalized to zero."""
 
 
+def _advance_generation_locked(owner) -> None:
+    # Preserve registered duties and frozen claims when observation allocation
+    # fails. Progress retries the generation; observation cannot use it meanwhile.
+    try:
+        owner._generation += 1
+    except MemoryError:
+        owner._generation_pending = True
+    else:
+        owner._generation_pending = False
+
+
 class NonMaterializedDataOwner:
     """Explicit volatile recipient. Retained data remains an exit obligation.
 
@@ -53,9 +64,12 @@ class NonMaterializedDataOwner:
         self._lock = RLock()
         self._data: dict[TurnTicket, tuple[UnsavedTurnData, UnsavedDataReceipt]] = {}
         self._generation = 0
+        self._generation_pending = False
 
     def accept(self, data: UnsavedTurnData) -> UnsavedDataReceipt:
         with self._lock:
+            if self._generation_pending:
+                _advance_generation_locked(self)
             prior = self._data.get(data.ticket)
             if prior is not None:
                 if prior[0] is not data:
@@ -63,7 +77,7 @@ class NonMaterializedDataOwner:
                 return prior[1]
             receipt = UnsavedDataReceipt(self.owner_session_id, data.ticket)
             self._data[data.ticket] = data, receipt
-            self._generation += 1
+            _advance_generation_locked(self)
             return receipt
 
     def owns(self, data: UnsavedTurnData, receipt: UnsavedDataReceipt) -> bool:
@@ -77,6 +91,8 @@ class NonMaterializedDataOwner:
 
     def observe(self) -> tuple[int, int]:
         with self._lock:
+            if self._generation_pending:
+                raise PersistenceObservationUnavailable("data owner generation update pending")
             return len(self._data), self._generation
 
 
@@ -155,6 +171,7 @@ class TurnPersistenceOwner:
         self._shutdown = False
         self._driving = False
         self._generation = 0
+        self._generation_pending = False
         self._monotonic = monotonic_clock
         self._utc = utc_clock
 
@@ -174,6 +191,11 @@ class TurnPersistenceOwner:
                 user_text, len(user_text.encode("utf-8")), "recent-pairs-v1",
                 sha256(instructions.encode("utf-8")).hexdigest())
             command.validate()
+            # The injected clock may close admission before any responsibility
+            # is registered. Recheck the gate after all input preparation.
+            current_gate = self._store.observe()
+            if self._closed or not current_gate.write_admission_open or current_gate.store_id != gate.store_id:
+                raise PersistenceAdmissionClosed("new durable preparation is closed")
             ticket = TurnTicket(self.orchestration_session_id, uuid4().hex, gate.store_id,
                                 conversation_id, character_id, turn_id)
             if (gate.store_id, turn_id) in self._turns or ticket.ticket_id in self._tickets:
@@ -184,7 +206,7 @@ class TurnPersistenceOwner:
             # adapter call. A reentrant stop sees this continuous owner.
             self._turns.add((gate.store_id, turn_id))
             self._tickets[ticket.ticket_id] = record
-            self._generation += 1
+            _advance_generation_locked(self)
             self._submit(record, PersistenceOperation.INITIAL)
             return ticket
 
@@ -212,7 +234,7 @@ class TurnPersistenceOwner:
         assert command is not None
         run = _Write(record.store)
         op.writes.append(run)
-        self._generation += 1
+        _advance_generation_locked(self)
         try:
             run.submission = (record.store.write_initial_turn(command) if operation is PersistenceOperation.INITIAL
                               else record.store.write_terminal_turn(command))
@@ -221,7 +243,7 @@ class TurnPersistenceOwner:
             # The reserved obligation remains; no automatic resubmission.
             run.submission_failed = True
             record.block = PersistenceBlock.SUBMISSION_FAILED
-        self._generation += 1
+        _advance_generation_locked(self)
 
     def initial_command(self, ticket: TurnTicket) -> InitialTurnCommand | None:
         with self._lock:
@@ -253,7 +275,7 @@ class TurnPersistenceOwner:
                 return False
             if not record.entered:
                 record.entered = True
-                self._generation += 1
+                _advance_generation_locked(self)
             return True
 
     def _claim(self, record: _Ticket, state: TurnState, reason: str | None,
@@ -261,7 +283,16 @@ class TurnPersistenceOwner:
         if record.semantic is not None:
             return record.semantic
         assert record.data is not None
-        now = self._utc()
+        try:
+            now = self._utc()
+        except Exception:
+            # A reentrant claim may have completed even when the outer clock
+            # subsequently fails. That winner, including its payload, survives.
+            if record.semantic is not None:
+                return record.semantic
+            raise
+        if record.semantic is not None:
+            return record.semantic
         if type(now) is not int or not 0 <= now <= 2**63 - 1:
             raise ValueError("invalid semantic clock")
         command = TerminalTurnCommand(
@@ -274,12 +305,14 @@ class TurnPersistenceOwner:
             raise ValueError("result requires original snapshot")
         decision = TerminalDecision(state, reason, command.terminal_op_id, command.terminal_at_us,
                                     command.assistant_utf8_bytes, command.context_sha256)
+        if record.semantic is not None:
+            return record.semantic
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
         record.semantic = decision
         record.snapshot = None
-        self._generation += 1
+        _advance_generation_locked(self)
         self._refresh_progress(record)
         return decision
 
@@ -362,7 +395,7 @@ class TurnPersistenceOwner:
         with self._lock:
             if not self._shutdown:
                 self._closed = self._shutdown = True
-                self._generation += 1
+                _advance_generation_locked(self)
             for record in self._tickets.values():
                 if record.semantic is None and not record.retired:
                     self._claim(record, TurnState.INTERRUPTED, "app_shutdown")
@@ -451,7 +484,7 @@ class TurnPersistenceOwner:
                 self._validate_receipt(record, operation, result.receipt, run.store, run.submission.attempt_id)
                 run.receipt = result.receipt
                 run.history_required = isinstance(result, InitialResult) and result.history_input is not None
-                self._generation += 1
+                _advance_generation_locked(self)
             except (LookupError, RuntimeError):
                 record.block = PersistenceBlock.HANDOFF_FAILED
                 return
@@ -462,7 +495,7 @@ class TurnPersistenceOwner:
             try:
                 self._apply_evidence(record, operation, run.result)
                 run.ingested = True
-                self._generation += 1
+                _advance_generation_locked(self)
             except Exception:
                 record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 return
@@ -470,7 +503,7 @@ class TurnPersistenceOwner:
             try:
                 record.raw_history = run.store.collect_initial_history_input(run.receipt.attempt_id)
                 run.history_received = True
-                self._generation += 1
+                _advance_generation_locked(self)
             except Exception:
                 record.block = PersistenceBlock.HANDOFF_FAILED
                 return
@@ -480,7 +513,7 @@ class TurnPersistenceOwner:
                 record.raw_history = None
                 if record.block in (PersistenceBlock.HANDOFF_FAILED, PersistenceBlock.SNAPSHOT_FAILED):
                     record.block = None
-                self._generation += 1
+                _advance_generation_locked(self)
             except (ValueError, AssertionError):
                 record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 return
@@ -493,9 +526,22 @@ class TurnPersistenceOwner:
                     or physical.attempt_id != run.receipt.attempt_id
                     or physical.logical_identity != run.receipt.logical_identity):
                 raise ValueError("physical observation mismatch")
+            if physical.delivery_settled and not physical.retired:
+                # Handoff and physical retirement are distinct. Re-collect the
+                # exact held result to redrive retirement even after ingestion
+                # and original-history handoff. This never submits a new write.
+                result = (run.store.collect_initial_result(run.receipt.attempt_id)
+                          if operation is PersistenceOperation.INITIAL else
+                          run.store.collect_terminal_result(run.receipt.attempt_id))
+                self._validate_receipt(record, operation, result.receipt, run.store, run.receipt.attempt_id)
+                physical = run.store.observe_turn_attempt(run.receipt.attempt_id)
+                if (physical.owner_session_id != run.receipt.owner_session_id
+                        or physical.attempt_id != run.receipt.attempt_id
+                        or physical.logical_identity != run.receipt.logical_identity):
+                    raise ValueError("physical observation mismatch")
             if physical != run.physical:
                 run.physical = physical
-                self._generation += 1
+                _advance_generation_locked(self)
             if physical.complete:
                 run.complete = True
                 run.result = None
@@ -504,7 +550,7 @@ class TurnPersistenceOwner:
                 run.submission = None
                 if record.block is PersistenceBlock.HANDOFF_FAILED:
                     record.block = None
-                self._generation += 1
+                _advance_generation_locked(self)
         except Exception:
             record.block = PersistenceBlock.HANDOFF_FAILED
 
@@ -583,20 +629,25 @@ class TurnPersistenceOwner:
         if not op.writes or not all(run.complete for run in op.writes):
             return
         allowed = self._retry_allowed(record, operation)
+        if allowed:
+            now = self._monotonic()
+            # The injected clock can stop saving, clear the deadline or close
+            # storage. Evaluate the complete retry predicate after it returns.
+            allowed = self._retry_allowed(record, operation)
         if op.retry_at is not None:
             if not allowed:
                 op.retry_at = None
                 record.block = PersistenceBlock.WRITE_FAILED
-                self._generation += 1
-            elif self._monotonic() >= op.retry_at:
+                _advance_generation_locked(self)
+            elif now >= op.retry_at:
                 op.retry_at = None
                 op.additional_retries += 1
                 record.block = None
                 self._submit(record, operation)
             return
         if allowed:
-            op.retry_at = self._monotonic() + (0.1 if op.additional_retries == 0 else 0.5)
-            self._generation += 1
+            op.retry_at = now + (0.1 if op.additional_retries == 0 else 0.5)
+            _advance_generation_locked(self)
         elif not op.reconciliation_required:
             if record.block is None:
                 record.block = PersistenceBlock.WRITE_FAILED
@@ -608,6 +659,8 @@ class TurnPersistenceOwner:
         with self._lock:
             if self._driving:
                 return
+            if self._generation_pending:
+                _advance_generation_locked(self)
             self._driving = True
             try:
                 for record in tuple(self._tickets.values()):
@@ -647,7 +700,7 @@ class TurnPersistenceOwner:
             reconciliation = _Reconciliation(inspection_store, prior)
             op.reconciliations.append(reconciliation)
             self._stores.add(inspection_store)
-            self._generation += 1
+            _advance_generation_locked(self)
             try:
                 command = self._command(record, operation)
                 reconciliation.future = (inspection_store.reconcile_unknown_initial(command, prior.store, prior.receipt)
@@ -656,7 +709,7 @@ class TurnPersistenceOwner:
             except Exception:
                 reconciliation.failed = True
                 record.block = PersistenceBlock.HANDOFF_FAILED
-            self._generation += 1
+            _advance_generation_locked(self)
 
     def _consume_reconciliation(self, record: _Ticket, operation: PersistenceOperation,
                                 reconciliation: _Reconciliation) -> None:
@@ -688,11 +741,11 @@ class TurnPersistenceOwner:
                                     and (operation is PersistenceOperation.TERMINAL
                                          or record.store.observe().write_admission_open)
                                     else PersistenceBlock.STORAGE_GATE)
-                self._generation += 1
+                _advance_generation_locked(self)
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
                 reconciliation.complete = True
-                self._generation += 1
+                _advance_generation_locked(self)
         except Exception as exc:
             reconciliation.failed = True
             record.block = (PersistenceBlock.EVIDENCE_MISMATCH if isinstance(exc, ValueError)
@@ -702,7 +755,7 @@ class TurnPersistenceOwner:
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
                 reconciliation.complete = True
-                self._generation += 1
+                _advance_generation_locked(self)
 
     def next_retry_at(self) -> float | None:
         with self._lock:
@@ -722,7 +775,7 @@ class TurnPersistenceOwner:
             record.saving_stopped = True
             record.initial.retry_at = None
             self._claim(record, TurnState.REJECTED, "initial_save_failed")
-            self._generation += 1
+            _advance_generation_locked(self)
 
     def _nonmaterialization_proven(self, record: _Ticket) -> bool:
         # TurnId was allocated fresh by this owner before any submission. All
@@ -751,7 +804,7 @@ class TurnPersistenceOwner:
             assert data is not None
             self._data_owners.add(recipient)  # include even an interrupted handoff in the barrier
             record.handoff_active = True
-            self._generation += 1
+            _advance_generation_locked(self)
         success = False
         try:
             receipt = recipient.accept(data)
@@ -769,7 +822,7 @@ class TurnPersistenceOwner:
                 else:
                     record.block = PersistenceBlock.HANDOFF_FAILED
                 self._refresh_progress(record)
-                self._generation += 1
+                _advance_generation_locked(self)
         return success
 
     def _finish(self, record: _Ticket) -> None:
@@ -793,7 +846,7 @@ class TurnPersistenceOwner:
         record.terminal_command = None
         record.snapshot = None
         record.request_owner = None
-        self._generation += 1
+        _advance_generation_locked(self)
 
     def _refresh_progress(self, record: _Ticket) -> None:
         before = record.progress
@@ -814,7 +867,7 @@ class TurnPersistenceOwner:
         else:
             record.progress = PersistenceProgress.RESULT
         if record.progress is not before:
-            self._generation += 1
+            _advance_generation_locked(self)
 
     def inspect(self, ticket: TurnTicket) -> TicketObservation:
         with self._lock:
@@ -829,6 +882,8 @@ class TurnPersistenceOwner:
 
     def observe(self) -> PersistenceObservation:
         with self._lock:
+            if self._generation_pending:
+                raise PersistenceObservationUnavailable("persistence generation update pending")
             # No acknowledgement, refresh, callbacks, deadlines or implicit close.
             store_owners = tuple(self._stores)
             data_owners = tuple(self._data_owners)

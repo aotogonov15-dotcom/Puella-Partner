@@ -184,6 +184,105 @@ def _reject_before_enqueue(op, monkeypatch):
     return queue, real_put
 
 
+@pytest.mark.parametrize("callback_failure", [False, True])
+@pytest.mark.parametrize("redrive", ["retry", "close"])
+def test_generation_fault_after_failure_publication_cannot_leave_active_completion(
+        operation, monkeypatch, callback_failure, redrive):
+    op = operation
+    before = _snapshot(op)
+    queue, real_put = _reject_before_enqueue(op, monkeypatch)
+    future_type = {"initial": storage._InitialFuture, "create": storage._CreateFuture,
+                   "terminal": storage._TerminalFuture}[op.kind]
+    real_publish = future_type.set_exception
+    admissions, faults = [], []
+
+    class GenerationFault(int):
+        def __add__(self, value):
+            if not faults:
+                faults.append(True)
+                raise MemoryError("single-shot generation failure after publication")
+            return int(self) + value
+
+    def publish(future, error):
+        admissions.extend(op.owner._write_admissions.values())
+        real_publish(future, error)
+        assert future.done()
+        with op.owner._lock:
+            op.owner._obligation_generation = GenerationFault(op.owner._obligation_generation)
+        if callback_failure:
+            raise SystemExit("publication callback escaped after completion")
+
+    monkeypatch.setattr(future_type, "set_exception", publish)
+    failed = op.submit(op.command)
+    owned, = admissions
+    assert faults and failed.future.done()
+    assert not owned.completion_active and owned.completion_settled
+    assert owned.attempt.state is storage.AttemptState.RETIRED
+    assert _snapshot(op) == before
+    monkeypatch.setattr(queue, "put", real_put)
+    if redrive == "retry":
+        op.owner.retry_admission_rollbacks()
+    op.owner.close()
+    assert op.owner.phase is storage.StoragePhase.CLOSED
+    assert op.owner.observe().pending_physical_work == 0
+    assert op.owner._write_admissions == {} and op.attempts == {} and op.index == {}
+    with pytest.raises(MemoryError, match="pre-enqueue"):
+        failed.future.result(10)
+
+
+@pytest.mark.parametrize("callback_failure", [False, True])
+@pytest.mark.parametrize("redrive", ["retry", "close"])
+def test_delivery_generation_fault_preserves_settlement_and_fails_observation_closed(
+        operation, monkeypatch, callback_failure, redrive):
+    op = operation
+    before_generation = op.owner.observe().generation
+    future_type = {"initial": storage._InitialFuture, "create": storage._CreateFuture,
+                   "terminal": storage._TerminalFuture}[op.kind]
+    real_publish = future_type.set_result
+    blocked = True
+    publications, received = [], []
+
+    class GenerationFault(int):
+        def __add__(self, value):
+            if blocked:
+                raise MemoryError("persistent observation generation fault")
+            return int(self) + value
+
+    def callback(future):
+        with op.owner._lock:
+            op.owner._obligation_generation = GenerationFault(op.owner._obligation_generation)
+        result = future.result(10)
+        received.append(result)
+        if op.kind == "initial":
+            assert op.owner.collect_initial_history_input(result.receipt.attempt_id) is result.history_input
+        if callback_failure:
+            raise SystemExit("callback escaped after successful handoff")
+
+    def publish(future, result):
+        publications.append(result)
+        future.add_done_callback(callback)
+        real_publish(future, result)
+
+    monkeypatch.setattr(future_type, "set_result", publish)
+    submitted = op.submit(op.command)
+    op.barrier()  # delivery returned and the exact queue owner was released
+    assert len(publications) == len(received) == 1 and submitted.future.done()
+    receipt = received[0] if op.kind == "create" else received[0].receipt
+    assert receipt.attempt_durability is AttemptDurability.COMMITTED
+    assert op.attempts == {} and op.index == {} and op.owner.phase is storage.StoragePhase.READY
+    with pytest.raises(RuntimeError, match="observation generation update pending"):
+        op.owner.observe()
+    after = _snapshot(op)
+    blocked = False
+    if redrive == "retry":
+        op.owner.retry_admission_rollbacks()
+        assert op.owner.observe().generation > before_generation
+    op.owner.close()
+    assert op.owner.observe().pending_physical_work == 0
+    assert submitted.future.result(10) is received[0]
+    assert len(publications) == len(received) == 1 and _snapshot(op) == after
+
+
 @pytest.mark.parametrize("boundary", [
     "owner", "attempt", "logical", "private_history", "unknown_receipt", "unknown_command", "queue",
 ])

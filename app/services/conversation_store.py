@@ -1557,7 +1557,7 @@ class _StorageThread(QThread):
                     raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred")
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 closing = owner._phase == StoragePhase.CLOSING
                 if not closing:
                     owner._phase = (StoragePhase.INSPECTION if owner._inspection_source is not None
@@ -1692,7 +1692,7 @@ class _StorageThread(QThread):
         except BaseException as exc:
             classification = exc.admission if isinstance(exc, _AdmissionFailure) else Admission.RECOVERY_BLOCKED
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 if owner._phase != StoragePhase.CLOSING:
                     owner._phase = StoragePhase.FAILED
             if not owner._start_future.done():
@@ -1718,7 +1718,7 @@ class _StorageThread(QThread):
                         exclusive.release()
                         exclusive = None
                     with owner._lock:
-                        owner._obligation_generation += 1
+                        owner._advance_obligation_generation_locked()
                         owner._settle_private_initial_history_locked()
                         owner._physical_error = None
                         owner._physical_closed = True
@@ -1726,7 +1726,7 @@ class _StorageThread(QThread):
                     break
                 except BaseException as exc:
                     with owner._lock:
-                        owner._obligation_generation += 1
+                        owner._advance_obligation_generation_locked()
                         owner._physical_error = exc
                     owner._settlement_attempt.set()
                     # A retry signal is separate from the work queue: waiting
@@ -1769,7 +1769,7 @@ class _StorageThread(QThread):
                 and progress.private_history.raw_history is None
                 and progress.private_history.pending_row is None):
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 owner._private_initial_history.pop(job.attempt_id, None)
         if incident:
             owner._fail_closed()
@@ -1811,7 +1811,7 @@ class _StorageThread(QThread):
                 job.future.set_exception(job.closed_error)
         elif isinstance(job, _CreateJob):
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._create_attempts.get(job.attempt_id)
                 if attempt is None:
                     return
@@ -1829,7 +1829,7 @@ class _StorageThread(QThread):
             owner._deliver_create_result(job.attempt_id)
         elif isinstance(job, _InitialJob):
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._initial_attempts.get(job.attempt_id)
                 if attempt is None:
                     return
@@ -1846,13 +1846,13 @@ class _StorageThread(QThread):
                                                InitialReason.COMMIT_UNKNOWN)
                 self._retain_initial_result(owner, job.attempt_id, result)
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 if result.receipt.attempt_durability is not AttemptDurability.UNKNOWN:
                     owner._private_initial_history.pop(job.attempt_id, None)
             owner._deliver_initial_result(job.attempt_id)
         elif isinstance(job, _TerminalJob):
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._terminal_attempts.get(job.attempt_id)
                 if attempt is None or attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
@@ -1911,7 +1911,7 @@ class _StorageThread(QThread):
             return False
         except BaseException:
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._terminal_attempts[attempt_id]
                 attempt.result = result
                 owner._track_turn_result_locked(attempt_id, result)
@@ -1933,7 +1933,7 @@ class _StorageThread(QThread):
             return False
         except BaseException:
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._initial_attempts[attempt_id]
                 attempt.result = result
                 owner._track_turn_result_locked(attempt_id, result)
@@ -1957,7 +1957,7 @@ class _StorageThread(QThread):
             # Keep the locally determined DB result even when the normal
             # holder path fails. Never turn a confirmed COMMIT into DB failure.
             with owner._lock:
-                owner._obligation_generation += 1
+                owner._advance_obligation_generation_locked()
                 attempt = owner._create_attempts[attempt_id]
                 attempt.receipt = receipt
                 attempt.state = AttemptState.RESULT_HELD
@@ -2004,6 +2004,7 @@ class ConversationStore:
         self._close_serial = Lock()
         self._owner_session_id = uuid4().hex
         self._obligation_generation = 0
+        self._obligation_generation_pending = False
         self._thread_returned = False
         self._turn_tracking: dict[str, _TurnTracking] = {}
         self._store_id: str | None = None
@@ -2040,6 +2041,8 @@ class ConversationStore:
     def observe(self) -> StorageObservation:
         """Read-only barrier facts; never collect, retry, close or admit work."""
         with self._lock:
+            if self._obligation_generation_pending:
+                raise RuntimeError("storage observation generation update pending")
             queued, active, queue_generation = self._queue_observation_locked()
             attempts = {**self._create_attempts, **self._initial_attempts, **self._terminal_attempts}
             extra_jobs = sum(getattr(job, "attempt_id", None) not in attempts for job in queued)
@@ -2060,6 +2063,17 @@ class ConversationStore:
                 self._owner_session_id, self._store_id, self._phase is StoragePhase.READY,
                 len(attempts) + len(self._write_admissions) + extra_jobs + closing_work,
                 handoffs, private, closed, self._obligation_generation + queue_generation)
+
+    def _advance_obligation_generation_locked(self) -> None:
+        # Observation bookkeeping cannot interrupt an accepted physical duty.
+        # A later lifecycle drive retries the increment; meanwhile observation
+        # fails closed so an old barrier generation cannot authorize completion.
+        try:
+            self._obligation_generation += 1
+        except MemoryError:
+            self._obligation_generation_pending = True
+        else:
+            self._obligation_generation_pending = False
 
     def _physically_closed_locked(self) -> bool:
         return ((self._thread is None and self._phase is StoragePhase.CLOSED)
@@ -2105,11 +2119,11 @@ class ConversationStore:
             if receipts.get(receipt.attempt_id) != receipt:
                 raise ValueError("unknown receipt provenance mismatch")
             commands.pop(receipt.attempt_id, None)
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
 
     def _fail_closed(self) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.CLOSING:
                 self._phase = StoragePhase.FAILED
 
@@ -2138,7 +2152,7 @@ class ConversationStore:
     def _retry_write_admission(self, admission: _WriteAdmission) -> None:
         publish = False
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt_id = admission.attempt_id
             if self._write_admissions.get(attempt_id) is not admission:
                 return
@@ -2180,12 +2194,12 @@ class ConversationStore:
                 failure = exc
             finally:
                 with self._lock:
-                    self._obligation_generation += 1
                     admission.completion_active = False
                     admission.completion_settled = admission.attempt.future.done()
                     admission.completion_failure = failure
+                    self._advance_obligation_generation_locked()
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if (self._write_admissions.get(attempt_id) is admission
                     and admission.cleanup_done and admission.completion_settled):
                 admission.attempt.state = AttemptState.RETIRED
@@ -2193,7 +2207,7 @@ class ConversationStore:
 
     def _retry_pending_write_admissions(self) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             pending = tuple(self._write_admissions.values())
         for admission in pending:
             self._retry_write_admission(admission)
@@ -2202,7 +2216,7 @@ class ConversationStore:
         """Re-drive partial write admission cleanup and failure publication."""
         self._retry_pending_write_admissions()
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._write_admissions:
                 admission = next(iter(self._write_admissions.values()))
                 raise RuntimeError("storage admission rollback pending") from (
@@ -2210,17 +2224,17 @@ class ConversationStore:
 
     def _mark_create_state(self, attempt_id: str, state: AttemptState) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             self._create_attempts[attempt_id].state = state
 
     def _mark_initial_state(self, attempt_id: str, state: AttemptState) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             self._initial_attempts[attempt_id].state = state
 
     def _hold_initial_result(self, attempt_id: str, result: InitialResult) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._initial_attempts[attempt_id]
             attempt.state = AttemptState.RESULT_HELD
             attempt.result = result
@@ -2287,7 +2301,7 @@ class ConversationStore:
 
     def _acknowledge_initial_receipt(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is not None:
                 self._handoff_initial_receipt_locked(attempt)
@@ -2296,7 +2310,7 @@ class ConversationStore:
 
     def _deliver_initial_result(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._initial_attempts[attempt_id]
             attempt.state = AttemptState.DELIVERY_PENDING
             result, future = attempt.result, attempt.future
@@ -2307,21 +2321,21 @@ class ConversationStore:
             future.set_result(result)
         except BaseException:
             with self._lock:
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
                 attempt.delivery_failure = InitialReason.RESULT_DELIVERY_FAILED
         finally:
             # Only the worker returning from hooks/publication/callbacks can
             # settle delivery, including failure. Collection is independent.
             with self._lock:
-                self._obligation_generation += 1
                 attempt.state = AttemptState.DELIVERY_SETTLED
+                self._advance_obligation_generation_locked()
                 self._settle_private_initial_delivery_locked(attempt_id)
                 self._try_retire_initial_locked(attempt_id)
 
     def collect_initial_result(self, attempt_id: str) -> InitialResult:
         """Recover a cancelled/lost Future and hand off its detached receipt."""
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is None or attempt.result is None:
                 raise LookupError("initial result is not held")
@@ -2336,7 +2350,7 @@ class ConversationStore:
     def collect_initial_history_input(self, attempt_id: str) -> InitialHistoryInput:
         """Explicit original-body handoff, independent of receipt delivery."""
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is None or attempt.result is None or attempt.result.history_input is None:
                 raise LookupError("original history input is not held")
@@ -2362,7 +2376,7 @@ class ConversationStore:
 
     def _hold_create_result(self, attempt_id: str, receipt: CreateReceipt) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._create_attempts[attempt_id]
             attempt.state = AttemptState.RESULT_HELD
             attempt.receipt = receipt
@@ -2373,12 +2387,12 @@ class ConversationStore:
 
     def _mark_terminal_state(self, attempt_id: str, state: AttemptState) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             self._terminal_attempts[attempt_id].state = state
 
     def _hold_terminal_result(self, attempt_id: str, result: TerminalResult) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts[attempt_id]
             attempt.state = AttemptState.RESULT_HELD
             attempt.result = result
@@ -2405,7 +2419,7 @@ class ConversationStore:
 
     def _acknowledge_terminal_result(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts.get(attempt_id)
             if attempt is not None:
                 self._handoff_terminal_result_locked(attempt)
@@ -2420,7 +2434,7 @@ class ConversationStore:
 
     def _deliver_terminal_result(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts[attempt_id]
             attempt.state = AttemptState.DELIVERY_PENDING
             result, future = attempt.result, attempt.future
@@ -2431,19 +2445,19 @@ class ConversationStore:
             future.set_result(result)
         except BaseException:
             with self._lock:
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
                 attempt.delivery_failure = TerminalReason.RESULT_DELIVERY_FAILED
         finally:
             with self._lock:
-                self._obligation_generation += 1
                 attempt.state = AttemptState.DELIVERY_SETTLED
+                self._advance_obligation_generation_locked()
                 if attempt.handed_off:
                     self._retire_terminal_locked(attempt_id)
 
     def collect_terminal_result(self, attempt_id: str) -> TerminalResult:
         """Recover a lost/cancelled Future without losing delivery ownership."""
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts.get(attempt_id)
             if attempt is None or attempt.result is None:
                 raise LookupError("terminal result is not held")
@@ -2472,7 +2486,7 @@ class ConversationStore:
 
     def _acknowledge_create_result(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._create_attempts.get(attempt_id)
             if attempt is None:
                 return
@@ -2487,7 +2501,7 @@ class ConversationStore:
 
     def _deliver_create_result(self, attempt_id: str) -> None:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._create_attempts[attempt_id]
             attempt.state = AttemptState.DELIVERY_PENDING
             receipt = attempt.receipt
@@ -2499,19 +2513,19 @@ class ConversationStore:
             future.set_result(receipt)
         except BaseException:
             with self._lock:
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
                 attempt.delivery_failure = CreateReason.RESULT_DELIVERY_FAILED
         finally:
             with self._lock:
-                self._obligation_generation += 1
                 attempt.state = AttemptState.DELIVERY_SETTLED
+                self._advance_obligation_generation_locked()
                 if attempt.handed_off:
                     self._retire_create_locked(attempt_id)
 
     def collect_create_result(self, attempt_id: str) -> CreateReceipt:
         """Explicit handoff when the public Future was cancelled or delivery failed."""
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             attempt = self._create_attempts.get(attempt_id)
             if attempt is None or attempt.receipt is None:
                 raise LookupError("create result is not held")
@@ -2536,7 +2550,7 @@ class ConversationStore:
 
     def start(self) -> Future[StartResult]:
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started or closed")
             self._phase = StoragePhase.STARTING
@@ -2562,7 +2576,7 @@ class ConversationStore:
                 or self._app_root != prior_store._app_root):
             raise ValueError("prior initial operation is not settled UNKNOWN")
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase is not StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started")
             self._inspection_source = prior_receipt.expected_store_id
@@ -2576,7 +2590,7 @@ class ConversationStore:
                 or self._app_root != prior_store._app_root):
             raise ValueError("prior terminal operation is not settled UNKNOWN")
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase is not StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started")
             self._inspection_source = prior_receipt.expected_store_id
@@ -2589,7 +2603,7 @@ class ConversationStore:
         if type(before_turn_seq) is not int or before_turn_seq < 1:
             raise ValueError("before_turn_seq must be positive")
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.READY or self._thread is None:
                 raise StorageClosedError("storage is not ready for reads")
             future: Future[tuple[PersistedTurn, ...]] = Future()
@@ -2611,7 +2625,7 @@ class ConversationStore:
         admission_failure: BaseException | None = None
         pending_admission: _WriteAdmission | None = None
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = CreateReason.ADMISSION_CLOSED
             elif command.expected_store_id != self._store_id:
@@ -2658,13 +2672,13 @@ class ConversationStore:
         tracking = _TurnTracking(command.logical_identity)
         with self._lock:
             self._turn_tracking[attempt_id] = tracking
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
         try:
             return self._submit_initial_turn(command, attempt_id)
         finally:
             with self._lock:
                 tracking.submission_returned = True
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
 
     def _submit_initial_turn(self, command: InitialTurnCommand,
                              attempt_id: str) -> InitialSubmission:
@@ -2686,7 +2700,7 @@ class ConversationStore:
         admission_failure: BaseException | None = None
         pending_admission: _WriteAdmission | None = None
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = InitialReason.ADMISSION_CLOSED
             elif command.expected_store_id != self._store_id:
@@ -2739,13 +2753,13 @@ class ConversationStore:
         tracking = _TurnTracking(command.logical_identity)
         with self._lock:
             self._turn_tracking[attempt_id] = tracking
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
         try:
             return self._submit_terminal_turn(command, attempt_id)
         finally:
             with self._lock:
                 tracking.submission_returned = True
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
 
     def _submit_terminal_turn(self, command: TerminalTurnCommand,
                               attempt_id: str) -> TerminalSubmission:
@@ -2767,7 +2781,7 @@ class ConversationStore:
         admission_failure: BaseException | None = None
         pending_admission: _WriteAdmission | None = None
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = TerminalReason.ADMISSION_CLOSED
             elif command.expected_store_id != self._store_id:
@@ -2820,7 +2834,7 @@ class ConversationStore:
         attempt_id = uuid4().hex
         future: Future[TerminalResult] = Future()
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
                     and self._thread is not None and self._store_id == command.expected_store_id):
                 self._thread.commands.put(_InspectTerminalJob(
@@ -2848,7 +2862,7 @@ class ConversationStore:
         attempt_id = uuid4().hex
         future: Future[InitialResult] = Future()
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
                     and self._thread is not None and self._store_id == command.expected_store_id):
                 self._thread.commands.put(_InspectInitialJob(
@@ -2880,7 +2894,7 @@ class ConversationStore:
         attempt_id = uuid4().hex
         future: Future[CreateReceipt] = Future()
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase is StoragePhase.READY and self._thread is not None \
                     and self._store_id == command.expected_store_id:
                 self._thread.commands.put(_InspectJob(command, attempt_id, future, _receipt(
@@ -2898,7 +2912,7 @@ class ConversationStore:
         if self._thread is not None and QThread.currentThread() == self._thread:
             raise RuntimeError("close must be called outside the storage thread")
         with self._lock:
-            self._obligation_generation += 1
+            self._advance_obligation_generation_locked()
             if self._phase not in (StoragePhase.NOT_STARTED, StoragePhase.CLOSED):
                 self._phase = StoragePhase.CLOSING
         # Publication can invoke caller callbacks, so re-drive it before taking
@@ -2907,7 +2921,7 @@ class ConversationStore:
         self._retry_pending_write_admissions()
         with self._close_serial:
             with self._lock:
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
                 if self._phase == StoragePhase.CLOSED:
                     return
                 if self._phase == StoragePhase.NOT_STARTED:
@@ -2923,7 +2937,7 @@ class ConversationStore:
             if thread is not None:
                 self._settlement_attempt.wait()
                 with self._lock:
-                    self._obligation_generation += 1
+                    self._advance_obligation_generation_locked()
                     error = self._physical_error
                 if error is not None:
                     raise RuntimeError("storage physical close failed") from error
@@ -2931,9 +2945,9 @@ class ConversationStore:
                     raise RuntimeError("storage thread did not retire")
                 with self._lock:
                     self._thread_returned = True
-                    self._obligation_generation += 1
+                    self._advance_obligation_generation_locked()
             with self._lock:
-                self._obligation_generation += 1
+                self._advance_obligation_generation_locked()
                 if self._write_admissions:
                     raise RuntimeError("storage admission rollback pending")
                 if self._create_attempts or self._initial_attempts or self._terminal_attempts:
