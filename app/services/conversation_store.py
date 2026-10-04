@@ -885,6 +885,9 @@ class _InitialProgress:
     stage: WriteStage = WriteStage.PRECHECK
     actual_store_id: str | None = None
     prepared_result: InitialResult | None = None
+    # The active job owns every acquired result before any fallible helper.
+    # prepared_result alone protects only a newly confirmed COMMIT.
+    acquired_result: InitialResult | None = None
     captured_history: InitialHistoryInput | None = None
 
     def reach(self, stage: WriteStage) -> None:
@@ -1170,6 +1173,7 @@ class _TerminalProgress:
     stage: WriteStage = WriteStage.PRECHECK
     actual_store_id: str | None = None
     prepared_result: TerminalResult | None = None
+    acquired_result: TerminalResult | None = None
 
     def reach(self, stage: WriteStage) -> None:
         if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
@@ -1829,23 +1833,28 @@ class _StorageThread(QThread):
         progress = job.progress
         try:
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
-            result, incident = _execute_initial(
+            # Acquisition goes directly into this preallocated, worker-owned
+            # slot, including replay and typed noncommit evidence.
+            progress.acquired_result, incident = _execute_initial(
                 connection, job.command, owner._owner_session_id, job.attempt_id,
                 store_id, owner._hook,
                 lambda: owner._mark_initial_state(job.attempt_id, AttemptState.SETTLING),
                 progress)
         except BaseException:
-            if progress.stage is WriteStage.COMMIT_CONFIRMED:
-                assert progress.prepared_result is not None
-                result = progress.prepared_result
-            else:
-                proven = progress.stage is WriteStage.PRECHECK or (
-                    progress.stage is not WriteStage.COMMIT_ATTEMPTED
-                    and _settle_rollback(connection))
-                result = _initial_fallback(
-                    job, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
-                    InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN)
+            if progress.acquired_result is None:
+                if progress.stage is WriteStage.COMMIT_CONFIRMED:
+                    assert progress.prepared_result is not None
+                    progress.acquired_result = progress.prepared_result
+                else:
+                    proven = progress.stage is WriteStage.PRECHECK or (
+                        progress.stage is not WriteStage.COMMIT_ATTEMPTED
+                        and _settle_rollback(connection))
+                    progress.acquired_result = _initial_fallback(
+                        job, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
+                        InitialReason.RECOVERY_BLOCKED if proven else InitialReason.COMMIT_UNKNOWN)
             incident = True
+        result = progress.acquired_result
+        assert result is not None
         incident = self._retain_initial_result(owner, job.attempt_id, result) or incident
         # A confirmed public result owns its wrapper, and a proven rollback
         # ends the raw body's responsibility. UNKNOWN keeps its pre-registered
@@ -1870,21 +1879,24 @@ class _StorageThread(QThread):
         progress = job.progress
         try:
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
-            result, incident = _execute_terminal(
+            progress.acquired_result, incident = _execute_terminal(
                 connection, job.command, owner._owner_session_id, job.attempt_id,
                 store_id, owner._hook,
                 lambda: owner._mark_terminal_state(job.attempt_id, AttemptState.SETTLING), progress)
         except BaseException:
-            if progress.stage is WriteStage.COMMIT_CONFIRMED:
-                assert progress.prepared_result is not None
-                result = progress.prepared_result
-            else:
-                proven = progress.stage is WriteStage.PRECHECK or (
-                    progress.stage is not WriteStage.COMMIT_ATTEMPTED and _settle_rollback(connection))
-                result = _terminal_fallback(
-                    job, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
-                    TerminalReason.RECOVERY_BLOCKED if proven else TerminalReason.COMMIT_UNKNOWN)
+            if progress.acquired_result is None:
+                if progress.stage is WriteStage.COMMIT_CONFIRMED:
+                    assert progress.prepared_result is not None
+                    progress.acquired_result = progress.prepared_result
+                else:
+                    proven = progress.stage is WriteStage.PRECHECK or (
+                        progress.stage is not WriteStage.COMMIT_ATTEMPTED and _settle_rollback(connection))
+                    progress.acquired_result = _terminal_fallback(
+                        job, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
+                        TerminalReason.RECOVERY_BLOCKED if proven else TerminalReason.COMMIT_UNKNOWN)
             incident = True
+        result = progress.acquired_result
+        assert result is not None
         incident = self._retain_terminal_result(owner, job.attempt_id, result) or incident
         if incident:
             owner._fail_closed()
@@ -1923,13 +1935,16 @@ class _StorageThread(QThread):
                 if attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
             if result is None:
-                result = job.fallback
-                if job.progress.stage is WriteStage.COMMIT_CONFIRMED:
-                    result = job.progress.prepared_result
-                    assert result is not None
-                elif job.progress.stage is not WriteStage.PRECHECK:
-                    result = _initial_fallback(job, AttemptDurability.UNKNOWN,
-                                               InitialReason.COMMIT_UNKNOWN)
+                result = job.progress.acquired_result
+                if result is None:
+                    result = job.fallback
+                    if job.progress.stage is WriteStage.COMMIT_CONFIRMED:
+                        result = job.progress.prepared_result
+                        assert result is not None
+                    elif job.progress.stage is not WriteStage.PRECHECK:
+                        result = _initial_fallback(job, AttemptDurability.UNKNOWN,
+                                                   InitialReason.COMMIT_UNKNOWN)
+                    job.progress.acquired_result = result
                 self._retain_initial_result(owner, job.attempt_id, result)
             with owner._lock:
                 owner._advance_obligation_generation_locked()
@@ -1944,12 +1959,15 @@ class _StorageThread(QThread):
                     return
                 result = attempt.result
             if result is None:
-                result = job.fallback
-                if job.progress.stage is WriteStage.COMMIT_CONFIRMED:
-                    result = job.progress.prepared_result
-                    assert result is not None
-                elif job.progress.stage is not WriteStage.PRECHECK:
-                    result = _terminal_fallback(job, AttemptDurability.UNKNOWN, TerminalReason.COMMIT_UNKNOWN)
+                result = job.progress.acquired_result
+                if result is None:
+                    result = job.fallback
+                    if job.progress.stage is WriteStage.COMMIT_CONFIRMED:
+                        result = job.progress.prepared_result
+                        assert result is not None
+                    elif job.progress.stage is not WriteStage.PRECHECK:
+                        result = _terminal_fallback(job, AttemptDurability.UNKNOWN, TerminalReason.COMMIT_UNKNOWN)
+                    job.progress.acquired_result = result
                 self._retain_terminal_result(owner, job.attempt_id, result)
             owner._deliver_terminal_result(job.attempt_id)
         elif isinstance(job, (_InspectInitialJob, _InspectTerminalJob)):

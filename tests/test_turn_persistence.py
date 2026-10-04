@@ -4989,3 +4989,342 @@ def test_cancelled_inspection_slot_is_revalidated_before_ingestion(stores, monke
     finally:
         release.set()
     inspector.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("outcome", ["replay", "busy", "locked", "commit"])
+@pytest.mark.parametrize("failure", ["single", "repeated", "publication", "callback", "cancel_close"])
+def test_normal_write_acquisition_survives_retention_entry_failure(
+        stores, monkeypatch, kind, outcome, failure):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "answer", complete=True, exact_live=True)
+    entered, release = Event(), Event()
+    acquired, helper_values, ownership, ingestions, acknowledgements = [], [], [], [], []
+    executions, submissions, publications, callbacks = [], [], [], []
+    seeding = [False]
+    helper_failures = 3 if failure == "repeated" else 1
+    execute = getattr(storage, f"_execute_{kind}")
+    retain = getattr(storage._StorageThread, f"_retain_{kind}_result")
+    submit = getattr(store, f"write_{kind}_turn")
+    apply = core._apply_evidence
+    acknowledge = store.acknowledge_turn_result
+    ingestion_faults, acknowledgement_faults = [2 if failure == "repeated" else 0], [2 if failure == "repeated" else 0]
+
+    def hook(event):
+        if outcome in ("busy", "locked") and event == f"before_{kind}_{'insert' if kind == 'initial' else 'update'}":
+            error = sqlite3.OperationalError("synthetic numeric failure")
+            error.sqlite_errorcode = 261 if outcome == "busy" else 262
+            raise error
+
+    def capture_execution(*args, **kwargs):
+        value = execute(*args, **kwargs)
+        if not seeding[0]:
+            executions.append(args[1])
+            acquired.append(value[0])
+        return value
+
+    def fail_retention(self, owner, aid, result):
+        if seeding[0]:
+            return retain(self, owner, aid, result)
+        helper_values.append(result)
+        # Check reachability at helper entry, before the helper can hold it.
+        ownership.append(getattr(self._active_job.progress, "acquired_result", None))
+        if len(helper_values) == 1:
+            entered.set()
+            assert release.wait(10)
+        if len(helper_values) <= helper_failures:
+            raise MemoryError("synthetic retention entry failure")
+        return retain(self, owner, aid, result)
+
+    def capture_submission(command, **kwargs):
+        if outcome == "replay":
+            # A separate, normally admitted/collected write establishes real
+            # durable replay evidence without manufacturing a storage result.
+            seeding[0] = True
+            try:
+                seed = submit(command)
+                original = seed.future.result(10)
+                if kind == "initial":
+                    store.collect_initial_history_input(seed.attempt_id)
+                store.read_context_history(CID, before_turn_seq=1).result(10)
+                assert original.receipt.attempt_durability is D.COMMITTED
+            finally:
+                seeding[0] = False
+        value = submit(command, **kwargs)
+        submissions.append(value)
+        return value
+
+    def capture_ingestion(record, op, result):
+        if op is operation:
+            if ingestion_faults[0]:
+                ingestion_faults[0] -= 1
+                raise MemoryError("synthetic ingestion failure")
+            ingestions.append(result)
+        return apply(record, op, result)
+
+    def fail_acknowledgement(submission, result, **kwargs):
+        if submission is submissions[0]:
+            acknowledgements.append(result)
+            if acknowledgement_faults[0]:
+                acknowledgement_faults[0] -= 1
+                raise MemoryError("synthetic acknowledgement failure")
+        return acknowledge(submission, result, **kwargs)
+
+    class CallbackFailure(BaseException):
+        pass
+
+    def fail_callback(future):
+        callbacks.append(None if future.cancelled() else Future.result(future, 0))
+        raise CallbackFailure("synthetic delivery callback failure")
+
+    monkeypatch.setattr(store, "_hook", hook)
+    monkeypatch.setattr(storage, f"_execute_{kind}", capture_execution)
+    monkeypatch.setattr(storage._StorageThread, f"_retain_{kind}_result", fail_retention)
+    monkeypatch.setattr(store, f"write_{kind}_turn", capture_submission)
+    monkeypatch.setattr(core, "_apply_evidence", capture_ingestion)
+    monkeypatch.setattr(store, "acknowledge_turn_result", fail_acknowledgement)
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    submission, = submissions
+    op = core._record(ticket).initial if kind == "initial" else core._record(ticket).terminal
+    run, = op.writes
+    thread = store._thread
+    close_errors = []
+    close_thread = None
+    try:
+        assert entered.wait(10)
+        exact, = acquired
+        if failure in ("publication", "repeated"):
+            def fail_publication(result):
+                publications.append(result)
+                raise MemoryError("synthetic publication failure")
+            monkeypatch.setattr(submission.future, "set_result", fail_publication)
+        elif failure in ("callback", "cancel_close"):
+            submission.future.add_done_callback(fail_callback)
+        if failure == "cancel_close":
+            with pytest.raises(CallbackFailure):
+                submission.future.cancel()
+            core.shutdown()
+            core.advance()
+            assert core.observe().unresolved_logical_tickets == 1
+            assert not core.inspect(ticket).retired and not run.ingested
+
+            def close_during_acquisition():
+                try:
+                    store.close()
+                except RuntimeError as error:
+                    close_errors.append(error)
+
+            close_thread = Thread(target=close_during_acquisition)
+            close_thread.start()
+    finally:
+        release.set()
+    if close_thread is not None:
+        close_thread.join(10)
+        assert not close_thread.is_alive()
+        assert len(close_errors) == 1 and "result delivery pending" in str(close_errors[0])
+    assert store._settlement_attempt.wait(10)
+    # Repeated helper failures keep the exact active job across explicit close
+    # redrives; neither SQLite execution nor acquisition is repeated.
+    for _ in range(helper_failures):
+        if store._physical_closed:
+            break
+        assert thread._active_job.progress.acquired_result is exact
+        assert core.observe().unresolved_logical_tickets == 1
+        with pytest.raises(RuntimeError, match="storage (physical close failed|result delivery pending)"):
+            store.close()
+    assert thread.wait(10_000)
+    with pytest.raises(RuntimeError, match="result delivery pending"):
+        store.close()
+    assert store.observe().physically_closed
+    assert len(acquired) == len(executions) == len(submissions) == 1
+    held = getattr(store, f"collect_{kind}_result")(submission.attempt_id, result_owner=run.result_owner, handoff=False)
+    assert held is exact and not store.observe_turn_attempt(submission.attempt_id).retired
+    assert all(value is exact for value in ownership)
+    assert all(value is exact for value in helper_values)
+    assert exact.receipt.reason is (IR if kind == "initial" else TR).__members__[
+        "EXACT_REPLAY" if outcome == "replay" else "NEW_COMMIT" if outcome == "commit" else "SQLITE_PROVEN_NONCOMMIT"]
+    assert exact.receipt.attempt_durability is (D.COMMITTED if outcome == "commit" else D.NOT_COMMITTED)
+    if outcome in ("busy", "locked"):
+        assert exact.receipt.failure == facts(C.BUSY if outcome == "busy" else C.LOCKED)
+    if publications:
+        assert publications == [exact] and not submission.future.done()
+    if callbacks:
+        assert callbacks == ([None] if failure == "cancel_close" else [exact])
+    # A failed consumer/acknowledgement can redrive the same held result even
+    # after physical close, without ingesting it twice or downgrading evidence.
+    drive(core, lambda: run.complete)
+    for _ in range(4):
+        core.advance()
+    assert ingestions == [exact] and run.receipt is exact.receipt and run.ingested
+    assert all(value is exact for value in acknowledgements)
+    assert store.observe_turn_attempt(submission.attempt_id).complete
+    assert not op.reconciliation_required and op.additional_retries == 0
+    assert core.next_retry_at() is None  # the incident closed the write gate
+    if kind == "terminal" and outcome in ("commit", "replay"):
+        assert core.inspect(ticket).retired and core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    else:
+        assert not core.inspect(ticket).retired and core.observe().unresolved_logical_tickets == 1
+    assert len(acquired) == len(executions) == len(submissions) == 1
+    store.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("retry_index", [1, 2])
+@pytest.mark.parametrize("outcome", ["busy", "commit"])
+def test_normal_write_retry_acquisition_preserves_evidence_and_budget(
+        stores, monkeypatch, kind, retry_index, outcome):
+    make, _ = stores
+    store = make()
+    now = [0.0]
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: now[0])
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "answer", complete=True, exact_live=True)
+    acquired, ingested, helper_values = [], [], []
+    execute = getattr(storage, f"_execute_{kind}")
+    retain = getattr(storage._StorageThread, f"_retain_{kind}_result")
+    apply = core._apply_evidence
+    helper_fault = [True]
+
+    def hook(event):
+        if event == f"before_{kind}_{'insert' if kind == 'initial' else 'update'}":
+            if outcome == "busy" or len(acquired) < retry_index:
+                error = sqlite3.OperationalError("synthetic numeric BUSY")
+                error.sqlite_errorcode = 261
+                raise error
+
+    def capture_execution(*args, **kwargs):
+        value = execute(*args, **kwargs)
+        acquired.append(value[0])
+        return value
+
+    def fail_retry_retention(self, owner, aid, result):
+        if len(acquired) == retry_index + 1:
+            assert self._active_job.progress.acquired_result is result
+            helper_values.append(result)
+            if helper_fault[0]:
+                helper_fault[0] = False
+                raise MemoryError("single retry retention entry failure")
+        return retain(self, owner, aid, result)
+
+    def capture_ingestion(record, op, result):
+        if op is operation:
+            ingested.append(result)
+        return apply(record, op, result)
+
+    monkeypatch.setattr(store, "_hook", hook)
+    monkeypatch.setattr(storage, f"_execute_{kind}", capture_execution)
+    monkeypatch.setattr(storage._StorageThread, f"_retain_{kind}_result", fail_retry_retention)
+    monkeypatch.setattr(core, "_apply_evidence", capture_ingestion)
+    if kind == "initial":
+        ticket, request = prepare(core)
+    op = core._record(ticket).initial if kind == "initial" else core._record(ticket).terminal
+    for deadline in (0.1, 0.6)[:retry_index]:
+        drive(core, lambda: core.next_retry_at() is not None)
+        assert core.next_retry_at() == pytest.approx(deadline)
+        now[0] = deadline - 0.001
+        core.advance()
+        assert len(op.writes) == op.additional_retries + 1
+        now[0] = deadline
+        core.advance()
+    assert store._settlement_attempt.wait(10)
+    with pytest.raises(RuntimeError, match="result delivery pending"):
+        store.close()
+    drive(core, lambda: all(run.complete for run in op.writes))
+    for _ in range(4):
+        core.advance()
+    exact = acquired[-1]
+    assert len(acquired) == len(op.writes) == retry_index + 1
+    assert len(ingested) == len(acquired) and all(left is right for left, right in zip(ingested, acquired))
+    assert helper_values == [exact, exact] and not helper_fault[0]
+    assert op.additional_retries == retry_index and not op.reconciliation_required
+    assert op.writes[-1].receipt is exact.receipt
+    assert all(value.receipt.failure == facts(C.BUSY) for value in acquired[:-1])
+    assert exact.receipt.attempt_durability is (D.NOT_COMMITTED if outcome == "busy" else D.COMMITTED)
+    if outcome == "busy":
+        assert exact.receipt.failure == facts(C.BUSY) and not op.confirmed
+    else:
+        assert op.confirmed
+    assert core.next_retry_at() is None and not store.observe().write_admission_open
+    store.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["execution_entry", "result_allocation"])
+def test_normal_write_failure_before_acquisition_uses_only_reserved_fallback(
+        stores, monkeypatch, kind, boundary):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "answer", complete=True, exact_live=True)
+    entered, release = Event(), Event()
+    execute = getattr(storage, f"_execute_{kind}")
+    retain = getattr(storage._StorageThread, f"_retain_{kind}_result")
+    returned, fallbacks, retained = [], [], []
+
+    def hook(event):
+        if event == f"before_{kind}_{'insert' if kind == 'initial' else 'update'}":
+            error = sqlite3.OperationalError("synthetic numeric BUSY")
+            error.sqlite_errorcode = 261
+            raise error
+
+    def fail_before_acquisition(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        if boundary == "execution_entry":
+            raise MemoryError("synthetic execution failure before result")
+        value = execute(*args, **kwargs)
+        returned.append(value[0])
+        return value
+
+    def fail_result_allocation(*args, **kwargs):
+        raise MemoryError("synthetic canonical result allocation failure")
+
+    def capture_fallback(self, owner, aid, result):
+        fallbacks.append(self._active_job.fallback)
+        retained.append(result)
+        return retain(self, owner, aid, result)
+
+    monkeypatch.setattr(store, "_hook", hook)
+    monkeypatch.setattr(storage, f"_execute_{kind}", fail_before_acquisition)
+    monkeypatch.setattr(storage._StorageThread, f"_retain_{kind}_result", capture_fallback)
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._record(ticket).initial if kind == "initial" else core._record(ticket).terminal
+    try:
+        assert entered.wait(10)
+        if boundary == "result_allocation":
+            # Admission has already reserved a fallback. Fail only the actual
+            # result constructor inside execution, after proven rollback.
+            monkeypatch.setattr(storage, f"_{kind}_result", fail_result_allocation)
+    finally:
+        release.set()
+    assert store._settlement_attempt.wait(10)
+    with pytest.raises(RuntimeError, match="result delivery pending"):
+        store.close()
+    drive(core, lambda: op.writes[0].complete)
+    exact, = retained
+    assert returned == [] and fallbacks == [exact]
+    assert exact.receipt.attempt_durability is D.NOT_COMMITTED
+    assert exact.receipt.reason is (IR.RECOVERY_BLOCKED if kind == "initial" else TR.RECOVERY_BLOCKED)
+    assert exact.receipt.failure is None  # no acquired BUSY facts are invented
+    assert exact.receipt.stage is (WriteStage.PRECHECK if boundary == "execution_entry" else WriteStage.TRANSACTION_ACTIVE)
+    assert op.writes[0].receipt is exact.receipt and not op.reconciliation_required
+    assert len(op.writes) == 1 and op.additional_retries == 0 and core.next_retry_at() is None
+    store.close()
