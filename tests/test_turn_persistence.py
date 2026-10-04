@@ -3305,6 +3305,145 @@ def test_partial_admission_owner_retains_contradiction_without_registry_slots(st
     assert not run.ingested and not core.record_provider_entry(ticket, request)
 
 
+@pytest.mark.parametrize("kind,boundary", [
+    (kind, boundary) for kind in ("initial", "terminal")
+    for boundary in ("read", "staged_read", "future", "collection", "sources", "ingestion",
+                     "acknowledgement", "retirement", "evidence", "observation", "history")
+    if kind == "initial" or boundary != "history"
+])
+@pytest.mark.parametrize("registration", ["admission_only", "registry_only", "admission_and_tracking"])
+@pytest.mark.parametrize("allocation_failure", [False, True])
+def test_partial_registration_contradiction_latches_before_typed_error_and_survives_repair(
+        stores, monkeypatch, kind, boundary, registration, allocation_failure):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    aid = run.submission.attempt_id
+    attempts = getattr(store, f"_{kind}_attempts")
+    index = getattr(store, f"_{kind}_by_logical")
+    tracking = store._turn_tracking[aid]
+    before = store.observe_turn_attempt(aid)
+    semantic = core.inspect(ticket).semantic
+    validation = store.validate_turn_result_sources(aid, (attempt.result,), result_owner=run.result_owner,
+                                                     submission=run.submission)
+    admission = storage._WriteAdmission(aid, attempt, attempts, index, (), store._thread.commands, accepted=True)
+    failures = []
+    old_new = StorageEvidenceMismatch.__new__
+
+    def fail_new(cls, *args, **kwargs):
+        if not failures:
+            assert attempt.evidence_mismatch
+            failures.append(True)
+            raise MemoryError("single-shot partial registration typed error allocation failure")
+        return old_new(cls, *args, **kwargs)
+
+    with store._lock:
+        if registration != "registry_only":
+            store._write_admissions[aid] = admission
+            del attempts[aid]
+        if registration != "admission_and_tracking":
+            del store._turn_tracking[aid]
+        # An absent normal registry is legal while admission owns the attempt.
+        # The contradictory logical reservation must still be checked there.
+        index[attempt.logical_identity] = "0" * 32
+    if allocation_failure:
+        monkeypatch.setattr(StorageEvidenceMismatch, "__new__", staticmethod(fail_new))
+    try:
+        with pytest.raises(MemoryError if allocation_failure else StorageEvidenceMismatch):
+            if boundary in ("read", "staged_read"):
+                store.read_turn_result(run.submission, result_owner=run.result_owner,
+                                       handoff=boundary == "read")
+            elif boundary == "future":
+                attempt.future.result(0, result_owner=run.result_owner)
+            elif boundary == "collection":
+                getattr(store, f"collect_{kind}_result")(aid, result_owner=run.result_owner)
+            elif boundary == "sources":
+                store.validate_turn_result_sources(aid, (attempt.result,), result_owner=run.result_owner)
+            elif boundary == "ingestion":
+                with store.turn_result_ingestion(run.submission, attempt.result, validation,
+                                                result_owner=run.result_owner):
+                    pytest.fail("contradictory attempt reached ingestion")
+            elif boundary == "acknowledgement":
+                store.acknowledge_turn_result(run.submission, attempt.result, result_owner=run.result_owner)
+            elif boundary == "retirement":
+                with store._lock:
+                    getattr(store, f"_retire_{kind}_locked")(aid)
+            elif boundary == "evidence":
+                store.check_turn_evidence(aid, attempt.logical_identity, result_owner=run.result_owner)
+            elif boundary == "observation":
+                store.observe_turn_attempt(aid)
+            else:
+                store.collect_initial_history_input(aid, result_owner=run.result_owner)
+    finally:
+        monkeypatch.setattr(StorageEvidenceMismatch, "__new__", old_new)
+        # Repair before the lifecycle observes the damaged registrations.
+        with store._lock:
+            attempts[aid] = attempt
+            store._turn_tracking[aid] = tracking
+            index[attempt.logical_identity] = aid
+            store._write_admissions.pop(aid, None)
+    assert failures == ([True] if allocation_failure else [])
+    assert attempt.evidence_mismatch and store.turn_evidence_mismatch(aid)
+    assert store.observe_turn_attempt(aid) == before
+    for _ in range(3):
+        core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.progress is P.BLOCKED
+    assert view.logical_outcome is L.UNRESOLVED and not view.retired and not run.ingested
+    assert view.semantic is semantic and not core.record_provider_entry(ticket, request)
+    assert not view.initial_additional_retries and not view.terminal_additional_retries
+    assert len(core._record(ticket).initial.writes) == 1
+    assert len(core._record(ticket).terminal.writes) == (kind == "terminal")
+    assert core.next_retry_at() is None and core.observe().unresolved_logical_tickets == 1
+    if kind == "initial":
+        assert view.materialization is M.UNCONFIRMED and core.snapshot_for(ticket, request) is None
+    with pytest.raises(RuntimeError):
+        store.close()
+    assert store.observe().physically_closed and core.observe().unresolved_logical_tickets == 1
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("registration", ["normal", "partial", "admission_only"])
+def test_healthy_partial_admission_keeps_exact_owner_and_recovers_without_mismatch(stores, kind, registration):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    aid = run.submission.attempt_id
+    attempts = getattr(store, f"_{kind}_attempts")
+    admission = storage._WriteAdmission(aid, attempt, attempts, getattr(store, f"_{kind}_by_logical"),
+                                       (), store._thread.commands, accepted=True)
+    with store._lock:
+        if registration != "normal":
+            store._write_admissions[aid] = admission
+        if registration == "admission_only":
+            del attempts[aid]
+    try:
+        store.check_turn_evidence(aid, attempt.logical_identity, result_owner=run.result_owner)
+        physical = store.observe_turn_attempt(aid)
+        assert physical.admission_pending == (registration != "normal")
+        assert not physical.retired and not physical.complete
+        assert store.read_turn_result(run.submission, result_owner=run.result_owner, handoff=False) is attempt.result
+        assert getattr(store, f"collect_{kind}_result")(aid, result_owner=run.result_owner,
+                                                      handoff=False) is attempt.result
+        if kind == "initial":
+            assert store.collect_initial_history_input(aid, result_owner=run.result_owner,
+                                                      handoff=False) is attempt.result.history_input
+        assert not store.turn_evidence_mismatch(aid)
+    finally:
+        with store._lock:
+            attempts[aid] = attempt
+            store._write_admissions.pop(aid, None)
+    if kind == "initial":
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "synthetic final", complete=True, exact_live=True)
+    drive(core, lambda: core.inspect(ticket).retired)
+    view = core.inspect(ticket)
+    assert view.block is None and view.logical_outcome is L.TERMINAL_COMMITTED
+    assert not store.turn_evidence_mismatch(aid)
+
+
 @pytest.mark.parametrize("boundary", ["receipt", "agreement", "history", "logical_commit", "snapshot"])
 def test_lifecycle_owned_contradiction_survives_typed_error_allocation_failure(monkeypatch, boundary):
     store = FakeStore()

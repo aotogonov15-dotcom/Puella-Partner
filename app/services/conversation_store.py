@@ -2140,10 +2140,10 @@ class ConversationStore:
                 if self._turn_attempt_locked(attempt_id) is not None:
                     self._latch_turn_evidence_mismatch_locked(attempt_id)
                 raise StorageEvidenceMismatch("unknown Turn attempt provenance")
-            attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
-            if attempt is not None and attempt_id not in self._write_admissions:
+            attempt = self._turn_attempt_locked(attempt_id)
+            admission = self._write_admissions.get(attempt_id)
+            if attempt is not None and (admission is None or admission.accepted):
                 self._validate_turn_owner_locked(attempt_id, attempt)
-            admission = attempt_id in self._write_admissions
             queued, active, _ = self._queue_observation_locked()
             executing = (any(getattr(job, "attempt_id", None) == attempt_id for job in queued)
                          or (active is not None and getattr(active, "attempt_id", None) == attempt_id))
@@ -2154,7 +2154,7 @@ class ConversationStore:
             return TurnAttemptObservation(
                 self._owner_session_id, attempt_id, tracking.logical_identity, settled, delivery,
                 tracking.receipt_handed_off, tracking.history_handed_off,
-                attempt_id in self._private_initial_history, retired, executing, admission)
+                attempt_id in self._private_initial_history, retired, executing, admission is not None)
 
     def _require_result_owner_locked(self, attempt_id: str, result_owner) -> None:
         tracking = self._turn_tracking.get(attempt_id)
@@ -2171,14 +2171,17 @@ class ConversationStore:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
 
-    def _turn_attempt_locked(self, attempt_id):
+    def _turn_attempt_locked(self, attempt_id, *, expected_type=None):
+        # All evidence entry points resolve the same exact owner, including an
+        # admission whose normal registration is incomplete. Tracking carries
+        # provenance/latches after retirement, never a replacement attempt.
         attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
         if attempt is None:
             admission = self._write_admissions.get(attempt_id)
             if admission is not None and (type(admission.attempt) is _InitialAttempt
                                           or type(admission.attempt) is _TerminalAttempt):
                 attempt = admission.attempt
-        return attempt
+        return attempt if expected_type is None or type(attempt) is expected_type else None
 
     def turn_evidence_mismatch(self, attempt_id: str) -> bool:
         """Read existing contradiction slots without constructing an exception.
@@ -2218,8 +2221,9 @@ class ConversationStore:
             if self._turn_tracking[attempt_id].logical_identity != logical_identity:
                 self._latch_turn_evidence_mismatch_locked(attempt_id)
                 raise StorageEvidenceMismatch("Turn tracking provenance changed")
-            attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
-            if attempt is not None:
+            attempt = self._turn_attempt_locked(attempt_id)
+            admission = self._write_admissions.get(attempt_id)
+            if attempt is not None and (admission is None or admission.accepted):
                 self._validate_turn_owner_locked(attempt_id, attempt)
 
     def _validate_turn_owner_locked(self, attempt_id: str, attempt) -> None:
@@ -2292,7 +2296,7 @@ class ConversationStore:
         """Compare staged collection/cache values without acknowledging them."""
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
-            attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id)
             if attempt is None:
                 raise LookupError("Turn result is not held")
             if submission is not None:
@@ -2327,7 +2331,7 @@ class ConversationStore:
         with self._lock:
             aid = submission.attempt_id
             self._require_result_owner_locked(aid, result_owner)
-            attempt = self._initial_attempts.get(aid) or self._terminal_attempts.get(aid)
+            attempt = self._turn_attempt_locked(aid)
             if attempt is None:
                 self._latch_turn_evidence_mismatch_locked(aid)
                 raise StorageEvidenceMismatch("validated Turn holder disappeared")
@@ -2357,7 +2361,7 @@ class ConversationStore:
         """Read publication; managed ingestion can defer acknowledgement."""
         with self._lock:
             if submission.attempt_id not in self._turn_tracking:
-                if submission.attempt_id in self._initial_attempts or submission.attempt_id in self._terminal_attempts:
+                if self._turn_attempt_locked(submission.attempt_id) is not None:
                     self._latch_turn_evidence_mismatch_locked(submission.attempt_id)
                 raise StorageEvidenceMismatch("unknown submission provenance")
             self._require_result_owner_locked(submission.attempt_id, result_owner)
@@ -2387,7 +2391,7 @@ class ConversationStore:
         """
         with self._lock:
             self._require_result_owner_locked(submission.attempt_id, result_owner)
-            attempt = self._initial_attempts.get(submission.attempt_id) or self._terminal_attempts.get(submission.attempt_id)
+            attempt = self._turn_attempt_locked(submission.attempt_id)
             if attempt is None:
                 raise LookupError("Turn result is not held")
             sources = [result]
@@ -2572,7 +2576,9 @@ class ConversationStore:
             self._release_private_initial_history_locked(attempt_id)
 
     def _retire_initial_locked(self, attempt_id: str) -> None:
-        attempt = self._initial_attempts[attempt_id]
+        attempt = self._turn_attempt_locked(attempt_id, expected_type=_InitialAttempt)
+        if attempt is None:
+            raise KeyError(attempt_id)
         assert attempt.result is not None
         self._validate_turn_handoff_locked(attempt_id, attempt)
         try:
@@ -2585,7 +2591,9 @@ class ConversationStore:
     def _try_retire_initial_locked(self, attempt_id: str, *,
                                    receipt_handoff: bool = False,
                                    history_handoff: bool = False) -> None:
-        attempt = self._initial_attempts[attempt_id]
+        attempt = self._turn_attempt_locked(attempt_id, expected_type=_InitialAttempt)
+        if attempt is None:
+            raise KeyError(attempt_id)
         # Proposed handoffs make this call eligible for retirement; they are
         # not successful handoffs until its fallible logical cleanup returns.
         if (attempt.state is AttemptState.DELIVERY_SETTLED
@@ -2615,7 +2623,7 @@ class ConversationStore:
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
             self._advance_obligation_generation_locked()
-            attempt = self._initial_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id, expected_type=_InitialAttempt)
             if attempt is not None:
                 self._validate_turn_handoff_locked(attempt_id, attempt, result)
                 self._handoff_initial_receipt_locked(attempt)
@@ -2652,7 +2660,7 @@ class ConversationStore:
             self._require_result_owner_locked(attempt_id, result_owner)
             if handoff:
                 self._advance_obligation_generation_locked()
-            attempt = self._initial_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id, expected_type=_InitialAttempt)
             if attempt is None or attempt.result is None:
                 raise LookupError("initial result is not held")
             self._validate_turn_handoff_locked(attempt_id, attempt)
@@ -2677,7 +2685,7 @@ class ConversationStore:
             self._require_result_owner_locked(attempt_id, result_owner)
             if handoff:
                 self._advance_obligation_generation_locked()
-            attempt = self._initial_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id, expected_type=_InitialAttempt)
             if attempt is None or attempt.result is None:
                 raise LookupError("original history input is not held")
             self._validate_turn_handoff_locked(attempt_id, attempt)
@@ -2733,7 +2741,9 @@ class ConversationStore:
                 self._unknown_terminal_commands.pop(attempt_id, None)
 
     def _retire_terminal_locked(self, attempt_id: str) -> None:
-        attempt = self._terminal_attempts[attempt_id]
+        attempt = self._turn_attempt_locked(attempt_id, expected_type=_TerminalAttempt)
+        if attempt is None:
+            raise KeyError(attempt_id)
         assert attempt.result is not None
         self._validate_turn_handoff_locked(attempt_id, attempt)
         try:
@@ -2754,7 +2764,7 @@ class ConversationStore:
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
             self._advance_obligation_generation_locked()
-            attempt = self._terminal_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id, expected_type=_TerminalAttempt)
             if attempt is not None:
                 self._validate_turn_handoff_locked(attempt_id, attempt, result)
                 self._handoff_terminal_result_locked(attempt)
@@ -2796,7 +2806,7 @@ class ConversationStore:
             self._require_result_owner_locked(attempt_id, result_owner)
             if handoff:
                 self._advance_obligation_generation_locked()
-            attempt = self._terminal_attempts.get(attempt_id)
+            attempt = self._turn_attempt_locked(attempt_id, expected_type=_TerminalAttempt)
             if attempt is None or attempt.result is None:
                 raise LookupError("terminal result is not held")
             self._validate_turn_handoff_locked(attempt_id, attempt)
