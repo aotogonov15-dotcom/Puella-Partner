@@ -13,7 +13,7 @@
 
 ## 実装状況と依存境界
 
-照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`（C1C-T）。本 canonicalization は文書のみを変更し、次の実装状況を変えない。
+storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`（C1C-T）、orchestration 契約の baseline は `872a661dd40e878da25193c8f601bc2ed165bc92`。その上に volatile owner core を実装した。製品統合とは区別する。
 
 | Slice | 状況と証拠 |
 |---|---|
@@ -22,14 +22,14 @@
 | C1C-I | 実装済み。initial PENDING、original history、独立した receipt/history handoff、inspection-only。[model](../app/models/conversation_initial.py)、[tests](../tests/test_conversation_initial.py)。導入 `2445c51` と provenance／retention／delivery／retirement 修正。 |
 | C1C-T | 実装済み。terminal write、replay/conflict、UNKNOWN 非変更照合。[model](../app/models/conversation_terminal.py)、[tests](../tests/test_conversation_terminal.py)。導入 `d170cba`。 |
 | pure context builder | 実装済み。`build_recent_pairs_context` と immutable snapshot。[builder](../app/models/chat_context.py)、[tests](../tests/test_chat_context.py)。導入 `cdd3183`。storage からの製品 handoff は含まない。 |
-| persistence orchestration / ticket core | 未実装。本書で論理責任、semantic winner、handoff、retry policy、終了 observation を固定する。 |
+| persistence orchestration / ticket core | 実装済み。[typed model](../app/models/persistence.py)、[continuous owner](../app/services/turn_persistence.py)、[regressions](../tests/test_turn_persistence.py)。論理責任、semantic winner、original history/snapshot、条件付き non-materialization、typed retry、非変更照合、終了 observation を提供する。UI/provider/AppClose への接続は含まない。 |
 | R1 / provider・UI integration | 未実装。save-wait、held request/draft と storage の接続、snapshot を使う provider-entry は後続。既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
 | storage-integrated AppClose | 未実装。既存 AppClose の runtime barrier と C1C の storage close は存在するが、ticket と storage をアプリ終了へ合成する層は後続。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
 | C1AX | `StartResult` の詳細な typed failure classification／startup・inspection stage は独立した未実装 slice。B1/R5 の具体分岐前に必須だが ticket core の前提ではない。 |
 
-storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。`SQLITE_PROVEN_NONCOMMIT` 等の現行 reason は後述する BUSY/LOCKED category の公開を意味しない。typed write-failure evidence の補完は自動 write retry を有効にする前に必要であり、C1AX の startup 分類とは別である。
+storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。C1C receipt には [typed failure facts と physical observation](../app/models/storage_progress.py) を追加した。`SQLITE_PROVEN_NONCOMMIT` という reason だけでは BUSY/LOCKED を証明せず、取得できた numeric SQLite code を別に用いる。C1B の failure surface および C1AX の startup 分類は変更していない。
 
 ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring、storage-integrated AppClose はその契約を利用する後続 slice とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
 
@@ -231,7 +231,7 @@ C1B の最大 write stage `ADMISSION`／`PRECHECK`／`TRANSACTION_ACTIVE`／`MUT
 
 ## Persistence orchestration — Turn lifecycle ticket
 
-この節は未実装の owner core に対する canonical contract である。判断理由と承認済み三選択は [ADR-0003](decisions/0003-persistence-orchestration.md) に記す。ticket、receipt、Future、SQL transaction を同一視せず、initial operation と terminal operation の間も同じ lifecycle owner が責任を持つ。
+この節は owner core の canonical contract である。判断理由と承認済み三選択は [ADR-0003](decisions/0003-persistence-orchestration.md) に記す。ticket、receipt、Future、SQL transaction を同一視せず、initial operation と terminal operation の間も同じ lifecycle owner が責任を持つ。
 
 ### Identity、creation、owner
 
@@ -306,7 +306,7 @@ orchestration owner は immutable initial command、receipt、original history �
 
 ### Typed failure facts と自動 write retry
 
-storage が公開する **事実** と orchestration が選ぶ **policy** を分離する。将来の typed failure evidence は exact operation/session/attempt に相関し、本文・SQL parameter・raw exception message を含めず、少なくとも次の情報を失わない契約とする。具体的な dataclass/enum 名や配置は実装 slice で決める。
+storage が公開する **事実** と orchestration が選ぶ **policy** を分離する。typed failure evidence は exact operation/session/attempt に相関し、本文・SQL parameter・raw exception message を含めず、少なくとも次の情報を失わない契約とする。具体的な dataclass/enum 名や配置は実装選択である。
 
 | Evidence | 意味 |
 |---|---|
@@ -315,7 +315,7 @@ storage が公開する **事実** と orchestration が選ぶ **policy** を分
 | durability / logical evidence / write stage | 当該 attempt の COMMITTED/NOT_COMMITTED/UNKNOWN、operation 固有の既存 COMMIT 証拠、最大到達 stage。error category 単独で noncommit を証明しない。 |
 | settlement / retirement observation | 同じ attempt の transaction settlement、delivery 帰還、receipt/history handoff、private retention、retirement の typed な観測。receipt の immutable durability と進行する物理状態を分ける。欠落・観測失敗は完了としない。 |
 
-現行 C1B/C1C は reason と stage を持つが、BUSY/LOCKED category と numeric SQLite code を receipt に公開していない。`SQLITE_PROVEN_NONCOMMIT` という既存 reason は BUSY/LOCKED の証明にならず、その名前から SQLite error category を逆算しない。typed evidence を補完するまではこの条件による自動 write retry を開けない。delivery/handoff/retirement の再駆動は結果回収であり、新しい business write retry とは分ける。
+baseline の C1B/C1C は reason と stage を持つが、BUSY/LOCKED category と numeric SQLite code を receipt に公開していなかった。owner core 実装では C1C のみを補完した。`SQLITE_PROVEN_NONCOMMIT` という既存 reason は BUSY/LOCKED の証明にならず、その名前から SQLite error category を逆算しない。numeric code を取得できない環境（Python 3.10 を含む）の SQLite exception は OTHER_SQLITE とし、この条件による自動 write retry を開けない。delivery/handoff/retirement の再駆動は結果回収であり、新しい business write retry とは分ける。
 
 自動 write retry は次の**全条件**を満たす場合に限る。
 
@@ -346,6 +346,18 @@ R1 の durable preparation は ticket core を使い、initial COMMIT 確認前�
 inspection-only で residual PENDING を確認しても、最初の owner core は orchestration の state を `BLOCKED` とし、read-only を維持する。現行 storage の `StoragePhase.INSPECTION`／`ready=False` と、orchestration の `BLOCKED` は別の層の状態である。通常 READY、write admission、provider authority を開かず、PENDING terminalization を inspection の続きとして submit しない。
 
 late initial COMMIT で terminal 保存義務が判明してもこの境界を越えない。terminal UNKNOWN の照合で PENDING が残っていても同じである。physical close や結果回収は進められるが、未解決 logical obligation は残る。same-session terminalization／limited write recovery を将来導入するには **別 ADR** で write authority、startup/recovery gate、証拠・所有権境界を承認する。core への暗黙の recovery mutation は採用しない。
+
+### Owner core の実装 API
+
+`TurnPersistenceOwner.prepare()` は accepted input と exact request owner を捕捉し、fresh TurnId、ticket、immutable initial command を submission 前に登録する。既存 TurnId の引継ぎ・restart 復元は提供しない。`cancel()`、`shutdown()`、`complete_final()`、typed failure/finish event が同じ owner の winner を一回だけ claim する。`record_provider_entry()` は将来の runtime owner から entry 証拠を記録するだけで、provider を起動・認可しない。
+
+`advance()` は待機せず、保持済み結果の回収、明示 history handoff、pure snapshot 構築、許可された write と retirement を進める。`next_retry_at()` の monotonic deadline は呼出し側の event loop が扱う。backoff 用 thread、transaction、storage queue job は作らない。snapshot は accepted exact request owner に結び付き、`snapshot_for()` は不活性なデータを返す。semantic claim 後は frozen command の digest を保持し、core 内の snapshot 本文を解放する。
+
+initial/terminal UNKNOWN は `request_reconciliation()` から既存 storage の非変更 API に渡す。original owner の physical close、receipt handoff、attempt retirement、private captured history の解消が前提。照合先の session/attempt と結果を別に保持し、original UNKNOWN receipt を変更しない。照合完了後も inspection-only の terminal 保存義務は BLOCKED のまま残る。
+
+`stop_saving()` は initial 保存継続の終了という明示 policy を記録する。fresh ID の lineage、全 submission の proven noncommit、物理責任解消、prior logical COMMIT 不在を確認できた場合のみ、`resolve_not_materialized()` が `NonMaterializedDataOwner` への確実な受領を要求する。未確認 admission、UNKNOWN、conflict、delete 後の証拠消失、照合時の不在だけでは成功しない。この recipient は未保存本文を保持し続け、終了 observation の private retention に含まれる。破棄 API は提供しない。
+
+`inspect()` は最後に取り込んだ ticket/receipt/physical/reconciliation 状態を返す。`observe()` は storage と移管先の現在の読み取り専用観測を合成する。単調 generation の double collect で共通の安定区間を確認できなければ `PersistenceObservationUnavailable` を送出し、未知をゼロにしない。observation は結果回収、retry、authority 付与、close を実行しない。adapter の submission return を失った場合など、証拠不足の責任は BLOCKED として保持する。
 
 ## 会話操作と切替
 
@@ -601,6 +613,6 @@ R3/B1 が未実装の段階では、retry 不可・枯渇、解消できない U
 
 class/module の配置、正確な UI 文言、OS 固有の durable publication 手段、個々の race-test 関数名、内部 helper 名は、別途承認されなければ実装選択である。全 race matrix を逐語転載しないが、上記の順序・結果・数値・状態・物理境界を満たすテストで検証する。
 
-C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 は persistence ticket の所有権・状態軸・handoff・retry・AppClose observation を固定するが、その core、R1、provider/UI wiring、storage-integrated AppClose の実装は後続である。既存の Phase C/D runtime authority／AppClose と、未実装の保存統合を区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
+C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiring、storage-integrated AppClose は後続である。既存の Phase C/D runtime authority／AppClose と、未実装の保存統合を区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
 
 ticket の具象 API/class 配置、non-materialized-data owner の UI/service への配置、typed failure/observation の具象型と通知手段は実装時に定める。inspection-only からの same-session terminalization／limited write recovery は採用せず、導入するなら別 ADR が必要である。これらの未決事項を、既存の正の一意 seq、provider-entry 前の PENDING COMMIT、terminal の一回限りの意味、v1 reason domain、immutable snapshot、物理所有権の緩和に使わない。

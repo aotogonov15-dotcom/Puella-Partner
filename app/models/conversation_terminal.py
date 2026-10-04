@@ -9,6 +9,7 @@ import re
 from app.models.conversation import ConversationId, TurnId, TurnState
 from app.models.conversation_create import AttemptDurability, WriteStage
 from app.models.conversation_initial import ParentObservation, TurnObservation
+from app.models.storage_progress import WriteFailureFacts
 from app.services.conversation_schema import REASON_CODES
 
 
@@ -142,6 +143,7 @@ class TerminalReceipt:
     interpretation: TerminalInterpretation
     reason: TerminalReason
     stage: WriteStage
+    failure: WriteFailureFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)

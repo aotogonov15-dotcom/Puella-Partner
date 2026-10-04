@@ -11,6 +11,7 @@ import re
 
 from app.models.conversation import ConversationId, PersistedTurn, TurnId
 from app.models.conversation_create import AttemptDurability, WriteStage
+from app.models.storage_progress import WriteFailureFacts
 
 
 class InvalidInitialCommand(ValueError):
@@ -149,6 +150,7 @@ class InitialReceipt:
     interpretation: InitialInterpretation
     reason: InitialReason
     stage: WriteStage
+    failure: WriteFailureFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)

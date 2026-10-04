@@ -1,0 +1,1056 @@
+"""Observable lifecycle ownership, using synthetic stores and controllable facts."""
+
+from concurrent.futures import Future
+from dataclasses import replace
+from itertools import permutations
+from threading import Barrier, Event, Thread
+from time import monotonic
+from uuid import uuid4
+import gc
+import sqlite3
+import weakref
+
+import pytest
+
+from app.models.conversation import ConversationId, PersistedTurn, TurnState
+from app.models.conversation_create import AttemptDurability as D, CreateConversationCommand, WriteStage
+from app.models.conversation_initial import (
+    InitialEvidence as IE, InitialHistoryInput, InitialInterpretation as II, InitialReason as IR,
+    ParentObservation, TurnObservation,
+)
+from app.models.conversation_terminal import TerminalEvidence as TE, TerminalInterpretation as TI, TerminalReason as TR
+from app.models.persistence import (
+    LogicalOutcome as L, Materialization as M, PersistenceBlock as B, PersistenceOperation as O,
+    PersistenceProgress as P, PreparationFailure, StopCause,
+)
+from app.models.storage_progress import (
+    StorageObservation, TurnAttemptObservation, WriteFailureCategory as C, WriteFailureFacts,
+)
+from app.services import conversation_store as storage
+from app.services import turn_persistence as persistence
+from app.services.conversation_store import ConversationStore, InitialSubmission, TerminalSubmission, StoragePhase
+from app.services.turn_persistence import (
+    NonMaterializedDataOwner, PersistenceAdmissionClosed, PersistenceObservationUnavailable, TurnPersistenceOwner,
+)
+
+
+CID = ConversationId("a" * 32)
+
+
+def drive(core, predicate, timeout=10):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        core.advance()
+        if predicate():
+            return
+        Event().wait(0.001)
+    raise AssertionError(f"core did not progress: {core.observe()}")
+
+
+@pytest.fixture
+def stores(tmp_path):
+    owners = []
+
+    def make(name="PuellaPartner", hook=None):
+        owner = ConversationStore(app_root=tmp_path / name, _test_hook=hook)
+        owners.append(owner)
+        assert owner.start().result(10).ready
+        owner.create_conversation(CreateConversationCommand(owner.store_id, CID, "character", 100)).future.result(10)
+        return owner
+
+    yield make, owners
+    for owner in reversed(owners):
+        for attempt_id in owner.pending_initial_results():
+            try:
+                result = owner.collect_initial_result(attempt_id)
+                if result.history_input is not None:
+                    owner.collect_initial_history_input(attempt_id)
+            except (LookupError, RuntimeError):
+                pass
+        for attempt_id in owner.pending_terminal_results():
+            try:
+                owner.collect_terminal_result(attempt_id)
+            except (LookupError, RuntimeError):
+                pass
+        owner.close()
+
+
+def prepare(core, request=None, text="synthetic user"):
+    request = request if request is not None else object()
+    ticket = core.prepare(conversation_id=CID, character_id="character", user_text=text,
+                          instructions="synthetic persona", request_owner=request, accepted_at_us=101)
+    return ticket, request
+
+
+def ready(core, ticket, request):
+    drive(core, lambda: core.snapshot_for(ticket, request) is not None)
+    assert core.record_provider_entry(ticket, request)
+
+
+class AcknowledgingFuture(Future):
+    def __init__(self, acknowledge):
+        super().__init__()
+        self.acknowledge = acknowledge
+
+    def result(self, timeout=None):
+        result = super().result(timeout)
+        self.acknowledge()
+        return result
+
+
+class FakeStore:
+    """An adapter with independently controlled durable and physical facts."""
+
+    def __init__(self, initial=(), terminal=()):
+        self.owner_session_id = uuid4().hex
+        self.store_id = "e" * 32
+        self.open = True
+        self.closed = False
+        self.generation = 0
+        self.initial_outcomes = list(initial)
+        self.terminal_outcomes = list(terminal)
+        self.initial_commands = []
+        self.terminal_commands = []
+        self.runs = {}
+        self.settled = True
+        self.private = False
+        self.reconciliation_result = None
+        self.reconciliations = []
+        self.hook = None
+
+    def _submit(self, command, initial):
+        attempt_id = uuid4().hex
+        outcomes = self.initial_outcomes if initial else self.terminal_outcomes
+        durability, failure = outcomes.pop(0) if outcomes else (D.COMMITTED, None)
+        known = durability is D.COMMITTED
+        if initial:
+            history = (InitialHistoryInput(self.store_id, CID, command.character_id, command.turn_id,
+                       attempt_id, 1, 0, 2, command.context_policy_version, command.persona_sha256, ()) if known else None)
+            result = storage._initial_result(command, self.owner_session_id, attempt_id, durability,
+                IE.CONFIRMED if known else IE.UNDETERMINED,
+                II.NEW_COMMIT if known else II.UNRESOLVED if durability is D.UNKNOWN else II.REJECTED,
+                IR.NEW_COMMIT if known else IR.COMMIT_UNKNOWN if durability is D.UNKNOWN else IR.SQLITE_PROVEN_NONCOMMIT,
+                WriteStage.COMMIT_CONFIRMED if known else WriteStage.COMMIT_ATTEMPTED if durability is D.UNKNOWN else WriteStage.PRECHECK,
+                actual_store_id=self.store_id, parent=ParentObservation.LIVE,
+                turn=TurnObservation.PENDING if known else TurnObservation.NOT_OBSERVED,
+                seq=1 if known else None, history=history, failure=failure)
+        else:
+            result = storage._terminal_result(command, self.owner_session_id, attempt_id, durability,
+                TE.CONFIRMED if known else TE.UNDETERMINED,
+                TI.NEW_COMMIT if known else TI.UNRESOLVED if durability is D.UNKNOWN else TI.REJECTED,
+                TR.NEW_COMMIT if known else TR.COMMIT_UNKNOWN if durability is D.UNKNOWN else TR.SQLITE_PROVEN_NONCOMMIT,
+                WriteStage.COMMIT_CONFIRMED if known else WriteStage.COMMIT_ATTEMPTED if durability is D.UNKNOWN else WriteStage.PRECHECK,
+                actual_store_id=self.store_id, failure=failure, parent=ParentObservation.LIVE,
+                turn=TurnObservation(command.terminal_state.value) if known else TurnObservation.NOT_OBSERVED)
+        run = {"result": result, "receipt": False, "history": not initial or history is None}
+        self.runs[attempt_id] = run
+        future = AcknowledgingFuture(lambda: run.update(receipt=True))
+        run["future"] = future
+        (self.initial_commands if initial else self.terminal_commands).append(command)
+        if self.hook:
+            self.hook(command)
+        future.set_result(result)
+        self.generation += 1
+        return InitialSubmission(attempt_id, future) if initial else TerminalSubmission(attempt_id, future)
+
+    def write_initial_turn(self, command):
+        return self._submit(command, True)
+
+    def write_terminal_turn(self, command):
+        return self._submit(command, False)
+
+    def collect_initial_result(self, attempt_id):
+        if not self.settled:
+            raise RuntimeError("synthetic delivery still running")
+        self.runs[attempt_id]["receipt"] = True
+        return self.runs[attempt_id]["result"]
+
+    collect_terminal_result = collect_initial_result
+
+    def collect_initial_history_input(self, attempt_id):
+        self.runs[attempt_id]["history"] = True
+        return self.runs[attempt_id]["result"].history_input
+
+    def observe_turn_attempt(self, attempt_id):
+        run = self.runs[attempt_id]
+        receipt = run["result"].receipt
+        return TurnAttemptObservation(self.owner_session_id, attempt_id, receipt.logical_identity,
+            self.settled and (receipt.attempt_durability is not D.UNKNOWN or self.closed), self.settled,
+            run["receipt"], run["history"], self.private,
+            self.settled and run["receipt"] and run["history"], not self.settled, False)
+
+    def observe(self):
+        physical = [self.observe_turn_attempt(attempt_id) for attempt_id in self.runs]
+        return StorageObservation(self.owner_session_id, self.store_id, self.open,
+            sum(not p.complete for p in physical),
+            sum(not p.receipt_handed_off or not p.history_handed_off for p in physical),
+            int(self.private), self.closed, self.generation)
+
+    def close(self):
+        self.closed, self.open = True, False
+        self.generation += 1
+
+    def reconcile_unknown_initial(self, command, prior_store, receipt):
+        self.reconciliations.append((command, prior_store, receipt))
+        future = Future()
+        future.set_result(self.reconciliation_result(command, uuid4().hex))
+        return future
+
+    reconcile_unknown_terminal = reconcile_unknown_initial
+
+    def release_unknown_turn_command(self, receipt):
+        assert self.closed and receipt.owner_session_id == self.owner_session_id
+
+
+def facts(category):
+    primary = 5 if category is C.BUSY else 6 if category is C.LOCKED else None
+    return WriteFailureFacts(category, primary, primary + 256 if primary else None)
+
+
+def test_lifecycle_has_continuous_owner_and_separate_logical_physical_completion(stores):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    view = core.inspect(ticket)
+    assert view.materialization is M.CONFIRMED and not view.retired and view.logical_outcome is L.UNRESOLVED
+    assert store.pending_initial_results() == ()  # attempt retires, lifecycle does not
+    assert core.observe().unresolved_logical_tickets == 1
+    decision = core.complete_final(ticket, request, " 完全な応答 ", complete=True, exact_live=True)
+    payload = core.terminal_payload(ticket)
+    assert payload.assistant_text == " 完全な応答 " and payload.context_sha256 == decision.context_sha256
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
+    core.shutdown()
+    drive(core, lambda: core.inspect(ticket).retired)
+    assert core.inspect(ticket).semantic is decision
+    assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    assert core.initial_command(ticket) is None and core.terminal_payload(ticket) is None
+    assert not core.observe().settled  # shared connection/thread still owned
+    store.close()
+    assert core.observe().settled
+
+
+@pytest.mark.parametrize("order", list(permutations(("cancel", "shutdown", "final"))))
+def test_first_winner_and_payload_survive_every_late_event_order(order):
+    store, core = FakeStore(), None
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    operations = {"cancel": lambda: core.cancel(ticket), "shutdown": core.shutdown,
+                  "final": lambda: core.complete_final(ticket, request, "final", complete=True, exact_live=True)}
+    operations[order[0]]()
+    winner, payload = core.inspect(ticket).semantic, core.terminal_payload(ticket)
+    for event in order[1:]:
+        operations[event]()
+        assert core.inspect(ticket).semantic is winner and core.terminal_payload(ticket) is payload
+    core.advance()
+    for _ in range(5):
+        core.advance()
+    assert len(store.initial_commands) == len(store.terminal_commands) == 1
+    assert core.inspect(ticket).retired
+    assert core.cancel(ticket) is winner
+
+
+def test_simultaneous_cancel_shutdown_and_complete_final_have_one_winner():
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    barrier = Barrier(4)
+    errors = []
+
+    def run(action):
+        try:
+            barrier.wait()
+            action()
+        except BaseException as exc:
+            errors.append(exc)
+
+    actions = [lambda: core.cancel(ticket), core.shutdown,
+               lambda: core.complete_final(ticket, request, "final", complete=True, exact_live=True)]
+    threads = [Thread(target=run, args=(action,)) for action in actions]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert not errors
+    winner = core.inspect(ticket).semantic
+    core.advance()
+    assert len(store.terminal_commands) == 1
+    assert store.terminal_commands[0].terminal_op_id == winner.terminal_op_id
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_late_initial_commit_attaches_to_frozen_terminal_without_provider_restart(stores, shutdown):
+    entered, release = Event(), Event()
+
+    def hook(event):
+        if event == "before_initial_commit":
+            entered.set()
+            assert release.wait(10)
+
+    make, _ = stores
+    store = make(hook=hook)
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    try:
+        assert entered.wait(10)
+        if shutdown:
+            core.shutdown()
+        else:
+            core.cancel(ticket)
+        winner, payload = core.inspect(ticket).semantic, core.terminal_payload(ticket)
+        assert payload.context_sha256 is None
+        assert not core.record_provider_entry(ticket, request)
+    finally:
+        release.set()
+    drive(core, lambda: core.inspect(ticket).retired)
+    assert core.inspect(ticket).semantic is winner
+    assert not core.record_provider_entry(ticket, request)
+    with sqlite3.connect(store._app_root / "conversations/conversations.sqlite3") as connection:
+        row = connection.execute("SELECT status,terminal_op_id,context_sha256 FROM turns WHERE turn_id=?",
+                                 (ticket.turn_id.value,)).fetchone()
+    assert row == (winner.state.value, winner.terminal_op_id, None)
+
+
+@pytest.mark.parametrize("category", [C.BUSY, C.LOCKED])
+def test_retry_requires_all_facts_has_fixed_backoff_and_never_resets_budget(category):
+    now = [0.0]
+    store = FakeStore(initial=[(D.NOT_COMMITTED, facts(category))] * 3)
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: now[0])
+    ticket, _ = prepare(core)
+    command = core.initial_command(ticket)
+    core.advance()
+    assert core.next_retry_at() == pytest.approx(0.1)
+    for _ in range(10):
+        core.advance()
+    now[0] = 0.099
+    core.advance()
+    assert len(store.initial_commands) == 1
+    now[0] = 0.1
+    core.advance()
+    core.advance()
+    assert core.next_retry_at() == pytest.approx(0.6)
+    now[0] = 0.599
+    core.advance()
+    assert len(store.initial_commands) == 2
+    now[0] = 0.6
+    core.advance()
+    for _ in range(10):
+        core.advance()
+    assert len(store.initial_commands) == 3 and all(value is command for value in store.initial_commands)
+    assert core.inspect(ticket).initial_additional_retries == 2
+    assert core.inspect(ticket).semantic.reason_code == "initial_save_failed"
+    assert core.next_retry_at() is None and core.inspect(ticket).logical_outcome is L.UNRESOLVED
+
+
+@pytest.mark.parametrize("failure", [None, facts(C.OTHER_SQLITE), facts(C.NON_SQLITE), facts(C.UNCLASSIFIED),
+    WriteFailureFacts(C.BUSY), WriteFailureFacts(C.BUSY, 5, 6)])
+def test_unproven_retry_category_or_numeric_facts_never_admit_write(failure):
+    store = FakeStore(initial=[(D.NOT_COMMITTED, failure)])
+    core = TurnPersistenceOwner(store)
+    ticket, _ = prepare(core)
+    for _ in range(10):
+        core.advance()
+    assert len(store.initial_commands) == 1 and core.next_retry_at() is None
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
+
+
+def test_retry_waits_for_settlement_handoff_retirement_and_rechecks_gate():
+    store = FakeStore(initial=[(D.NOT_COMMITTED, facts(C.BUSY))])
+    store.settled = False
+    now = [0.0]
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: now[0])
+    ticket, _ = prepare(core)
+    core.advance()
+    assert core.next_retry_at() is None and core.observe().pending_physical_work
+    store.settled = True
+    core.advance()
+    assert core.next_retry_at() == 0.1
+    store.open = False
+    now[0] = 0.1
+    core.advance()
+    assert len(store.initial_commands) == 1 and core.inspect(ticket).logical_outcome is L.UNRESOLVED
+
+
+def test_terminal_retry_uses_independent_budget_and_frozen_payload_during_shutdown():
+    now = [0.0]
+    store = FakeStore(initial=[(D.NOT_COMMITTED, facts(C.BUSY)), (D.COMMITTED, None)],
+                      terminal=[(D.NOT_COMMITTED, facts(C.LOCKED))] * 2 + [(D.COMMITTED, None)])
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: now[0])
+    ticket, request = prepare(core)
+    core.advance()
+    now[0] = 0.1
+    core.advance()
+    ready(core, ticket, request)
+    core.complete_final(ticket, request, "frozen", complete=True, exact_live=True)
+    command = core.terminal_payload(ticket)
+    core.shutdown()
+    core.advance()
+    assert core.next_retry_at() == 0.2
+    now[0] = 0.2
+    core.advance()
+    core.advance()
+    assert core.next_retry_at() == 0.7
+    now[0] = 0.7
+    core.advance()
+    core.advance()
+    assert core.inspect(ticket).retired
+    assert core.inspect(ticket).initial_additional_retries == 1
+    assert core.inspect(ticket).terminal_additional_retries == 2
+    assert len(store.terminal_commands) == 3 and all(value is command for value in store.terminal_commands)
+
+
+@pytest.mark.parametrize("entered,authority,stop,state,reason", [
+    (False, True, None, TurnState.REJECTED, "worker_finished_before_entry"),
+    (True, True, None, TurnState.FAILED, "worker_finished_without_result"),
+    (False, False, None, TurnState.CANCELLED, "activation_revoked"),
+    (True, True, StopCause.SUPERSEDED, TurnState.CANCELLED, "superseded"),
+])
+def test_generic_finish_respects_entry_and_known_stop_precedence(entered, authority, stop, state, reason):
+    core = TurnPersistenceOwner(FakeStore())
+    ticket, request = prepare(core)
+    core.advance()
+    if entered:
+        assert core.record_provider_entry(ticket, request)
+    decision = core.worker_finished(ticket, request, authority_valid=authority, stop_cause=stop)
+    assert (decision.state, decision.reason_code) == (state, reason)
+    core.shutdown()
+    assert core.worker_finished(ticket, request, authority_valid=False) is decision
+
+
+def test_nonmaterialization_requires_complete_lineage_stop_policy_and_real_data_handoff():
+    store = FakeStore(initial=[(D.NOT_COMMITTED, facts(C.NON_SQLITE))])
+    core = TurnPersistenceOwner(store)
+    ticket, _ = prepare(core)
+    core.advance()
+    recipient = NonMaterializedDataOwner()
+    assert not core.resolve_not_materialized(ticket, recipient)
+    core.stop_saving(ticket)
+
+    class FailedRecipient(NonMaterializedDataOwner):
+        def accept(self, data):
+            raise RuntimeError("synthetic handoff refusal")
+
+    assert not core.resolve_not_materialized(ticket, FailedRecipient())
+    assert core.initial_command(ticket).user_text == "synthetic user"
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
+    assert core.resolve_not_materialized(ticket, recipient)
+    assert core.inspect(ticket).logical_outcome is L.NOT_MATERIALIZED
+    assert core.inspect(ticket).materialization is M.PROVEN_ABSENT and core.inspect(ticket).retired
+    assert recipient.retained(ticket).initial_command.turn_id == ticket.turn_id
+    core.shutdown()
+    store.close()
+    assert core.observe().pending_private_retention == 1 and not core.observe().settled
+
+
+def test_handoff_failure_after_accept_and_reentrant_callbacks_keep_both_responsibilities():
+    core = TurnPersistenceOwner(FakeStore(initial=[(D.NOT_COMMITTED, facts(C.NON_SQLITE))]))
+    ticket, _ = prepare(core)
+    core.advance()
+    core.stop_saving(ticket)
+
+    class ReentrantRecipient(NonMaterializedDataOwner):
+        fail = True
+
+        def accept(self, data):
+            receipt = super().accept(data)
+            core.shutdown()
+            core.advance()
+            assert core.observe().pending_handoffs > 0
+            assert not core.resolve_not_materialized(ticket, self)
+            if self.fail:
+                raise RuntimeError("synthetic callback failure after receiving data")
+            return receipt
+
+    recipient = ReentrantRecipient()
+    assert not core.resolve_not_materialized(ticket, recipient)
+    assert core.observe().pending_private_retention == 2
+    recipient.fail = False
+    assert core.resolve_not_materialized(ticket, recipient)
+    assert core.observe().pending_private_retention == 1
+
+
+def test_unknown_with_busy_is_never_write_retried_or_downgraded_by_absence_inspection():
+    source = FakeStore(initial=[(D.UNKNOWN, facts(C.BUSY))])
+    core = TurnPersistenceOwner(source)
+    ticket, request = prepare(core)
+    core.advance()
+    original = core.inspect(ticket).initial_receipts[0]
+    decision = core.inspect(ticket).semantic
+    assert decision.reason_code == "initial_save_failed" and not core.record_provider_entry(ticket, request)
+    assert core.next_retry_at() is None
+    core.stop_saving(ticket)
+    assert not core.resolve_not_materialized(ticket, NonMaterializedDataOwner())
+    source.close()
+    core.advance()
+    inspection = FakeStore()
+    inspection.open = False
+    inspection.reconciliation_result = lambda command, attempt: storage._initial_result(
+        command, inspection.owner_session_id, attempt, D.NOT_COMMITTED, IE.ABSENT_AT_OBSERVATION,
+        II.ABSENCE_CONFIRMED, IR.ABSENCE_CONFIRMED, WriteStage.PRECHECK, actual_store_id=source.store_id,
+        parent=ParentObservation.LIVE, turn=TurnObservation.ABSENT)
+    core.request_reconciliation(ticket, O.INITIAL, inspection)
+    core.advance()
+    assert core.inspect(ticket).initial_receipts[0] is original and original.attempt_durability is D.UNKNOWN
+    assert core.inspect(ticket).semantic is decision
+    assert not core.resolve_not_materialized(ticket, NonMaterializedDataOwner())
+    assert len(source.initial_commands) == 1 and core.inspect(ticket).materialization is M.UNCONFIRMED
+
+
+def test_observation_is_read_only_and_no_single_barrier_axis_implies_settled():
+    store = FakeStore(initial=[(D.NOT_COMMITTED, facts(C.BUSY))])
+    core = TurnPersistenceOwner(store)
+    ticket, _ = prepare(core)
+    core.advance()
+    core.shutdown()
+    before = core.observe()
+    for _ in range(10):
+        assert core.observe() == before
+    assert before.new_admission_closed and before.unresolved_logical_tickets == 1
+    assert before.retry_or_reconciliation_pending and before.pending_private_retention
+    assert not before.settled
+    with pytest.raises(PersistenceAdmissionClosed):
+        prepare(core)
+    with pytest.raises(ValueError):
+        core.cancel(replace(ticket))
+
+
+@pytest.mark.parametrize("category,code", [(C.BUSY, 261), (C.LOCKED, 262), (C.OTHER_SQLITE, 11)])
+def test_storage_numeric_failure_facts_do_not_use_exception_messages(category, code):
+    error = sqlite3.OperationalError("message deliberately says a different error")
+    error.sqlite_errorcode = code
+    evidence = storage._write_failure_facts(error)
+    assert evidence.category is category and evidence.sqlite_primary_code == code & 255
+    assert evidence.sqlite_extended_code == code
+    assert storage._write_failure_facts(RuntimeError("database is locked")).category is C.NON_SQLITE
+    assert storage._write_failure_facts(sqlite3.OperationalError("database is locked")).category is C.OTHER_SQLITE
+
+
+def test_storage_receipt_carries_numeric_failure_with_original_stage_and_noncommit(stores):
+    def hook(event):
+        if event == "before_initial_insert":
+            error = sqlite3.OperationalError("synthetic code evidence")
+            error.sqlite_errorcode = 261
+            raise error
+
+    make, _ = stores
+    store = make(hook=hook)
+    now = [0.0]
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: now[0])
+    ticket, _ = prepare(core)
+    drive(core, lambda: core.next_retry_at() is not None)
+    receipt = core.inspect(ticket).initial_receipts[0]
+    assert receipt.failure == facts(C.BUSY) and receipt.attempt_durability is D.NOT_COMMITTED
+    assert receipt.stage is WriteStage.TRANSACTION_ACTIVE
+    assert core.next_retry_at() == 0.1
+    core.stop_saving(ticket)
+
+
+def test_future_cancellation_and_callback_failure_do_not_lose_initial_commit(stores, monkeypatch):
+    blocked, release = Event(), Event()
+
+    def hook(event):
+        if event == "before_initial_commit":
+            blocked.set()
+            assert release.wait(10)
+
+    make, _ = stores
+    store = make(hook=hook)
+    core = TurnPersistenceOwner(store)
+    submit = store.write_initial_turn
+
+    def cancelled(command):
+        result = submit(command)
+        assert result.future.cancel()
+        return result
+
+    monkeypatch.setattr(store, "write_initial_turn", cancelled)
+    ticket, _ = prepare(core)
+    try:
+        assert blocked.wait(10)
+        core.cancel(ticket)
+        core.advance()
+        assert core.observe().pending_physical_work and not core.inspect(ticket).retired
+    finally:
+        release.set()
+    drive(core, lambda: core.inspect(ticket).retired)
+    assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    assert core.inspect(ticket).initial_receipts[0].attempt_durability is D.COMMITTED
+
+
+def test_reentrant_submission_callback_sees_registered_owner_and_shutdown_stays_closed():
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+
+    def hook(command):
+        observed = core.observe()
+        assert observed.unresolved_logical_tickets == 1
+        core.shutdown()
+        core.advance()
+        with pytest.raises(PersistenceAdmissionClosed):
+            prepare(core)
+
+    store.hook = hook
+    ticket, request = prepare(core)
+    store.hook = None
+    core.advance()
+    assert core.inspect(ticket).semantic.state is TurnState.INTERRUPTED
+    assert not core.record_provider_entry(ticket, request)
+    assert core.inspect(ticket).retired
+
+
+def test_original_snapshot_ignores_later_database_changes_and_releases_raw_history(stores, monkeypatch):
+    make, _ = stores
+    store = make()
+    first = TurnPersistenceOwner(store)
+    prior, request = prepare(first, text="prior user")
+    ready(first, prior, request)
+    first.complete_final(prior, request, "prior answer", complete=True, exact_live=True)
+    drive(first, lambda: first.inspect(prior).retired)
+    captured = []
+    real_history = storage._history_rows
+
+    class ObservedRow(PersistedTurn):
+        pass
+
+    def history(*args):
+        rows = tuple(ObservedRow(row.turn, row.user_text, row.assistant_text) for row in real_history(*args))
+        captured.extend(weakref.ref(row) for row in rows)
+        return rows
+
+    monkeypatch.setattr(storage, "_history_rows", history)
+    core = TurnPersistenceOwner(store)
+    collect = store.collect_initial_history_input
+    handoff_failures = [1]
+
+    def fail_handoff_once(attempt_id):
+        if handoff_failures[0]:
+            handoff_failures[0] -= 1
+            raise RuntimeError("synthetic history handoff failure")
+        return collect(attempt_id)
+
+    monkeypatch.setattr(store, "collect_initial_history_input", fail_handoff_once)
+    build = persistence.build_recent_pairs_context
+    build_failures = [1]
+
+    def fail_build_once(**kwargs):
+        if build_failures[0]:
+            build_failures[0] -= 1
+            raise MemoryError("synthetic snapshot allocation failure")
+        return build(**kwargs)
+
+    monkeypatch.setattr(persistence, "build_recent_pairs_context", fail_build_once)
+    ticket, request = prepare(core)
+    drive(core, lambda: core.inspect(ticket).block is B.HANDOFF_FAILED)
+    assert captured[0]() is not None and store.pending_initial_results()
+    core.advance()
+    assert core.inspect(ticket).block is B.SNAPSHOT_FAILED and captured[0]() is not None
+    assert core.observe().pending_handoffs
+    ready(core, ticket, request)
+    drive(core, lambda: not store.observe().pending_physical_work)
+    core.advance()
+    snapshot = core.snapshot_for(ticket, request)
+    assert snapshot.historical_pairs[0].user_text == "prior user"
+    revision, digest = snapshot.conversation_revision, snapshot.context_sha256
+    gc.collect()
+    assert captured[0]() is None  # neither core nor Future keeps raw PersistedTurn rows
+    later = TurnPersistenceOwner(store)
+    subsequent, subsequent_request = prepare(later, text="subsequent user")
+    ready(later, subsequent, subsequent_request)
+    later.complete_final(subsequent, subsequent_request, "subsequent answer", complete=True, exact_live=True)
+    drive(later, lambda: later.inspect(subsequent).retired)
+    assert core.snapshot_for(ticket, request) is snapshot
+    assert snapshot.context_sha256 == digest and snapshot.conversation_revision == revision
+    assert snapshot.historical_pairs[0].assistant_text == "prior answer"
+    core.cancel(ticket)
+    drive(core, lambda: core.inspect(ticket).retired)
+
+
+@pytest.mark.parametrize("field,value", [("attempt_id", "0" * 32), ("store_id", "0" * 32),
+    ("history_upper_seq", 9), ("snapshot_revision", 0), ("persona_sha256", "0" * 64),
+    ("context_policy_version", "different-policy")])
+def test_wrong_original_provenance_never_publishes_snapshot_or_restores_execution(field, value):
+    store = FakeStore()
+    original = store.collect_initial_history_input
+
+    def wrong(attempt_id):
+        return replace(original(attempt_id), **{field: value})
+
+    store.collect_initial_history_input = wrong
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    for _ in range(3):
+        core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    assert core.snapshot_for(ticket, request) is None and not core.record_provider_entry(ticket, request)
+    core.cancel(ticket)
+    core.advance()
+    assert not store.terminal_commands and not core.inspect(ticket).retired
+
+
+def test_terminal_logical_commit_does_not_retire_pending_callback_or_private_retention():
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    core.complete_final(ticket, request, "final", complete=True, exact_live=True)
+    store.settled = False
+    store.private = True
+    core.advance()
+    assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    assert not core.inspect(ticket).retired and core.observe().pending_physical_work
+    core.shutdown()
+    store.close()
+    assert not core.observe().settled
+    store.settled = True
+    core.advance()
+    assert not core.inspect(ticket).retired
+    store.private = False
+    core.advance()
+    assert core.inspect(ticket).retired and core.observe().settled
+
+
+def uncertain_commit(monkeypatch, armed):
+    connect = storage._connect
+
+    class Connection:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def commit(self):
+            self.inner.commit()
+            if armed[0]:
+                armed[0] = False
+                raise sqlite3.OperationalError("synthetic acknowledgement lost after COMMIT")
+
+    monkeypatch.setattr(storage, "_connect", lambda *args, **kwargs: Connection(connect(*args, **kwargs)))
+
+
+def test_real_initial_unknown_reconciles_read_only_and_keeps_frozen_rejection(stores, monkeypatch):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, owners = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    armed[0] = True
+    ticket, request = prepare(core)
+    drive(core, lambda: bool(core.inspect(ticket).initial_receipts))
+    original = core.inspect(ticket).initial_receipts[0]
+    assert original.attempt_durability is D.UNKNOWN
+    winner = core.inspect(ticket).semantic
+    assert winner.state is TurnState.REJECTED and winner.reason_code == "initial_save_failed"
+    assert source.observe().pending_private_retention  # command/history are separate from public unavailable
+    assert core.snapshot_for(ticket, request) is None
+    source.close()
+    core.advance()
+    inspection = ConversationStore(app_root=source._app_root)
+    owners.append(inspection)
+    assert not inspection.start_initial_inspection(source, original).result(10).ready
+    assert inspection.phase is StoragePhase.INSPECTION
+    database = source._app_root / "conversations/conversations.sqlite3"
+    before = database.read_bytes()
+    core.request_reconciliation(ticket, O.INITIAL, inspection)
+    drive(core, lambda: core.inspect(ticket).materialization is M.CONFIRMED)
+    assert core.inspect(ticket).semantic is winner
+    assert core.inspect(ticket).initial_receipts == (original,) and original.attempt_durability is D.UNKNOWN
+    assert core.inspect(ticket).progress is P.BLOCKED
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not core.inspect(ticket).retired
+    assert not core.record_provider_entry(ticket, request) and core.snapshot_for(ticket, request) is None
+    assert not core.inspect(ticket).terminal_receipts
+    assert database.read_bytes() == before
+    core.shutdown()
+    inspection.close()
+    assert not core.observe().settled and core.observe().unresolved_logical_tickets == 1
+
+
+def test_real_terminal_unknown_reconciliation_preserves_receipt_and_releases_completion_payload(stores, monkeypatch):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, owners = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    winner = core.complete_final(ticket, request, "frozen answer", complete=True, exact_live=True)
+    payload = core.terminal_payload(ticket)
+    armed[0] = True
+    drive(core, lambda: bool(core.inspect(ticket).terminal_receipts))
+    original = core.inspect(ticket).terminal_receipts[0]
+    assert original.attempt_durability is D.UNKNOWN and core.next_retry_at() is None
+    core.shutdown()
+    source.close()
+    core.advance()
+    inspection = ConversationStore(app_root=source._app_root)
+    owners.append(inspection)
+    assert inspection.start().result(10).ready
+    core.request_reconciliation(ticket, O.TERMINAL, inspection)
+    drive(core, lambda: core.inspect(ticket).retired)
+    assert core.inspect(ticket).semantic is winner
+    assert core.inspect(ticket).terminal_receipts == (original,)
+    assert original.attempt_durability is D.UNKNOWN and core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    assert source.observe().pending_private_retention == 0
+    assert core.initial_command(ticket) is None and core.terminal_payload(ticket) is None
+    assert source._unknown_terminal_receipts[original.attempt_id] is original
+    assert payload.assistant_text == "frozen answer"
+    inspection.close()
+    assert core.observe().settled
+
+
+def test_duplicate_notification_callback_failure_and_close_race_keep_ownership(stores, monkeypatch):
+    entered, release, close_done = Event(), Event(), Event()
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    submit = source.write_terminal_turn
+    errors = []
+
+    def terminal(command):
+        result = submit(command)
+
+        def callback(future):
+            # Publication is not callback return or attempt retirement.
+            core.advance()
+            core.shutdown()
+            entered.set()
+            assert release.wait(10)
+            raise RuntimeError("synthetic callback failure")
+
+        result.future.add_done_callback(callback)
+        return result
+
+    monkeypatch.setattr(source, "write_terminal_turn", terminal)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    winner = core.complete_final(ticket, request, "final", complete=True, exact_live=True)
+    # Run advance on another caller thread: a completed Future can invoke an
+    # added callback synchronously, still covered by the reserved write owner.
+    advance = Thread(target=core.advance)
+    advance.start()
+    assert entered.wait(10)
+
+    def close():
+        try:
+            source.close()
+        except RuntimeError as exc:
+            errors.append(type(exc))
+        finally:
+            close_done.set()
+
+    closer = Thread(target=close)
+    closer.start()
+    release.set()
+    advance.join(10)
+    closer.join(10)
+    assert not advance.is_alive() and not closer.is_alive() and close_done.is_set()
+    drive(core, lambda: core.inspect(ticket).retired)
+    source.close()
+    before = core.observe()
+    for _ in range(5):
+        core.advance()
+    assert core.inspect(ticket).semantic is winner
+    assert len(core.inspect(ticket).terminal_receipts) == 1
+    assert core.observe().settled and core.observe().obligation_generation >= before.obligation_generation
+
+
+def test_late_logical_initial_commit_on_permitted_gate_saves_exact_frozen_payload():
+    source = FakeStore(initial=[(D.UNKNOWN, facts(C.BUSY))])
+    now = [0.0]
+    core = TurnPersistenceOwner(source, monotonic_clock=lambda: now[0])
+    ticket, request = prepare(core)
+    core.advance()
+    payload = core.terminal_payload(ticket)
+    original = core.inspect(ticket).initial_receipts[0]
+    core.stop_saving(ticket)
+    source.close()
+    core.advance()
+    inspector = FakeStore(terminal=[(D.NOT_COMMITTED, facts(C.BUSY)), (D.COMMITTED, None)])
+    inspector.reconciliation_result = lambda command, attempt: storage._initial_result(
+        command, inspector.owner_session_id, attempt, D.NOT_COMMITTED, IE.CONFIRMED,
+        II.EXACT_PRIOR_COMMIT, IR.EXACT_REPLAY, WriteStage.PRECHECK, actual_store_id=source.store_id,
+        parent=ParentObservation.LIVE, turn=TurnObservation.PENDING, seq=1)
+    core.request_reconciliation(ticket, O.INITIAL, inspector)
+    core.advance()
+    assert inspector.terminal_commands == [payload]
+    assert not core.record_provider_entry(ticket, request)
+    assert core.snapshot_for(ticket, request) is None
+    assert core.inspect(ticket).initial_receipts == (original,)
+    assert core.inspect(ticket).initial_reconciliation_receipts[0].attempt_durability is D.NOT_COMMITTED
+    # Ending initial continuation cannot remove the distinct terminal retry.
+    assert core.next_retry_at() is not None
+    now[0] = core.next_retry_at()
+    core.advance()
+    core.advance()
+    assert core.inspect(ticket).retired and inspector.terminal_commands == [payload, payload]
+
+
+def test_cancelled_reconciliation_can_be_redriven_without_write_retry_or_budget_reset():
+    source = FakeStore(initial=[(D.UNKNOWN, None)])
+    core = TurnPersistenceOwner(source)
+    ticket, _ = prepare(core)
+    core.advance()
+    source.close()
+    core.advance()
+    inspector = FakeStore()
+    cancelled = Future()
+    cancelled.cancel()
+    inspector.reconcile_unknown_initial = lambda *args: cancelled
+    core.request_reconciliation(ticket, O.INITIAL, inspector)
+    core.advance()
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
+    assert core.inspect(ticket).initial_additional_retries == 0
+    inspector.reconcile_unknown_initial = lambda command, *args: completed_initial_reconciliation(inspector, command)
+    core.request_reconciliation(ticket, O.INITIAL, inspector)
+    core.advance()
+    assert core.inspect(ticket).retired
+    assert len(source.initial_commands) == 1 and len(inspector.terminal_commands) == 1
+
+
+def completed_initial_reconciliation(store, command):
+    future = Future()
+    future.set_result(storage._initial_result(command, store.owner_session_id, uuid4().hex, D.NOT_COMMITTED,
+        IE.CONFIRMED, II.EXACT_PRIOR_COMMIT, IR.EXACT_REPLAY, WriteStage.PRECHECK,
+        actual_store_id=store.store_id, parent=ParentObservation.LIVE, turn=TurnObservation.PENDING, seq=1))
+    return future
+
+
+def test_observation_failure_or_changing_generations_never_become_zero_or_complete():
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+    prepare(core)
+    observe = store.observe
+
+    def changes():
+        store.generation += 1
+        return observe()
+
+    store.observe = changes
+    with pytest.raises(PersistenceObservationUnavailable):
+        core.observe()
+
+    def fails():
+        raise RuntimeError("synthetic observation failure")
+
+    store.observe = fails
+    with pytest.raises(RuntimeError):
+        core.observe()
+
+
+@pytest.mark.parametrize("complete,text,live,state", [
+    (False, "partial", True, TurnState.FAILED), (True, "", True, TurnState.FAILED),
+    (True, "valid", False, None),
+])
+def test_success_requires_complete_nonempty_exact_live_final(complete, text, live, state):
+    core = TurnPersistenceOwner(FakeStore())
+    ticket, request = prepare(core)
+    assert core.complete_final(ticket, request, text, complete=complete, exact_live=live) is None
+    ready(core, ticket, request)
+    assert core.complete_final(ticket, object(), text, complete=complete, exact_live=live) is None
+    result = core.complete_final(ticket, request, text, complete=complete, exact_live=live)
+    assert (result.state if result else None) is state
+
+
+def test_admission_exception_after_transfer_keeps_original_obligation_without_resubmitting():
+    store = FakeStore()
+    submit = store.write_initial_turn
+
+    def transferred_then_raised(command):
+        submit(command)
+        raise RuntimeError("synthetic adapter return failure")
+
+    store.write_initial_turn = transferred_then_raised
+    core = TurnPersistenceOwner(store)
+    ticket, _ = prepare(core)
+    for _ in range(5):
+        core.advance()
+    assert len(store.initial_commands) == 1 and core.inspect(ticket).block is B.SUBMISSION_FAILED
+    assert core.observe().pending_physical_work and core.observe().unresolved_logical_tickets == 1
+    core.stop_saving(ticket)
+    assert not core.resolve_not_materialized(ticket, NonMaterializedDataOwner())
+
+
+def test_preparation_failure_reason_and_terminal_timestamp_are_captured_once():
+    clock = [50]
+    core = TurnPersistenceOwner(FakeStore(), utc_clock=lambda: clock[0])
+    ticket, _ = prepare(core)
+    result = core.reject_preparation(ticket, PreparationFailure.WORKER_DISPATCH_FAILED)
+    assert result.terminal_at_us == 101
+    assert result.reason_code == "worker_dispatch_failed"
+    payload = core.terminal_payload(ticket)
+    clock[0] = 999
+    assert core.cancel(ticket) is result and core.terminal_payload(ticket) is payload
+    core.advance()
+    assert core.inspect(ticket).retired
+
+
+@pytest.mark.parametrize("boundary", ["put", "get"])
+def test_observation_generation_fault_cannot_orphan_an_accepted_job(stores, monkeypatch, boundary):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    drive(core, lambda: source.observe().pending_physical_work == 0)
+    queue = source._thread.commands
+    failures = [1]
+
+    class FailingGeneration(int):
+        def __add__(self, value):
+            if failures[0]:
+                failures[0] -= 1
+                raise MemoryError("synthetic observation generation allocation failure")
+            return int(self) + value
+
+    if boundary == "put":
+        with queue.mutex:
+            queue.generation = FailingGeneration(queue.generation)
+    else:
+        get = queue._get
+
+        def get_with_generation_fault():
+            queue.generation = FailingGeneration(queue.generation)
+            return get()
+
+        monkeypatch.setattr(queue, "_get", get_with_generation_fault)
+    ticket, request = prepare(core)
+    if boundary == "put":
+        ready(core, ticket, request)
+        core.cancel(ticket)
+        drive(core, lambda: core.inspect(ticket).retired)
+        assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    else:
+        drive(core, lambda: bool(core.inspect(ticket).initial_receipts))
+        receipt = core.inspect(ticket).initial_receipts[0]
+        assert receipt.attempt_durability is D.NOT_COMMITTED
+        assert core.inspect(ticket).materialization is M.UNCONFIRMED
+        assert core.snapshot_for(ticket, request) is None
+    source.close()
+    assert source.observe().pending_physical_work == source.observe().pending_handoffs == 0
+
+
+def test_inconsistent_terminal_commit_evidence_stays_blocked_without_replacing_winner():
+    source = FakeStore()
+    core = TurnPersistenceOwner(source)
+    ticket, request = prepare(core)
+    ready(core, ticket, request)
+    winner = core.complete_final(ticket, request, "final", complete=True, exact_live=True)
+    submit = source.write_terminal_turn
+
+    def inconsistent(command):
+        submission = submit(command)
+        result = submission.future.result()
+        future = Future()
+        future.set_result(replace(result, receipt=replace(result.receipt, stage=WriteStage.PRECHECK)))
+        return TerminalSubmission(submission.attempt_id, future)
+
+    source.write_terminal_turn = inconsistent
+    for _ in range(3):
+        core.advance()
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not core.inspect(ticket).retired
+    assert core.cancel(ticket) is winner
+    assert len(source.terminal_commands) == 1
