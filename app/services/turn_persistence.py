@@ -796,13 +796,15 @@ class TurnPersistenceOwner:
                         return False
                 for run in op.writes:
                     aid = (run.submission.attempt_id if run.submission is not None else
+                           run.physical.attempt_id if run.physical is not None else
                            run.receipt.attempt_id if run.receipt is not None else None)
                     if aid is not None:
                         if run.store.turn_evidence_mismatch(aid):
                             _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                             return False
                         command = self._command(record, operation)
-                        run.store.check_turn_evidence(aid, command.logical_identity, result_owner=run.result_owner)
+                        run.store.check_turn_evidence(aid, command.logical_identity, result_owner=run.result_owner,
+                            known_attempt=True, mismatch_state=record)
         except _EvidenceMismatch:
             _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
             return False

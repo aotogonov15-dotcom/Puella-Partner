@@ -194,6 +194,9 @@ class TurnReconciliationSubmission:
     attempt_id: str | None = None
     accepted: bool = False
     acceptance_uncertain: bool = False
+    # Only publication recovery owns this value. The canonical Future becomes
+    # the inspection evidence source once publication/callback has settled.
+    pending_result: InitialResult | TerminalResult | None = None
 
 
 class _TerminalFuture(Future[TerminalResult]):
@@ -1718,11 +1721,11 @@ class _StorageThread(QThread):
                                                    owner._owner_session_id, command.attempt_id, store_id)
                     except BaseException:
                         owner._fail_closed()
-                        self._complete_terminal_inspection(command.future, command.fallback)
+                        self._complete_terminal_inspection(command.future, command.fallback, command.submission_owner)
                         self._release_active_job()
                         self._drain_unexecuted(owner)
                         break
-                    self._complete_terminal_inspection(command.future, result)
+                    self._complete_terminal_inspection(command.future, result, command.submission_owner)
                 elif isinstance(command, _InspectInitialJob):
                     if command.future.cancelled():
                         self._release_active_job()
@@ -1734,11 +1737,11 @@ class _StorageThread(QThread):
                     except BaseException:
                         result = command.fallback
                         owner._fail_closed()
-                        self._complete_initial_inspection(command.future, result)
+                        self._complete_initial_inspection(command.future, result, command.submission_owner)
                         self._release_active_job()
                         self._drain_unexecuted(owner)
                         break
-                    self._complete_initial_inspection(command.future, result)
+                    self._complete_initial_inspection(command.future, result, command.submission_owner)
                 else:
                     if command.future.cancelled():
                         self._release_active_job()
@@ -1935,9 +1938,9 @@ class _StorageThread(QThread):
                 self._retain_terminal_result(owner, job.attempt_id, result)
             owner._deliver_terminal_result(job.attempt_id)
         elif isinstance(job, _InspectTerminalJob):
-            self._complete_terminal_inspection(job.future, job.fallback)
+            self._complete_terminal_inspection(job.future, job.fallback, job.submission_owner)
         elif isinstance(job, _InspectInitialJob):
-            self._complete_initial_inspection(job.future, job.fallback)
+            self._complete_initial_inspection(job.future, job.fallback, job.submission_owner)
         else:
             self._complete_inspection(job.future, job.fallback)
 
@@ -1955,22 +1958,32 @@ class _StorageThread(QThread):
                     raise
 
     @staticmethod
-    def _complete_initial_inspection(future: Future[InitialResult], result: InitialResult) -> None:
-        if not future.done():
-            try:
-                future.set_result(result)
-            except BaseException:
-                if not future.done():
-                    raise
+    def _complete_initial_inspection(future: Future[InitialResult], result: InitialResult,
+                                     submission: TurnReconciliationSubmission | None = None) -> None:
+        _StorageThread._complete_turn_inspection(future, result, submission)
 
     @staticmethod
-    def _complete_terminal_inspection(future: Future[TerminalResult], result: TerminalResult) -> None:
-        if not future.done():
+    def _complete_terminal_inspection(future: Future[TerminalResult], result: TerminalResult,
+                                      submission: TurnReconciliationSubmission | None = None) -> None:
+        _StorageThread._complete_turn_inspection(future, result, submission)
+
+    @staticmethod
+    def _complete_turn_inspection(future, result, submission) -> None:
+        # Reserve the exact read result before publication/callback can escape.
+        # The active-job finalizer must publish this value, rather than replace
+        # acquired evidence with its pre-execution recovery fallback.
+        if submission is not None:
+            if submission.pending_result is None:
+                submission.pending_result = result
+            result = submission.pending_result
+        if not Future.done(future):
             try:
                 future.set_result(result)
             except BaseException:
-                if not future.done():
+                if not Future.done(future):
                     raise
+        if submission is not None:
+            submission.pending_result = None
 
     def _retain_terminal_result(self, owner: ConversationStore,
                                 attempt_id: str, result: TerminalResult) -> bool:
@@ -2160,11 +2173,7 @@ class ConversationStore:
 
     def observe_turn_attempt(self, attempt_id: str) -> TurnAttemptObservation:
         with self._lock:
-            tracking = self._turn_tracking.get(attempt_id)
-            if tracking is None:
-                if self._turn_attempt_locked(attempt_id) is not None:
-                    self._latch_turn_evidence_mismatch_locked(attempt_id)
-                raise StorageEvidenceMismatch("unknown Turn attempt provenance")
+            tracking = self._require_turn_tracking_locked(attempt_id)
             attempt = self._turn_attempt_locked(attempt_id)
             admission = self._write_admissions.get(attempt_id)
             if attempt is not None and (admission is None or admission.accepted):
@@ -2181,19 +2190,32 @@ class ConversationStore:
                 tracking.receipt_handed_off, tracking.history_handed_off,
                 attempt_id in self._private_initial_history, retired, executing, admission is not None)
 
-    def _require_result_owner_locked(self, attempt_id: str, result_owner) -> None:
+    def _require_turn_tracking_locked(self, attempt_id: str, *, known_attempt=False, mismatch_state=None):
+        # Missing canonical tracking is contradictory only for an exact known
+        # attempt. Retained UNKNOWN evidence survives retirement; the lifecycle
+        # caller can also attest an attempt already owned by its ticket. A bare
+        # unknown ID, including a reconciliation caller's ID, proves neither.
         tracking = self._turn_tracking.get(attempt_id)
         if tracking is None:
-            if self._turn_attempt_locked(attempt_id) is not None:
-                self._latch_turn_evidence_mismatch_locked(attempt_id)
-                raise StorageEvidenceMismatch("unknown result owner provenance")
+            if (known_attempt or self._turn_attempt_locked(attempt_id) is not None
+                    or attempt_id in self._unknown_initial_receipts or attempt_id in self._unknown_initial_commands
+                    or attempt_id in self._unknown_terminal_receipts or attempt_id in self._unknown_terminal_commands
+                    or attempt_id in self._private_initial_history or attempt_id in self._turn_evidence_mismatches):
+                self._latch_turn_evidence_mismatch_locked(attempt_id, mismatch_state=mismatch_state)
+                raise StorageEvidenceMismatch("known Turn attempt tracking is missing")
             raise LookupError("Turn result is not held")
+        return tracking
+
+    def _require_result_owner_locked(self, attempt_id: str, result_owner, *,
+                                     known_attempt=False, mismatch_state=None) -> None:
+        tracking = self._require_turn_tracking_locked(
+            attempt_id, known_attempt=known_attempt, mismatch_state=mismatch_state)
         if tracking.result_owner is not result_owner:
             raise ResultCollectionDenied("result belongs to an exact lifecycle recipient")
         attempt = self._turn_attempt_locked(attempt_id)
         if (tracking.evidence_mismatch or (attempt is not None and attempt.evidence_mismatch)
                 or attempt_id in self._turn_evidence_mismatches):
-            self._latch_turn_evidence_mismatch_locked(attempt_id)
+            self._latch_turn_evidence_mismatch_locked(attempt_id, mismatch_state=mismatch_state)
             raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
 
     def _turn_attempt_locked(self, attempt_id, *, expected_type=None):
@@ -2222,11 +2244,13 @@ class ConversationStore:
                         or (tracking is not None and tracking.evidence_mismatch)
                         or attempt_id in self._turn_evidence_mismatches)
 
-    def _latch_turn_evidence_mismatch_locked(self, attempt_id: str) -> None:
+    def _latch_turn_evidence_mismatch_locked(self, attempt_id: str, *, mismatch_state=None) -> None:
         # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
         # generation failure may downgrade the contradiction or allow repair to
         # erase it. The exact attempt covers a missing tracking registration;
         # tracking continues to own this fact after physical retirement.
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         attempt = self._turn_attempt_locked(attempt_id)
         if attempt is not None:
             attempt.evidence_mismatch = True
@@ -2239,12 +2263,20 @@ class ConversationStore:
             pass
         self._advance_obligation_generation_locked()
 
-    def check_turn_evidence(self, attempt_id, logical_identity, *, result_owner=None) -> None:
-        """Read the persistent evidence fact, including after physical retirement."""
+    def check_turn_evidence(self, attempt_id, logical_identity, *, result_owner=None,
+                            known_attempt=False, mismatch_state=None) -> None:
+        """Validate canonical provenance, latching before typed propagation.
+
+        known_attempt is supplied only by the exact lifecycle owner with a
+        previously owned submission/physical observation/receipt, never from
+        arbitrary IDs. Its preallocated mismatch_state survives missing storage
+        slots and allocation failure. Lookup failure alone is not a mismatch.
+        """
         with self._lock:
-            self._require_result_owner_locked(attempt_id, result_owner)
+            self._require_result_owner_locked(attempt_id, result_owner,
+                known_attempt=known_attempt, mismatch_state=mismatch_state)
             if self._turn_tracking[attempt_id].logical_identity != logical_identity:
-                self._latch_turn_evidence_mismatch_locked(attempt_id)
+                self._latch_turn_evidence_mismatch_locked(attempt_id, mismatch_state=mismatch_state)
                 raise StorageEvidenceMismatch("Turn tracking provenance changed")
             attempt = self._turn_attempt_locked(attempt_id)
             admission = self._write_admissions.get(attempt_id)
@@ -3219,11 +3251,10 @@ class ConversationStore:
         aid = submission.prior_attempt_id
         with prior_store._lock:
             try:
-                if submission.evidence_mismatch or prior_store._turn_tracking.get(aid) is None:
-                    submission.evidence_mismatch = True
-                    prior_store._latch_turn_evidence_mismatch_locked(aid)
-                    raise StorageEvidenceMismatch("original reconciliation owner provenance is missing or contradictory")
-                prior_store._require_result_owner_locked(aid, submission.result_owner)
+                if submission.evidence_mismatch:
+                    prior_store._latch_turn_evidence_mismatch_locked(aid, mismatch_state=submission)
+                    raise StorageEvidenceMismatch("original reconciliation owner provenance is contradictory")
+                prior_store._require_result_owner_locked(aid, submission.result_owner, mismatch_state=submission)
                 validate_turn_receipt(command, prior_receipt, prior_store._owner_session_id, aid,
                                       mismatch_state=submission)
                 receipts = prior_store._unknown_initial_receipts if initial else prior_store._unknown_terminal_receipts
