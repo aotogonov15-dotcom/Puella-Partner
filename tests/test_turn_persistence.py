@@ -1063,7 +1063,7 @@ def test_reconciliation_proven_presubmission_failure_redrives_same_obligation(
 
 
 @pytest.mark.parametrize("kind", ["initial", "terminal"])
-@pytest.mark.parametrize("boundary", ["queue_after", "wake", "api_return", "uncertain_return"])
+@pytest.mark.parametrize("boundary", ["classification", "queue_after", "wake", "api_return", "uncertain_return"])
 @pytest.mark.parametrize("closing", [False, True])
 def test_reconciliation_accepted_or_uncertain_failure_recovers_existing_future_without_duplicate(
         stores, monkeypatch, kind, boundary, closing):
@@ -1095,6 +1095,14 @@ def test_reconciliation_accepted_or_uncertain_failure_recovers_existing_future_w
         return put(job, *args, **kwargs)
 
     monkeypatch.setattr(queue, "put", queue_fault)
+    if boundary == "classification":
+        def fail_fallible_classification_after_append(value, types):
+            if ((type(value) is storage._InspectInitialJob or type(value) is storage._InspectTerminalJob)
+                    and any(held is value for held in queue.queue)):
+                raise MemoryError("synthetic classification allocation after acceptance")
+            return isinstance(value, types)
+
+        monkeypatch.setattr(storage, "isinstance", fail_fallible_classification_after_append, raising=False)
     if boundary == "wake":
         wake = queue._wake_accepted
         failures = [1]
@@ -1116,7 +1124,7 @@ def test_reconciliation_accepted_or_uncertain_failure_recovers_existing_future_w
             kwargs["submission_owner"].acceptance_uncertain = True
         raise MemoryError("synthetic lost accepted API return")
 
-    if boundary not in ("queue_after", "wake"):
+    if boundary not in ("classification", "queue_after", "wake"):
         monkeypatch.setattr(inspector, method, return_fault)
     core.request_reconciliation(ticket, operation, inspector)
     reconciliation = op.reconciliations[0]

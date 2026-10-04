@@ -1479,12 +1479,14 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         # store lock prevents the worker from executing a write before this
         # admission frame releases it.
         admission = job.admission if isinstance(job, (_CreateJob, _InitialJob, _TerminalJob)) else None
+        reconciliation = (job.submission_owner if type(job) is _InspectInitialJob
+                          or type(job) is _InspectTerminalJob else None)
         self.queue.append(job)
         if admission is not None:
             admission.accepted = True
             admission.attempt.state = AttemptState.QUEUED
-        if isinstance(job, (_InspectInitialJob, _InspectTerminalJob)) and job.submission_owner is not None:
-            job.submission_owner.accepted = True
+        if reconciliation is not None:
+            reconciliation.accepted = True
         # Updating an integer can allocate. Do it only after exact admission
         # ownership is published, so failure cannot roll back an accepted job.
         self.generation += 1
