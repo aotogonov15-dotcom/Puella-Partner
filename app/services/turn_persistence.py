@@ -35,7 +35,8 @@ from app.models.turn_evidence import (
     validate_turn_result, validate_turn_result_agreement,
 )
 from app.services.conversation_store import (
-    ConversationStore, InitialSubmission, TerminalSubmission, _NO_DELIVERY, _published_future_result,
+    ConversationStore, InitialSubmission, TerminalSubmission, TurnReconciliationSubmission,
+    _NO_DELIVERY, _published_future_result,
 )
 
 
@@ -122,6 +123,8 @@ class _Write:
 class _Reconciliation:
     store: ConversationStore
     prior: _Write
+    submission_owner: TurnReconciliationSubmission
+    submitting: bool = False
     future: Future | None = None
     result: InitialResult | TerminalResult | None = None
     ingested: bool = False
@@ -786,6 +789,11 @@ class TurnPersistenceOwner:
         try:
             for operation, op in ((PersistenceOperation.INITIAL, record.initial),
                                   (PersistenceOperation.TERMINAL, record.terminal)):
+                for reconciliation in op.reconciliations:
+                    if reconciliation.submission_owner.evidence_mismatch:
+                        record.evidence_mismatch = True
+                        _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                        return False
                 for run in op.writes:
                     aid = (run.submission.attempt_id if run.submission is not None else
                            run.receipt.attempt_id if run.receipt is not None else None)
@@ -880,8 +888,14 @@ class TurnPersistenceOwner:
             record = self._record(ticket)
             op = self._op(record, operation)
             if (record.retired or record.block is PersistenceBlock.EVIDENCE_MISMATCH
-                    or not op.reconciliation_required or any(not r.complete for r in op.reconciliations)):
+                    or not op.reconciliation_required):
                 raise ValueError("no unowned reconciliation obligation")
+            pending = next((r for r in op.reconciliations if not r.complete), None)
+            if pending is not None:
+                if pending.store is not inspection_store:
+                    raise ValueError("reconciliation already belongs to another inspection owner")
+                self._submit_reconciliation(record, operation, pending)
+                return
             prior = next((run for run in reversed(op.writes)
                           if run.receipt is not None and run.receipt.attempt_durability is D.UNKNOWN), None)
             if prior is None or not prior.complete or not prior.store.observe().physically_closed:
@@ -889,31 +903,68 @@ class TurnPersistenceOwner:
             gate = inspection_store.observe()
             if inspection_store is prior.store or gate.store_id != ticket.store_id:
                 raise ValueError("inspection store binding mismatch")
-            reconciliation = _Reconciliation(inspection_store, prior)
-            op.reconciliations.append(reconciliation)
+            reconciliation = _Reconciliation(inspection_store, prior,
+                TurnReconciliationSubmission(prior.physical.attempt_id, prior.result_owner))
             self._stores.add(inspection_store)
+            op.reconciliations.append(reconciliation)
             _advance_generation_locked(self)
-            try:
-                command = self._command(record, operation)
-                self._validate_receipt(record, operation, prior.receipt, prior.store,
-                                       prior.physical.attempt_id)
-                reconciliation.future = (inspection_store.reconcile_unknown_initial(command, prior.store, prior.receipt)
-                    if operation is PersistenceOperation.INITIAL else
-                    inspection_store.reconcile_unknown_terminal(command, prior.store, prior.receipt))
-            except _EvidenceMismatch:
-                reconciliation.failed = True
+            self._submit_reconciliation(record, operation, reconciliation)
+
+    def _submit_reconciliation(self, record: _Ticket, operation: PersistenceOperation,
+                               reconciliation: _Reconciliation) -> None:
+        submission = reconciliation.submission_owner
+        if (reconciliation.complete or reconciliation.submitting or submission.accepted
+                or submission.acceptance_uncertain or reconciliation.future is not None
+                or not self._check_ticket_evidence(record)):
+            return
+        reconciliation.submitting = True
+        try:
+            prior = reconciliation.prior
+            command = self._command(record, operation)
+            self._validate_receipt(record, operation, prior.receipt, prior.store, submission.prior_attempt_id)
+            # The adapter must publish an owned Future before acceptance and
+            # explicitly prove pre-submission failure. A lost/uncertain API
+            # return alone can never justify duplicate submission.
+            submit = (reconciliation.store.reconcile_unknown_initial if operation is PersistenceOperation.INITIAL
+                      else reconciliation.store.reconcile_unknown_terminal)
+            submission.acceptance_uncertain = True
+            future = submit(command, prior.store, prior.receipt, submission_owner=submission)
+            if not isinstance(future, Future) or (submission.future is not None and future is not submission.future):
+                submission.evidence_mismatch = True
+                record.evidence_mismatch = True
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
-            except Exception:
-                reconciliation.failed = True
-                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+                raise _EvidenceMismatch("inspection submission changed its owned Future")
+            submission.future = future
+            reconciliation.future = future
+            reconciliation.failed = False
+        except _EvidenceMismatch:
+            reconciliation.failed = True
+            _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+        except Exception:
+            reconciliation.failed = True
+            _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+        finally:
+            # Preserve accepted work even when queue/API return raises. The
+            # positive latch is read without typed exception allocation.
+            reconciliation.future = submission.future
+            reconciliation.submitting = False
+            if submission.evidence_mismatch:
+                record.evidence_mismatch = True
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+            self._check_ticket_evidence(record)
             _advance_generation_locked(self)
 
     def _consume_reconciliation(self, record: _Ticket, operation: PersistenceOperation,
                                 reconciliation: _Reconciliation) -> None:
-        if reconciliation.future is None:
+        if reconciliation.complete or reconciliation.submitting:
             return
+        if reconciliation.future is None:
+            self._submit_reconciliation(record, operation, reconciliation)
+            if reconciliation.future is None:
+                return
         try:
             if not reconciliation.future.done():
+                reconciliation.store.recover_reconciliation_submission(reconciliation.submission_owner)
                 return
             if reconciliation.result is None:
                 reconciliation.result = reconciliation.future.result(0)
@@ -926,7 +977,8 @@ class TurnPersistenceOwner:
                     record.evidence_mismatch = True
                     record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inspection result type mismatch")
-                self._validate_receipt(record, operation, result.receipt, reconciliation.store, None)
+                self._validate_receipt(record, operation, result.receipt, reconciliation.store,
+                                       reconciliation.submission_owner.attempt_id)
                 validate_turn_result(self._command(record, operation), result, reconciliation=True, mismatch_state=record)
                 if result.receipt.attempt_id == reconciliation.prior.receipt.attempt_id:
                     record.evidence_mismatch = True
@@ -938,6 +990,7 @@ class TurnPersistenceOwner:
                     raise _EvidenceMismatch("inspection cannot supply original history")
             validate_turn_result_agreement(reconciliation.result, current, mismatch_state=record)
             reconciliation.validated = True
+            reconciliation.failed = False
             reconciliation.validation = (reconciliation.future, current)
             if not reconciliation.ingested:
                 record.ingesting = reconciliation
@@ -958,6 +1011,7 @@ class TurnPersistenceOwner:
                 self._claim(record, TurnState.REJECTED, "initial_save_failed")
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
+                reconciliation.submission_owner.future = None
                 reconciliation.validation = None
                 reconciliation.complete = True
                 _advance_generation_locked(self)
@@ -965,6 +1019,7 @@ class TurnPersistenceOwner:
             reconciliation.failed = True
             _set_block(record, (PersistenceBlock.EVIDENCE_MISMATCH if isinstance(exc, _EvidenceMismatch)
                                else PersistenceBlock.HANDOFF_FAILED))
+            self._check_ticket_evidence(record)
             if not isinstance(exc, _EvidenceMismatch) and (reconciliation.result is not None
                     or (not reconciliation.future.cancelled() and reconciliation.future.exception(0) is None)):
                 # An allocation/acknowledgement/observation failure does not
@@ -975,6 +1030,7 @@ class TurnPersistenceOwner:
             # observation before allowing a new mutation-free inspection.
             if reconciliation.store.observe().pending_physical_work == 0:
                 reconciliation.future = None
+                reconciliation.submission_owner.future = None
                 reconciliation.validation = None
                 reconciliation.complete = True
                 _advance_generation_locked(self)
@@ -1141,7 +1197,9 @@ class TurnPersistenceOwner:
                 sum(s.pending_physical_work for s in stores)
                 + sum(record.handoff_active for record in active)
                 + sum(run.submission is None and not run.complete for op in operations for run in op.writes)
-                + sum(r.future is None and not r.complete for op in operations for r in op.reconciliations),
+                + sum(r.future is None and not r.complete
+                      and (r.submitting or r.submission_owner.accepted or r.submission_owner.acceptance_uncertain)
+                      for op in operations for r in op.reconciliations),
                 sum(s.pending_handoffs for s in stores) + sum(record.handoff_active for record in active)
                 + sum(record.raw_history is not None for record in active)
                 + sum(run.result is not None and not run.ingested for op in operations for run in op.writes)

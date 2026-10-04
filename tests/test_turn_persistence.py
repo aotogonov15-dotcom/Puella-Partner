@@ -239,13 +239,22 @@ class FakeStore:
         self.closed, self.open = True, False
         self.generation += 1
 
-    def reconcile_unknown_initial(self, command, prior_store, receipt):
+    def reconcile_unknown_initial(self, command, prior_store, receipt, *, submission_owner=None):
         self.reconciliations.append((command, prior_store, receipt))
         future = Future()
-        future.set_result(self.reconciliation_result(command, uuid4().hex))
+        attempt_id = uuid4().hex
+        if submission_owner is not None:
+            submission_owner.future = future
+            submission_owner.attempt_id = attempt_id
+            submission_owner.accepted = True
+            submission_owner.acceptance_uncertain = False
+        future.set_result(self.reconciliation_result(command, attempt_id))
         return future
 
     reconcile_unknown_terminal = reconcile_unknown_initial
+
+    def recover_reconciliation_submission(self, submission):
+        pass
 
     def release_unknown_turn_command(self, receipt, **kwargs):
         assert self.closed and receipt.owner_session_id == self.owner_session_id
@@ -860,6 +869,436 @@ def test_real_terminal_unknown_reconciliation_preserves_receipt_and_releases_com
     assert core.observe().settled
 
 
+def settled_unknown_reconciliation(stores, monkeypatch, kind):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, owners = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    if kind == "initial":
+        armed[0] = True
+    ticket, request = prepare(core)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "synthetic final", complete=True, exact_live=True)
+        armed[0] = True
+    op = core._op(core._record(ticket), operation)
+    drive(core, lambda: bool(op.writes and op.writes[-1].receipt))
+    prior = op.writes[-1]
+    assert prior.receipt.attempt_durability is D.UNKNOWN
+    source.close()
+    drive(core, lambda: prior.complete)
+    assert prior.physical.retired and not getattr(source, f"_{kind}_attempts")
+    inspector = ConversationStore(app_root=source._app_root)
+    owners.append(inspector)
+    if kind == "initial":
+        assert not inspector.start_initial_inspection(source, prior.receipt).result(10).ready
+    else:
+        assert inspector.start().result(10).ready
+    return source, core, ticket, request, operation, op, prior, inspector
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("corruption", ["character", "target", "command", "receipt", "receipt_attempt", "tracking"])
+@pytest.mark.parametrize("allocation_failure", [False, True])
+def test_retired_unknown_reconciliation_latches_before_exception_and_survives_repair(
+        stores, monkeypatch, kind, corruption, allocation_failure):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    aid = prior.physical.attempt_id
+    command = core._command(core._record(ticket), operation)
+    commands = getattr(source, f"_unknown_{kind}_commands")
+    receipts = getattr(source, f"_unknown_{kind}_receipts")
+    tracking = source._turn_tracking[aid]
+    original_receipt = prior.receipt
+    root = inspector._app_root
+    method = f"reconcile_unknown_{kind}"
+    submit = getattr(inspector, method)
+    propagated = []
+
+    class NoNewLatchEntries(set):
+        def add(self, value):
+            raise MemoryError("synthetic diagnostic latch allocation failure")
+
+    monkeypatch.setattr(source, "_turn_evidence_mismatches", NoNewLatchEntries())
+
+    def corrupt_then_submit(value, previous, receipt, **kwargs):
+        if corruption == "character":
+            commands[aid] = replace(command, character_id="other")
+        elif corruption == "target":
+            inspector._app_root = root / "other"
+        elif corruption == "command":
+            commands[aid] = (replace(command, user_text="different", user_utf8_bytes=9) if kind == "initial" else
+                             replace(command, assistant_text="different", assistant_utf8_bytes=9))
+        elif corruption == "receipt":
+            receipts[aid] = replace(receipt, owner_session_id="0" * 32)
+        elif corruption == "receipt_attempt":
+            receipt = replace(receipt, attempt_id="0" * 32)
+        else:
+            del source._turn_tracking[aid]
+        try:
+            return submit(value, previous, receipt, **kwargs)
+        except Exception as exc:
+            propagated.append(type(exc))
+            raise
+
+    monkeypatch.setattr(inspector, method, corrupt_then_submit)
+    old_new = StorageEvidenceMismatch.__new__
+    failures = []
+
+    def fail_new(cls, *args, **kwargs):
+        if not failures:
+            failures.append(True)
+            raise MemoryError("single-shot typed mismatch allocation failure")
+        return old_new(cls, *args, **kwargs)
+
+    if allocation_failure:
+        monkeypatch.setattr(StorageEvidenceMismatch, "__new__", staticmethod(fail_new))
+    core.request_reconciliation(ticket, operation, inspector)
+    monkeypatch.setattr(StorageEvidenceMismatch, "__new__", old_new)
+    reconciliation = op.reconciliations[0]
+    assert propagated == [MemoryError if allocation_failure else StorageEvidenceMismatch]
+    assert reconciliation.submission_owner.evidence_mismatch
+    assert reconciliation.future is None and not reconciliation.complete
+    assert not source._turn_evidence_mismatches
+    if corruption != "tracking":
+        assert tracking.evidence_mismatch and source.turn_evidence_mismatch(aid)
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    commands[aid], receipts[aid] = command, original_receipt
+    source._turn_tracking[aid] = tracking
+    inspector._app_root = root
+    monkeypatch.setattr(inspector, method, submit)
+    core.cancel(ticket)
+    core.shutdown()
+    for _ in range(3):
+        core.advance()
+        with pytest.raises(ValueError):
+            core.request_reconciliation(ticket, operation, inspector)
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.progress is P.BLOCKED
+    assert view.logical_outcome is L.UNRESOLVED and not view.retired and not op.confirmed
+    if kind == "initial":
+        assert view.materialization is M.UNCONFIRMED and not core._record(ticket).terminal.writes
+    assert not core.record_provider_entry(ticket, request)
+    assert op.additional_retries == 0 and len(op.writes) == 1
+    assert inspector.observe().pending_physical_work == 0
+    inspector.close()
+    assert inspector.observe().physically_closed and not core.observe().settled
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["validation", "method_lookup", "future", "job", "queue_before"])
+@pytest.mark.parametrize("redrive", ["advance", "explicit"])
+@pytest.mark.parametrize("failure_count", [1, 3])
+def test_reconciliation_proven_presubmission_failure_redrives_same_obligation(
+        stores, monkeypatch, kind, boundary, redrive, failure_count):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    submitted = []
+    queue = inspector._thread.commands
+    put = queue.put
+
+    def count_put(job, *args, **kwargs):
+        if isinstance(job, (storage._InspectInitialJob, storage._InspectTerminalJob)):
+            submitted.append(job)
+        return put(job, *args, **kwargs)
+
+    monkeypatch.setattr(queue, "put", count_put)
+    if boundary == "validation":
+        target, name = core, "_validate_receipt"
+    elif boundary == "method_lookup":
+        target, name = ConversationStore, "__getattribute__"
+    elif boundary == "future":
+        target, name = storage, "Future"
+    elif boundary == "job":
+        target, name = storage, f"_{kind}_result"
+    else:
+        target, name = queue, "put"
+    original = getattr(target, name)
+    faults = [failure_count]
+    # Exhausted business write retries cannot prevent mutation-free redrive.
+    op.additional_retries = 2
+    database = source._app_root / "conversations/conversations.sqlite3"
+    image = database.read_bytes()
+
+    def fail_before_acceptance(*args, **kwargs):
+        applies = (boundary != "method_lookup" or
+                   (args[0] is inspector and args[1] == f"reconcile_unknown_{kind}"))
+        if applies and faults[0]:
+            faults[0] -= 1
+            raise MemoryError("synthetic proven pre-submission failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, fail_before_acceptance)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    submission = reconciliation.submission_owner
+    for _ in range(failure_count):
+        assert reconciliation.failed and not reconciliation.complete and reconciliation.future is None
+        assert not submission.accepted and not submission.acceptance_uncertain
+        assert inspector.observe().pending_physical_work == 0 and not submitted
+        observation = core.observe()
+        assert observation.retry_or_reconciliation_pending and not observation.settled
+        assert observation.pending_physical_work == 0 and observation.unresolved_logical_tickets == 1
+        if not faults[0]:
+            break
+        if redrive == "advance":
+            core.advance()
+        else:
+            core.request_reconciliation(ticket, operation, inspector)
+    assert faults == [0] and op.reconciliations == [reconciliation]
+    monkeypatch.setattr(target, name, original)
+    if redrive == "explicit":
+        core.request_reconciliation(ticket, operation, inspector)
+    drive(core, lambda: reconciliation.complete)
+    assert len(submitted) == 1 and op.reconciliations == [reconciliation]
+    assert reconciliation.ingested and op.confirmed and not reconciliation.failed
+    assert op.additional_retries == 2 and len(op.writes) == 1
+    assert database.read_bytes() == image
+    assert prior.receipt.attempt_durability is D.UNKNOWN
+    assert core.inspect(ticket).block is not B.EVIDENCE_MISMATCH
+    if kind == "terminal":
+        assert core.inspect(ticket).retired and core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+    else:
+        assert not core.record_provider_entry(ticket, request) and not core._record(ticket).terminal.writes
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["queue_after", "wake", "api_return", "uncertain_return"])
+@pytest.mark.parametrize("closing", [False, True])
+def test_reconciliation_accepted_or_uncertain_failure_recovers_existing_future_without_duplicate(
+        stores, monkeypatch, kind, boundary, closing):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    queue = inspector._thread.commands
+    put = queue.put
+    submitted = []
+    blocked, release = Event(), Event()
+    inspect_name = f"_inspect_{kind}"
+    inspect = getattr(storage, inspect_name)
+
+    def held_inspection(*args, **kwargs):
+        blocked.set()
+        assert release.wait(10)
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(storage, inspect_name, held_inspection)
+
+    def queue_fault(job, *args, **kwargs):
+        if isinstance(job, (storage._InspectInitialJob, storage._InspectTerminalJob)):
+            submitted.append(job)
+            if boundary in ("queue_after", "wake"):
+                # Fail inside _put's post-append accounting, before notify.
+                class FailingGeneration(int):
+                    def __add__(self, value):
+                        queue.generation = int(self)
+                        raise MemoryError("synthetic accepted queue accounting failure")
+                queue.generation = FailingGeneration(queue.generation)
+        return put(job, *args, **kwargs)
+
+    monkeypatch.setattr(queue, "put", queue_fault)
+    if boundary == "wake":
+        wake = queue._wake_accepted
+        failures = [1]
+
+        def fail_wake_once():
+            if failures[0]:
+                failures[0] -= 1
+                raise MemoryError("synthetic accepted notification failure")
+            wake()
+
+        monkeypatch.setattr(queue, "_wake_accepted", fail_wake_once)
+    method = f"reconcile_unknown_{kind}"
+    submit = getattr(inspector, method)
+
+    def return_fault(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        if boundary == "uncertain_return":
+            kwargs["submission_owner"].accepted = False
+            kwargs["submission_owner"].acceptance_uncertain = True
+        raise MemoryError("synthetic lost accepted API return")
+
+    if boundary not in ("queue_after", "wake"):
+        monkeypatch.setattr(inspector, method, return_fault)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    future = reconciliation.future
+    close_thread = None
+    close_errors = []
+
+    def close_inspector():
+        try:
+            inspector.close()
+        except Exception as exc:
+            close_errors.append(exc)
+
+    try:
+        assert future is reconciliation.submission_owner.future and future is not None
+        core.advance()  # Re-notify an accepted queue whose first wake also failed.
+        assert blocked.wait(10)
+        assert len(submitted) == 1 and inspector.observe().pending_physical_work
+        core.cancel(ticket)
+        core.shutdown()
+        core.request_reconciliation(ticket, operation, inspector)
+        core.advance()
+        assert reconciliation.future is future and not reconciliation.complete and len(submitted) == 1
+        if closing:
+            close_thread = Thread(target=close_inspector)
+            close_thread.start()
+            deadline = monotonic() + 5
+            while inspector.phase is not StoragePhase.CLOSING and monotonic() < deadline:
+                Event().wait(0.001)
+            assert inspector.phase is StoragePhase.CLOSING
+            core.advance()
+            assert not reconciliation.complete and reconciliation.future is future
+    finally:
+        release.set()
+        if close_thread is not None:
+            close_thread.join(10)
+            assert not close_thread.is_alive() and not close_errors
+    drive(core, lambda: reconciliation.complete)
+    assert reconciliation.result is Future.result(future, 0)
+    assert reconciliation.ingested and len(submitted) == 1 and op.confirmed
+    assert op.additional_retries == 0 and len(op.writes) == 1
+    assert prior.receipt.attempt_durability is D.UNKNOWN and not core.record_provider_entry(ticket, request)
+    assert core.inspect(ticket).logical_outcome is (L.TERMINAL_COMMITTED if kind == "terminal" else L.UNRESOLVED)
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("published", [False, True])
+def test_reconciliation_closed_store_publication_failure_keeps_obligation(stores, monkeypatch, kind, published):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    inspector.close()
+    core.cancel(ticket)
+    core.shutdown()
+    set_result = Future.set_result
+    faults = [1]
+
+    def fail_once(future, result):
+        if faults[0]:
+            faults[0] -= 1
+            if published:
+                set_result(future, result)
+            raise MemoryError("synthetic blocked publication failure")
+        return set_result(future, result)
+
+    monkeypatch.setattr(Future, "set_result", fail_once)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    future = reconciliation.future
+    assert (future is not None) is published
+    assert not reconciliation.complete and not op.confirmed
+    core.advance()
+    assert reconciliation.complete and reconciliation.ingested
+    assert op.reconciliations == [reconciliation] and op.reconciliation_required
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not core.inspect(ticket).retired
+    assert core.observe().pending_physical_work == 0 and not core.observe().settled
+    assert op.additional_retries == 0 and prior.receipt.attempt_durability is D.UNKNOWN
+    if published:
+        assert reconciliation.result is Future.result(future, 0)
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_reconciliation_unknown_adapter_acceptance_without_future_never_resubmits(stores, monkeypatch, kind):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    calls = []
+
+    def uncertain(*args, **kwargs):
+        calls.append(kwargs["submission_owner"])
+        raise MemoryError("synthetic unprovable adapter acceptance")
+
+    monkeypatch.setattr(inspector, f"reconcile_unknown_{kind}", uncertain)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    assert reconciliation.submission_owner.acceptance_uncertain and reconciliation.future is None
+    core.cancel(ticket)
+    core.shutdown()
+    inspector.close()
+    for _ in range(3):
+        core.request_reconciliation(ticket, operation, inspector)
+        core.advance()
+    assert calls == [reconciliation.submission_owner] and not reconciliation.complete
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not core.inspect(ticket).retired
+    assert core.observe().pending_physical_work and core.observe().retry_or_reconciliation_pending
+    assert op.additional_retries == 0 and len(op.writes) == 1
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_reconciliation_registration_reentry_uses_same_obligation(stores, monkeypatch, kind):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    method = f"reconcile_unknown_{kind}"
+    submit = getattr(inspector, method)
+    calls = []
+
+    def reenter(*args, **kwargs):
+        calls.append(kwargs["submission_owner"])
+        core.request_reconciliation(ticket, operation, inspector)
+        core.cancel(ticket)
+        core.shutdown()
+        core.advance()
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(inspector, method, reenter)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    drive(core, lambda: reconciliation.complete)
+    assert calls == [reconciliation.submission_owner] and op.reconciliations == [reconciliation]
+    assert reconciliation.ingested and op.confirmed and op.additional_retries == 0
+    assert core.inspect(ticket).logical_outcome is (L.TERMINAL_COMMITTED if kind == "terminal" else L.UNRESOLVED)
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("corruption", ["future", "attempt_id"])
+@pytest.mark.parametrize("allocation_failure", [False, True])
+def test_reconciliation_submission_owner_contradiction_blocks_after_repair(
+        stores, monkeypatch, kind, corruption, allocation_failure):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    method = f"reconcile_unknown_{kind}"
+    submit = getattr(inspector, method)
+    originals = []
+
+    def replace_return(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        result = Future.result(future, 10)
+        originals.append(result)
+        if corruption == "future":
+            other = Future()
+            other.set_result(result)
+            return other
+        with future._condition:
+            future._result = replace(result, receipt=replace(result.receipt, attempt_id="0" * 32))
+        return future
+
+    monkeypatch.setattr(inspector, method, replace_return)
+    old_new = StorageEvidenceMismatch.__new__
+    failures = []
+
+    def fail_new(cls, *args, **kwargs):
+        if not failures:
+            failures.append(True)
+            raise MemoryError("single-shot inspection owner mismatch allocation failure")
+        return old_new(cls, *args, **kwargs)
+
+    if allocation_failure:
+        monkeypatch.setattr(StorageEvidenceMismatch, "__new__", staticmethod(fail_new))
+    core.request_reconciliation(ticket, operation, inspector)
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    if allocation_failure:
+        assert failures == [True]
+    monkeypatch.setattr(StorageEvidenceMismatch, "__new__", old_new)
+    reconciliation = op.reconciliations[0]
+    future = reconciliation.submission_owner.future
+    if future is not None:
+        with future._condition:
+            future._result = originals[0]
+    for _ in range(3):
+        core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not core.inspect(ticket).retired
+    assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not op.confirmed
+    assert not core.record_provider_entry(ticket, request) and op.additional_retries == 0
+    inspector.close()
+    assert inspector.observe().physically_closed and not core.observe().settled
+
+
 def test_duplicate_notification_callback_failure_and_close_race_keep_ownership(stores, monkeypatch):
     entered, release, close_done = Event(), Event(), Event()
     make, _ = stores
@@ -957,12 +1396,12 @@ def test_cancelled_reconciliation_can_be_redriven_without_write_retry_or_budget_
     inspector = FakeStore()
     cancelled = Future()
     cancelled.cancel()
-    inspector.reconcile_unknown_initial = lambda *args: cancelled
+    inspector.reconcile_unknown_initial = lambda *args, **kwargs: cancelled
     core.request_reconciliation(ticket, O.INITIAL, inspector)
     core.advance()
     assert core.inspect(ticket).logical_outcome is L.UNRESOLVED
     assert core.inspect(ticket).initial_additional_retries == 0
-    inspector.reconcile_unknown_initial = lambda command, *args: completed_initial_reconciliation(inspector, command)
+    inspector.reconcile_unknown_initial = lambda command, *args, **kwargs: completed_initial_reconciliation(inspector, command)
     core.request_reconciliation(ticket, O.INITIAL, inspector)
     core.advance()
     assert core.inspect(ticket).retired

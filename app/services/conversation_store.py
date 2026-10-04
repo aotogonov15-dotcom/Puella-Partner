@@ -177,6 +177,25 @@ class TerminalSubmission:
     future: Future[TerminalResult]
 
 
+@dataclass(slots=True)
+class TurnReconciliationSubmission:
+    """Preallocated owner across inspection submission and lost API returns.
+
+    Only a proven unaccepted submission may be redriven. The queue publishes
+    acceptance before its accounting/notification can fail. A foreign adapter
+    that cannot prove rejection leaves acceptance_uncertain set and retains
+    its Future here before accepting any physical work.
+    """
+
+    prior_attempt_id: str
+    result_owner: object | None = None
+    evidence_mismatch: bool = False
+    future: Future | None = None
+    attempt_id: str | None = None
+    accepted: bool = False
+    acceptance_uncertain: bool = False
+
+
 class _TerminalFuture(Future[TerminalResult]):
     def __init__(self, acknowledge: Callable[[TerminalResult, object | None], None]) -> None:
         super().__init__()
@@ -1379,6 +1398,7 @@ class _InspectInitialJob:
     attempt_id: str
     future: Future[InitialResult]
     fallback: InitialResult
+    submission_owner: TurnReconciliationSubmission | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1396,6 +1416,7 @@ class _InspectTerminalJob:
     attempt_id: str
     future: Future[TerminalResult]
     fallback: TerminalResult
+    submission_owner: TurnReconciliationSubmission | None = None
 
 
 def _terminal_fallback(job: _TerminalJob, durability: AttemptDurability,
@@ -1462,6 +1483,8 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         if admission is not None:
             admission.accepted = True
             admission.attempt.state = AttemptState.QUEUED
+        if isinstance(job, (_InspectInitialJob, _InspectTerminalJob)) and job.submission_owner is not None:
+            job.submission_owner.accepted = True
         # Updating an integer can allocate. Do it only after exact admission
         # ownership is published, so failure cannot roll back an accepted job.
         self.generation += 1
@@ -3174,61 +3197,127 @@ class ConversationStore:
 
     def reconcile_unknown_terminal(self, command: TerminalTurnCommand,
                                    prior_store: ConversationStore,
-                                   prior_receipt: TerminalReceipt) -> Future[TerminalResult]:
-        if type(command) is not TerminalTurnCommand:
-            raise InvalidTerminalCommand("command must be TerminalTurnCommand")
-        command.validate()
-        if prior_store is self or prior_store.phase is not StoragePhase.CLOSED:
-            raise RuntimeError("original terminal owner is not physically closed")
-        if (prior_store._unknown_terminal_receipts.get(prior_receipt.attempt_id) != prior_receipt
-                or prior_store._unknown_terminal_commands.get(prior_receipt.attempt_id) != command):
-            raise StorageEvidenceMismatch("unknown receipt does not bind to original terminal command")
-        attempt_id = uuid4().hex
-        future: Future[TerminalResult] = Future()
-        with self._lock:
-            self._advance_obligation_generation_locked()
-            if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
-                    and self._thread is not None and self._store_id == command.expected_store_id):
-                self._thread.commands.put(_InspectTerminalJob(
-                    command, attempt_id, future, _terminal_result(
-                        command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
-                        TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
-                        TerminalReason.RECOVERY_REQUIRED, WriteStage.PRECHECK)))
-                return future
-        future.set_result(_terminal_result(
-            command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
-            TerminalEvidence.UNDETERMINED, TerminalInterpretation.UNRESOLVED,
-            TerminalReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
-        return future
+                                   prior_receipt: TerminalReceipt, *,
+                                   submission_owner: TurnReconciliationSubmission | None = None) -> Future[TerminalResult]:
+        return self._reconcile_unknown_turn(command, prior_store, prior_receipt, initial=False,
+                                            submission_owner=submission_owner)
 
     def reconcile_unknown_initial(self, command: InitialTurnCommand,
                                   prior_store: ConversationStore,
-                                  prior_receipt: InitialReceipt) -> Future[InitialResult]:
-        if type(command) is not InitialTurnCommand:
-            raise InvalidInitialCommand("command must be InitialTurnCommand")
-        command.validate()
+                                  prior_receipt: InitialReceipt, *,
+                                  submission_owner: TurnReconciliationSubmission | None = None) -> Future[InitialResult]:
+        return self._reconcile_unknown_turn(command, prior_store, prior_receipt, initial=True,
+                                            submission_owner=submission_owner)
+
+    def _validate_unknown_turn_reconciliation(self, command, prior_store, prior_receipt,
+                                              submission, *, initial) -> None:
+        # Resolve the original accepted owner using the reserved ID, not a
+        # possibly corrupted receipt. Tracking survives retirement; the exact
+        # reconciliation slot also survives missing/repaired registries.
+        aid = submission.prior_attempt_id
+        with prior_store._lock:
+            try:
+                if submission.evidence_mismatch or prior_store._turn_tracking.get(aid) is None:
+                    submission.evidence_mismatch = True
+                    prior_store._latch_turn_evidence_mismatch_locked(aid)
+                    raise StorageEvidenceMismatch("original reconciliation owner provenance is missing or contradictory")
+                prior_store._require_result_owner_locked(aid, submission.result_owner)
+                validate_turn_receipt(command, prior_receipt, prior_store._owner_session_id, aid,
+                                      mismatch_state=submission)
+                receipts = prior_store._unknown_initial_receipts if initial else prior_store._unknown_terminal_receipts
+                commands = prior_store._unknown_initial_commands if initial else prior_store._unknown_terminal_commands
+                tracking = prior_store._turn_tracking.get(aid)
+                if (tracking is None or tracking.logical_identity != command.logical_identity
+                        or receipts.get(aid) != prior_receipt or commands.get(aid) != command
+                        or prior_receipt.attempt_durability is not AttemptDurability.UNKNOWN
+                        or self._app_root != prior_store._app_root):
+                    submission.evidence_mismatch = True
+                    raise StorageEvidenceMismatch("unknown receipt does not bind to original Turn command/target")
+            finally:
+                # Validators latch before typed exception construction, even
+                # when that construction raises MemoryError. Use the same
+                # admission-aware lookup/latch as normal write/result paths.
+                if submission.evidence_mismatch:
+                    prior_store._latch_turn_evidence_mismatch_locked(aid)
+
+    def _reconcile_unknown_turn(self, command, prior_store, prior_receipt, *, initial,
+                                submission_owner):
+        submission = submission_owner
+        if submission is None:
+            submission = TurnReconciliationSubmission(prior_receipt.attempt_id)
+        if submission.accepted or (submission.acceptance_uncertain and submission.future is not None):
+            return submission.future
+        # Entry into this implementation proves that no job has been accepted
+        # yet. All validation/allocation below precedes the queue boundary.
+        submission.acceptance_uncertain = False
+        expected = InitialTurnCommand if initial else TerminalTurnCommand
+        if type(command) is not expected:
+            error = InvalidInitialCommand if initial else InvalidTerminalCommand
+            raise error("invalid Turn command type")
         if prior_store is self or prior_store.phase is not StoragePhase.CLOSED:
-            raise RuntimeError("original initial owner is not physically closed")
-        if (prior_store._unknown_initial_receipts.get(prior_receipt.attempt_id) != prior_receipt
-                or prior_store._unknown_initial_commands.get(prior_receipt.attempt_id) != command):
-            raise StorageEvidenceMismatch("unknown receipt does not bind to original initial command")
+            raise RuntimeError("original Turn owner is not physically closed")
+        self._validate_unknown_turn_reconciliation(command, prior_store, prior_receipt, submission, initial=initial)
+        command.validate()
         attempt_id = uuid4().hex
-        future: Future[InitialResult] = Future()
+        future = Future()
+        result = _initial_result if initial else _terminal_result
+        evidence = InitialEvidence if initial else TerminalEvidence
+        interpretation = InitialInterpretation if initial else TerminalInterpretation
+        reason = InitialReason if initial else TerminalReason
+        job_type = _InspectInitialJob if initial else _InspectTerminalJob
         with self._lock:
             self._advance_obligation_generation_locked()
             if (self._phase in (StoragePhase.READY, StoragePhase.INSPECTION)
                     and self._thread is not None and self._store_id == command.expected_store_id):
-                self._thread.commands.put(_InspectInitialJob(
-                    command, attempt_id, future, _initial_result(
-                        command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
-                        InitialEvidence.UNDETERMINED, InitialInterpretation.UNRESOLVED,
-                        InitialReason.RECOVERY_REQUIRED, WriteStage.PRECHECK)))
+                job = job_type(command, attempt_id, future, result(
+                    command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
+                    evidence.UNDETERMINED, interpretation.UNRESOLVED,
+                    reason.RECOVERY_REQUIRED, WriteStage.PRECHECK), submission)
+                submission.future = future
+                submission.attempt_id = attempt_id
+                submission.acceptance_uncertain = True
+                queue = self._thread.commands
+                try:
+                    queue.put(job)
+                except BaseException:
+                    if submission.accepted:
+                        # Append already transferred ownership. Wake the exact
+                        # accepted job without another submission.
+                        queue._wake_accepted()
+                    else:
+                        # _OwnedCommandQueue stamps acceptance immediately
+                        # after deque append, before any fallible bookkeeping.
+                        submission.acceptance_uncertain = False
+                        submission.future = None
+                    raise
+                submission.acceptance_uncertain = False
                 return future
-        future.set_result(_initial_result(
+        blocked = result(
             command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
-            InitialEvidence.UNDETERMINED, InitialInterpretation.UNRESOLVED,
-            InitialReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
+            evidence.UNDETERMINED, interpretation.UNRESOLVED,
+            reason.RECOVERY_BLOCKED, WriteStage.PRECHECK)
+        submission.future = future
+        submission.attempt_id = attempt_id
+        # Publication/callback failure must reuse this exact Future as well.
+        submission.acceptance_uncertain = True
+        try:
+            future.set_result(blocked)
+        except BaseException:
+            if not Future.done(future):
+                # No physical job exists and nothing was published: this is
+                # proven pre-submission failure, even on a closed store.
+                submission.future = None
+                submission.acceptance_uncertain = False
+            raise
+        submission.acceptance_uncertain = False
         return future
+
+    def recover_reconciliation_submission(self, submission: TurnReconciliationSubmission) -> None:
+        """Re-notify accepted/uncertain inspection work without enqueueing."""
+        with self._lock:
+            if ((submission.accepted or submission.acceptance_uncertain)
+                    and self._thread is not None and not self._thread_returned):
+                self._thread.commands._wake_accepted()
 
     def reconcile_unknown_create(self, command: CreateConversationCommand,
                                  prior_store: ConversationStore, prior_receipt: CreateReceipt) -> Future[CreateReceipt]:

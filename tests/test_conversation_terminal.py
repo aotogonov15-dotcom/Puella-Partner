@@ -445,8 +445,6 @@ def test_unknown_reconciliation_is_read_only_and_preserves_old_receipt(tmp_path,
         assert not inspector.start_terminal_inspection(owner, unknown.receipt).result(10).ready
         assert inspector.phase is StoragePhase.INSPECTION
         assert submit(inspector, value).receipt.reason is R.ADMISSION_CLOSED
-    with pytest.raises(ValueError):
-        inspector.reconcile_unknown_terminal(replace(value, assistant_text="other", assistant_utf8_bytes=5), owner, unknown.receipt)
     observed = inspector.reconcile_unknown_terminal(value, owner, unknown.receipt).result(10)
     expected = {
         "exact": (E.CONFIRMED, R.EXACT_REPLAY, TurnObservation.SUCCEEDED),
@@ -462,6 +460,12 @@ def test_unknown_reconciliation_is_read_only_and_preserves_old_receipt(tmp_path,
     assert unknown.receipt.attempt_durability is D.UNKNOWN
     assert threads and all(t != get_ident() for t in threads)
     assert statements and all(s.split()[0] in ("BEGIN", "SELECT", "ROLLBACK") for s in statements)
+    assert rows(app) == before and database(app).read_bytes() == image
+    with pytest.raises(storage.StorageEvidenceMismatch):
+        inspector.reconcile_unknown_terminal(replace(value, assistant_text="other", assistant_utf8_bytes=5), owner, unknown.receipt)
+    assert owner.turn_evidence_mismatch(unknown.receipt.attempt_id)
+    with pytest.raises(storage.StorageEvidenceMismatch):
+        inspector.reconcile_unknown_terminal(value, owner, unknown.receipt)
     assert rows(app) == before and database(app).read_bytes() == image
     inspector.close()
 
