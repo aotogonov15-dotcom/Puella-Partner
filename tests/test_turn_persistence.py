@@ -5328,3 +5328,474 @@ def test_normal_write_failure_before_acquisition_uses_only_reserved_fallback(
     assert op.writes[0].receipt is exact.receipt and not op.reconciliation_required
     assert len(op.writes) == 1 and op.additional_retries == 0 and core.next_retry_at() is None
     store.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["tracking", "receipt", "command", "multiple", "receipt_after"])
+@pytest.mark.parametrize("redrive", ["close", "advance_shutdown"])
+def test_unknown_partial_retention_redrives_exact_result_and_missing_registrations(
+        stores, monkeypatch, kind, boundary, redrive):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    connect = storage._connect
+    resource_closes, owner_releases = [], []
+
+    class Connection:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def close(self):
+            self.inner.close()
+            resource_closes.append(QThread.currentThread())
+
+    release_owner = storage._ExclusiveOwner.release
+
+    def release_exclusive(owner):
+        release_owner(owner)
+        owner_releases.append(QThread.currentThread())
+
+    # Observe actual cleanup while registration is still failing, rather than
+    # treating the logical/result barrier as proof of SQLite settlement.
+    from PySide6.QtCore import QThread
+    monkeypatch.setattr(storage, "_connect", lambda *a, **kw: Connection(connect(*a, **kw)))
+    monkeypatch.setattr(storage._ExclusiveOwner, "release", release_exclusive)
+    make, owners = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "synthetic final", complete=True, exact_live=True)
+    closed_before, released_before = len(resource_closes), len(owner_releases)
+    fault = [True]
+    calls = {"tracking": 0, "receipt": 0, "command": 0}
+    successes = {"tracking": [], "receipt": [], "command": []}
+    entered, proceed = Event(), Event()
+    exact_results, jobs, fallback_calls = [], [], []
+    execute = getattr(storage, f"_execute_{kind}")
+    track = source._track_turn_result_locked
+    fallback = getattr(storage, f"_{kind}_fallback")
+
+    def capture_execution(*args, **kwargs):
+        result, incident = execute(*args, **kwargs)
+        exact_results.append(result)
+        jobs.append(source._thread._active_job)
+        entered.set()
+        assert proceed.wait(10)
+        return result, incident
+
+    def should_fail(step):
+        calls[step] += 1
+        if not fault[0]:
+            return False
+        if boundary == "multiple":
+            return step == "command" or calls[step] <= 2
+        if boundary == "receipt_after":
+            return step == "receipt" or step == "command"
+        return step == boundary
+
+    def tracking(aid, result):
+        if should_fail("tracking"):
+            raise MemoryError("synthetic tracking registration failure")
+        track(aid, result)
+        successes["tracking"].append(result)
+
+    class RegistrationMap(dict):
+        def __init__(self, step, original):
+            super().__init__(original)
+            self.step = step
+
+        def __setitem__(self, aid, value):
+            if value is None:  # Admission reserves empty slots before execution.
+                return super().__setitem__(aid, value)
+            failing = should_fail(self.step)
+            if failing and not (boundary == "receipt_after" and self.step == "receipt"):
+                raise MemoryError("synthetic UNKNOWN registration failure")
+            super().__setitem__(aid, value)
+            successes[self.step].append(value)
+            if failing:
+                raise MemoryError("synthetic failure after successful registration")
+
+    def capture_fallback(*args, **kwargs):
+        fallback_calls.append(args)
+        return fallback(*args, **kwargs)
+
+    monkeypatch.setattr(storage, f"_execute_{kind}", capture_execution)
+    monkeypatch.setattr(storage, f"_{kind}_fallback", capture_fallback)
+    monkeypatch.setattr(source, "_track_turn_result_locked", tracking)
+    for step, suffix in (("receipt", "receipts"), ("command", "commands")):
+        name = f"_unknown_{kind}_{suffix}"
+        monkeypatch.setattr(source, name, RegistrationMap(step, getattr(source, name)))
+    armed[0] = True
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._op(core._record(ticket), operation)
+    run, = op.writes
+    submission = run.submission
+    aid = submission.attempt_id
+    thread = source._thread
+    try:
+        assert entered.wait(10)
+        exact, = exact_results
+        assert exact.receipt.attempt_durability is D.UNKNOWN
+        if redrive == "advance_shutdown":
+            assert submission.future.cancel()
+            core.shutdown()
+    finally:
+        proceed.set()
+    try:
+        assert source._settlement_attempt.wait(10)
+        # Exercise repeated failure after partial success at multiple boundaries.
+        for _ in range(4):
+            with pytest.raises(RuntimeError, match="physical close failed"):
+                source.close()
+        attempt = getattr(source, f"_{kind}_attempts")[aid]
+        assert attempt.result is exact and jobs[0].progress.acquired_result is exact
+        assert thread._active_job is jobs[0] and not attempt.retention_complete
+        assert not attempt.receipt_handed_off if kind == "initial" else not attempt.handed_off
+        assert not source.observe_turn_attempt(aid).retired and not run.ingested
+        assert not source.turn_evidence_mismatch(aid) and not fallback_calls
+        assert source.observe().pending_physical_work and source.observe().pending_handoffs
+        assert core.observe().unresolved_logical_tickets == 1 and not core.observe().settled
+        # Physical close and exclusive release already ran on the owner thread;
+        # the retained active job and unresolved barrier still prevent safe exit.
+        assert len(resource_closes) == closed_before + 1
+        assert len(owner_releases) == released_before + 1
+        assert resource_closes[-1] is thread and owner_releases[-1] is thread
+        if kind == "initial":
+            private = source._private_initial_history[aid]
+            assert private.physical_settled and not private.result_handed_off
+            assert private.raw_history is not None or private.history is not None
+        with pytest.raises(RuntimeError, match="retention is incomplete"):
+            getattr(source, f"collect_{kind}_result")(aid, result_owner=run.result_owner)
+        for _ in range(3):
+            core.advance()
+
+            assert core.inspect(ticket).block is not B.EVIDENCE_MISMATCH
+            assert not run.ingested and not run.complete
+        fault[0] = False
+        if redrive == "close":
+            with pytest.raises(RuntimeError, match="result delivery pending"):
+                source.close()
+            completed = (dict(calls), dict(successes))
+            for _ in range(3):
+                thread._fail_unexecuted(source, jobs[0])
+            assert completed == (calls, successes)
+            assert not source._turn_tracking[aid].receipt_handed_off
+        drive(core, lambda: attempt.retention_complete and source._turn_tracking[aid].receipt_handed_off)
+        source.close()
+        drive(core, lambda: run.complete)
+        assert attempt.retention_complete and attempt.tracking_retained
+        assert attempt.result is exact and run.receipt is exact.receipt
+        assert source.observe_turn_attempt(aid).complete
+        assert successes == {"tracking": [exact], "receipt": [exact.receipt], "command": [jobs[0].command]}
+        assert len(exact_results) == len(op.writes) == 1 and op.additional_retries == 0
+        assert not fallback_calls and not source.turn_evidence_mismatch(aid)
+        # Duplicate finalizer/advance calls cannot register or hand off again.
+        snapshot = (dict(calls), dict(successes), source._turn_tracking[aid].receipt_handed_off)
+        for _ in range(3):
+            thread._fail_unexecuted(source, jobs[0])
+            core.advance()
+        assert snapshot == (calls, successes, source._turn_tracking[aid].receipt_handed_off)
+        inspector = ConversationStore(app_root=source._app_root)
+        owners.append(inspector)
+        if kind == "initial":
+            assert not inspector.start_initial_inspection(source, exact.receipt).result(10).ready
+        else:
+            assert inspector.start().result(10).ready
+        database = source._app_root / "conversations/conversations.sqlite3"
+        image = database.read_bytes()
+        core.request_reconciliation(ticket, operation, inspector)
+        drive(core, lambda: op.reconciliations[0].complete)
+        assert op.confirmed and core.inspect(ticket).block is not B.EVIDENCE_MISMATCH
+        assert database.read_bytes() == image and run.receipt is exact.receipt
+        assert exact.receipt.attempt_durability is D.UNKNOWN and len(op.writes) == 1
+    finally:
+        fault[0] = False
+        # Ensure a failed assertion never strands the synthetic storage QThread.
+        if not source._physical_closed:
+            try:
+                source.close()
+            except RuntimeError:
+                pass
+        for _ in range(3):
+            core.advance()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("delivery_failure", [False, True])
+def test_unaccepted_rejection_partial_tracking_is_redriven_before_ingestion(
+        stores, monkeypatch, kind, delivery_failure):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.cancel(ticket)
+    write = getattr(source, f"write_{kind}_turn")
+    track = source._track_turn_result_locked
+    fault, acquired, tracked, submitted = [True], [], [], []
+    deliver = getattr(source, f"_deliver_{kind}_result")
+    delivery_fault = [delivery_failure]
+
+    def fail_delivery_entry(aid):
+        if delivery_fault[0]:
+            delivery_fault[0] = False
+            raise MemoryError("synthetic rejection delivery-helper entry failure")
+        return deliver(aid)
+
+    def close_before_write(command, **kwargs):
+        source.close()
+        submission = write(command, **kwargs)
+        submitted.append(submission)
+        return submission
+
+    def fail_tracking(aid, result):
+        acquired.append(result)
+        if fault[0]:
+            raise MemoryError("synthetic rejection tracking registration failure")
+        track(aid, result)
+        tracked.append(result)
+
+    monkeypatch.setattr(source, f"write_{kind}_turn", close_before_write)
+    monkeypatch.setattr(source, "_track_turn_result_locked", fail_tracking)
+    monkeypatch.setattr(source, f"_deliver_{kind}_result", fail_delivery_entry)
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._op(core._record(ticket), operation)
+    run, = op.writes
+    submission, = submitted
+    exact = acquired[0]
+    attempt = getattr(source, f"_{kind}_attempts")[submission.attempt_id]
+    try:
+        for _ in range(3):
+            core.advance()
+            assert attempt.result is exact and not attempt.retention_complete
+            assert not run.ingested and not run.complete and not submission.future.done()
+            assert core.inspect(ticket).block is not B.EVIDENCE_MISMATCH
+            assert not source.observe_turn_attempt(submission.attempt_id).retired
+        assert source.observe().physically_closed and source.observe().pending_handoffs
+        assert attempt.admission_rejected and not getattr(source, f"_{kind}_by_logical")
+        fault[0] = False
+        drive(core, lambda: run.complete)
+        assert attempt.retention_complete and tracked == [exact]
+        assert all(value is exact for value in acquired)
+        assert run.receipt is exact.receipt
+        if delivery_failure:
+            assert not submission.future.done()
+        else:
+            assert Future.result(submission.future, 0) is exact
+        assert exact.receipt.reason.value == "ADMISSION_CLOSED"
+        for _ in range(3):
+            source.recover_turn_result_retention(submission, result_owner=run.result_owner)
+            core.advance()
+        assert tracked == [exact] and len(submitted) == len(op.writes) == 1
+        assert not source.turn_evidence_mismatch(submission.attempt_id)
+    finally:
+        fault[0] = False
+        core.advance()
+
+
+def test_create_unknown_partial_retention_keeps_exact_receipt_until_registration(stores, monkeypatch):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, owners = stores
+    source = make()
+    fault, receipts, registered = [True], [], []
+    execute = storage._execute_create
+
+    def acquire(*args, **kwargs):
+        receipt, incident = execute(*args, **kwargs)
+        receipts.append(receipt)
+        return receipt, incident
+
+    class ReceiptMap(dict):
+        def __setitem__(self, aid, receipt):
+            if receipt is not None:
+                if fault[0]:
+                    raise MemoryError("synthetic create UNKNOWN registration failure")
+                registered.append(receipt)
+            super().__setitem__(aid, receipt)
+
+    monkeypatch.setattr(storage, "_execute_create", acquire)
+    monkeypatch.setattr(source, "_unknown_receipts", ReceiptMap(source._unknown_receipts))
+    armed[0] = True
+    command = CreateConversationCommand(source.store_id, ConversationId("b" * 32), "character", 101)
+    submission = source.create_conversation(command)
+    try:
+        assert source._settlement_attempt.wait(10)
+        attempt = source._create_attempts[submission.attempt_id]
+        exact, = receipts
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="physical close failed"):
+                source.close()
+            assert attempt.receipt is exact and not attempt.retention_complete
+            assert not attempt.handed_off and not submission.future.done()
+        with pytest.raises(RuntimeError, match="retention is incomplete"):
+            source.collect_create_result(submission.attempt_id)
+        fault[0] = False
+        with pytest.raises(RuntimeError, match="result delivery pending"):
+            source.close()
+        assert source.collect_create_result(submission.attempt_id) is exact
+        source.close()
+        assert attempt.retention_complete and registered == [exact] and receipts == [exact]
+        assert exact.attempt_durability is D.UNKNOWN
+        inspector = ConversationStore(app_root=source._app_root)
+        owners.append(inspector)
+        assert inspector.start().result(10).ready
+        observed = inspector.reconcile_unknown_create(command, source, exact).result(10)
+        assert observed.create_evidence is storage.CreateEvidence.CONFIRMED
+        assert exact.attempt_durability is D.UNKNOWN
+    finally:
+        fault[0] = False
+        if not source._physical_closed:
+            try:
+                source.close()
+            except RuntimeError:
+                pass
+        for aid in source.pending_create_results():
+            source.collect_create_result(aid)
+        source.close()
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["tracking_after", "command_after"])
+def test_unknown_retention_preserves_registration_that_succeeded_before_exception(
+        stores, monkeypatch, kind, boundary):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.cancel(ticket)
+    tracked, commands, acquired, holders = [], [], [], []
+    track, execute = source._track_turn_result_locked, getattr(storage, f"_execute_{kind}")
+
+    def tracking(aid, result):
+        track(aid, result)
+        tracked.append(result)
+        if boundary == "tracking_after":
+            raise MemoryError("synthetic failure after tracking settled")
+
+    class Commands(dict):
+        def __setitem__(self, aid, command):
+            super().__setitem__(aid, command)
+            if command is not None:
+                commands.append(command)
+                if boundary == "command_after":
+                    raise MemoryError("synthetic failure after command registration settled")
+
+    def acquire(*args, **kwargs):
+        result, incident = execute(*args, **kwargs)
+        acquired.append(result)
+        holders.append(getattr(source, f"_{kind}_attempts")[result.receipt.attempt_id])
+        return result, incident
+
+    monkeypatch.setattr(source, "_track_turn_result_locked", tracking)
+    registry = f"_unknown_{kind}_commands"
+    monkeypatch.setattr(source, registry, Commands(getattr(source, registry)))
+    monkeypatch.setattr(storage, f"_execute_{kind}", acquire)
+    armed[0] = True
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._op(core._record(ticket), operation)
+    run, = op.writes
+    drive(core, lambda: run.receipt is not None)
+    source.close()
+    drive(core, lambda: run.complete)
+    exact, = acquired
+    holder, = holders
+    assert holder.retention_complete and holder.tracking_retained and holder.result is exact
+    assert tracked == [exact] and commands == [holder.command]
+    assert run.receipt is exact.receipt and exact.receipt.attempt_durability is D.UNKNOWN
+    assert not source.turn_evidence_mismatch(exact.receipt.attempt_id) and op.additional_retries == 0
+    for _ in range(3):
+        core.advance()
+    assert tracked == [exact] and commands == [holder.command] and len(op.writes) == 1
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("evidence", ["receipts", "commands"])
+def test_conflicting_partial_retention_evidence_remains_persistent_mismatch(stores, monkeypatch, kind, evidence):
+    armed = [False]
+    uncertain_commit(monkeypatch, armed)
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.cancel(ticket)
+    entered, proceed = Event(), Event()
+    acquired = []
+    execute = getattr(storage, f"_execute_{kind}")
+
+    def acquire(*args, **kwargs):
+        result, incident = execute(*args, **kwargs)
+        acquired.append(result)
+        entered.set()
+        assert proceed.wait(10)
+        return result, incident
+
+    monkeypatch.setattr(storage, f"_execute_{kind}", acquire)
+    armed[0] = True
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._op(core._record(ticket), operation)
+    run, = op.writes
+    aid = run.submission.attempt_id
+    registry = getattr(source, f"_unknown_{kind}_{evidence}")
+    try:
+        assert entered.wait(10)
+        exact, = acquired
+        attempt = getattr(source, f"_{kind}_attempts")[aid]
+        expected = exact.receipt if evidence == "receipts" else attempt.command
+        conflicting = (replace(expected, owner_session_id="f" * 32) if evidence == "receipts"
+                       else replace(expected, character_id="conflicting character"))
+        with source._lock:
+            registry[aid] = conflicting
+    finally:
+        proceed.set()
+    try:
+        assert source._settlement_attempt.wait(10)
+        assert source.turn_evidence_mismatch(aid) and not attempt.retention_complete
+        core.advance()
+        assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not run.ingested
+        with pytest.raises(RuntimeError, match="physical close failed") as failure:
+            source.close()
+        assert isinstance(failure.value.__cause__, StorageEvidenceMismatch)
+        with source._lock:
+            registry[aid] = expected
+        with pytest.raises(RuntimeError, match="result delivery pending"):
+            source.close()
+        for _ in range(3):
+            core.advance()
+        assert source.observe().physically_closed and attempt.result is exact
+        assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not run.ingested
+        assert source.turn_evidence_mismatch(aid) and not source.observe_turn_attempt(aid).retired
+    finally:
+        with source._lock:
+            registry[aid] = expected
+        try:
+            source.close()
+        except RuntimeError:
+            pass

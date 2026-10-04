@@ -135,6 +135,7 @@ class _CreateAttempt:
     logical_identity: tuple[object, ConversationId]
     state: AttemptState = AttemptState.ADMITTED
     receipt: CreateReceipt | None = None
+    retention_complete: bool = False
     # Diagnostic only: holding/publication failure is not delivery return proof.
     delivery_failure: CreateReason | None = None
     handed_off: bool = False
@@ -164,6 +165,9 @@ class _InitialAttempt:
     logical_identity: tuple[InitialCommandKind, TurnId]
     state: AttemptState = AttemptState.ADMITTED
     result: InitialResult | None = None
+    # Acquisition, auxiliary registration and delivery are independent duties.
+    tracking_retained: bool = False
+    retention_complete: bool = False
     # Diagnostic only: holding/publication failure is not delivery return proof.
     delivery_failure: InitialReason | None = None
     receipt_handed_off: bool = False
@@ -223,6 +227,8 @@ class _TerminalAttempt:
     logical_identity: tuple[TerminalCommandKind, str]
     state: AttemptState = AttemptState.ADMITTED
     result: TerminalResult | None = None
+    tracking_retained: bool = False
+    retention_complete: bool = False
     delivery_failure: TerminalReason | None = None
     handed_off: bool = False
     evidence_mismatch: bool = False
@@ -261,6 +267,8 @@ def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
     # its result are still registered and retryable. A failure must not mark
     # the attempt RETIRED or discard its duplicate-admission reservation.
     attempt = attempts[attempt_id]
+    if not attempt.retention_complete:
+        raise RuntimeError("storage result retention is incomplete")
     if attempt.state is not AttemptState.DELIVERY_SETTLED:
         raise RuntimeError("storage delivery responsibility is still executing")
     if not admission_rejected and by_logical.get(logical_identity) != attempt_id:
@@ -1798,18 +1806,24 @@ class _StorageThread(QThread):
                     # This also recovers the exact dequeued job if either the
                     # execution frame or an earlier drain escaped. No business
                     # transaction is retried after the incident.
-                    self._drain_unexecuted(owner)
-                    if connection is not None:
-                        if connection.in_transaction:
-                            connection.rollback()
-                        connection.close()
-                        connection = None
-                    if exclusive is not None:
-                        exclusive.release()
-                        exclusive = None
+                    try:
+                        self._drain_unexecuted(owner)
+                    finally:
+                        # Mechanical retention/delivery failure keeps the job
+                        # and logical barrier, but must not hold SQLite resources
+                        # that can already be settled on this owner QThread.
+                        if connection is not None:
+                            if connection.in_transaction:
+                                connection.rollback()
+                            connection.close()
+                            connection = None
+                        if exclusive is not None:
+                            exclusive.release()
+                            exclusive = None
+                        with owner._lock:
+                            owner._settle_private_initial_history_locked()
                     with owner._lock:
                         owner._advance_obligation_generation_locked()
-                        owner._settle_private_initial_history_locked()
                         owner._physical_error = None
                         owner._physical_closed = True
                     owner._settlement_attempt.set()
@@ -1914,15 +1928,16 @@ class _StorageThread(QThread):
                 if attempt is None:
                     return
                 receipt = attempt.receipt
-                if attempt.state is AttemptState.DELIVERY_SETTLED:
+                if attempt.retention_complete and attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
-            if receipt is None:
-                receipt = job.fallback
-                if job.progress.stage is not WriteStage.PRECHECK:
-                    committed = job.progress.stage is WriteStage.COMMIT_CONFIRMED
-                    receipt = _create_fallback(
-                        job, AttemptDurability.COMMITTED if committed else AttemptDurability.UNKNOWN,
-                        CreateReason.NEW_COMMIT if committed else CreateReason.COMMIT_UNKNOWN)
+            if not attempt.retention_complete:
+                if receipt is None:
+                    receipt = job.fallback
+                    if job.progress.stage is not WriteStage.PRECHECK:
+                        committed = job.progress.stage is WriteStage.COMMIT_CONFIRMED
+                        receipt = _create_fallback(
+                            job, AttemptDurability.COMMITTED if committed else AttemptDurability.UNKNOWN,
+                            CreateReason.NEW_COMMIT if committed else CreateReason.COMMIT_UNKNOWN)
                 self._retain_create_result(owner, job.attempt_id, receipt)
             owner._deliver_create_result(job.attempt_id)
         elif isinstance(job, _InitialJob):
@@ -1932,7 +1947,7 @@ class _StorageThread(QThread):
                 if attempt is None:
                     return
                 result = attempt.result
-                if attempt.state is AttemptState.DELIVERY_SETTLED:
+                if attempt.retention_complete and attempt.state is AttemptState.DELIVERY_SETTLED:
                     return
             if result is None:
                 result = job.progress.acquired_result
@@ -1945,6 +1960,7 @@ class _StorageThread(QThread):
                         result = _initial_fallback(job, AttemptDurability.UNKNOWN,
                                                    InitialReason.COMMIT_UNKNOWN)
                     job.progress.acquired_result = result
+            if not attempt.retention_complete:
                 self._retain_initial_result(owner, job.attempt_id, result)
             with owner._lock:
                 owner._advance_obligation_generation_locked()
@@ -1955,7 +1971,8 @@ class _StorageThread(QThread):
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 attempt = owner._terminal_attempts.get(job.attempt_id)
-                if attempt is None or attempt.state is AttemptState.DELIVERY_SETTLED:
+                if attempt is None or (attempt.retention_complete
+                                       and attempt.state is AttemptState.DELIVERY_SETTLED):
                     return
                 result = attempt.result
             if result is None:
@@ -1968,6 +1985,7 @@ class _StorageThread(QThread):
                     elif job.progress.stage is not WriteStage.PRECHECK:
                         result = _terminal_fallback(job, AttemptDurability.UNKNOWN, TerminalReason.COMMIT_UNKNOWN)
                     job.progress.acquired_result = result
+            if not attempt.retention_complete:
                 self._retain_terminal_result(owner, job.attempt_id, result)
             owner._deliver_terminal_result(job.attempt_id)
         elif isinstance(job, (_InspectInitialJob, _InspectTerminalJob)):
@@ -2040,16 +2058,8 @@ class _StorageThread(QThread):
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 attempt = owner._terminal_attempts[attempt_id]
-                attempt.result = result
-                owner._track_turn_result_locked(attempt_id, result)
-                attempt.state = AttemptState.RESULT_HELD
                 attempt.delivery_failure = TerminalReason.RESULT_HOLDING_FAILED
-                if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
-                    owner._unknown_terminal_receipts[attempt_id] = result.receipt
-                    owner._unknown_terminal_commands[attempt_id] = attempt.command
-                else:
-                    owner._unknown_terminal_receipts.pop(attempt_id, None)
-                    owner._unknown_terminal_commands.pop(attempt_id, None)
+                owner._retain_turn_result_locked(attempt_id, result)
             owner._fail_closed()
             return True
 
@@ -2062,16 +2072,8 @@ class _StorageThread(QThread):
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 attempt = owner._initial_attempts[attempt_id]
-                attempt.result = result
-                owner._track_turn_result_locked(attempt_id, result)
-                attempt.state = AttemptState.RESULT_HELD
                 attempt.delivery_failure = InitialReason.RESULT_HOLDING_FAILED
-                if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
-                    owner._unknown_initial_receipts[attempt_id] = result.receipt
-                    owner._unknown_initial_commands[attempt_id] = attempt.command
-                else:
-                    owner._unknown_initial_receipts.pop(attempt_id, None)
-                    owner._unknown_initial_commands.pop(attempt_id, None)
+                owner._retain_turn_result_locked(attempt_id, result)
             owner._fail_closed()
             return True
 
@@ -2086,13 +2088,8 @@ class _StorageThread(QThread):
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 attempt = owner._create_attempts[attempt_id]
-                attempt.receipt = receipt
-                attempt.state = AttemptState.RESULT_HELD
                 attempt.delivery_failure = CreateReason.RESULT_HOLDING_FAILED
-                if receipt.attempt_durability is AttemptDurability.UNKNOWN:
-                    owner._unknown_receipts[attempt_id] = receipt
-                else:
-                    owner._unknown_receipts.pop(attempt_id, None)
+                owner._retain_create_receipt_locked(attempt_id, receipt)
             owner._fail_closed()
             return True
 
@@ -2393,6 +2390,10 @@ class ConversationStore:
             held = attempt.result
             if held is None:
                 raise LookupError("Turn result is not held")
+            if not attempt.retention_complete:
+                # A missing auxiliary registration during a mechanical failure
+                # is pending work, not contradictory evidence.
+                raise RuntimeError("Turn result retention is incomplete")
             sources = [held]
             if delivered is not _NO_DELIVERY:
                 sources.append(delivered)
@@ -2505,6 +2506,46 @@ class ConversationStore:
                 self._latch_turn_evidence_mismatch_locked(submission.attempt_id)
             raise StorageEvidenceMismatch("unknown submission type")
         return result
+
+    def recover_turn_result_retention(self, submission: InitialSubmission | TerminalSubmission, *,
+                                      result_owner=None) -> None:
+        """Redrive the same holder; never enqueue another business write.
+
+        Accepted work is resumed on its owner QThread. Unaccepted completion
+        holders have no worker job and can finish their registration here.
+        Publication/callbacks always run outside the storage lock.
+        """
+        rejected = False
+        with self._lock:
+            aid = submission.attempt_id
+            self._require_result_owner_locked(aid, result_owner)
+            attempt = self._turn_attempt_locked(aid)
+            if attempt is None or attempt.retention_complete:
+                return
+            self._validate_turn_owner_locked(aid, attempt)
+            if attempt.admission_rejected:
+                if attempt.result is None:
+                    return
+                self._retain_turn_result_locked(aid, attempt.result)
+                rejected = True
+            elif self._thread is not None and not self._thread_returned:
+                self._thread._settlement_retry.set()
+        if rejected:
+            try:
+                if type(submission) is InitialSubmission:
+                    self._deliver_initial_result(aid)
+                else:
+                    self._deliver_terminal_result(aid)
+            finally:
+                with self._lock:
+                    if attempt.state is AttemptState.RESULT_HELD:
+                        # A delivery-helper entry failure has no worker job to
+                        # finalize it. Settle that failed delivery, preserving
+                        # the fully retained holder for explicit collection.
+                        attempt.state = AttemptState.DELIVERY_SETTLED
+                        attempt.delivery_failure = (InitialReason.RESULT_DELIVERY_FAILED
+                            if type(submission) is InitialSubmission else TerminalReason.RESULT_DELIVERY_FAILED)
+                        self._advance_obligation_generation_locked()
 
     def acknowledge_turn_result(self, submission: InitialSubmission | TerminalSubmission, result, *,
                                 result_owner=None, history=_NO_DELIVERY) -> None:
@@ -2671,16 +2712,43 @@ class ConversationStore:
     def _hold_initial_result(self, attempt_id: str, result: InitialResult) -> None:
         with self._lock:
             self._advance_obligation_generation_locked()
-            attempt = self._initial_attempts[attempt_id]
-            attempt.state = AttemptState.RESULT_HELD
-            attempt.result = result
+            self._retain_turn_result_locked(attempt_id, result)
+
+    def _retain_turn_result_locked(self, attempt_id, result) -> None:
+        attempt = self._turn_attempt_locked(attempt_id)
+        if attempt.result is not None and attempt.result is not result:
+            self._latch_turn_evidence_mismatch_locked(attempt_id)
+            raise StorageEvidenceMismatch("acquired Turn result changed during retention")
+        # Own the exact result before any auxiliary registration can fail.
+        attempt.result = result
+        if attempt.retention_complete:
+            return
+        attempt.state = AttemptState.RESULT_HELD
+        if not attempt.tracking_retained:
             self._track_turn_result_locked(attempt_id, result)
-            if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
-                self._unknown_initial_receipts[attempt_id] = result.receipt
-                self._unknown_initial_commands[attempt_id] = attempt.command
-            else:
-                self._unknown_initial_receipts.pop(attempt_id, None)
-                self._unknown_initial_commands.pop(attempt_id, None)
+        initial = type(attempt) is _InitialAttempt
+        receipts = self._unknown_initial_receipts if initial else self._unknown_terminal_receipts
+        commands = self._unknown_initial_commands if initial else self._unknown_terminal_commands
+        if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
+            # Existing reserved None slots are pending registrations. Exact
+            # successful entries are left alone, including a write that raised
+            # after installing its value. Conflicts retain the persistent latch.
+            self._register_retained_turn_evidence_locked(attempt_id, receipts, result.receipt)
+            self._register_retained_turn_evidence_locked(attempt_id, commands, attempt.command)
+        else:
+            receipts.pop(attempt_id, None)
+            commands.pop(attempt_id, None)
+        attempt.retention_complete = True
+        self._advance_obligation_generation_locked()
+
+    def _register_retained_turn_evidence_locked(self, attempt_id, registry, value) -> None:
+        retained = registry.get(attempt_id)
+        if retained is value:
+            return
+        if retained is not None:
+            self._latch_turn_evidence_mismatch_locked(attempt_id)
+            raise StorageEvidenceMismatch("conflicting retained Turn evidence")
+        registry[attempt_id] = value
 
     def _settle_private_initial_history_locked(self) -> None:
         # Called only after the connection and exclusive owner are released.
@@ -2760,6 +2828,8 @@ class ConversationStore:
         with self._lock:
             self._advance_obligation_generation_locked()
             attempt = self._initial_attempts[attempt_id]
+            if not attempt.retention_complete:
+                raise RuntimeError("initial result retention is incomplete")
             attempt.state = AttemptState.DELIVERY_PENDING
             result, future = attempt.result, attempt.future
         assert result is not None
@@ -2839,13 +2909,22 @@ class ConversationStore:
     def _hold_create_result(self, attempt_id: str, receipt: CreateReceipt) -> None:
         with self._lock:
             self._advance_obligation_generation_locked()
-            attempt = self._create_attempts[attempt_id]
-            attempt.state = AttemptState.RESULT_HELD
-            attempt.receipt = receipt
-            if receipt.attempt_durability is AttemptDurability.UNKNOWN:
+            self._retain_create_receipt_locked(attempt_id, receipt)
+
+    def _retain_create_receipt_locked(self, attempt_id, receipt) -> None:
+        attempt = self._create_attempts[attempt_id]
+        if attempt.receipt is not None and attempt.receipt is not receipt:
+            raise StorageEvidenceMismatch("acquired create receipt changed during retention")
+        attempt.receipt = receipt
+        if attempt.retention_complete:
+            return
+        attempt.state = AttemptState.RESULT_HELD
+        if receipt.attempt_durability is AttemptDurability.UNKNOWN:
+            if self._unknown_receipts.get(attempt_id) is not receipt:
                 self._unknown_receipts[attempt_id] = receipt
-            else:
-                self._unknown_receipts.pop(attempt_id, None)
+        else:
+            self._unknown_receipts.pop(attempt_id, None)
+        attempt.retention_complete = True
 
     def _mark_terminal_state(self, attempt_id: str, state: AttemptState) -> None:
         with self._lock:
@@ -2855,16 +2934,7 @@ class ConversationStore:
     def _hold_terminal_result(self, attempt_id: str, result: TerminalResult) -> None:
         with self._lock:
             self._advance_obligation_generation_locked()
-            attempt = self._terminal_attempts[attempt_id]
-            attempt.state = AttemptState.RESULT_HELD
-            attempt.result = result
-            self._track_turn_result_locked(attempt_id, result)
-            if result.receipt.attempt_durability is AttemptDurability.UNKNOWN:
-                self._unknown_terminal_receipts[attempt_id] = result.receipt
-                self._unknown_terminal_commands[attempt_id] = attempt.command
-            else:
-                self._unknown_terminal_receipts.pop(attempt_id, None)
-                self._unknown_terminal_commands.pop(attempt_id, None)
+            self._retain_turn_result_locked(attempt_id, result)
 
     def _retire_terminal_locked(self, attempt_id: str) -> None:
         attempt = self._turn_attempt_locked(attempt_id, expected_type=_TerminalAttempt)
@@ -2904,11 +2974,14 @@ class ConversationStore:
         if (isinstance(result, InitialResult) and history_requirement(
                 self._initial_attempts[attempt_id].command, result) is HistoryRequirement.REQUIRED):
             tracking.history_handed_off = False
+        self._turn_attempt_locked(attempt_id).tracking_retained = True
 
     def _deliver_terminal_result(self, attempt_id: str) -> None:
         with self._lock:
             self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts[attempt_id]
+            if not attempt.retention_complete:
+                raise RuntimeError("terminal result retention is incomplete")
             attempt.state = AttemptState.DELIVERY_PENDING
             result, future = attempt.result, attempt.future
         assert result is not None
@@ -2971,6 +3044,8 @@ class ConversationStore:
             self._handoff_create_result_locked(attempt)
 
     def _handoff_create_result_locked(self, attempt: _CreateAttempt) -> None:
+        if not attempt.retention_complete:
+            raise RuntimeError("create result retention is incomplete")
         assert attempt.receipt is not None
         if attempt.state is AttemptState.DELIVERY_SETTLED:
             self._retire_create_locked(attempt.receipt.attempt_id)
@@ -2981,6 +3056,8 @@ class ConversationStore:
         with self._lock:
             self._advance_obligation_generation_locked()
             attempt = self._create_attempts[attempt_id]
+            if not attempt.retention_complete:
+                raise RuntimeError("create result retention is incomplete")
             attempt.state = AttemptState.DELIVERY_PENDING
             receipt = attempt.receipt
             future = attempt.future
@@ -3007,6 +3084,8 @@ class ConversationStore:
             attempt = self._create_attempts.get(attempt_id)
             if attempt is None or attempt.receipt is None:
                 raise LookupError("create result is not held")
+            if not attempt.retention_complete:
+                raise RuntimeError("create result retention is incomplete")
             if not (attempt.state is AttemptState.DELIVERY_SETTLED or
                     (attempt.state is AttemptState.DELIVERY_PENDING
                      and attempt.delivery_failure is CreateReason.RESULT_HOLDING_FAILED)):
@@ -3182,7 +3261,17 @@ class ConversationStore:
                 InitialInterpretation.REJECTED if initial else TerminalInterpretation.REJECTED,
                 reason, WriteStage.ADMISSION, actual_store_id=actual_store_id)
             result = attempt.result
-            self._track_turn_result_locked(aid, result)
+            try:
+                self._retain_turn_result_locked(aid, result)
+            except StorageEvidenceMismatch:
+                raise
+            except BaseException:
+                # No queue job exists, so keep the exact completion holder and
+                # return its submission for later owner-driven registration.
+                attempt.delivery_failure = (InitialReason.RESULT_HOLDING_FAILED if initial
+                                            else TerminalReason.RESULT_HOLDING_FAILED)
+                self._advance_obligation_generation_locked()
+                return
             attempt.state = AttemptState.DELIVERY_PENDING
             self._advance_obligation_generation_locked()
         try:

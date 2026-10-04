@@ -585,6 +585,10 @@ class TurnPersistenceOwner:
         if run.submission is None:
             return
         try:
+            if record.block is not PersistenceBlock.EVIDENCE_MISMATCH:
+                recover = getattr(run.store, "recover_turn_result_retention", None)
+                if recover is not None:
+                    recover(run.submission, result_owner=run.result_owner)
             physical = self._observe_write(record, operation, run)
             if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
                 # Observe physical settlement after a contradiction, without
