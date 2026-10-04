@@ -45,8 +45,14 @@ from app.models.storage_progress import (
     ResultCollectionDenied, StorageEvidenceMismatch, StorageObservation, TurnAttemptObservation,
     WriteFailureCategory, WriteFailureFacts,
 )
-from app.models.turn_evidence import validate_turn_receipt
+from app.models.turn_evidence import (
+    HistoryRequirement, history_requirement, validate_turn_receipt, validate_turn_result,
+    validate_turn_result_agreement,
+)
 from app.services import conversation_schema as schema
+
+
+_NO_DELIVERY = object()
 
 
 class StoragePhase(str, Enum):
@@ -124,13 +130,13 @@ class InitialSubmission:
 
 
 class _InitialFuture(Future[InitialResult]):
-    def __init__(self, acknowledge: Callable[[object | None], None]) -> None:
+    def __init__(self, acknowledge: Callable[[InitialResult, object | None], None]) -> None:
         super().__init__()
         self._acknowledge = acknowledge
 
     def result(self, timeout: float | None = None, *, result_owner=None) -> InitialResult:
         value = super().result(timeout)
-        self._acknowledge(result_owner)
+        self._acknowledge(value, result_owner)
         return value
 
 
@@ -154,13 +160,13 @@ class TerminalSubmission:
 
 
 class _TerminalFuture(Future[TerminalResult]):
-    def __init__(self, acknowledge: Callable[[object | None], None]) -> None:
+    def __init__(self, acknowledge: Callable[[TerminalResult, object | None], None]) -> None:
         super().__init__()
         self._acknowledge = acknowledge
 
     def result(self, timeout: float | None = None, *, result_owner=None) -> TerminalResult:
         result = super().result(timeout)
-        self._acknowledge(result_owner)
+        self._acknowledge(result, result_owner)
         return result
 
 
@@ -240,6 +246,7 @@ class _TurnTracking:
     history_handed_off: bool = True
     durability: AttemptDurability | None = None
     result_owner: object | None = None
+    evidence_mismatch: bool = False
 
 
 def _write_failure_facts(exc: BaseException) -> WriteFailureFacts:
@@ -2053,7 +2060,8 @@ class ConversationStore:
             handoffs = sum(not a.handed_off for a in self._create_attempts.values())
             handoffs += sum(not a.handed_off for a in self._terminal_attempts.values())
             handoffs += sum(int(not a.receipt_handed_off) + int(
-                a.result is not None and a.result.history_input is not None and not a.history_handed_off)
+                a.result is not None and history_requirement(a.command, a.result) is HistoryRequirement.REQUIRED
+                and not a.history_handed_off)
                 for a in self._initial_attempts.values())
             private = sum(h.history is not None or h.raw_history is not None or h.pending_row is not None
                           for h in self._private_initial_history.values())
@@ -2132,15 +2140,58 @@ class ConversationStore:
                 raise StorageEvidenceMismatch("storage result type mismatch")
             validate_turn_receipt(attempt.command, attempt.result.receipt, self._owner_session_id, attempt_id)
 
+    def _validate_turn_handoff_locked(self, attempt_id: str, attempt, delivered=_NO_DELIVERY) -> None:
+        """Validate all available sources before any handoff/retirement effect.
+
+        The base Future read observes publication without acknowledging it.
+        An unfinished/cancelled/failed publication leaves held-result recovery
+        available. Contradictions remain latched after either source is repaired.
+        Standalone primitives still report their typed conflict/domain results;
+        lifecycle-managed results additionally satisfy the ingestion contract.
+        """
+        tracking = self._turn_tracking[attempt_id]
+        if tracking.evidence_mismatch:
+            raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
+        # Registry repair can redrive physical cleanup as before; the lifecycle
+        # owner independently keeps its typed ownership mismatch blocked. The
+        # latch below belongs to contradictory result/history evidence itself.
+        self._validate_turn_owner_locked(attempt_id, attempt)
+        try:
+            held = attempt.result
+            if held is None:
+                raise LookupError("Turn result is not held")
+            sources = [held]
+            if delivered is not _NO_DELIVERY:
+                sources.append(delivered)
+            future = attempt.future
+            if future.done() and not future.cancelled() and future.exception(0) is None:
+                sources.append(Future.result(future, 0))
+            for result in sources:
+                if type(result) is not type(held):
+                    raise StorageEvidenceMismatch("publication result type mismatch")
+                validate_turn_receipt(attempt.command, result.receipt, self._owner_session_id, attempt_id)
+                if tracking.result_owner is not None:
+                    validate_turn_result(attempt.command, result)
+                validate_turn_result_agreement(held, result)
+        except StorageEvidenceMismatch:
+            tracking.evidence_mismatch = True
+            self._advance_obligation_generation_locked()
+            raise
+
     def read_turn_result(self, submission: InitialSubmission | TerminalSubmission, *, result_owner=None):
         """Obtain a Future through its registered recipient, including adapters."""
         with self._lock:
             if submission.attempt_id not in self._turn_tracking:
                 raise StorageEvidenceMismatch("unknown submission provenance")
             self._require_result_owner_locked(submission.attempt_id, result_owner)
-        if isinstance(submission.future, (_InitialFuture, _TerminalFuture)):
-            return submission.future.result(0, result_owner=result_owner)
-        return submission.future.result(0)
+        result = Future.result(submission.future, 0)
+        if type(submission) is InitialSubmission:
+            self._acknowledge_initial_receipt(submission.attempt_id, result, result_owner)
+        elif type(submission) is TerminalSubmission:
+            self._acknowledge_terminal_result(submission.attempt_id, result, result_owner)
+        else:
+            raise StorageEvidenceMismatch("unknown submission type")
+        return result
 
     def release_unknown_turn_command(self, receipt: InitialReceipt | TerminalReceipt, *, result_owner=None) -> None:
         """Release replay payload only after the lifecycle owner resolved it.
@@ -2309,6 +2360,7 @@ class ConversationStore:
     def _retire_initial_locked(self, attempt_id: str) -> None:
         attempt = self._initial_attempts[attempt_id]
         assert attempt.result is not None
+        self._validate_turn_handoff_locked(attempt_id, attempt)
         _retire_attempt_locked(self._initial_attempts, self._initial_by_logical,
                                attempt.result.receipt.attempt_id, attempt.logical_identity)
 
@@ -2341,13 +2393,13 @@ class ConversationStore:
             if holder.physical_settled and holder.delivery_settled:
                 del self._private_initial_history[attempt_id]
 
-    def _acknowledge_initial_receipt(self, attempt_id: str, result_owner=None) -> None:
+    def _acknowledge_initial_receipt(self, attempt_id: str, result: InitialResult, result_owner=None) -> None:
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
             self._advance_obligation_generation_locked()
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is not None:
-                self._validate_turn_owner_locked(attempt_id, attempt)
+                self._validate_turn_handoff_locked(attempt_id, attempt, result)
                 self._handoff_initial_receipt_locked(attempt)
             elif attempt_id in self._turn_tracking:
                 self._turn_tracking[attempt_id].receipt_handed_off = True
@@ -2384,7 +2436,7 @@ class ConversationStore:
             attempt = self._initial_attempts.get(attempt_id)
             if attempt is None or attempt.result is None:
                 raise LookupError("initial result is not held")
-            self._validate_turn_owner_locked(attempt_id, attempt)
+            self._validate_turn_handoff_locked(attempt_id, attempt)
             if not (attempt.state is AttemptState.DELIVERY_SETTLED or
                     (attempt.state is AttemptState.DELIVERY_PENDING
                      and attempt.delivery_failure is InitialReason.RESULT_HOLDING_FAILED)):
@@ -2399,9 +2451,11 @@ class ConversationStore:
             self._require_result_owner_locked(attempt_id, result_owner)
             self._advance_obligation_generation_locked()
             attempt = self._initial_attempts.get(attempt_id)
-            if attempt is None or attempt.result is None or attempt.result.history_input is None:
+            if attempt is None or attempt.result is None:
                 raise LookupError("original history input is not held")
-            self._validate_turn_owner_locked(attempt_id, attempt)
+            self._validate_turn_handoff_locked(attempt_id, attempt)
+            if attempt.result.history_input is None:
+                raise LookupError("original history input is not held")
             if (attempt.state is not AttemptState.DELIVERY_SETTLED
                     and not attempt.receipt_handed_off):
                 raise RuntimeError("initial result delivery is unsettled")
@@ -2455,6 +2509,7 @@ class ConversationStore:
     def _retire_terminal_locked(self, attempt_id: str) -> None:
         attempt = self._terminal_attempts[attempt_id]
         assert attempt.result is not None
+        self._validate_turn_handoff_locked(attempt_id, attempt)
         _retire_attempt_locked(self._terminal_attempts, self._terminal_by_logical,
                                attempt.result.receipt.attempt_id, attempt.logical_identity)
 
@@ -2465,13 +2520,13 @@ class ConversationStore:
         attempt.handed_off = True
         self._turn_tracking[attempt.result.receipt.attempt_id].receipt_handed_off = True
 
-    def _acknowledge_terminal_result(self, attempt_id: str, result_owner=None) -> None:
+    def _acknowledge_terminal_result(self, attempt_id: str, result: TerminalResult, result_owner=None) -> None:
         with self._lock:
             self._require_result_owner_locked(attempt_id, result_owner)
             self._advance_obligation_generation_locked()
             attempt = self._terminal_attempts.get(attempt_id)
             if attempt is not None:
-                self._validate_turn_owner_locked(attempt_id, attempt)
+                self._validate_turn_handoff_locked(attempt_id, attempt, result)
                 self._handoff_terminal_result_locked(attempt)
             elif attempt_id in self._turn_tracking:
                 self._turn_tracking[attempt_id].receipt_handed_off = True
@@ -2479,7 +2534,8 @@ class ConversationStore:
     def _track_turn_result_locked(self, attempt_id: str, result: InitialResult | TerminalResult) -> None:
         tracking = self._turn_tracking[attempt_id]
         tracking.durability = result.receipt.attempt_durability
-        if isinstance(result, InitialResult) and result.history_input is not None:
+        if (isinstance(result, InitialResult) and history_requirement(
+                self._initial_attempts[attempt_id].command, result) is HistoryRequirement.REQUIRED):
             tracking.history_handed_off = False
 
     def _deliver_terminal_result(self, attempt_id: str) -> None:
@@ -2512,7 +2568,7 @@ class ConversationStore:
             attempt = self._terminal_attempts.get(attempt_id)
             if attempt is None or attempt.result is None:
                 raise LookupError("terminal result is not held")
-            self._validate_turn_owner_locked(attempt_id, attempt)
+            self._validate_turn_handoff_locked(attempt_id, attempt)
             if not (attempt.state is AttemptState.DELIVERY_SETTLED or
                     (attempt.state is AttemptState.DELIVERY_PENDING
                      and attempt.delivery_failure is TerminalReason.RESULT_HOLDING_FAILED)):
@@ -2738,7 +2794,7 @@ class ConversationStore:
             raise InvalidInitialCommand("command must be InitialTurnCommand")
         self._retry_pending_write_admissions()
         future: Future[InitialResult] = _InitialFuture(
-            lambda recipient: self._acknowledge_initial_receipt(attempt_id, recipient))
+            lambda result, recipient: self._acknowledge_initial_receipt(attempt_id, result, recipient))
         submission = InitialSubmission(attempt_id, future)
         try:
             command.validate()
@@ -2819,7 +2875,7 @@ class ConversationStore:
             raise InvalidTerminalCommand("command must be TerminalTurnCommand")
         self._retry_pending_write_admissions()
         future: Future[TerminalResult] = _TerminalFuture(
-            lambda recipient: self._acknowledge_terminal_result(attempt_id, recipient))
+            lambda result, recipient: self._acknowledge_terminal_result(attempt_id, result, recipient))
         submission = TerminalSubmission(attempt_id, future)
         try:
             command.validate()

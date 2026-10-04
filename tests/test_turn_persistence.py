@@ -75,7 +75,14 @@ def stores(tmp_path):
                 owner.collect_terminal_result(attempt_id, result_owner=owner._turn_tracking[attempt_id].result_owner)
             except (LookupError, RuntimeError, ValueError):
                 pass
-        owner.close()
+        try:
+            owner.close()
+        except RuntimeError:
+            # Contradictory evidence intentionally retains result responsibility
+            # even after repair. Close must still settle SQLite and the QThread.
+            remaining = owner.pending_initial_results() + owner.pending_terminal_results()
+            assert remaining and all(owner._turn_tracking[aid].evidence_mismatch for aid in remaining)
+            assert owner.observe().physically_closed
 
 
 def prepare(core, request=None, text="synthetic user"):
@@ -1969,6 +1976,7 @@ def test_history_handoff_validates_before_success_flag(corruption):
     record = core._record(ticket)
     assert record.initial.writes[0].history_required and not record.initial.writes[0].history_received
     assert record.raw_history is None and core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    assert not record.initial.confirmed and not record.initial.writes[0].ingested
     assert core.snapshot_for(ticket, request) is None and not core.record_provider_entry(ticket, request)
     core.cancel(ticket)
     for _ in range(3):
@@ -2144,3 +2152,293 @@ def test_unknown_public_collection_preserves_lookup_failure(stores):
         with pytest.raises(LookupError):
             collector("0" * 32)
     store.close()
+
+
+def pending_managed_write(store, core, kind):
+    ticket, request = prepare(core)
+    if kind == "terminal":
+        ready(core, ticket, request)
+        core.complete_final(ticket, request, "synthetic final", complete=True, exact_live=True)
+        core._submit(core._record(ticket), O.TERMINAL)
+    record = core._record(ticket)
+    op = record.initial if kind == "initial" else record.terminal
+    run = op.writes[0]
+    # FIFO barrier proves publication has returned without acknowledging it.
+    store.read_context_history(CID, before_turn_seq=1).result(10)
+    attempt = getattr(store, f"_{kind}_attempts")[run.submission.attempt_id]
+    return ticket, request, run, attempt
+
+
+def contradictory_valid_results(original, kind, difference):
+    """Each side is admissible individually; only source agreement rejects it."""
+    initial = kind == "initial"
+    ev, interpretation, reason = (IE, II, IR) if initial else (TE, TI, TR)
+    changes = dict(attempt_durability=D.NOT_COMMITTED, interpretation=interpretation.REJECTED,
+                   reason=reason.SQLITE_PROVEN_NONCOMMIT, stage=WriteStage.PRECHECK, failure=facts(C.BUSY))
+    changes["initial_evidence" if initial else "terminal_evidence"] = ev.UNDETERMINED
+    if initial:
+        changes.update(confirmed_turn_seq=None, history_upper_seq=None)
+    noncommit = replace(original, receipt=replace(original.receipt, **changes),
+                        observation=replace(original.observation, parent=ParentObservation.NOT_OBSERVED,
+                                            turn=TurnObservation.NOT_OBSERVED))
+    if initial:
+        noncommit = replace(noncommit, history_input=None)
+    if difference == "durability":
+        return original, noncommit
+    if difference == "parent":
+        absent = replace(noncommit, receipt=replace(noncommit.receipt, reason=reason.PARENT_ABSENT),
+                         observation=replace(noncommit.observation, parent=ParentObservation.ABSENT,
+                                             turn=TurnObservation.ABSENT))
+        deleted = replace(absent, receipt=replace(absent.receipt, reason=reason.PARENT_DELETED),
+                          observation=replace(absent.observation, parent=ParentObservation.DELETED))
+        return absent, deleted
+    if difference == "turn":
+        if initial:
+            replay = replace(original, history_input=None, receipt=replace(original.receipt,
+                attempt_durability=D.NOT_COMMITTED, interpretation=II.EXACT_PRIOR_COMMIT,
+                reason=IR.EXACT_REPLAY, stage=WriteStage.PRECHECK))
+            return replay, replace(replay, observation=replace(replay.observation, turn=TurnObservation.CANCELLED))
+        pending = replace(noncommit, receipt=replace(noncommit.receipt, reason=TR.INVALID_COMMAND,
+                          stage=WriteStage.TRANSACTION_ACTIVE),
+                          observation=replace(noncommit.observation, parent=ParentObservation.LIVE,
+                                              turn=TurnObservation.PENDING))
+        absent = replace(pending, receipt=replace(pending.receipt, reason=TR.TARGET_ABSENT),
+                         observation=replace(pending.observation, turn=TurnObservation.ABSENT))
+        return pending, absent
+    if difference == "interpretation":
+        rejected = replace(noncommit, receipt=replace(noncommit.receipt, reason=reason.RECOVERY_REQUIRED))
+        return rejected, replace(rejected, receipt=replace(rejected.receipt, interpretation=interpretation.UNRESOLVED))
+    if difference == "reason":
+        return noncommit, replace(noncommit, receipt=replace(noncommit.receipt, reason=reason.RECOVERY_REQUIRED))
+    if difference == "stage":
+        return noncommit, replace(noncommit, receipt=replace(noncommit.receipt, stage=WriteStage.TRANSACTION_ACTIVE))
+    if difference == "failure":
+        return noncommit, replace(noncommit, receipt=replace(noncommit.receipt, failure=facts(C.LOCKED)))
+    if difference == "history":
+        return original, replace(original, history_input=replace(original.history_input,
+                                snapshot_revision=original.history_input.snapshot_revision + 1))
+    raise AssertionError(difference)
+
+
+@pytest.mark.parametrize("kind,difference,boundary", [
+    (kind, difference, boundary) for kind in ("initial", "terminal")
+    for difference in ("durability", "parent", "turn", "interpretation", "reason", "stage", "failure")
+    for boundary in (("future", "read", "collection", "history") if kind == "initial" else ("future", "read", "collection"))
+] + [("initial", "history", boundary) for boundary in ("future", "read", "collection", "history")])
+@pytest.mark.parametrize("corrupt_source", ["held", "future"])
+def test_dual_source_contradiction_precedes_acceptance_and_retirement(
+        stores, monkeypatch, kind, difference, boundary, corrupt_source):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store, monotonic_clock=lambda: 100.0)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    original = attempt.result
+    left, right = contradictory_valid_results(original, kind, difference)
+    for result in (left, right):
+        validate_turn_receipt(attempt.command, result.receipt, store.owner_session_id, run.submission.attempt_id)
+        validate_turn_result(attempt.command, result)
+    held, published = (left, right) if corrupt_source == "future" else (right, left)
+    with store._lock:
+        attempt.result = held
+    with attempt.future._condition:
+        attempt.future._result = published
+    aid = run.submission.attempt_id
+    before = store.observe_turn_attempt(aid)
+    monkeypatch.setattr(store, "read_context_history", lambda *a, **kw: pytest.fail("DB history reread"))
+    with pytest.raises(StorageEvidenceMismatch):
+        if boundary == "future":
+            attempt.future.result(0, result_owner=run.result_owner)
+        elif boundary == "read":
+            store.read_turn_result(run.submission, result_owner=run.result_owner)
+        elif boundary == "collection":
+            getattr(store, f"collect_{kind}_result")(aid, result_owner=run.result_owner)
+        else:
+            store.collect_initial_history_input(aid, result_owner=run.result_owner)
+    assert store.observe_turn_attempt(aid) == before
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    # Restoring both publications cannot clear either owner's contradiction.
+    with store._lock:
+        attempt.result = original
+    with attempt.future._condition:
+        attempt.future._result = original
+    for _ in range(3):
+        core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and not view.retired
+    assert view.logical_outcome is L.UNRESOLVED
+    assert core.next_retry_at() is None
+    assert view.initial_additional_retries == view.terminal_additional_retries == 0
+    assert not core.record_provider_entry(ticket, request)
+    assert store.observe_turn_attempt(aid) == before
+    assert not run.ingested and run.receipt is None
+    if kind == "initial":
+        assert view.semantic is None and core.terminal_payload(ticket) is None
+        assert core.snapshot_for(ticket, request) is None
+    assert len(core._record(ticket).initial.writes) == 1
+    assert len(core._record(ticket).terminal.writes) == (kind == "terminal")
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_equal_dual_source_results_accept_distinct_wrappers(stores, kind):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    original = attempt.result
+    with attempt.future._condition:
+        attempt.future._result = replace(original, receipt=replace(original.receipt),
+                                         observation=replace(original.observation))
+    core.advance()
+    if kind == "initial":
+        assert core.snapshot_for(ticket, request) is not None
+        assert core.record_provider_entry(ticket, request)
+        core.complete_final(ticket, request, "answer", complete=True, exact_live=True)
+    drive(core, lambda: core.inspect(ticket).retired)
+    assert core.inspect(ticket).block is None
+    assert store.observe_turn_attempt(original.receipt.attempt_id).complete
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("delivered", ["contradiction", "none"])
+def test_adapter_future_is_checked_against_canonical_sources_before_handoff(stores, kind, delivered):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, kind)
+    adapter = Future()
+    result = contradictory_valid_results(attempt.result, kind, "durability")[1] if delivered == "contradiction" else None
+    adapter.set_result(result)
+    run.submission = type(run.submission)(run.submission.attempt_id, adapter)
+    before = store.observe_turn_attempt(run.submission.attempt_id)
+    core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and not view.retired
+    assert view.logical_outcome is L.UNRESOLVED and not core.record_provider_entry(ticket, request)
+    assert store.observe_turn_attempt(run.submission.attempt_id) == before
+    adapter._result = attempt.result
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not run.ingested
+
+
+@pytest.mark.parametrize("corruption", ["missing", "none", "type", "attempt", "store", "conversation",
+    "character", "turn", "seq", "upper_seq", "revision", "persona", "policy"])
+@pytest.mark.parametrize("boundary", ["future", "collection", "history"])
+def test_new_initial_commit_requires_original_history_before_handoff(stores, corruption, boundary):
+    make, _ = stores
+    store = make()
+    core = TurnPersistenceOwner(store)
+    ticket, request, run, attempt = pending_managed_write(store, core, "initial")
+    original = attempt.result
+    history = original.history_input
+    changes = {"attempt": {"attempt_id": "0" * 32}, "store": {"store_id": "0" * 32},
+               "conversation": {"conversation_id": ConversationId("0" * 32)},
+               "character": {"character_id": "wrong"}, "turn": {"turn_id": storage.TurnId("0" * 32)},
+               "seq": {"turn_seq": history.turn_seq + 1}, "upper_seq": {"history_upper_seq": 99},
+               "revision": {"snapshot_revision": 0}, "persona": {"persona_sha256": "0" * 64},
+               "policy": {"context_policy_version": "wrong"}}
+    if corruption == "missing":
+        bad = object.__new__(storage.InitialResult)
+        object.__setattr__(bad, "receipt", original.receipt)
+        object.__setattr__(bad, "observation", original.observation)
+    else:
+        bad_history = None if corruption == "none" else object() if corruption == "type" else replace(history, **changes[corruption])
+        bad = replace(original, history_input=bad_history)
+    # Even two identical sources must be rejected when mandatory data is absent.
+    with store._lock:
+        attempt.result = bad
+    with attempt.future._condition:
+        attempt.future._result = bad
+    aid = run.submission.attempt_id
+    before = store.observe_turn_attempt(aid)
+    with pytest.raises(StorageEvidenceMismatch):
+        if boundary == "future":
+            attempt.future.result(0, result_owner=run.result_owner)
+        elif boundary == "collection":
+            store.collect_initial_result(aid, result_owner=run.result_owner)
+        else:
+            store.collect_initial_history_input(aid, result_owner=run.result_owner)
+    assert store.observe_turn_attempt(aid) == before
+    core.advance()
+    view = core.inspect(ticket)
+    assert view.block is B.EVIDENCE_MISMATCH and view.semantic is None
+    assert view.materialization is M.UNCONFIRMED and view.logical_outcome is L.UNRESOLVED
+    assert not core.record_provider_entry(ticket, request) and not view.retired
+    assert core.snapshot_for(ticket, request) is None and core.terminal_payload(ticket) is None
+    with store._lock:
+        attempt.result = original
+    with attempt.future._condition:
+        attempt.future._result = original
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    assert not core._record(ticket).terminal.writes and not run.ingested
+
+
+@pytest.mark.parametrize("corruption", ["missing", "none", "type"])
+def test_core_rejects_missing_required_history_from_adapter(corruption):
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    run = next(iter(store.runs.values()))
+    original = run["result"]
+    if corruption == "missing":
+        result = object.__new__(storage.InitialResult)
+        object.__setattr__(result, "receipt", original.receipt)
+        object.__setattr__(result, "observation", original.observation)
+    else:
+        result = replace(original, history_input=None if corruption == "none" else object())
+    run["future"] = Future()
+    run["future"].set_result(result)
+    core._record(ticket).initial.writes[0].submission = InitialSubmission(original.receipt.attempt_id, run["future"])
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    assert core.inspect(ticket).semantic is None and core.terminal_payload(ticket) is None
+    assert not core.record_provider_entry(ticket, request) and not core.inspect(ticket).retired
+    run["future"]._result = original
+    for _ in range(3):
+        core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not store.terminal_commands
+
+
+@pytest.mark.parametrize("case", ["unknown", "replay"])
+def test_canonical_unavailable_history_is_accepted_without_provider_entry(case):
+    store = FakeStore(initial=[(D.UNKNOWN, None)] if case == "unknown" else ())
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    run = next(iter(store.runs.values()))
+    if case == "replay":
+        original = run["result"]
+        replay = replace(original, history_input=None, receipt=replace(original.receipt,
+            attempt_durability=D.NOT_COMMITTED, interpretation=II.EXACT_PRIOR_COMMIT,
+            reason=IR.EXACT_REPLAY, stage=WriteStage.PRECHECK))
+        run["result"], run["future"]._result, run["history"] = replay, replay, True
+    core.advance()
+    view = core.inspect(ticket)
+    assert view.block is not B.EVIDENCE_MISMATCH
+    assert view.semantic.reason_code == ("initial_save_failed" if case == "unknown" else "preparation_failed")
+    assert not core.record_provider_entry(ticket, request) and core._record(ticket).snapshot is None
+    assert not core._record(ticket).initial.writes[0].history_required
+    if case == "replay":
+        drive(core, lambda: core.inspect(ticket).retired)
+        assert core.inspect(ticket).logical_outcome is L.TERMINAL_COMMITTED
+
+
+def test_history_requirement_failure_redrives_before_marking_receipt_valid(monkeypatch):
+    store = FakeStore()
+    core = TurnPersistenceOwner(store)
+    ticket, request = prepare(core)
+    classify = persistence.history_requirement
+
+    def fail(*args):
+        raise MemoryError("temporary requirement classification failure")
+
+    monkeypatch.setattr(persistence, "history_requirement", fail)
+    core.advance()
+    run = core._record(ticket).initial.writes[0]
+    assert run.result is not None and run.receipt is None and not run.ingested
+    assert core.inspect(ticket).block is B.HANDOFF_FAILED
+    monkeypatch.setattr(persistence, "history_requirement", classify)
+    core.advance()
+    assert run.history_required and run.history_received and run.ingested
+    assert core.snapshot_for(ticket, request) is not None
+    assert core.record_provider_entry(ticket, request)

@@ -30,7 +30,10 @@ from app.models.persistence import (
     StopCause, TerminalDecision, TicketObservation, TurnTicket, UnsavedDataReceipt, UnsavedTurnData,
 )
 from app.models.storage_progress import StorageEvidenceMismatch as _EvidenceMismatch, TurnAttemptObservation, WriteFailureCategory
-from app.models.turn_evidence import validate_initial_history, validate_turn_receipt, validate_turn_result
+from app.models.turn_evidence import (
+    HistoryRequirement, history_requirement, validate_initial_history, validate_turn_receipt,
+    validate_turn_result, validate_turn_result_agreement,
+)
 from app.services.conversation_store import ConversationStore, InitialSubmission, TerminalSubmission
 
 
@@ -426,11 +429,8 @@ class TurnPersistenceOwner:
             raise _EvidenceMismatch("completion result type mismatch")
         self._validate_receipt(record, operation, result.receipt, run.store, run.submission.attempt_id)
         validate_turn_result(self._command(record, operation), result)
-        if run.receipt is not None and (result.receipt != run.receipt
-                or result.observation != run.result.observation
-                or (operation is PersistenceOperation.INITIAL
-                    and result.history_input is not run.result.history_input)):
-            raise _EvidenceMismatch("held result contradicts ingested result")
+        if run.receipt is not None:
+            validate_turn_result_agreement(run.result, result)
 
     def _observe_write(self, record: _Ticket, operation: PersistenceOperation,
                        run: _Write) -> TurnAttemptObservation:
@@ -529,21 +529,9 @@ class TurnPersistenceOwner:
                 return
             try:
                 self._validate_result(record, operation, run.result, run)
+                run.history_required = (history_requirement(self._command(record, operation), run.result)
+                                        is HistoryRequirement.REQUIRED)
                 run.receipt = run.result.receipt
-                run.history_required = isinstance(run.result, InitialResult) and run.result.history_input is not None
-                _advance_generation_locked(self)
-            except _EvidenceMismatch:
-                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
-                return
-            except Exception:
-                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
-                return
-        if not run.ingested:
-            if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
-                return
-            try:
-                self._apply_evidence(record, operation, run.result)
-                run.ingested = True
                 _advance_generation_locked(self)
             except _EvidenceMismatch:
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
@@ -557,6 +545,21 @@ class TurnPersistenceOwner:
                 validate_initial_history(self._command(record, operation), run.result, history)
                 record.raw_history = history
                 run.history_received = True
+                _advance_generation_locked(self)
+            except _EvidenceMismatch:
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                return
+            except Exception:
+                _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+                return
+        # Receipt visibility alone is not acceptance of required history. Only
+        # after its exact handoff validation may semantic/retry state advance.
+        if not run.ingested:
+            if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                return
+            try:
+                self._apply_evidence(record, operation, run.result)
+                run.ingested = True
                 _advance_generation_locked(self)
             except _EvidenceMismatch:
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)

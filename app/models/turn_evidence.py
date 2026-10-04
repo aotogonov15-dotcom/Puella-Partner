@@ -4,6 +4,8 @@ No SQL, retry policy or runtime authority lives here. NOT_COMMITTED replay
 confirms a logical commit; unavailable UNKNOWN history remains unavailable.
 """
 
+from enum import Enum
+
 from app.models.conversation import PersistedTurn, Turn, TurnState
 from app.models.conversation_create import AttemptDurability as D, WriteStage as S
 from app.models.conversation_initial import (
@@ -16,6 +18,34 @@ from app.models.conversation_terminal import (
     TerminalReason as TR, TerminalReceipt, TerminalResult,
 )
 from app.models.storage_progress import StorageEvidenceMismatch as Mismatch, WriteFailureFacts, WriteFailureCategory
+
+
+class HistoryRequirement(str, Enum):
+    REQUIRED = "REQUIRED"
+    CANONICALLY_UNAVAILABLE = "CANONICALLY_UNAVAILABLE"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+def history_requirement(command, result):
+    """The operation determines presence; no C1C path has optional history."""
+    if type(command) is not InitialTurnCommand:
+        return HistoryRequirement.NOT_APPLICABLE
+    r = result.receipt
+    if r.attempt_durability is D.COMMITTED and r.interpretation is II.NEW_COMMIT:
+        return HistoryRequirement.REQUIRED
+    return HistoryRequirement.CANONICALLY_UNAVAILABLE
+
+
+def validate_turn_result_agreement(result, other):
+    """All receipt/observation facts and the exact original history must agree.
+
+    This compares evidence for one physical attempt, never later inspection
+    evidence for the same logical operation. Full commands remain owner-held.
+    """
+    if (type(result) is not type(other) or result != other
+            or (type(result) is InitialResult
+                and getattr(result, "history_input", None) is not getattr(other, "history_input", None))):
+        raise Mismatch("conflicting result sources for exact attempt")
 
 
 def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None):
@@ -158,13 +188,20 @@ def validate_turn_result(command, result, *, reconciliation=False):
         if not valid:
             raise Mismatch("inconsistent noncommit observation bundle")
     if initial:
+        if not hasattr(result, "history_input"):
+            raise Mismatch("missing history availability evidence")
         if evidence is IE.CONFIRMED:
             if (type(r.confirmed_turn_seq) is not int or not 1 <= r.confirmed_turn_seq < 2**63 - 1
                     or type(r.history_upper_seq) is not int or r.history_upper_seq != r.confirmed_turn_seq - 1):
                 raise Mismatch("confirmed sequence mismatch")
         elif r.confirmed_turn_seq is not None or r.history_upper_seq is not None:
             raise Mismatch("unconfirmed sequence")
-        if result.history_input is not None:
-            if reconciliation:
-                raise Mismatch("inspection cannot supply original history")
-            validate_initial_history(command, result, result.history_input)
+        requirement = history_requirement(command, result)
+        history = getattr(result, "history_input", None)
+        if requirement is HistoryRequirement.REQUIRED:
+            # Missing slots and None are missing mandatory evidence, not a
+            # preparation failure or canonically unavailable volatile history.
+            validate_initial_history(command, result, history)
+        elif history is not None:
+            raise Mismatch("original history is unavailable for this result")
+    return history_requirement(command, result)
