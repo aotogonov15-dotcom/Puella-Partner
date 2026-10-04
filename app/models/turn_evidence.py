@@ -52,9 +52,20 @@ def validate_turn_result_agreement(result, other, *, mismatch_state=None):
         raise Mismatch("conflicting result sources for exact attempt")
 
 
-def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None, *, mismatch_state=None):
+def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None, *, mismatch_state=None,
+                          admission_rejected=False):
     initial = type(command) is InitialTurnCommand
     expected = InitialReceipt if initial else TerminalReceipt
+    # A typed admission rejection can authoritatively observe a different
+    # store identity without claiming that target was accessed or committed.
+    binding_rejection = (admission_rejected and type(receipt) is expected
+                         and receipt.reason is (IR.STORE_ID_MISMATCH if initial else TR.STORE_ID_MISMATCH)
+                         and receipt.stage is S.ADMISSION and receipt.attempt_durability is D.NOT_COMMITTED
+                         and receipt.interpretation is (II.REJECTED if initial else TI.REJECTED)
+                         and (receipt.initial_evidence if initial else receipt.terminal_evidence)
+                             is (IE.UNDETERMINED if initial else TE.UNDETERMINED)
+                         and type(receipt.actual_store_id) is str and len(receipt.actual_store_id) == 32
+                         and all(c in "0123456789abcdef" for c in receipt.actual_store_id))
     common = ("kind", "logical_identity", "expected_store_id", "conversation_id", "character_id", "turn_id")
     specific = (("accepted_at_us", "user_utf8_bytes", "context_policy_version", "persona_sha256") if initial else
                 ("terminal_op_id", "terminal_state", "terminal_at_us", "reason_code", "assistant_utf8_bytes", "context_sha256"))
@@ -67,7 +78,8 @@ def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None, *
                    zip(receipt.logical_identity, command.logical_identity))
             or any(type(getattr(receipt, n)) is not type(getattr(command, n))
                    or getattr(receipt, n) != getattr(command, n) for n in common + specific)
-            or (receipt.actual_store_id is not None and receipt.actual_store_id != command.expected_store_id)):
+            or (receipt.actual_store_id is not None and receipt.actual_store_id != command.expected_store_id
+                and not binding_rejection)):
         if mismatch_state is not None:
             mismatch_state.evidence_mismatch = True
         raise Mismatch("receipt provenance mismatch")

@@ -495,17 +495,23 @@ class TurnPersistenceOwner:
                 self._ingest_evidence(record, operation, result)
                 run.ingested = True
         elif isinstance(run, _Reconciliation):
-            # Inspection has no storage holder. Lock its canonical publication
-            # through the same callback-free semantic commit instead.
+            # Acquisition and publication are independent evidence sources.
+            # Cancellation cannot end the acquisition slot's responsibility.
             with run.future._condition:
-                current = _published_future_result(run.future)
+                pending = run.submission_owner.pending_result
+                published = _published_future_result(run.future)
+                current = pending if pending is not None else published
                 if current is _NO_DELIVERY:
-                    raise RuntimeError("inspection publication temporarily unavailable")
-                if run.validation is None or run.future is not run.validation[0] or current is not run.validation[1]:
+                    raise RuntimeError("inspection evidence temporarily unavailable")
+                if (run.validation is None or run.future is not run.validation[0]
+                        or current is not run.validation[1]
+                        or (run.validation[2] is not _NO_DELIVERY and published is not run.validation[2])):
                     record.evidence_mismatch = True
                     record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("validated inspection source changed")
                 validate_turn_result_agreement(result, current, mismatch_state=record)
+                if published is not _NO_DELIVERY:
+                    validate_turn_result_agreement(current, published, mismatch_state=record)
                 self._ingest_evidence(record, operation, result)
                 run.ingested = True
         else:
@@ -965,15 +971,25 @@ class TurnPersistenceOwner:
             if reconciliation.future is None:
                 return
         try:
-            if not reconciliation.future.done():
+            submission = reconciliation.submission_owner
+            if (not reconciliation.future.done()
+                    and (submission.pending_result is None or submission.accepted or submission.acceptance_uncertain)):
                 reconciliation.store.recover_reconciliation_submission(reconciliation.submission_owner)
                 return
+            with reconciliation.future._condition:
+                pending = reconciliation.submission_owner.pending_result
+                published = _published_future_result(reconciliation.future)
+                current = pending if pending is not None else published
+            if current is _NO_DELIVERY:
+                raise RuntimeError("inspection evidence is unavailable")
             if reconciliation.result is None:
-                reconciliation.result = reconciliation.future.result(0)
-            # Inspection has no held write result, but its current publication
-            # must still agree with cached evidence before every ingestion.
-            current = Future.result(reconciliation.future, 0)
-            for result in (reconciliation.result, current):
+                reconciliation.result = (current if pending is not None
+                                         else reconciliation.future.result(0))
+            # Compare acquisition, publication and cache before every ingestion.
+            sources = (reconciliation.result, current)
+            if published is not _NO_DELIVERY:
+                sources = (*sources, published)
+            for result in sources:
                 expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
                 if type(result) is not expected:
                     record.evidence_mismatch = True
@@ -990,10 +1006,10 @@ class TurnPersistenceOwner:
                     record.evidence_mismatch = True
                     record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inspection cannot supply original history")
-            validate_turn_result_agreement(reconciliation.result, current, mismatch_state=record)
+                validate_turn_result_agreement(reconciliation.result, result, mismatch_state=record)
             reconciliation.validated = True
             reconciliation.failed = False
-            reconciliation.validation = (reconciliation.future, current)
+            reconciliation.validation = (reconciliation.future, current, published)
             if not reconciliation.ingested:
                 record.ingesting = reconciliation
                 try:
@@ -1012,6 +1028,9 @@ class TurnPersistenceOwner:
             if operation is PersistenceOperation.INITIAL and self._op(record, operation).reconciliation_required:
                 self._claim(record, TurnState.REJECTED, "initial_save_failed")
             if reconciliation.store.observe().pending_physical_work == 0:
+                # Validated semantic ingestion transfers canonical responsibility
+                # to this record. Physical delivery/cleanup has also returned.
+                reconciliation.submission_owner.pending_result = None
                 reconciliation.future = None
                 reconciliation.submission_owner.future = None
                 reconciliation.validation = None
@@ -1022,15 +1041,18 @@ class TurnPersistenceOwner:
             _set_block(record, (PersistenceBlock.EVIDENCE_MISMATCH if isinstance(exc, _EvidenceMismatch)
                                else PersistenceBlock.HANDOFF_FAILED))
             self._check_ticket_evidence(record)
-            if not isinstance(exc, _EvidenceMismatch) and (reconciliation.result is not None
-                    or (not reconciliation.future.cancelled() and reconciliation.future.exception(0) is None)):
+            if isinstance(exc, _EvidenceMismatch) or reconciliation.result is not None:
                 # An allocation/acknowledgement/observation failure does not
                 # consume a valid inspection result. Retry its exact evidence
                 # without starting another read or inventing write authority.
                 return
-            # Cancellation loses a read, not a write; wait for its physical
-            # observation before allowing a new mutation-free inspection.
+            # Only cancellation/failure BEFORE acquisition loses a read. Recheck
+            # evidence after physical observation: acquisition can race it.
             if reconciliation.store.observe().pending_physical_work == 0:
+                with reconciliation.future._condition:
+                    if (reconciliation.submission_owner.pending_result is not None
+                            or _published_future_result(reconciliation.future) is not _NO_DELIVERY):
+                        return
                 reconciliation.future = None
                 reconciliation.submission_owner.future = None
                 reconciliation.validation = None
@@ -1205,6 +1227,8 @@ class TurnPersistenceOwner:
                 sum(s.pending_handoffs for s in stores) + sum(record.handoff_active for record in active)
                 + sum(record.raw_history is not None for record in active)
                 + sum(run.result is not None and not run.ingested for op in operations for run in op.writes)
+                + sum(not r.ingested and (r.result is not None or r.submission_owner.pending_result is not None)
+                      for op in operations for r in op.reconciliations)
                 + sum(record.semantic is not None and record.initial.confirmed and not record.terminal.writes
                       and not record.terminal.confirmed for record in active),
                 sum(s.pending_private_retention for s in stores) + sum(count for count, _ in recipients)

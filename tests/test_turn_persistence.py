@@ -1406,9 +1406,10 @@ def test_reconciliation_closed_store_publication_failure_keeps_obligation(stores
     core.cancel(ticket)
     core.shutdown()
     set_result = Future.set_result
-    faults = [1]
+    faults, acquired = [1], []
 
     def fail_once(future, result):
+        acquired.append(result)
         if faults[0]:
             faults[0] -= 1
             if published:
@@ -1420,7 +1421,7 @@ def test_reconciliation_closed_store_publication_failure_keeps_obligation(stores
     core.request_reconciliation(ticket, operation, inspector)
     reconciliation = op.reconciliations[0]
     future = reconciliation.future
-    assert (future is not None) is published
+    assert future is not None
     assert not reconciliation.complete and not op.confirmed
     core.advance()
     assert reconciliation.complete and reconciliation.ingested
@@ -1428,6 +1429,8 @@ def test_reconciliation_closed_store_publication_failure_keeps_obligation(stores
     assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not core.inspect(ticket).retired
     assert core.observe().pending_physical_work == 0 and not core.observe().settled
     assert op.additional_retries == 0 and prior.receipt.attempt_durability is D.UNKNOWN
+    assert acquired == [reconciliation.result] and reconciliation.result is acquired[0]
+    assert reconciliation.submission_owner.pending_result is None
     if published:
         assert reconciliation.result is Future.result(future, 0)
 
@@ -1686,8 +1689,13 @@ def test_reconciliation_publication_boundary_retains_exact_work_without_resubmis
     assert not core.record_provider_entry(ticket, request)
     view = core.inspect(ticket)
     if failure == "cancellation":
-        assert future.cancelled() and not reconciliation.ingested and not op.confirmed
-        assert view.progress is P.BLOCKED and view.logical_outcome is L.UNRESOLVED and not view.retired
+        # Cancellation raced an already executing inspection. Its eventual
+        # exact acquisition is evidence even without Future publication.
+        assert future.cancelled() and reconciliation.result is inspected[0]
+        assert reconciliation.ingested and op.confirmed and view.block is not B.EVIDENCE_MISMATCH
+        assert view.logical_outcome is (L.TERMINAL_COMMITTED if kind == "terminal" else L.UNRESOLVED)
+        if kind == "initial":
+            assert view.progress is P.BLOCKED and not view.retired
     else:
         assert inspected and reconciliation.result is inspected[0] and Future.result(future, 0) is inspected[0]
         assert reconciliation.ingested and op.confirmed and view.block is not B.EVIDENCE_MISMATCH
@@ -1696,7 +1704,7 @@ def test_reconciliation_publication_boundary_retains_exact_work_without_resubmis
         if kind == "initial":
             assert view.progress is P.BLOCKED and not core._record(ticket).terminal.writes
     inspector.close()
-    assert core.observe().settled is (kind == "terminal" and failure != "cancellation")
+    assert core.observe().settled is (kind == "terminal")
 
 
 @pytest.mark.parametrize("kind", ["initial", "terminal"])
@@ -4546,3 +4554,438 @@ def test_mechanical_evidence_failure_during_success_claim_is_not_a_contradiction
     core.complete_final(ticket, request, "synthetic final", complete=True, exact_live=True)
     drive(core, lambda: core.inspect(ticket).retired)
     assert core.inspect(ticket).block is None
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("callback_failure", [False, True])
+def test_acquired_inspection_survives_cancelled_delivery_and_failed_ingestion(
+        stores, monkeypatch, kind, callback_failure):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    acquired, release = Event(), Event()
+    exacts, submitted, ingestions, close_errors = [], [], [], []
+    inspect = getattr(storage, f"_inspect_{kind}")
+    complete = getattr(storage._StorageThread, f"_complete_{kind}_inspection")
+    put = inspector._thread.commands.put
+    apply = core._apply_evidence
+    unavailable = [True]
+    image = (source._app_root / "conversations/conversations.sqlite3").read_bytes()
+
+    def count_inspection(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        exacts.append(result)
+        return result
+
+    def hold_helper(future, result, submission=None):
+        assert submission.pending_result is result
+        acquired.set()
+        assert release.wait(10)
+        return complete(future, result, submission)
+
+    def count_put(job, *args, **kwargs):
+        if type(job) in (storage._InspectInitialJob, storage._InspectTerminalJob):
+            submitted.append(job)
+        return put(job, *args, **kwargs)
+
+    def fail_ingestion(record, operation, result):
+        if unavailable[0]:
+            raise MemoryError("synthetic unavailable canonical consumer")
+        apply(record, operation, result)
+        ingestions.append(result)
+
+    class CallbackFailure(BaseException):
+        pass
+
+    def cancel_callback(future):
+        assert future.cancelled()
+        raise CallbackFailure("synthetic cancelled-channel callback failure")
+
+    def close_inspector():
+        try:
+            inspector.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    monkeypatch.setattr(storage, f"_inspect_{kind}", count_inspection)
+    monkeypatch.setattr(storage._StorageThread, f"_complete_{kind}_inspection", staticmethod(hold_helper))
+    monkeypatch.setattr(inspector._thread.commands, "put", count_put)
+    monkeypatch.setattr(core, "_apply_evidence", fail_ingestion)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    slot, future = reconciliation.submission_owner, reconciliation.future
+    closer = None
+    try:
+        assert acquired.wait(10)
+        exact = exacts[0]
+        assert exact.receipt.reason.value == "EXACT_REPLAY" and slot.pending_result is exact
+        if callback_failure:
+            future.add_done_callback(cancel_callback)
+            with pytest.raises(CallbackFailure):
+                future.cancel()
+        else:
+            assert future.cancel()
+        core.shutdown()
+        closer = Thread(target=close_inspector)
+        closer.start()
+        for _ in range(3):
+            core.advance()
+            core.request_reconciliation(ticket, operation, inspector)
+            assert reconciliation.result is slot.pending_result is exact
+            assert not reconciliation.complete and not reconciliation.ingested and not op.confirmed
+            assert len(submitted) == len(exacts) == 1 and op.reconciliations == [reconciliation]
+            observation = core.observe()
+            assert observation.pending_handoffs and observation.unresolved_logical_tickets == 1
+            assert observation.retry_or_reconciliation_pending and not observation.settled
+    finally:
+        release.set()
+        if closer is not None:
+            closer.join(10)
+            assert not closer.is_alive() and not close_errors
+    # Physical close cannot silently retire acquired evidence or its obligation.
+    assert inspector.observe().physically_closed and slot.pending_result is exact
+    for _ in range(3):
+        core.advance()
+        core.request_reconciliation(ticket, operation, inspector)
+        assert slot.pending_result is reconciliation.result is exact and not reconciliation.complete
+    unavailable[0] = False
+    drive(core, lambda: reconciliation.complete)
+    for _ in range(3):
+        core.advance()
+    assert ingestions == [exact] and reconciliation.result is exact and op.confirmed
+    assert reconciliation.ingested and slot.pending_result is None and future.cancelled()
+    assert len(exacts) == len(submitted) == len(op.writes) == 1 and op.additional_retries == 0
+    assert prior.receipt.attempt_durability is D.UNKNOWN
+    assert (source._app_root / "conversations/conversations.sqlite3").read_bytes() == image
+    assert not core.record_provider_entry(ticket, request)
+    assert core.observe().settled is (kind == "terminal")
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_inspection_cancelled_before_acquisition_allows_new_read_only_obligation(stores, monkeypatch, kind):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    submitted, inspected = [], []
+    put = inspector._thread.commands.put
+    inspect = getattr(storage, f"_inspect_{kind}")
+
+    def cancel_first(job, *args, **kwargs):
+        result = put(job, *args, **kwargs)
+        if type(job) in (storage._InspectInitialJob, storage._InspectTerminalJob):
+            submitted.append(job)
+            if len(submitted) == 1:
+                assert job.future.cancel()  # queue boundary still holds store lock
+        return result
+
+    def count_inspection(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        inspected.append(result)
+        return result
+
+    monkeypatch.setattr(inspector._thread.commands, "put", cancel_first)
+    monkeypatch.setattr(storage, f"_inspect_{kind}", count_inspection)
+    core.request_reconciliation(ticket, operation, inspector)
+    lost = op.reconciliations[0]
+    drive(core, lambda: lost.complete)
+    assert lost.result is lost.submission_owner.pending_result is None
+    assert not lost.ingested and not op.confirmed and not inspected and op.reconciliation_required
+    core.request_reconciliation(ticket, operation, inspector)
+    recovered = op.reconciliations[1]
+    drive(core, lambda: recovered.complete)
+    assert recovered.result is inspected[0] and recovered.ingested and op.confirmed
+    assert len(submitted) == 2 and len(inspected) == len(op.writes) == 1
+    assert prior.receipt.attempt_durability is D.UNKNOWN and op.additional_retries == 0
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("failure_count", [1, 3])
+def test_closed_inspection_failure_before_result_acquisition_redrives_same_slot(stores, monkeypatch, kind, failure_count):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    inspector.close()
+    result_factory = getattr(storage, f"_{kind}_result")
+    failures, acquired = [failure_count], []
+
+    def fail_before_acquisition(*args, **kwargs):
+        if failures[0]:
+            failures[0] -= 1
+            raise MemoryError("synthetic blocked-result acquisition failure")
+        result = result_factory(*args, **kwargs)
+        acquired.append(result)
+        return result
+
+    monkeypatch.setattr(storage, f"_{kind}_result", fail_before_acquisition)
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    slot = reconciliation.submission_owner
+    for _ in range(failure_count - 1):
+        assert slot.future is slot.pending_result is None
+        assert not slot.accepted and not slot.acceptance_uncertain and not reconciliation.complete
+        core.advance()
+    assert failures == [0] and not acquired
+    drive(core, lambda: reconciliation.complete)
+    assert op.reconciliations == [reconciliation] and reconciliation.submission_owner is slot
+    assert acquired == [reconciliation.result] and reconciliation.ingested
+    assert reconciliation.result.receipt.reason.value == "RECOVERY_BLOCKED" and not op.confirmed
+    assert op.reconciliation_required and len(op.writes) == 1 and op.additional_retries == 0
+    assert prior.receipt.attempt_durability is D.UNKNOWN and not core.observe().settled
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("failure", ["none", "publication", "cancellation", "callback", "ingestion", "acknowledgement"])
+def test_storage_admission_rejection_is_owned_until_validated_ingestion(stores, monkeypatch, kind, failure):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    operation = O.INITIAL if kind == "initial" else O.TERMINAL
+    if kind == "terminal":
+        ticket, request = prepare(core)
+        ready(core, ticket, request)
+        core.cancel(ticket)
+    write = getattr(source, f"write_{kind}_turn")
+    calls, publications, ingestions = [], [], []
+    future_type = storage._InitialFuture if kind == "initial" else storage._TerminalFuture
+    publish = future_type.set_result
+    apply, acknowledge = core._apply_evidence, source.acknowledge_turn_result
+    unavailable = [True]
+    staging = [kind == "terminal"]
+
+    class CallbackFailure(BaseException):
+        pass
+
+    def fail_callback(future):
+        raise CallbackFailure("synthetic rejection callback failure")
+
+    def fail_publication(future, result):
+        if result.receipt.reason.value == "ADMISSION_CLOSED":
+            publications.append(result)
+            if failure == "publication":
+                raise MemoryError("synthetic rejection publication failure")
+            if failure == "cancellation":
+                assert future.cancel()
+            if failure == "callback":
+                future.add_done_callback(fail_callback)
+        return publish(future, result)
+
+    def close_before_actual_write(command, **kwargs):
+        assert source.observe().write_admission_open
+        calls.append(command)
+        source.close()
+        return write(command, **kwargs)
+
+    def ingest(record, current_operation, result):
+        if current_operation is operation:
+            physical = source.observe_turn_attempt(result.receipt.attempt_id)
+            assert not physical.receipt_handed_off and not physical.retired
+            if staging[0] or (failure == "ingestion" and unavailable[0]):
+                raise MemoryError("synthetic rejection ingestion failure")
+        apply(record, current_operation, result)
+        ingestions.append(result)
+
+    def ack(submission, result, **kwargs):
+        if failure == "acknowledgement" and unavailable[0]:
+            raise MemoryError("synthetic rejection acknowledgement failure")
+        return acknowledge(submission, result, **kwargs)
+
+    monkeypatch.setattr(source, f"write_{kind}_turn", close_before_actual_write)
+    monkeypatch.setattr(future_type, "set_result", fail_publication)
+    monkeypatch.setattr(core, "_apply_evidence", ingest)
+    monkeypatch.setattr(source, "acknowledge_turn_result", ack)
+    if kind == "initial":
+        ticket, request = prepare(core)
+    else:
+        core.advance()
+    op = core._op(core._record(ticket), operation)
+    run = op.writes[0]
+    aid = run.submission.attempt_id
+    exact = publications[0]
+    holder = getattr(source, f"_{kind}_attempts")[aid]
+    staging[0] = False
+    assert holder.admission_rejected and holder.result is exact
+    assert aid not in getattr(source, f"_{kind}_by_logical").values()
+    for _ in range(3):
+        core.advance()
+        assert core.inspect(ticket).block is not B.EVIDENCE_MISMATCH
+        assert core.inspect(ticket).logical_outcome is L.UNRESOLVED and not core.inspect(ticket).retired
+    if failure in ("ingestion", "acknowledgement"):
+        assert holder.result is exact and not run.complete and source.observe().pending_handoffs
+        assert run.ingested is (failure == "acknowledgement")
+    unavailable[0] = False
+    drive(core, lambda: run.complete)
+    assert ingestions == [exact] and run.ingested and run.receipt is exact.receipt
+    assert run.receipt.attempt_durability is D.NOT_COMMITTED and run.receipt.stage is WriteStage.ADMISSION
+    assert run.receipt.reason.value == "ADMISSION_CLOSED" and run.receipt.failure is None
+    assert len(calls) == len(publications) == len(op.writes) == 1 and op.additional_retries == 0
+    assert core.next_retry_at() is None and source.observe_turn_attempt(aid).complete
+    assert core.observe().unresolved_logical_tickets == 1 and not core.observe().settled
+    assert not core.record_provider_entry(ticket, request)
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_accepted_attempt_retired_before_ingestion_remains_contradictory(stores, kind):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    ticket, request, run, holder = pending_managed_write(source, core, kind)
+    assert not holder.admission_rejected
+    result = getattr(source, f"collect_{kind}_result")(run.submission.attempt_id, result_owner=run.result_owner)
+    if kind == "initial":
+        source.collect_initial_history_input(run.submission.attempt_id, result_owner=run.result_owner)
+    assert source.observe_turn_attempt(result.receipt.attempt_id).retired and not run.ingested
+    for _ in range(3):
+        core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+    assert not core.inspect(ticket).retired and not run.ingested and not core.observe().settled
+
+
+@pytest.mark.parametrize("handoff_complete", [False, True])
+def test_admission_rejected_initial_requires_explicit_unsaved_data_owner(stores, monkeypatch, handoff_complete):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    write = source.write_initial_turn
+
+    def close_before_write(command, **kwargs):
+        source.close()
+        return write(command, **kwargs)
+
+    monkeypatch.setattr(source, "write_initial_turn", close_before_write)
+    ticket, _ = prepare(core)
+    run = core._record(ticket).initial.writes[0]
+    drive(core, lambda: run.complete)
+    recipient = NonMaterializedDataOwner()
+    data = core._record(ticket).data
+    assert not core.resolve_not_materialized(ticket, recipient)  # continuation policy missing
+    core.stop_saving(ticket)
+    if not handoff_complete:
+        monkeypatch.setattr(recipient, "accept", lambda data: None)
+    assert core.resolve_not_materialized(ticket, recipient) is handoff_complete
+    view = core.inspect(ticket)
+    assert view.logical_outcome is (L.NOT_MATERIALIZED if handoff_complete else L.UNRESOLVED)
+    assert view.materialization is (M.PROVEN_ABSENT if handoff_complete else M.UNCONFIRMED)
+    assert view.retired is handoff_complete and view.block is not B.EVIDENCE_MISMATCH
+    if handoff_complete:
+        assert recipient.retained(ticket) is data
+    else:
+        assert core._record(ticket).data is data
+    core.shutdown()
+    assert core.observe().pending_private_retention == 1 and not core.observe().settled
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_unaccepted_duplicate_receipt_cannot_release_accepted_reservation(stores, kind):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    ticket, request, run, accepted = pending_managed_write(source, core, kind)
+    token = object()
+    rejected = getattr(source, f"write_{kind}_turn")(accepted.command, result_owner=token)
+    before = source.observe_turn_attempt(rejected.attempt_id)
+    with pytest.raises(ResultCollectionDenied):
+        rejected.future.result(0)
+    assert source.observe_turn_attempt(rejected.attempt_id) == before
+    result = source.read_turn_result(rejected, result_owner=token, handoff=False)
+    assert result.receipt.reason.value == "DUPLICATE_UNRESOLVED"
+    assert result.receipt.attempt_durability is D.NOT_COMMITTED
+    assert getattr(source, f"_{kind}_by_logical")[accepted.logical_identity] == run.submission.attempt_id
+    source.acknowledge_turn_result(rejected, result, result_owner=token)
+    assert source.observe_turn_attempt(rejected.attempt_id).complete
+    assert getattr(source, f"_{kind}_by_logical")[accepted.logical_identity] == run.submission.attempt_id
+    core.advance()
+    assert run.ingested and core.inspect(ticket).block is None
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_accepted_holder_cannot_claim_unaccepted_classification(stores, kind):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    ticket, request, run, holder = pending_managed_write(source, core, kind)
+    holder.admission_rejected = True
+    core.advance()
+    holder.admission_rejected = False
+    core.advance()
+    assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH and not run.ingested
+    assert source.turn_evidence_mismatch(run.submission.attempt_id) and not core.inspect(ticket).retired
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+def test_standalone_binding_rejection_handoff_does_not_relax_core_validation(stores, kind):
+    make, _ = stores
+    source = make()
+    core = TurnPersistenceOwner(source)
+    ticket, request, run, accepted = pending_managed_write(source, core, kind)
+    command = replace(accepted.command, expected_store_id="0" * 32)
+    rejected = getattr(source, f"write_{kind}_turn")(command)
+    result = rejected.future.result(0)
+    assert result.receipt.reason.value == "STORE_ID_MISMATCH"
+    assert result.receipt.actual_store_id == source.store_id and result.receipt.stage is WriteStage.ADMISSION
+    assert result.observation.parent is ParentObservation.NOT_OBSERVED
+    assert result.observation.turn is TurnObservation.NOT_OBSERVED
+    validate_turn_receipt(command, result.receipt, source.owner_session_id, rejected.attempt_id,
+                          admission_rejected=True)
+    with pytest.raises(StorageEvidenceMismatch):
+        validate_turn_receipt(command, result.receipt, source.owner_session_id, rejected.attempt_id)
+    with pytest.raises(StorageEvidenceMismatch):
+        validate_turn_result(command, result)
+    with pytest.raises(StorageEvidenceMismatch):
+        validate_turn_receipt(command, replace(result.receipt, stage=WriteStage.COMMIT_CONFIRMED),
+                              source.owner_session_id, rejected.attempt_id, admission_rejected=True)
+    with pytest.raises(StorageEvidenceMismatch):
+        validate_turn_result(command, replace(result, receipt=replace(result.receipt, actual_store_id=command.expected_store_id)))
+    assert source.observe_turn_attempt(rejected.attempt_id).complete
+    assert getattr(source, f"_{kind}_by_logical")[accepted.logical_identity] == run.submission.attempt_id
+    core.advance()
+    assert run.ingested and core.inspect(ticket).block is None
+
+
+@pytest.mark.parametrize("kind", ["initial", "terminal"])
+@pytest.mark.parametrize("boundary", ["cached", "final"])
+def test_cancelled_inspection_slot_is_revalidated_before_ingestion(stores, monkeypatch, kind, boundary):
+    source, core, ticket, request, operation, op, prior, inspector = settled_unknown_reconciliation(stores, monkeypatch, kind)
+    acquired, release = Event(), Event()
+    complete = getattr(storage._StorageThread, f"_complete_{kind}_inspection")
+    apply = core._apply_evidence
+
+    def hold_helper(future, result, submission=None):
+        acquired.set()
+        assert release.wait(10)
+        return complete(future, result, submission)
+
+    def unavailable(*args):
+        raise MemoryError("synthetic held ingestion")
+
+    monkeypatch.setattr(storage._StorageThread, f"_complete_{kind}_inspection", staticmethod(hold_helper))
+    core.request_reconciliation(ticket, operation, inspector)
+    reconciliation = op.reconciliations[0]
+    slot, future = reconciliation.submission_owner, reconciliation.future
+    try:
+        assert acquired.wait(10) and future.cancel()
+        exact = slot.pending_result
+        changes = dict(interpretation=II.ABSENCE_CONFIRMED if kind == "initial" else TI.ABSENCE_CONFIRMED,
+                       reason=IR.ABSENCE_CONFIRMED if kind == "initial" else TR.ABSENCE_CONFIRMED)
+        changes["initial_evidence" if kind == "initial" else "terminal_evidence"] = (
+            IE.ABSENT_AT_OBSERVATION if kind == "initial" else TE.ABSENT_AT_OBSERVATION)
+        if kind == "initial":
+            changes.update(confirmed_turn_seq=None, history_upper_seq=None)
+        absent = replace(exact, receipt=replace(exact.receipt, **changes),
+                         observation=replace(exact.observation, turn=TurnObservation.ABSENT))
+        validate_turn_result(core._command(core._record(ticket), operation), absent, reconciliation=True)
+        if boundary == "cached":
+            monkeypatch.setattr(core, "_apply_evidence", unavailable)
+            core.advance()
+            assert reconciliation.result is exact and not reconciliation.ingested
+            slot.pending_result = absent
+            monkeypatch.setattr(core, "_apply_evidence", apply)
+        else:
+            def replace_at_final(record, operation, result):
+                slot.pending_result = absent
+                return apply(record, operation, result)
+            monkeypatch.setattr(core, "_apply_evidence", replace_at_final)
+        core.advance()
+        slot.pending_result = exact
+        monkeypatch.setattr(core, "_apply_evidence", apply)
+        for _ in range(3):
+            core.advance()
+        assert core.inspect(ticket).block is B.EVIDENCE_MISMATCH
+        assert not reconciliation.ingested and not reconciliation.complete and not op.confirmed
+        assert slot.pending_result is reconciliation.result is exact and not core.observe().settled
+    finally:
+        release.set()
+    inspector.close()

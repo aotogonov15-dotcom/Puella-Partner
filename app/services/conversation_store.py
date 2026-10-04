@@ -169,6 +169,8 @@ class _InitialAttempt:
     receipt_handed_off: bool = False
     history_handed_off: bool = False
     evidence_mismatch: bool = False
+    # Authoritative storage rejection, never a queue/logical reservation.
+    admission_rejected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,8 +200,8 @@ class TurnReconciliationSubmission:
     attempt_id: str | None = None
     accepted: bool = False
     acceptance_uncertain: bool = False
-    # Only publication recovery owns this value. The canonical Future becomes
-    # the inspection evidence source once publication/callback has settled.
+    # Evidence ownership survives a cancelled delivery channel. Release only
+    # after exact publication to the canonical Future or validated ingestion.
     pending_result: InitialResult | TerminalResult | None = None
 
 
@@ -224,6 +226,7 @@ class _TerminalAttempt:
     delivery_failure: TerminalReason | None = None
     handed_off: bool = False
     evidence_mismatch: bool = False
+    admission_rejected: bool = False
 
 
 @dataclass(slots=True)
@@ -251,7 +254,8 @@ _LogicalKey = TypeVar("_LogicalKey")
 
 def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
                            by_logical: dict[_LogicalKey, str],
-                           attempt_id: str, logical_identity: _LogicalKey) -> None:
+                           attempt_id: str, logical_identity: _LogicalKey, *,
+                           admission_rejected: bool = False) -> None:
     # Both registries are protected by the store lock. Logical key hashing /
     # equality can fail: finish that responsibility while the exact owner and
     # its result are still registered and retryable. A failure must not mark
@@ -259,11 +263,12 @@ def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
     attempt = attempts[attempt_id]
     if attempt.state is not AttemptState.DELIVERY_SETTLED:
         raise RuntimeError("storage delivery responsibility is still executing")
-    if by_logical.get(logical_identity) != attempt_id:
+    if not admission_rejected and by_logical.get(logical_identity) != attempt_id:
         if type(attempt) is _InitialAttempt or type(attempt) is _TerminalAttempt:
             attempt.evidence_mismatch = True
         raise StorageEvidenceMismatch("storage logical identity ownership mismatch")
-    del by_logical[logical_identity]
+    if not admission_rejected:
+        del by_logical[logical_identity]
     # Final removal uses an already registered exact str key in a built-in
     # dict: no allocation or user-defined hash/equality runs after index cleanup.
     del attempts[attempt_id]
@@ -294,6 +299,7 @@ class _TurnTracking:
     durability: AttemptDurability | None = None
     result_owner: object | None = None
     evidence_mismatch: bool = False
+    admission_rejected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2001,7 +2007,11 @@ class _StorageThread(QThread):
                 if not Future.done(future):
                     raise
         if submission is not None:
-            submission.pending_result = None
+            with future._condition:
+                # Cancellation settles delivery only. A canonical publication
+                # owns the exact object; otherwise the acquisition slot does.
+                if _published_future_result(future) is result:
+                    submission.pending_result = None
 
     def _retain_terminal_result(self, owner: ConversationStore,
                                 attempt_id: str, result: TerminalResult) -> bool:
@@ -2312,7 +2322,9 @@ class ConversationStore:
             index = self._initial_by_logical if type(attempt) is _InitialAttempt else self._terminal_by_logical
             if (tracking is None or tracking.logical_identity != attempt.logical_identity
                     or attempt.command.logical_identity != attempt.logical_identity
-                    or index.get(attempt.logical_identity) != attempt_id):
+                    or type(attempt.admission_rejected) is not bool
+                    or attempt.admission_rejected is not tracking.admission_rejected
+                    or (not attempt.admission_rejected and index.get(attempt.logical_identity) != attempt_id)):
                 attempt.evidence_mismatch = True
                 raise StorageEvidenceMismatch("storage logical identity ownership mismatch")
             if attempt.result is not None:
@@ -2321,7 +2333,22 @@ class ConversationStore:
                     attempt.evidence_mismatch = True
                     raise StorageEvidenceMismatch("storage result type mismatch")
                 validate_turn_receipt(attempt.command, attempt.result.receipt, self._owner_session_id, attempt_id,
-                                      mismatch_state=attempt)
+                                      mismatch_state=attempt, admission_rejected=attempt.admission_rejected)
+            if attempt.admission_rejected:
+                receipt = None if attempt.result is None else attempt.result.receipt
+                initial = type(attempt) is _InitialAttempt
+                reason = InitialReason if initial else TerminalReason
+                if (receipt is None or receipt.attempt_durability is not AttemptDurability.NOT_COMMITTED
+                        or receipt.stage is not WriteStage.ADMISSION
+                        or receipt.interpretation is not (InitialInterpretation.REJECTED if initial
+                                                          else TerminalInterpretation.REJECTED)
+                        or (receipt.initial_evidence if initial else receipt.terminal_evidence)
+                            is not (InitialEvidence.UNDETERMINED if initial else TerminalEvidence.UNDETERMINED)
+                        or type(receipt.reason) is not reason
+                        or receipt.reason not in (reason.INVALID_COMMAND, reason.ADMISSION_CLOSED,
+                                                  reason.STORE_ID_MISMATCH, reason.DUPLICATE_UNRESOLVED)):
+                    attempt.evidence_mismatch = True
+                    raise StorageEvidenceMismatch("unaccepted completion evidence mismatch")
         except StorageEvidenceMismatch:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise
@@ -2361,7 +2388,7 @@ class ConversationStore:
                     attempt.evidence_mismatch = True
                     raise StorageEvidenceMismatch("publication result type mismatch")
                 validate_turn_receipt(attempt.command, result.receipt, self._owner_session_id, attempt_id,
-                                      mismatch_state=attempt)
+                                      mismatch_state=attempt, admission_rejected=attempt.admission_rejected)
                 if tracking.result_owner is not None:
                     validate_turn_result(attempt.command, result, mismatch_state=attempt)
                 validate_turn_result_agreement(held, result, mismatch_state=attempt)
@@ -2663,7 +2690,8 @@ class ConversationStore:
         self._validate_turn_handoff_locked(attempt_id, attempt)
         try:
             _retire_attempt_locked(self._initial_attempts, self._initial_by_logical,
-                                   attempt.result.receipt.attempt_id, attempt.logical_identity)
+                                   attempt.result.receipt.attempt_id, attempt.logical_identity,
+                                   admission_rejected=attempt.admission_rejected)
         except StorageEvidenceMismatch:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise
@@ -2828,7 +2856,8 @@ class ConversationStore:
         self._validate_turn_handoff_locked(attempt_id, attempt)
         try:
             _retire_attempt_locked(self._terminal_attempts, self._terminal_by_logical,
-                                   attempt.result.receipt.attempt_id, attempt.logical_identity)
+                                   attempt.result.receipt.attempt_id, attempt.logical_identity,
+                                   admission_rejected=attempt.admission_rejected)
         except StorageEvidenceMismatch:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise
@@ -3111,6 +3140,48 @@ class ConversationStore:
                 tracking.submission_returned = True
                 self._advance_obligation_generation_locked()
 
+    def _publish_turn_rejection(self, command, submission, reason, *, actual_store_id=None) -> None:
+        """Own an authoritative unaccepted receipt through ingestion/handoff.
+
+        No queue job or duplicate-admission reservation exists for this holder.
+        Publication failure/cancellation still leaves exact collection available.
+        """
+        initial = type(submission) is InitialSubmission
+        attempt_type = _InitialAttempt if initial else _TerminalAttempt
+        attempt = attempt_type(command, submission.future, command.logical_identity,
+                               admission_rejected=True)
+        aid = submission.attempt_id
+        with self._lock:
+            attempts = self._initial_attempts if initial else self._terminal_attempts
+            attempts[aid] = attempt
+            self._turn_tracking[aid].admission_rejected = True
+            # Preallocate/register ownership BEFORE canonical acquisition. No
+            # helper/allocation boundary separates its return from this slot.
+            result_type = _initial_result if initial else _terminal_result
+            attempt.result = result_type(
+                command, self._owner_session_id, aid, AttemptDurability.NOT_COMMITTED,
+                InitialEvidence.UNDETERMINED if initial else TerminalEvidence.UNDETERMINED,
+                InitialInterpretation.REJECTED if initial else TerminalInterpretation.REJECTED,
+                reason, WriteStage.ADMISSION, actual_store_id=actual_store_id)
+            result = attempt.result
+            self._track_turn_result_locked(aid, result)
+            attempt.state = AttemptState.DELIVERY_PENDING
+            self._advance_obligation_generation_locked()
+        try:
+            submission.future.set_result(result)
+        except BaseException:
+            with self._lock:
+                attempt.delivery_failure = (InitialReason.RESULT_DELIVERY_FAILED if initial
+                                            else TerminalReason.RESULT_DELIVERY_FAILED)
+        finally:
+            with self._lock:
+                attempt.state = AttemptState.DELIVERY_SETTLED
+                self._advance_obligation_generation_locked()
+                if initial:
+                    self._try_retire_initial_locked(aid)
+                elif attempt.handed_off:
+                    self._retire_terminal_locked(aid)
+
     def _submit_initial_turn(self, command: InitialTurnCommand,
                              attempt_id: str) -> InitialSubmission:
         if type(command) is not InitialTurnCommand:
@@ -3122,10 +3193,7 @@ class ConversationStore:
         try:
             command.validate()
         except InvalidInitialCommand:
-            future.set_result(_initial_result(
-                command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
-                InitialEvidence.UNDETERMINED, InitialInterpretation.REJECTED,
-                InitialReason.INVALID_COMMAND, WriteStage.ADMISSION))
+            self._publish_turn_rejection(command, submission, InitialReason.INVALID_COMMAND)
             return submission
         logical_identity = command.logical_identity
         admission_failure: BaseException | None = None
@@ -3171,10 +3239,7 @@ class ConversationStore:
         if admission_failure is not None:
             future.set_exception(admission_failure)
             return submission
-        future.set_result(_initial_result(
-            command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
-            InitialEvidence.UNDETERMINED, InitialInterpretation.REJECTED,
-            reason, WriteStage.ADMISSION, actual_store_id=actual))
+        self._publish_turn_rejection(command, submission, reason, actual_store_id=actual)
         return submission
 
     def write_terminal_turn(self, command: TerminalTurnCommand, *, result_owner=None) -> TerminalSubmission:
@@ -3203,10 +3268,7 @@ class ConversationStore:
         try:
             command.validate()
         except InvalidTerminalCommand:
-            future.set_result(_terminal_result(
-                command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
-                TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
-                TerminalReason.INVALID_COMMAND, WriteStage.ADMISSION))
+            self._publish_turn_rejection(command, submission, TerminalReason.INVALID_COMMAND)
             return submission
         logical_identity = command.logical_identity
         admission_failure: BaseException | None = None
@@ -3246,10 +3308,7 @@ class ConversationStore:
         if admission_failure is not None:
             future.set_exception(admission_failure)
             return submission
-        future.set_result(_terminal_result(
-            command, self._owner_session_id, attempt_id, AttemptDurability.NOT_COMMITTED,
-            TerminalEvidence.UNDETERMINED, TerminalInterpretation.REJECTED,
-            reason, WriteStage.ADMISSION, actual_store_id=actual))
+        self._publish_turn_rejection(command, submission, reason, actual_store_id=actual)
         return submission
 
     def reconcile_unknown_terminal(self, command: TerminalTurnCommand,
@@ -3353,24 +3412,22 @@ class ConversationStore:
                     raise
                 submission.acceptance_uncertain = False
                 return future
-        blocked = result(
-            command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
-            evidence.UNDETERMINED, interpretation.UNRESOLVED,
-            reason.RECOVERY_BLOCKED, WriteStage.PRECHECK)
         submission.future = future
         submission.attempt_id = attempt_id
-        # Publication/callback failure must reuse this exact Future as well.
-        submission.acceptance_uncertain = True
-        try:
-            future.set_result(blocked)
-        except BaseException:
-            if not Future.done(future):
-                # No physical job exists and nothing was published: this is
-                # proven pre-submission failure, even on a closed store.
-                submission.future = None
-                submission.acceptance_uncertain = False
-            raise
+        # There is proven no physical job, but acquired rejection evidence still
+        # belongs to this slot before any fallible publication/helper boundary.
         submission.acceptance_uncertain = False
+        try:
+            submission.pending_result = result(
+                command, self._owner_session_id, attempt_id, AttemptDurability.UNKNOWN,
+                evidence.UNDETERMINED, interpretation.UNRESOLVED,
+                reason.RECOVERY_BLOCKED, WriteStage.PRECHECK)
+        except BaseException:
+            # Proven no job AND no acquired evidence: keep presubmission
+            # redrive available. Publication/helper failures below cannot do it.
+            submission.future = None
+            raise
+        _StorageThread._complete_turn_inspection(future, submission.pending_result, submission)
         return future
 
     def recover_reconciliation_submission(self, submission: TurnReconciliationSubmission) -> None:
