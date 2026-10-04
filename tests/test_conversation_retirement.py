@@ -585,6 +585,17 @@ def test_mismatched_logical_index_cannot_retire_or_close_as_success(
         op.owner.close()
     assert op.owner.phase is StoragePhase.CLOSING
     op.index[op.command.logical_identity] = submitted.attempt_id
+    if op.kind != "create":
+        # Typed ownership contradictions survive repair. Mechanical allocation
+        # failures above remain redrivable; repairing an index is no evidence
+        # that a previously contradictory result can now be acknowledged.
+        assert op.owner._turn_tracking[submitted.attempt_id].evidence_mismatch
+        with pytest.raises(StorageEvidenceMismatch):
+            collect()
+        with pytest.raises(RuntimeError, match="result delivery pending"):
+            op.owner.close()
+        assert op.owner.observe().physically_closed
+        return
     collect()
     op.owner.close()
     assert op.owner.phase is StoragePhase.CLOSED
