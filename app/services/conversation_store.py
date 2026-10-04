@@ -56,6 +56,22 @@ from app.services import conversation_schema as schema
 _NO_DELIVERY = object()
 
 
+def _published_future_result(future):
+    """Read standard Future publication without executing subclass accessors.
+
+    Turn ingestion accepts the standard Future publication protocol: its
+    original Condition and Future-owned state/result/exception slots. Adapters
+    may override public query methods, but those methods are not evidence and
+    are never called while a storage/ingestion lock is held. Replacing the
+    synchronization primitive or these slots outside that protocol is invalid.
+    Base queries plus the owned result slot also bypass __get_result overrides.
+    """
+    with future._condition:
+        if Future.done(future) and not Future.cancelled(future) and future._exception is None:
+            return future._result
+        return _NO_DELIVERY
+
+
 class StoragePhase(str, Enum):
     NOT_STARTED = "NOT_STARTED"
     STARTING = "STARTING"
@@ -218,6 +234,8 @@ def _retire_attempt_locked(attempts: dict[str, _RetiringAttempt],
     if attempt.state is not AttemptState.DELIVERY_SETTLED:
         raise RuntimeError("storage delivery responsibility is still executing")
     if by_logical.get(logical_identity) != attempt_id:
+        if type(attempt) is _InitialAttempt or type(attempt) is _TerminalAttempt:
+            attempt.evidence_mismatch = True
         raise StorageEvidenceMismatch("storage logical identity ownership mismatch")
     del by_logical[logical_identity]
     # Final removal uses an already registered exact str key in a built-in
@@ -2119,7 +2137,7 @@ class ConversationStore:
         with self._lock:
             tracking = self._turn_tracking.get(attempt_id)
             if tracking is None:
-                if attempt_id in self._initial_attempts or attempt_id in self._terminal_attempts:
+                if self._turn_attempt_locked(attempt_id) is not None:
                     self._latch_turn_evidence_mismatch_locked(attempt_id)
                 raise StorageEvidenceMismatch("unknown Turn attempt provenance")
             attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
@@ -2141,24 +2159,47 @@ class ConversationStore:
     def _require_result_owner_locked(self, attempt_id: str, result_owner) -> None:
         tracking = self._turn_tracking.get(attempt_id)
         if tracking is None:
-            if attempt_id in self._initial_attempts or attempt_id in self._terminal_attempts:
+            if self._turn_attempt_locked(attempt_id) is not None:
                 self._latch_turn_evidence_mismatch_locked(attempt_id)
                 raise StorageEvidenceMismatch("unknown result owner provenance")
             raise LookupError("Turn result is not held")
         if tracking.result_owner is not result_owner:
             raise ResultCollectionDenied("result belongs to an exact lifecycle recipient")
-        attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+        attempt = self._turn_attempt_locked(attempt_id)
         if (tracking.evidence_mismatch or (attempt is not None and attempt.evidence_mismatch)
                 or attempt_id in self._turn_evidence_mismatches):
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise StorageEvidenceMismatch("Turn attempt has contradictory evidence")
+
+    def _turn_attempt_locked(self, attempt_id):
+        attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+        if attempt is None:
+            admission = self._write_admissions.get(attempt_id)
+            if admission is not None and (type(admission.attempt) is _InitialAttempt
+                                          or type(admission.attempt) is _TerminalAttempt):
+                attempt = admission.attempt
+        return attempt
+
+    def turn_evidence_mismatch(self, attempt_id: str) -> bool:
+        """Read existing contradiction slots without constructing an exception.
+
+        This reports a positive fact only, including partial admission and
+        post-retirement tracking. It neither validates evidence nor grants any
+        semantic/physical completion; check_turn_evidence remains required.
+        """
+        with self._lock:
+            attempt = self._turn_attempt_locked(attempt_id)
+            tracking = self._turn_tracking.get(attempt_id)
+            return bool((attempt is not None and attempt.evidence_mismatch)
+                        or (tracking is not None and tracking.evidence_mismatch)
+                        or attempt_id in self._turn_evidence_mismatches)
 
     def _latch_turn_evidence_mismatch_locked(self, attempt_id: str) -> None:
         # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
         # generation failure may downgrade the contradiction or allow repair to
         # erase it. The exact attempt covers a missing tracking registration;
         # tracking continues to own this fact after physical retirement.
-        attempt = self._initial_attempts.get(attempt_id) or self._terminal_attempts.get(attempt_id)
+        attempt = self._turn_attempt_locked(attempt_id)
         if attempt is not None:
             attempt.evidence_mismatch = True
         tracking = self._turn_tracking.get(attempt_id)
@@ -2188,12 +2229,15 @@ class ConversationStore:
             if (tracking is None or tracking.logical_identity != attempt.logical_identity
                     or attempt.command.logical_identity != attempt.logical_identity
                     or index.get(attempt.logical_identity) != attempt_id):
+                attempt.evidence_mismatch = True
                 raise StorageEvidenceMismatch("storage logical identity ownership mismatch")
             if attempt.result is not None:
                 expected = InitialResult if type(attempt) is _InitialAttempt else TerminalResult
                 if type(attempt.result) is not expected:
+                    attempt.evidence_mismatch = True
                     raise StorageEvidenceMismatch("storage result type mismatch")
-                validate_turn_receipt(attempt.command, attempt.result.receipt, self._owner_session_id, attempt_id)
+                validate_turn_receipt(attempt.command, attempt.result.receipt, self._owner_session_id, attempt_id,
+                                      mismatch_state=attempt)
         except StorageEvidenceMismatch:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise
@@ -2225,17 +2269,20 @@ class ConversationStore:
                 sources.append(delivered)
             sources.extend(additional_sources)
             future = attempt.future
-            if future.done() and not future.cancelled() and future.exception(0) is None:
-                sources.append(Future.result(future, 0))
+            published = _published_future_result(future)
+            if published is not _NO_DELIVERY:
+                sources.append(published)
             for result in sources:
                 if type(result) is not type(held):
+                    attempt.evidence_mismatch = True
                     raise StorageEvidenceMismatch("publication result type mismatch")
-                validate_turn_receipt(attempt.command, result.receipt, self._owner_session_id, attempt_id)
+                validate_turn_receipt(attempt.command, result.receipt, self._owner_session_id, attempt_id,
+                                      mismatch_state=attempt)
                 if tracking.result_owner is not None:
-                    validate_turn_result(attempt.command, result)
-                validate_turn_result_agreement(held, result)
+                    validate_turn_result(attempt.command, result, mismatch_state=attempt)
+                validate_turn_result_agreement(held, result, mismatch_state=attempt)
             if history is not _NO_DELIVERY:
-                validate_initial_history(attempt.command, held, history)
+                validate_initial_history(attempt.command, held, history, mismatch_state=attempt)
         except StorageEvidenceMismatch:
             self._latch_turn_evidence_mismatch_locked(attempt_id)
             raise
@@ -2254,20 +2301,18 @@ class ConversationStore:
                     self._latch_turn_evidence_mismatch_locked(attempt_id)
                     raise StorageEvidenceMismatch("submission provenance mismatch")
                 future = submission.future
-                if future.done() and not future.cancelled() and future.exception(0) is None:
-                    sources = (*sources, Future.result(future, 0))
+                published = _published_future_result(future)
+                if published is not _NO_DELIVERY:
+                    sources = (*sources, published)
             self._validate_turn_handoff_locked(attempt_id, attempt,
                                                additional_sources=sources, history=history)
             return self._turn_validation_locked(attempt_id, attempt, submission)
 
     def _turn_validation_locked(self, attempt_id, attempt, submission):
         future = attempt.future if submission is None else submission.future
-        def published(source):
-            if source.done() and not source.cancelled() and source.exception(0) is None:
-                return Future.result(source, 0)
-            return _NO_DELIVERY
         return _TurnValidation(attempt, self._turn_tracking[attempt_id], attempt.result,
-                               future, published(future), attempt.future, published(attempt.future))
+                               future, _published_future_result(future),
+                               attempt.future, _published_future_result(attempt.future))
 
     @contextmanager
     def turn_result_ingestion(self, submission, result, validation, *, result_owner=None,
@@ -2290,8 +2335,9 @@ class ConversationStore:
             with attempt.future._condition, submission.future._condition:
                 sources = (result,)
                 future = submission.future
-                if future.done() and not future.cancelled() and future.exception(0) is None:
-                    sources = (*sources, Future.result(future, 0))
+                published = _published_future_result(future)
+                if published is not _NO_DELIVERY:
+                    sources = (*sources, published)
                 self._validate_turn_handoff_locked(aid, attempt, additional_sources=sources, history=history)
                 current = self._turn_validation_locked(aid, attempt, submission)
                 if (type(validation) is not _TurnValidation or current.attempt is not validation.attempt
@@ -2315,7 +2361,9 @@ class ConversationStore:
                     self._latch_turn_evidence_mismatch_locked(submission.attempt_id)
                 raise StorageEvidenceMismatch("unknown submission provenance")
             self._require_result_owner_locked(submission.attempt_id, result_owner)
-        result = Future.result(submission.future, 0)
+        result = _published_future_result(submission.future)
+        if result is _NO_DELIVERY:
+            raise LookupError("Turn publication is unavailable")
         if not handoff:
             self.validate_turn_result_sources(submission.attempt_id, (result,), result_owner=result_owner)
             return result
@@ -2324,6 +2372,8 @@ class ConversationStore:
         elif type(submission) is TerminalSubmission:
             self._acknowledge_terminal_result(submission.attempt_id, result, result_owner)
         else:
+            with self._lock:
+                self._latch_turn_evidence_mismatch_locked(submission.attempt_id)
             raise StorageEvidenceMismatch("unknown submission type")
         return result
 
@@ -2342,8 +2392,9 @@ class ConversationStore:
                 raise LookupError("Turn result is not held")
             sources = [result]
             future = submission.future
-            if future.done() and not future.cancelled() and future.exception(0) is None:
-                sources.append(Future.result(future, 0))
+            published = _published_future_result(future)
+            if published is not _NO_DELIVERY:
+                sources.append(published)
             self._validate_turn_handoff_locked(submission.attempt_id, attempt,
                                                additional_sources=sources, history=history)
             self._advance_obligation_generation_locked()
@@ -2365,12 +2416,14 @@ class ConversationStore:
         with self._lock:
             self._require_result_owner_locked(receipt.attempt_id, result_owner)
             if receipt.owner_session_id != self._owner_session_id:
+                self._latch_turn_evidence_mismatch_locked(receipt.attempt_id)
                 raise StorageEvidenceMismatch("unknown receipt owner mismatch")
             if self._phase is not StoragePhase.CLOSED:
                 raise ValueError("original owner is not physically closed")
             receipts = self._unknown_initial_receipts if type(receipt) is InitialReceipt else self._unknown_terminal_receipts
             commands = self._unknown_initial_commands if type(receipt) is InitialReceipt else self._unknown_terminal_commands
             if receipts.get(receipt.attempt_id) != receipt:
+                self._latch_turn_evidence_mismatch_locked(receipt.attempt_id)
                 raise StorageEvidenceMismatch("unknown receipt provenance mismatch")
             commands.pop(receipt.attempt_id, None)
             self._advance_obligation_generation_locked()
@@ -2449,7 +2502,7 @@ class ConversationStore:
             finally:
                 with self._lock:
                     admission.completion_active = False
-                    admission.completion_settled = admission.attempt.future.done()
+                    admission.completion_settled = Future.done(admission.attempt.future)
                     admission.completion_failure = failure
                     self._advance_obligation_generation_locked()
         with self._lock:

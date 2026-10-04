@@ -34,7 +34,9 @@ from app.models.turn_evidence import (
     HistoryRequirement, history_requirement, validate_initial_history, validate_turn_receipt,
     validate_turn_result, validate_turn_result_agreement,
 )
-from app.services.conversation_store import ConversationStore, InitialSubmission, TerminalSubmission
+from app.services.conversation_store import (
+    ConversationStore, InitialSubmission, TerminalSubmission, _NO_DELIVERY, _published_future_result,
+)
 
 
 class PersistenceAdmissionClosed(RuntimeError):
@@ -161,11 +163,15 @@ class _Ticket:
     block: PersistenceBlock | None = None
     retired: bool = False
     ingesting: _Write | _Reconciliation | None = None
+    evidence_mismatch: bool = False
 
 
 def _set_block(record: _Ticket, block: PersistenceBlock | None) -> None:
     # Mechanical recovery and later observations cannot erase a contradiction.
-    if record.block is not PersistenceBlock.EVIDENCE_MISMATCH:
+    if record.evidence_mismatch or record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+        record.evidence_mismatch = True
+        record.block = PersistenceBlock.EVIDENCE_MISMATCH
+    else:
         record.block = block
 
 
@@ -332,7 +338,10 @@ class TurnPersistenceOwner:
         if record.semantic is not None:
             return record.semantic
         if state is TurnState.SUCCEEDED and not self._check_ticket_evidence(record):
-            raise _EvidenceMismatch("result acceptance has contradictory evidence")
+            if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                record.evidence_mismatch = True
+                raise _EvidenceMismatch("result acceptance has contradictory evidence")
+            raise RuntimeError("result evidence temporarily unavailable")
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
@@ -430,18 +439,22 @@ class TurnPersistenceOwner:
                           store: ConversationStore, attempt_id: str | None) -> None:
         command = self._command(record, operation)
         if command is None:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("completion command is unavailable")
-        validate_turn_receipt(command, receipt, store.owner_session_id, attempt_id)
+        validate_turn_receipt(command, receipt, store.owner_session_id, attempt_id, mismatch_state=record)
 
     def _validate_result(self, record: _Ticket, operation: PersistenceOperation, result,
                          run: _Write) -> None:
         expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
         if type(result) is not expected:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("completion result type mismatch")
         self._validate_receipt(record, operation, result.receipt, run.store, run.submission.attempt_id)
-        validate_turn_result(self._command(record, operation), result)
+        validate_turn_result(self._command(record, operation), result, mismatch_state=record)
         if run.receipt is not None:
-            validate_turn_result_agreement(run.result, result)
+            validate_turn_result_agreement(run.result, result, mismatch_state=record)
 
     def _observe_write(self, record: _Ticket, operation: PersistenceOperation,
                        run: _Write) -> TurnAttemptObservation:
@@ -451,6 +464,8 @@ class TurnPersistenceOwner:
                 or (run.receipt is not None and physical.owner_session_id != run.receipt.owner_session_id)
                 or physical.attempt_id != run.submission.attempt_id
                 or physical.logical_identity != command.logical_identity):
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("physical observation mismatch")
         return physical
 
@@ -465,6 +480,8 @@ class TurnPersistenceOwner:
         # reentrant callback can run after the outer validation returns.
         if not self._check_ticket_evidence(record):
             if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("ticket has contradictory attempt evidence")
             raise RuntimeError("ticket evidence temporarily unavailable")
         run = record.ingesting
@@ -478,19 +495,27 @@ class TurnPersistenceOwner:
             # Inspection has no storage holder. Lock its canonical publication
             # through the same callback-free semantic commit instead.
             with run.future._condition:
-                current = Future.result(run.future, 0)
+                current = _published_future_result(run.future)
+                if current is _NO_DELIVERY:
+                    raise RuntimeError("inspection publication temporarily unavailable")
                 if run.validation is None or run.future is not run.validation[0] or current is not run.validation[1]:
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("validated inspection source changed")
-                validate_turn_result_agreement(result, current)
+                validate_turn_result_agreement(result, current, mismatch_state=record)
                 self._ingest_evidence(record, operation, result)
                 run.ingested = True
         else:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("ingestion has no validated source owner")
 
     def _ingest_evidence(self, record: _Ticket, operation: PersistenceOperation, result) -> None:
         # Only validation of immutable typed values and assignments belong here.
         # In particular UNKNOWN's semantic clock runs AFTER this commit scope.
         if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("ticket already has contradictory evidence")
         op = self._op(record, operation)
         receipt = result.receipt
@@ -507,14 +532,20 @@ class TurnPersistenceOwner:
                                 or (prior_commit and receipt.interpretation is InitialInterpretation.EXACT_PRIOR_COMMIT))
                         or result.observation.turn in (TurnObservation.ABSENT, TurnObservation.NOT_OBSERVED)
                         or (record.confirmed_seq is not None and record.confirmed_seq != receipt.confirmed_turn_seq)):
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inconsistent logical initial commit")
                 op.confirmed = True
                 op.reconciliation_required = False
                 record.confirmed_seq = receipt.confirmed_turn_seq
                 record.materialization = Materialization.CONFIRMED
             elif receipt.initial_evidence is InitialEvidence.IDENTITY_CONFLICT:
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("initial identity conflict")
             elif op.confirmed and receipt.initial_evidence is InitialEvidence.ABSENT_AT_OBSERVATION:
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("absence contradicts confirmed initial commit")
         else:
             if receipt.terminal_evidence is TerminalEvidence.CONFIRMED:
@@ -522,14 +553,20 @@ class TurnPersistenceOwner:
                         or not ((new_commit and receipt.interpretation is TerminalInterpretation.NEW_COMMIT)
                                 or (prior_commit and receipt.interpretation is TerminalInterpretation.EXACT_PRIOR_COMMIT))
                         or result.observation.turn.value != record.semantic.state.value):
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inconsistent logical terminal commit")
                 op.confirmed = True
                 op.reconciliation_required = False
                 record.outcome = LogicalOutcome.TERMINAL_COMMITTED
             elif receipt.terminal_evidence is TerminalEvidence.OPERATION_CONFLICT:
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("terminal decision conflict")
             elif op.confirmed and receipt.terminal_evidence in (TerminalEvidence.ABSENT_AT_OBSERVATION,
                                                                TerminalEvidence.PENDING_AT_OBSERVATION):
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("observation contradicts confirmed terminal commit")
         if receipt.attempt_durability is D.UNKNOWN and not op.confirmed:
             op.reconciliation_required = True
@@ -550,12 +587,14 @@ class TurnPersistenceOwner:
                 return
             if physical.retired:
                 if not run.ingested or run.result is None:
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("attempt retired before validated ingestion")
                 future = run.submission.future
                 if future.done() and not future.cancelled() and future.exception(0) is None:
                     result = Future.result(future, 0)
                     self._validate_result(record, operation, result, run)
-                    validate_turn_result_agreement(run.result, result)
+                    validate_turn_result_agreement(run.result, result, mismatch_state=record)
             else:
                 sources = []
                 if run.result is not None:
@@ -584,7 +623,7 @@ class TurnPersistenceOwner:
                     result_owner=run.result_owner, submission=run.submission)
                 for source in sources:
                     self._validate_result(record, operation, source, run)
-                    validate_turn_result_agreement(run.result, source)
+                    validate_turn_result_agreement(run.result, source, mismatch_state=record)
                 run.history_required = (history_requirement(self._command(record, operation), run.result)
                                         is HistoryRequirement.REQUIRED)
                 if run.history_required:
@@ -592,7 +631,7 @@ class TurnPersistenceOwner:
                         result_owner=run.result_owner, handoff=False)
                     run.validation = run.store.validate_turn_result_sources(run.submission.attempt_id, sources,
                         result_owner=run.result_owner, history=history, submission=run.submission)
-                    validate_initial_history(self._command(record, operation), run.result, history)
+                    validate_initial_history(self._command(record, operation), run.result, history, mismatch_state=record)
                     if not run.history_received:
                         record.raw_history = history
                         run.history_received = True
@@ -603,6 +642,7 @@ class TurnPersistenceOwner:
             return
         except Exception:
             _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+            self._check_ticket_evidence(record)
             return
         # Every drive, including cached allocation/retirement recovery, has now
         # validated current sources and required history before semantic effects.
@@ -621,6 +661,7 @@ class TurnPersistenceOwner:
                 return
             except Exception:
                 _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+                self._check_ticket_evidence(record)
                 return
         if operation is PersistenceOperation.INITIAL and self._op(record, operation).reconciliation_required:
             try:
@@ -640,6 +681,7 @@ class TurnPersistenceOwner:
                 return
             except Exception:
                 _set_block(record, PersistenceBlock.SNAPSHOT_FAILED)
+                self._check_ticket_evidence(record)
                 return
         try:
             if not physical.retired:
@@ -664,15 +706,20 @@ class TurnPersistenceOwner:
             _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
         except Exception:
             _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+            self._check_ticket_evidence(record)
 
     def _build_snapshot(self, record: _Ticket, run: _Write) -> None:
         history, receipt = record.raw_history, run.receipt
         if type(history) is not InitialHistoryInput or type(receipt) is not InitialReceipt or record.data is None:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("original history ownership mismatch")
         command = record.data.initial_command
         if run.result is None:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("original result is unavailable")
-        validate_initial_history(command, run.result, history)
+        validate_initial_history(command, run.result, history, mismatch_state=record)
         if record.semantic is not None:
             return  # already frozen; a late snapshot must not change its digest
         try:
@@ -682,19 +729,27 @@ class TurnPersistenceOwner:
                 current_user_text=command.user_text, instructions=record.data.instructions,
                 conversation_revision=history.snapshot_revision, persisted_turns=history.prior_turns)
         except ContextValidationError as exc:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("invalid snapshot evidence") from exc
         if (snapshot.conversation_id != command.conversation_id or snapshot.character_id != command.character_id
                 or snapshot.turn_id != command.turn_id or snapshot.turn_seq != history.turn_seq
                 or snapshot.history_upper_seq != history.history_upper_seq
                 or snapshot.conversation_revision != history.snapshot_revision
                 or snapshot.persona_sha256 != command.persona_sha256 or snapshot.policy_version != command.context_policy_version):
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("snapshot binding mismatch")
         if record.snapshot is not None and record.snapshot != snapshot:
+            record.evidence_mismatch = True
+            record.block = PersistenceBlock.EVIDENCE_MISMATCH
             raise _EvidenceMismatch("snapshot is already bound")
         kwargs = {"history": history} if run.history_required else {}
         with run.store.turn_result_ingestion(run.submission, run.result, run.validation,
                                             result_owner=run.result_owner, **kwargs):
             if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+                record.evidence_mismatch = True
+                record.block = PersistenceBlock.EVIDENCE_MISMATCH
                 raise _EvidenceMismatch("ticket already has contradictory evidence")
             if record.semantic is None:
                 record.snapshot = snapshot
@@ -725,7 +780,8 @@ class TurnPersistenceOwner:
             and failure.sqlite_extended_code & 0xff == failure.sqlite_primary_code
 
     def _check_ticket_evidence(self, record: _Ticket) -> bool:
-        if record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+        if record.evidence_mismatch or record.block is PersistenceBlock.EVIDENCE_MISMATCH:
+            _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
             return False
         try:
             for operation, op in ((PersistenceOperation.INITIAL, record.initial),
@@ -734,6 +790,9 @@ class TurnPersistenceOwner:
                     aid = (run.submission.attempt_id if run.submission is not None else
                            run.receipt.attempt_id if run.receipt is not None else None)
                     if aid is not None:
+                        if run.store.turn_evidence_mismatch(aid):
+                            _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                            return False
                         command = self._command(record, operation)
                         run.store.check_turn_evidence(aid, command.logical_identity, result_owner=run.result_owner)
         except _EvidenceMismatch:
@@ -836,6 +895,8 @@ class TurnPersistenceOwner:
             _advance_generation_locked(self)
             try:
                 command = self._command(record, operation)
+                self._validate_receipt(record, operation, prior.receipt, prior.store,
+                                       prior.physical.attempt_id)
                 reconciliation.future = (inspection_store.reconcile_unknown_initial(command, prior.store, prior.receipt)
                     if operation is PersistenceOperation.INITIAL else
                     inspection_store.reconcile_unknown_terminal(command, prior.store, prior.receipt))
@@ -862,14 +923,20 @@ class TurnPersistenceOwner:
             for result in (reconciliation.result, current):
                 expected = InitialResult if operation is PersistenceOperation.INITIAL else TerminalResult
                 if type(result) is not expected:
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inspection result type mismatch")
                 self._validate_receipt(record, operation, result.receipt, reconciliation.store, None)
-                validate_turn_result(self._command(record, operation), result, reconciliation=True)
+                validate_turn_result(self._command(record, operation), result, reconciliation=True, mismatch_state=record)
                 if result.receipt.attempt_id == reconciliation.prior.receipt.attempt_id:
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inspection reused original attempt provenance")
                 if isinstance(result, InitialResult) and result.history_input is not None:
+                    record.evidence_mismatch = True
+                    record.block = PersistenceBlock.EVIDENCE_MISMATCH
                     raise _EvidenceMismatch("inspection cannot supply original history")
-            validate_turn_result_agreement(reconciliation.result, current)
+            validate_turn_result_agreement(reconciliation.result, current, mismatch_state=record)
             reconciliation.validated = True
             reconciliation.validation = (reconciliation.future, current)
             if not reconciliation.ingested:
@@ -1000,6 +1067,7 @@ class TurnPersistenceOwner:
             return
         except Exception:
             _set_block(record, PersistenceBlock.HANDOFF_FAILED)
+            self._check_ticket_evidence(record)
             return
         if not self._check_ticket_evidence(record):
             return

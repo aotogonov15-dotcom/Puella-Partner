@@ -373,6 +373,23 @@ initial/terminal UNKNOWN は `request_reconciliation()` から既存 storage の
 
 `inspect()` は最後に取り込んだ ticket/receipt/physical/reconciliation 状態を返す。`observe()` は storage と移管先の現在の読み取り専用観測を合成する。単調 generation の double collect で共通の安定区間を確認できなければ `PersistenceObservationUnavailable` を送出し、未知をゼロにしない。observation は結果回収、retry、authority 付与、close を実行しない。adapter の submission return を失った場合など、証拠不足の責任は BLOCKED として保持する。
 
+### Owner core の矛盾 latch と publication boundary
+
+positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。
+
+final ingestion の順序は authoritative source 取得 → 単体検証 → source 間照合 → required history 検証 → persistent latch 確認 → exact source token 取得 → 最終 freshness／latch 再確認 → semantic ingestion → acknowledgement／retirement である。token は holder、tracking、result、各 Future と既に公開された result の exact identity を保持する。初めて利用可能になった publication は再検証して合流できる。source の置換または既決 contradiction は修復後も拒否し、単なる observation generation の変化を矛盾にしない。
+
+| 境界 | lock と callback の順序 |
+|---|---|
+| core の drive／claim／observation | owner の `RLock` → storage の `Lock`。storage の lock 内から core callback は呼ばない。 |
+| source validation／token capture | storage lock →標準 Future の publication Condition。subclass の `done()`／`cancelled()`／`exception()`／`result()`／`__get_result()` を呼ばない。 |
+| final write ingestion／snapshot binding | owner lock → storage lock → holder／adapter Future Condition。最新 source と latch を再検証し、全 lock を保持したまま事前計算済み owner field を代入する。clock／adapter／observer／generation 更新はこの取り込み scope の外に置く。 |
+| final inspection ingestion | owner lock → inspection Future Condition。標準 publication slot と token を再確認してから semantic field を代入する。inspection は storage-held write result を持たない。 |
+| result publication／Future callback | storage lock の外で `set_result()`／`set_exception()`。標準 Future は Condition を解放してから done callback を呼ぶ。callback が observation／core へ再入しても publication lock を持ち越さない。delivery callback 帰還まで exact attempt は残る。 |
+| queue／SQLite／close | queue の取得 lock を解放してから storage 状態を更新する。SQLite transaction と connection close は storage owner QThread が行う。core は QThread を待たず、physical close は core drive の外から行う。 |
+
+Future adapter の境界は標準 `concurrent.futures.Future` の publication protocol（元の Condition と Future が管理する state／result／exception slot）である。query method の override は取り込み evidence として実行しない。内部 Condition の置換、標準 protocol 外の slot mutation、callback を final ingestion の field 代入 scope に挿入する実装は、この adapter API の対象外である。実装は base query と protected result slot の読み取りでこの境界を固定し、Python の通常運用だけに再入回避を依存させない。最終 check 内で storage observation へ再入する custom accessor は旧実装で deadlock を再現し、現在は subprocess の時間制限付き回帰で accessor 非実行と正常進行を確認する。取り込み前の callback による contradiction／source replacement は最終再検証で閉じる。ADR-0001〜0003 の authority、first-winner、history provenance、物理終了条件を変更しない。
+
 ## 会話操作と切替
 
 create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。

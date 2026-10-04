@@ -1,6 +1,8 @@
 """Validate detached C1C evidence before orchestration changes obligations.
 
-No SQL, retry policy or runtime authority lives here. NOT_COMMITTED replay
+A supplied pre-existing owner slot is latched at each positive contradiction
+before constructing the typed exception. Mechanical validation failures do not
+set that slot. No SQL, retry policy or runtime authority lives here. NOT_COMMITTED replay
 confirms a logical commit; unavailable UNKNOWN history remains unavailable.
 """
 
@@ -36,7 +38,7 @@ def history_requirement(command, result):
     return HistoryRequirement.CANONICALLY_UNAVAILABLE
 
 
-def validate_turn_result_agreement(result, other):
+def validate_turn_result_agreement(result, other, *, mismatch_state=None):
     """All receipt/observation facts and the exact original history must agree.
 
     This compares evidence for one physical attempt, never later inspection
@@ -45,10 +47,12 @@ def validate_turn_result_agreement(result, other):
     if (type(result) is not type(other) or result != other
             or (type(result) is InitialResult
                 and getattr(result, "history_input", None) is not getattr(other, "history_input", None))):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("conflicting result sources for exact attempt")
 
 
-def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None):
+def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None, *, mismatch_state=None):
     initial = type(command) is InitialTurnCommand
     expected = InitialReceipt if initial else TerminalReceipt
     common = ("kind", "logical_identity", "expected_store_id", "conversation_id", "character_id", "turn_id")
@@ -64,10 +68,12 @@ def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None):
             or any(type(getattr(receipt, n)) is not type(getattr(command, n))
                    or getattr(receipt, n) != getattr(command, n) for n in common + specific)
             or (receipt.actual_store_id is not None and receipt.actual_store_id != command.expected_store_id)):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("receipt provenance mismatch")
 
 
-def validate_initial_history(command, result, history):
+def validate_initial_history(command, result, history, *, mismatch_state=None):
     """Both the original wrapper and an explicit handoff must agree exactly."""
     receipt = result.receipt
     if (type(history) is not InitialHistoryInput or history is not result.history_input
@@ -90,15 +96,19 @@ def validate_initial_history(command, result, history):
                    or not row.user_text or not row.assistant_text for row in history.prior_turns)
             or any(left.turn.turn_seq >= right.turn.turn_seq
                    for left, right in zip(history.prior_turns, history.prior_turns[1:]))):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("original history provenance mismatch")
 
 
-def validate_turn_result(command, result, *, reconciliation=False):
+def validate_turn_result(command, result, *, reconciliation=False, mismatch_state=None):
     initial = type(command) is InitialTurnCommand
     expected = InitialResult if initial else TerminalResult
     observation_type = InitialObservation if initial else TerminalObservation
     if (type(result) is not expected or type(result.observation) is not observation_type
             or type(result.receipt) is not (InitialReceipt if initial else TerminalReceipt)):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("result/observation type mismatch")
     r, o = result.receipt, result.observation
     evidence = r.initial_evidence if initial else r.terminal_evidence
@@ -109,13 +119,19 @@ def validate_turn_result(command, result, *, reconciliation=False):
             or type(o.parent) is not P or type(o.turn) is not T
             or (r.failure is not None and (type(r.failure) is not WriteFailureFacts
                                           or type(r.failure.category) is not WriteFailureCategory))):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("untyped evidence bundle")
     confirmed, undetermined = (IE.CONFIRMED, IE.UNDETERMINED) if initial else (TE.CONFIRMED, TE.UNDETERMINED)
     interpretation, reason = (II, IR) if initial else (TI, TR)
     if ((o.parent is not P.NOT_OBSERVED or o.turn is not T.NOT_OBSERVED)
             and r.actual_store_id != command.expected_store_id):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("observation lacks verified store binding")
     if reconciliation and r.stage not in (S.PRECHECK, S.TRANSACTION_ACTIVE):
+        if mismatch_state is not None:
+            mismatch_state.evidence_mismatch = True
         raise Mismatch("inspection claims mutation progress")
     observed_turn = o.turn not in (T.NOT_OBSERVED, T.ABSENT)
     commit = r.attempt_durability is D.COMMITTED
@@ -133,6 +149,8 @@ def validate_turn_result(command, result, *, reconciliation=False):
                       and r.interpretation is interpretation.EXACT_PRIOR_COMMIT
                       and (initial or o.turn is T(command.terminal_state.value)))
         if not valid:
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("inconsistent logical commit bundle")
     elif r.attempt_durability is D.UNKNOWN:
         unknown_reasons = (reason.COMMIT_UNKNOWN, reason.PHYSICAL_SETTLEMENT_FAILED)
@@ -141,13 +159,21 @@ def validate_turn_result(command, result, *, reconciliation=False):
         if (evidence is not undetermined or r.interpretation is not interpretation.UNRESOLVED
                 or r.reason not in unknown_reasons
                 or r.stage is S.COMMIT_CONFIRMED or o.parent is not P.NOT_OBSERVED or o.turn is not T.NOT_OBSERVED):
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("inconsistent unknown bundle")
     else:
         if r.stage is S.COMMIT_CONFIRMED or r.reason in (reason.NEW_COMMIT, reason.COMMIT_UNKNOWN, reason.PHYSICAL_SETTLEMENT_FAILED):
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("noncommit contradicts write stage/reason")
         if evidence is (IE.IDENTITY_CONFLICT if initial else TE.OPERATION_CONFLICT):
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("durable identity/payload conflict")
         if r.reason in (reason.OWNER_MISMATCH, reason.STORE_ID_MISMATCH):
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("durable target ownership mismatch")
         if evidence is (IE.ABSENT_AT_OBSERVATION if initial else TE.ABSENT_AT_OBSERVATION):
             valid = (reconciliation and r.interpretation is interpretation.ABSENCE_CONFIRMED
@@ -186,22 +212,32 @@ def validate_turn_result(command, result, *, reconciliation=False):
         else:
             valid = False
         if not valid:
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("inconsistent noncommit observation bundle")
     if initial:
         if not hasattr(result, "history_input"):
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("missing history availability evidence")
         if evidence is IE.CONFIRMED:
             if (type(r.confirmed_turn_seq) is not int or not 1 <= r.confirmed_turn_seq < 2**63 - 1
                     or type(r.history_upper_seq) is not int or r.history_upper_seq != r.confirmed_turn_seq - 1):
+                if mismatch_state is not None:
+                    mismatch_state.evidence_mismatch = True
                 raise Mismatch("confirmed sequence mismatch")
         elif r.confirmed_turn_seq is not None or r.history_upper_seq is not None:
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("unconfirmed sequence")
         requirement = history_requirement(command, result)
         history = getattr(result, "history_input", None)
         if requirement is HistoryRequirement.REQUIRED:
             # Missing slots and None are missing mandatory evidence, not a
             # preparation failure or canonically unavailable volatile history.
-            validate_initial_history(command, result, history)
+            validate_initial_history(command, result, history, mismatch_state=mismatch_state)
         elif history is not None:
+            if mismatch_state is not None:
+                mismatch_state.evidence_mismatch = True
             raise Mismatch("original history is unavailable for this result")
     return history_requirement(command, result)
