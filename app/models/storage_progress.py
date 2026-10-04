@@ -4,6 +4,14 @@ from dataclasses import dataclass
 from enum import Enum
 
 
+class StorageEvidenceMismatch(ValueError):
+    """Positive ownership/evidence contradiction, never a retryable fault."""
+
+
+class ResultCollectionDenied(PermissionError):
+    """Only the exact registered recipient may obtain a managed result."""
+
+
 class WriteFailureCategory(str, Enum):
     BUSY = "BUSY"
     LOCKED = "LOCKED"

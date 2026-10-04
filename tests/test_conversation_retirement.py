@@ -15,6 +15,7 @@ from app.models.conversation_create import (
 )
 from app.models.conversation_initial import InitialTurnCommand
 from app.models.conversation_terminal import TerminalCommandKind, TerminalTurnCommand
+from app.models.storage_progress import StorageEvidenceMismatch
 from app.services.conversation_store import ConversationStore, StoragePhase
 
 
@@ -577,7 +578,7 @@ def test_mismatched_logical_index_cannot_retire_or_close_as_success(
         del op.index[op.command.logical_identity]
     else:
         op.index[op.command.logical_identity] = "different-attempt"
-    with pytest.raises(RuntimeError, match="logical identity ownership mismatch"):
+    with pytest.raises(StorageEvidenceMismatch):
         collect()
     assert op.status(submitted.attempt_id)[0] is AttemptState.DELIVERY_SETTLED
     with pytest.raises(RuntimeError, match="result delivery pending"):
