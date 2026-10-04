@@ -906,7 +906,7 @@ class TurnPersistenceOwner:
             if inspection_store is prior.store or gate.store_id != ticket.store_id:
                 raise ValueError("inspection store binding mismatch")
             reconciliation = _Reconciliation(inspection_store, prior,
-                TurnReconciliationSubmission(prior.physical.attempt_id, prior.result_owner))
+                TurnReconciliationSubmission(prior.physical.attempt_id, prior.result_owner, known_attempt=True))
             self._stores.add(inspection_store)
             op.reconciliations.append(reconciliation)
             _advance_generation_locked(self)

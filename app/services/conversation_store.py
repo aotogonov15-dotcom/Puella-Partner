@@ -10,7 +10,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
 import json
@@ -189,6 +189,10 @@ class TurnReconciliationSubmission:
 
     prior_attempt_id: str
     result_owner: object | None = None
+    # Positive provenance belongs to this exact obligation, not to a transient
+    # registry lookup. Once established, never downgrade it on loss or repair
+    # of storage evidence, or when redriving a mechanical submission failure.
+    known_attempt: bool = field(default=False, kw_only=True)
     evidence_mismatch: bool = False
     future: Future | None = None
     attempt_id: str | None = None
@@ -1401,7 +1405,7 @@ class _InspectInitialJob:
     attempt_id: str
     future: Future[InitialResult]
     fallback: InitialResult
-    submission_owner: TurnReconciliationSubmission | None = None
+    submission_owner: TurnReconciliationSubmission
 
 
 @dataclass(frozen=True, slots=True)
@@ -1419,7 +1423,7 @@ class _InspectTerminalJob:
     attempt_id: str
     future: Future[TerminalResult]
     fallback: TerminalResult
-    submission_owner: TurnReconciliationSubmission | None = None
+    submission_owner: TurnReconciliationSubmission
 
 
 def _terminal_fallback(job: _TerminalJob, durability: AttemptDurability,
@@ -1717,31 +1721,36 @@ class _StorageThread(QThread):
                         continue
                     try:
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
-                        result = _inspect_terminal(connection, command.command,
-                                                   owner._owner_session_id, command.attempt_id, store_id)
+                        # Transfer acquisition directly into the preallocated
+                        # active owner before entering any fallible helper.
+                        command.submission_owner.pending_result = _inspect_terminal(
+                            connection, command.command, owner._owner_session_id, command.attempt_id, store_id)
                     except BaseException:
+                        command.submission_owner.pending_result = command.fallback
                         owner._fail_closed()
                         self._complete_terminal_inspection(command.future, command.fallback, command.submission_owner)
                         self._release_active_job()
                         self._drain_unexecuted(owner)
                         break
-                    self._complete_terminal_inspection(command.future, result, command.submission_owner)
+                    self._complete_terminal_inspection(
+                        command.future, command.submission_owner.pending_result, command.submission_owner)
                 elif isinstance(command, _InspectInitialJob):
                     if command.future.cancelled():
                         self._release_active_job()
                         continue
                     try:
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
-                        result = _inspect_initial(connection, command.command,
-                                                  owner._owner_session_id, command.attempt_id, store_id)
+                        command.submission_owner.pending_result = _inspect_initial(
+                            connection, command.command, owner._owner_session_id, command.attempt_id, store_id)
                     except BaseException:
-                        result = command.fallback
+                        command.submission_owner.pending_result = command.fallback
                         owner._fail_closed()
-                        self._complete_initial_inspection(command.future, result, command.submission_owner)
+                        self._complete_initial_inspection(command.future, command.fallback, command.submission_owner)
                         self._release_active_job()
                         self._drain_unexecuted(owner)
                         break
-                    self._complete_initial_inspection(command.future, result, command.submission_owner)
+                    self._complete_initial_inspection(
+                        command.future, command.submission_owner.pending_result, command.submission_owner)
                 else:
                     if command.future.cancelled():
                         self._release_active_job()
@@ -1937,10 +1946,20 @@ class _StorageThread(QThread):
                     result = _terminal_fallback(job, AttemptDurability.UNKNOWN, TerminalReason.COMMIT_UNKNOWN)
                 self._retain_terminal_result(owner, job.attempt_id, result)
             owner._deliver_terminal_result(job.attempt_id)
-        elif isinstance(job, _InspectTerminalJob):
-            self._complete_terminal_inspection(job.future, job.fallback, job.submission_owner)
-        elif isinstance(job, _InspectInitialJob):
-            self._complete_initial_inspection(job.future, job.fallback, job.submission_owner)
+        elif isinstance(job, (_InspectInitialJob, _InspectTerminalJob)):
+            result = job.submission_owner.pending_result
+            if result is None:
+                # A previously completed publication/cancellation has already
+                # ended delivery. Do not reintroduce a fallback after releasing
+                # its recovery slot, even if active-job release itself failed.
+                if Future.done(job.future):
+                    return
+                result = job.fallback
+                job.submission_owner.pending_result = result
+            if isinstance(job, _InspectInitialJob):
+                self._complete_initial_inspection(job.future, result, job.submission_owner)
+            else:
+                self._complete_terminal_inspection(job.future, result, job.submission_owner)
         else:
             self._complete_inspection(job.future, job.fallback)
 
@@ -1969,9 +1988,8 @@ class _StorageThread(QThread):
 
     @staticmethod
     def _complete_turn_inspection(future, result, submission) -> None:
-        # Reserve the exact read result before publication/callback can escape.
-        # The active-job finalizer must publish this value, rather than replace
-        # acquired evidence with its pre-execution recovery fallback.
+        # Acquisition already reserved the result before helper entry. Retain
+        # it through publication/callback return and repeated finalizer drives.
         if submission is not None:
             if submission.pending_result is None:
                 submission.pending_result = result
@@ -2211,6 +2229,11 @@ class ConversationStore:
         tracking = self._require_turn_tracking_locked(
             attempt_id, known_attempt=known_attempt, mismatch_state=mismatch_state)
         if tracking.result_owner is not result_owner:
+            if known_attempt and mismatch_state is not None:
+                # An established exact owner is checking its immutable token;
+                # this is changed provenance, not a competing collector's read.
+                self._latch_turn_evidence_mismatch_locked(attempt_id, mismatch_state=mismatch_state)
+                raise StorageEvidenceMismatch("known Turn attempt recipient changed")
             raise ResultCollectionDenied("result belongs to an exact lifecycle recipient")
         attempt = self._turn_attempt_locked(attempt_id)
         if (tracking.evidence_mismatch or (attempt is not None and attempt.evidence_mismatch)
@@ -3254,7 +3277,12 @@ class ConversationStore:
                 if submission.evidence_mismatch:
                     prior_store._latch_turn_evidence_mismatch_locked(aid, mismatch_state=submission)
                     raise StorageEvidenceMismatch("original reconciliation owner provenance is contradictory")
-                prior_store._require_result_owner_locked(aid, submission.result_owner, mismatch_state=submission)
+                prior_store._require_result_owner_locked(aid, submission.result_owner,
+                    known_attempt=submission.known_attempt, mismatch_state=submission)
+                # Standalone callers can establish known provenance here too.
+                # Save it before receipt validation or any later allocation can
+                # fail; the same obligation may be redriven after registry loss.
+                submission.known_attempt = True
                 validate_turn_receipt(command, prior_receipt, prior_store._owner_session_id, aid,
                                       mismatch_state=submission)
                 receipts = prior_store._unknown_initial_receipts if initial else prior_store._unknown_terminal_receipts
