@@ -278,6 +278,15 @@ class TurnPersistenceOwner:
         with self._lock:
             return self._command(self._record(ticket), PersistenceOperation.INITIAL)
 
+    def ticket_for_request(self, request_owner: object) -> TurnTicket | None:
+        """Read exact registration after a lost prepare return; no admission."""
+        with self._lock:
+            matches = [record.ticket for record in self._tickets.values()
+                       if record.request_owner is request_owner]
+            if len(matches) > 1:
+                raise ValueError("request has ambiguous ticket ownership")
+            return matches[0] if matches else None
+
     def terminal_payload(self, ticket: TurnTicket) -> TerminalTurnCommand | None:
         with self._lock:
             return self._record(ticket).terminal_command
@@ -312,7 +321,7 @@ class TurnPersistenceOwner:
             return True
 
     def _claim(self, record: _Ticket, state: TurnState, reason: str | None,
-               assistant: str | None = None) -> TerminalDecision:
+               assistant: str | None = None, *, final_acceptance=None) -> TerminalDecision | None:
         if record.semantic is not None:
             return record.semantic
         assert record.data is not None
@@ -345,6 +354,10 @@ class TurnPersistenceOwner:
                 record.evidence_mismatch = True
                 raise _EvidenceMismatch("result acceptance has contradictory evidence")
             raise RuntimeError("result evidence temporarily unavailable")
+        if record.semantic is not None:
+            return record.semantic
+        if final_acceptance is not None and not final_acceptance():
+            return None
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
@@ -353,6 +366,66 @@ class TurnPersistenceOwner:
         _advance_generation_locked(self)
         self._refresh_progress(record)
         return decision
+
+    def commit_provider_entry(self, ticket: TurnTicket, request_owner: object,
+                              snapshot: ChatContextSnapshot, runtime_commit) -> bool:
+        """Compose evidence with the existing runtime owner's pure entry leaf.
+
+        Validation can re-enter stop/shutdown. Only after validation, under the
+        storage READY/evidence guard, may the runtime commit run. A rejection
+        leaves neither side entered. This method never grants runtime authority.
+        """
+        with self._lock:
+            record = self._record(ticket)
+
+            def current():
+                return (record.request_owner is request_owner and record.snapshot is snapshot
+                        and record.initial.confirmed and record.materialization is Materialization.CONFIRMED
+                        and record.semantic is None and not record.entered and not self._shutdown
+                        and record.block is None and not record.evidence_mismatch)
+
+            if not current() or not self._check_ticket_evidence(record) or not current():
+                return False
+            attempts = tuple((run.receipt.attempt_id, run.receipt.logical_identity, run.result_owner)
+                             for run in record.initial.writes if run.receipt is not None)
+            try:
+                with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
+                    if not allowed or not current() or not runtime_commit():
+                        return False
+                    # No external/fallible work between these paired assignments.
+                    record.entered = True
+            except _EvidenceMismatch:
+                record.evidence_mismatch = True
+                _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
+                return False
+            _advance_generation_locked(self)
+            return True
+
+    def snapshot_for_execution(self, ticket: TurnTicket, request_owner: object) -> ChatContextSnapshot | None:
+        """Validated preparation data; still no runtime entry permit."""
+        with self._lock:
+            record = self._record(ticket)
+            snapshot = record.snapshot
+            if (record.request_owner is not request_owner or record.semantic is not None or self._shutdown
+                    or not record.initial.confirmed or snapshot is None or record.block is not None
+                    or record.evidence_mismatch):
+                return None
+            gate = record.store.observe()
+            if (not gate.write_admission_open or gate.store_id != ticket.store_id
+                    or not self._check_ticket_evidence(record)
+                    or record.request_owner is not request_owner or record.semantic is not None or self._shutdown
+                    or record.snapshot is not snapshot or record.block is not None):
+                return None
+            attempts = tuple((run.receipt.attempt_id, run.receipt.logical_identity, run.result_owner)
+                             for run in record.initial.writes if run.receipt is not None)
+            with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
+                return (snapshot if allowed and not record.evidence_mismatch and record.block is None
+                        and record.semantic is None and not self._shutdown and record.snapshot is snapshot
+                        and record.request_owner is request_owner else None)
+
+    def provider_entered(self, ticket: TurnTicket) -> bool:
+        with self._lock:
+            return self._record(ticket).entered
 
     def cancel(self, ticket: TurnTicket, cause: StopCause = StopCause.USER_CANCELLED) -> TerminalDecision:
         if type(cause) is not StopCause:
@@ -372,7 +445,7 @@ class TurnPersistenceOwner:
             return self._claim(record, TurnState.REJECTED, failure.value)
 
     def complete_final(self, ticket: TurnTicket, request_owner: object, text: str,
-                       *, complete: bool, exact_live: bool) -> TerminalDecision | None:
+                       *, complete: bool, exact_live: bool, final_acceptance=None) -> TerminalDecision | None:
         if type(complete) is not bool or type(exact_live) is not bool:
             raise TypeError("result acceptance facts must be bool")
         with self._lock:
@@ -393,7 +466,7 @@ class TurnPersistenceOwner:
                 return self._claim(record, TurnState.FAILED, ProviderFailure.INVALID.value)
             if not text:
                 return self._claim(record, TurnState.FAILED, ProviderFailure.EMPTY.value)
-            return self._claim(record, TurnState.SUCCEEDED, None, text)
+            return self._claim(record, TurnState.SUCCEEDED, None, text, final_acceptance=final_acceptance)
 
     def provider_failed(self, ticket: TurnTicket, request_owner: object, failure: ProviderFailure):
         if type(failure) is not ProviderFailure:

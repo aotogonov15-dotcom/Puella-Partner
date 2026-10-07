@@ -12,6 +12,9 @@ from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
 from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
+from app.models.chat_context import ChatContextSnapshot
+from app.models.chat_execution import ChatExecutionEvent, ChatExecutionEventKind
+from app.models.persistence import ProviderFailure
 from app.services.openai_chat_service import (
     OpenAIChatService,
     OpenAIChatServiceCancelled,
@@ -117,7 +120,10 @@ class ChatWorkerControl:
                 self._terminal_kind = terminal_kind
             return self._terminal_kind
 
-    def begin_provider_entry(self, authorization: Callable[[], bool]) -> bool:
+    def begin_provider_entry(
+        self, authorization: Callable[[], bool], *,
+        entry_commit: Callable[[Callable[[], bool]], bool] | None = None,
+    ) -> bool:
         """Linearize provider entry against cancellation and gate closure."""
 
         with self._state_lock:
@@ -131,7 +137,10 @@ class ChatWorkerControl:
 
             def commit_this_call() -> None:
                 nonlocal committed_by_this_call
-                committed_by_this_call = self._commit_provider_entry()
+                committed_by_this_call = (
+                    self._commit_provider_entry() if entry_commit is None
+                    else entry_commit(self._commit_provider_entry)
+                )
 
             def authorize_exact_start() -> bool:
                 try:
@@ -164,8 +173,18 @@ class ChatWorkerControl:
             self._provider_entry_committed
             or self._terminal_kind is not None
             or self._stop_requested.is_set()
+            or self._provider_entry_gate.closed
         ):
             return False
+        admission = self._provider_entry_admission
+        if admission is not None:
+            # Composition may run callbacks after the original authorization.
+            # Keep the exact activation closed/open fact protected at the leaf.
+            with admission._scoped_start_guard(self._activation_id) as allowed:
+                if not allowed:
+                    return False
+                self._provider_entry_committed = True
+                return True
         self._provider_entry_committed = True
         return True
 
@@ -216,6 +235,9 @@ class ChatWorker(QRunnable):
         provider_entry_admission: ExactActivationAdmission | None = None,
         activation_id: ActivationId | None = None,
         provider_start_authorized: Callable[[], bool] | None = None,
+        context_snapshot: ChatContextSnapshot | None = None,
+        snapshot_entry: Callable[[], bool] | None = None,
+        semantic_event_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.service = service
@@ -235,6 +257,63 @@ class ChatWorker(QRunnable):
         )
         self._provider_start_authorized = provider_start_authorized or (lambda: True)
         self.signals = ChatWorkerSignals()
+        if context_snapshot is not None and (snapshot_entry is None or semantic_event_ready is None):
+            raise ValueError("bound execution requires entry and semantic owners")
+        self.context_snapshot = context_snapshot
+        self._snapshot_entry = snapshot_entry
+        self._semantic_event_ready = semantic_event_ready
+        self._event_lock = RLock()
+        self._semantic_events: list[ChatExecutionEvent] = []
+
+    def pending_semantic_events(self) -> tuple[ChatExecutionEvent, ...]:
+        with self._event_lock:
+            return tuple(self._semantic_events)
+
+    def acknowledge_semantic_event(self, event: ChatExecutionEvent) -> None:
+        with self._event_lock:
+            if self._semantic_events and self._semantic_events[0] is event:
+                self._semantic_events.pop(0)
+
+    def _publish_semantic_event(self, event: ChatExecutionEvent) -> None:
+        with self._event_lock:
+            self._semantic_events.append(event)
+        try:
+            self._semantic_event_ready()
+        except Exception:
+            # The mailbox owns the exact event until the adapter accepts it.
+            # A callback failure must not become a different semantic failure.
+            pass
+
+    def _run_snapshot(self) -> None:
+        try:
+            self._raise_if_stopped()
+            if not self._snapshot_entry():
+                raise OpenAIChatServiceCancelled()
+            # Entry and evidence are already committed together. Stop after
+            # this point is cooperative cancellation of an entered execution.
+            result = self.service.stream_snapshot_with_metrics(
+                self.context_snapshot,
+                is_cancelled=self.is_stop_requested,
+                on_delta=self._snapshot_delta,
+            )
+            self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.FINAL, result))
+        except OpenAIChatServiceCancelled:
+            self.request_stop()
+            self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.CANCELLED))
+        except Exception:
+            self._publish_semantic_event(ChatExecutionEvent(
+                ChatExecutionEventKind.FAILURE, failure=ProviderFailure.ERROR,
+            ))
+        finally:
+            self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.FINISHED))
+            self.signals.finished.emit(self.interaction_id)
+
+    def _snapshot_delta(self, delta: str) -> None:
+        self._raise_if_stopped()
+        # Do not carry the control lock into an external Qt callback that may
+        # re-enter the adapter. Speech still needs its own exact start authority.
+        self.signals.raw_delta_ready.emit(self.interaction_id, delta)
+        self._raise_if_stopped()
 
     def request_stop(self) -> bool:
         """Request cooperative stop from any thread."""
@@ -250,6 +329,9 @@ class ChatWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         if not self.control.begin_run():
+            return
+        if self.context_snapshot is not None:
+            self._run_snapshot()
             return
         try:
             log_chat_timing("worker_start")

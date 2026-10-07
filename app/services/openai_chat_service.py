@@ -8,6 +8,8 @@ from time import perf_counter
 from typing import Any, Callable
 
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
+from app.models.chat_context import ChatContextSnapshot
+from app.models.chat_execution import ResponseCompleteness
 
 
 DEFAULT_MODEL = "gpt-5-mini"
@@ -50,6 +52,7 @@ class OpenAIChatResult:
 
     reply: str
     timing: ChatTimingMetrics
+    completeness: ResponseCompleteness = ResponseCompleteness.UNVERIFIED
 
 
 class OpenAIChatService:
@@ -152,6 +155,27 @@ class OpenAIChatService:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> OpenAIChatResult:
         """Stream a reply through the Responses API and report text deltas."""
+        return self._stream_with_metrics(user_text, instructions, on_delta, is_cancelled)
+
+    def stream_snapshot_with_metrics(
+        self,
+        snapshot: ChatContextSnapshot,
+        *,
+        on_delta: Callable[[str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> OpenAIChatResult:
+        """Execute only the captured context; never rebuild or fall back."""
+        if type(snapshot) is not ChatContextSnapshot:
+            raise TypeError("an immutable ChatContextSnapshot is required")
+        return self._stream_with_metrics(
+            snapshot.current_user_text, snapshot.instructions, on_delta, is_cancelled,
+            snapshot=snapshot,
+        )
+
+    def _stream_with_metrics(
+        self, user_text, instructions, on_delta, is_cancelled,
+        *, snapshot: ChatContextSnapshot | None = None,
+    ) -> OpenAIChatResult:
         self._raise_if_admission_closed()
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
@@ -172,7 +196,8 @@ class OpenAIChatService:
             self._raise_if_cancelled(cancellation_requested)
             streaming_client = client.with_options(max_retries=0)
             stream_manager = streaming_client.responses.stream(
-                **self._build_response_create_kwargs(user_text, selected_instructions)
+                **(self._build_snapshot_create_kwargs(snapshot) if snapshot is not None
+                   else self._build_response_create_kwargs(user_text, selected_instructions))
             )
             self._raise_if_cancelled(cancellation_requested)
             with stream_manager as stream:
@@ -240,6 +265,15 @@ class OpenAIChatService:
         log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
         self._log_response_metrics(timing)
 
+        if snapshot is not None:
+            self._raise_if_cancelled(cancellation_requested, timing=timing)
+            reply = self._read_value(response, "output_text")
+            completeness = self._response_completeness(response, reply)
+            return OpenAIChatResult(
+                reply=reply if isinstance(reply, str) else "",
+                timing=timing, completeness=completeness,
+            )
+
         reply = self._read_string(response, "output_text") or "".join(reply_parts)
         if not reply.strip():
             raise OpenAIChatServiceError(
@@ -249,6 +283,35 @@ class OpenAIChatService:
 
         self._raise_if_cancelled(cancellation_requested, timing=timing)
         return OpenAIChatResult(reply=reply.strip(), timing=timing)
+
+    def _build_snapshot_create_kwargs(self, snapshot: ChatContextSnapshot) -> dict[str, Any]:
+        messages = []
+        for pair in snapshot.historical_pairs:
+            messages.append({"role": "user", "content": pair.user_text})
+            messages.append({"role": "assistant", "content": pair.assistant_text})
+        messages.append({"role": "user", "content": snapshot.current_user_text})
+        kwargs = {"model": self.model_name, "instructions": snapshot.instructions, "input": messages}
+        if self.reasoning_effort == "minimal":
+            kwargs["reasoning"] = {"effort": "minimal"}
+        return kwargs
+
+    def _response_completeness(self, response: Any, reply: object) -> ResponseCompleteness:
+        # Provider schema facts, never exception/message parsing. Missing status
+        # is not affirmative completeness, including on compatibility fixtures.
+        status = self._read_string(response, "status")
+        if self._read_value(response, "error") is not None or status in {"failed", "cancelled"}:
+            return ResponseCompleteness.ERROR
+        if status in {"incomplete", "in_progress", "queued"}:
+            return ResponseCompleteness.INCOMPLETE
+        if status != "completed" or self._read_value(response, "incomplete_details") is not None:
+            return ResponseCompleteness.INVALID
+        if type(reply) is not str:
+            return ResponseCompleteness.INVALID
+        try:
+            reply.encode("utf-8")
+        except UnicodeEncodeError:
+            return ResponseCompleteness.INVALID
+        return ResponseCompleteness.COMPLETE if reply.strip() else ResponseCompleteness.EMPTY
 
     def _acquire_client(self) -> tuple[Any, bool]:
         if self._client is not None:

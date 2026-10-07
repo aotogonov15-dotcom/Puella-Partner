@@ -23,7 +23,8 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | C1C-T | 実装済み。terminal write、replay/conflict、UNKNOWN 非変更照合。[model](../app/models/conversation_terminal.py)、[tests](../tests/test_conversation_terminal.py)。導入 `d170cba`。 |
 | pure context builder | 実装済み。`build_recent_pairs_context` と immutable snapshot。[builder](../app/models/chat_context.py)、[tests](../tests/test_chat_context.py)。導入 `cdd3183`。storage からの製品 handoff は含まない。 |
 | persistence orchestration / ticket core | 実装済み。[typed model](../app/models/persistence.py)、[continuous owner](../app/services/turn_persistence.py)、[regressions](../tests/test_turn_persistence.py)。論理責任、semantic winner、original history/snapshot、条件付き non-materialization、typed retry、非変更照合、終了 observation を提供する。UI/provider/AppClose への接続は含まない。 |
-| R1 / provider・UI integration | 未実装。save-wait、held request/draft と storage の接続、snapshot を使う provider-entry は後続。既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
+| 独立 Chat execution adapter | 実装済み。[adapter](../app/services/persistence_chat_execution.py)、[呼出し契約](persistence-chat-execution.md)、[fake / 一時 SQLite tests](../tests/test_persistence_chat_execution.py)。accepted exact request、解決済み predecessor、READY / LIVE binding を前提に original snapshot、composed provider-entry、typed semantic event と terminal 保存を接続する。default application では使用しない。 |
+| R1 / 製品 provider・UI integration | 未実装。save-wait、held request/draft、Conversation policy と製品 wiring は後続。独立 adapter はこれらを実装せず、既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
 | storage-integrated AppClose | 未実装。既存 AppClose の runtime barrier と C1C の storage close は存在するが、ticket と storage をアプリ終了へ合成する層は後続。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
@@ -351,7 +352,7 @@ late initial COMMIT で terminal 保存義務が判明してもこの境界を�
 
 ### Owner core の実装 API
 
-`TurnPersistenceOwner.prepare()` は accepted input と exact request owner を捕捉し、fresh TurnId、ticket、immutable initial command を submission 前に登録する。既存 TurnId の引継ぎ・restart 復元は提供しない。`cancel()`、`shutdown()`、`complete_final()`、typed failure/finish event が同じ owner の winner を一回だけ claim する。`record_provider_entry()` は将来の runtime owner から entry 証拠を記録するだけで、provider を起動・認可しない。
+`TurnPersistenceOwner.prepare()` は accepted input と exact request owner を捕捉し、fresh TurnId、ticket、immutable initial command を submission 前に登録する。既存 TurnId の引継ぎ・restart 復元は提供しない。`cancel()`、`shutdown()`、`complete_final()`、typed failure/finish event が同じ owner の winner を一回だけ claim する。`record_provider_entry()` は外部 runtime owner の entry 証拠だけを記録する。独立 adapter は `commit_provider_entry()` を使い、既存 `ChatWorkerControl.begin_provider_entry()` の pure commit leaf と evidence を合成する。いずれも provider を起動・認可する authority ではない。詳細な lock／callback 順序は [execution adapter](persistence-chat-execution.md) に記す。
 
 `advance()` は待機せず、保持済み結果の回収、明示 history handoff、pure snapshot 構築、許可された write と retirement を進める。`next_retry_at()` の monotonic deadline は呼出し側の event loop が扱う。backoff 用 thread、transaction、storage queue job は作らない。snapshot は accepted exact request owner に結び付き、`snapshot_for()` は不活性なデータを返す。semantic claim 後は frozen command の digest を保持し、core 内の snapshot 本文を解放する。
 

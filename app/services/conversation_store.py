@@ -2292,6 +2292,26 @@ class ConversationStore:
                         or (tracking is not None and tracking.evidence_mismatch)
                         or attempt_id in self._turn_evidence_mismatches)
 
+    @contextmanager
+    def provider_entry_guard(self, store_id: str, attempts: tuple, *, mismatch_state):
+        """Protect READY and existing evidence during a pure composed entry.
+
+        The caller may only commit local runtime/evidence fields in this scope;
+        no callback, SQL, observation, or authority restoration belongs here.
+        """
+        with self._lock:
+            allowed = self._phase is StoragePhase.READY and self._store_id == store_id
+            if allowed:
+                for aid, identity, recipient in attempts:
+                    self._require_result_owner_locked(
+                        aid, recipient, known_attempt=True, mismatch_state=mismatch_state,
+                    )
+                    tracking = self._require_turn_tracking_locked(aid, known_attempt=True, mismatch_state=mismatch_state)
+                    if tracking.logical_identity != identity:
+                        self._latch_turn_evidence_mismatch_locked(aid, mismatch_state=mismatch_state)
+                        raise StorageEvidenceMismatch("entry attempt identity changed")
+            yield allowed
+
     def _latch_turn_evidence_mismatch_locked(self, attempt_id: str, *, mismatch_state=None) -> None:
         # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
         # generation failure may downgrade the contradiction or allow repair to

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from threading import Event, Lock
+from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
 from app.workers.chat_worker import ChatWorker
+
+
+class ChatWorkerDispatchRejected(RuntimeError):
+    """A dispatcher positively rejected the runnable before acceptance."""
 
 
 @dataclass(frozen=True)
@@ -82,20 +87,38 @@ class ChatWorkerRunner(QObject):
             tuple[ChatWorkerExecutionHandle, _TrackedChatRunnable],
         ] = {}
 
-    def start(self, worker: ChatWorker) -> ChatWorkerExecutionHandle:
-        handle = ChatWorkerExecutionHandle(worker)
-        runnable = _TrackedChatRunnable(worker, handle, self)
+    def start(self, worker: ChatWorker, *,
+              on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None) -> ChatWorkerExecutionHandle:
+        try:
+            handle = ChatWorkerExecutionHandle(worker)
+            runnable = _TrackedChatRunnable(worker, handle, self)
+        except Exception:
+            raise ChatWorkerDispatchRejected("execution allocation rejected dispatch") from None
         with self._lock:
             if handle.identity in self._executions:
                 raise ValueError("the exact chat worker execution is already live")
             self._executions[handle.identity] = (handle, runnable)
 
         try:
-            self._thread_pool.start(runnable)
+            if on_reserved is not None:
+                on_reserved(handle)
         except Exception:
             with self._lock:
                 self._executions.pop(handle.identity, None)
             handle._mark_completed()
+            raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
+
+        try:
+            self._thread_pool.start(runnable)
+        except ChatWorkerDispatchRejected:
+            with self._lock:
+                self._executions.pop(handle.identity, None)
+            handle._mark_completed()
+            raise
+        except Exception:
+            # A lost dispatch return is not proof of non-acceptance. Keep the
+            # reserved exact handle/runnable until physical return is observed.
+            handle.request_stop()
             raise
         return handle
 
