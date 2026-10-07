@@ -48,6 +48,21 @@ class PersistenceObservationUnavailable(RuntimeError):
     """Owners changed during collection; unknown is never normalized to zero."""
 
 
+@dataclass(slots=True)
+class TurnPreparationRegistration:
+    """Caller-owned acceptance facts for one synchronous preparation attempt.
+
+    Core publishes the exact ticket before any submission/callback. Completion
+    without a ticket proves no initial duty was registered by this attempt.
+    These facts grant neither storage write nor runtime execution authority.
+    """
+
+    request_owner: object = field(repr=False)
+    owner: object | None = field(default=None, repr=False)
+    ticket: TurnTicket | None = None
+    completed: bool = False
+
+
 def _advance_generation_locked(owner) -> None:
     # Preserve registered duties and frozen claims when observation allocation
     # fails. Progress retries the generation; observation cannot use it meanwhile.
@@ -200,7 +215,29 @@ class TurnPersistenceOwner:
 
     def prepare(self, *, conversation_id: ConversationId, character_id: str,
                 user_text: str, instructions: str, request_owner: object,
-                accepted_at_us: int | None = None) -> TurnTicket:
+                accepted_at_us: int | None = None,
+                registration: TurnPreparationRegistration | None = None) -> TurnTicket:
+        with self._lock:
+            if registration is not None:
+                if (type(registration) is not TurnPreparationRegistration
+                        or registration.request_owner is not request_owner
+                        or registration.owner is not None or registration.completed
+                        or registration.ticket is not None):
+                    raise ValueError("preparation registration must be fresh and exact")
+                registration.owner = self
+            try:
+                return self._prepare(
+                    conversation_id=conversation_id, character_id=character_id,
+                    user_text=user_text, instructions=instructions, request_owner=request_owner,
+                    accepted_at_us=accepted_at_us, registration=registration,
+                )
+            finally:
+                if registration is not None:
+                    registration.completed = True
+
+    def _prepare(self, *, conversation_id: ConversationId, character_id: str,
+                 user_text: str, instructions: str, request_owner: object,
+                 accepted_at_us: int | None, registration: TurnPreparationRegistration | None) -> TurnTicket:
         with self._lock:
             gate = self._store.observe()
             if self._closed or not gate.write_admission_open or gate.store_id is None:
@@ -229,8 +266,17 @@ class TurnPersistenceOwner:
             # adapter call. A reentrant stop sees this continuous owner.
             self._turns.add((gate.store_id, turn_id))
             self._tickets[ticket.ticket_id] = record
+            if registration is not None:
+                registration.ticket = ticket
             _advance_generation_locked(self)
-            self._submit(record, PersistenceOperation.INITIAL)
+            try:
+                self._submit(record, PersistenceOperation.INITIAL)
+            except Exception:
+                # Even a failure before the first physical reservation cannot
+                # erase the accepted logical initial responsibility.
+                _set_block(record, PersistenceBlock.SUBMISSION_FAILED)
+                self._refresh_progress(record)
+                raise
             return ticket
 
     def _record(self, ticket: TurnTicket) -> _Ticket:

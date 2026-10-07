@@ -305,7 +305,7 @@ def test_f3_g_gate_close_during_authorization_and_duplicate_entry_are_denied(
     assert not committed.begin_provider_entry(lambda: True)
 
 
-def test_f4_nested_provider_entry_reports_success_only_for_committing_call(
+def test_nested_provider_entry_preserves_outer_invocation_owner(
     qapp: QApplication,
 ) -> None:
     control = ChatWorkerControl()
@@ -317,10 +317,28 @@ def test_f4_nested_provider_entry_reports_success_only_for_committing_call(
 
     outer_result = control.begin_provider_entry(authorize_outer)
 
-    assert inner_results == [True]
-    assert not outer_result
+    assert inner_results == [False]
+    assert outer_result
     assert control.provider_entry_committed
     assert sum((outer_result, *inner_results)) == 1
+
+
+def test_nested_runtime_entry_keeps_legacy_worker_provider_invocation(qapp: QApplication) -> None:
+    service = StreamingChatService()
+    control = ChatWorkerControl()
+    nested = []
+
+    def authorize():
+        nested.append(control.begin_provider_entry(lambda: True))
+        return True
+
+    worker = ChatWorker(service, "synthetic input", control=control, provider_start_authorized=authorize)
+    worker.run()
+    worker.run()
+    assert nested == [False]
+    assert service.requests == ["synthetic input"]
+    assert control.provider_entry_committed
+    assert control.terminal_kind is ChatWorkerTerminalKind.SUCCESS
 
 
 def test_f4_sequential_duplicate_provider_entry_reports_false(

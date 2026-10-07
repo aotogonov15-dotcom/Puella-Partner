@@ -91,6 +91,7 @@ class ChatWorkerControl:
         self._provider_operation_id = provider_operation_id
         self._run_started = False
         self._provider_entry_committed = False
+        self._provider_entry_in_progress = False
         self._terminal_kind: ChatWorkerTerminalKind | None = None
 
     def request_stop(self) -> bool:
@@ -111,6 +112,11 @@ class ChatWorkerControl:
             self._run_started = True
             return True
 
+    @property
+    def run_started(self) -> bool:
+        with self._state_lock:
+            return self._run_started
+
     def claim_terminal(
         self, terminal_kind: ChatWorkerTerminalKind
     ) -> ChatWorkerTerminalKind:
@@ -129,6 +135,7 @@ class ChatWorkerControl:
         with self._state_lock:
             if (
                 self._provider_entry_committed
+                or self._provider_entry_in_progress
                 or self._terminal_kind is not None
                 or self._stop_requested.is_set()
             ):
@@ -158,12 +165,18 @@ class ChatWorkerControl:
                     self._provider_operation_id or "chat-provider-entry",
                 )
 
-            if not self._provider_entry_gate.commit(
-                authorize_exact_start,
-                commit_this_call,
-            ):
-                return False
-            return committed_by_this_call
+            # RLock permits same-thread callbacks; reserve before authorization
+            # so a nested control call cannot steal this call's runtime commit.
+            self._provider_entry_in_progress = True
+            try:
+                if not self._provider_entry_gate.commit(
+                    authorize_exact_start,
+                    commit_this_call,
+                ):
+                    return False
+                return committed_by_this_call
+            finally:
+                self._provider_entry_in_progress = False
 
     def _commit_provider_entry(self) -> bool:
         # The authorization callback may re-enter request_stop() through the
@@ -237,6 +250,7 @@ class ChatWorker(QRunnable):
         provider_start_authorized: Callable[[], bool] | None = None,
         context_snapshot: ChatContextSnapshot | None = None,
         snapshot_entry: Callable[[], bool] | None = None,
+        snapshot_invocation: Callable[[Callable[[], object]], object] | None = None,
         semantic_event_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
@@ -264,6 +278,7 @@ class ChatWorker(QRunnable):
         self._semantic_event_ready = semantic_event_ready
         self._event_lock = RLock()
         self._semantic_events: list[ChatExecutionEvent] = []
+        self._snapshot_invocation = snapshot_invocation
 
     def pending_semantic_events(self) -> tuple[ChatExecutionEvent, ...]:
         with self._event_lock:
@@ -286,19 +301,23 @@ class ChatWorker(QRunnable):
 
     def _run_snapshot(self) -> None:
         try:
-            self._raise_if_stopped()
-            if not self._snapshot_entry():
-                raise OpenAIChatServiceCancelled()
-            # Entry and evidence are already committed together. Stop after
-            # this point is cooperative cancellation of an entered execution.
-            result = self.service.stream_snapshot_with_metrics(
-                self.context_snapshot,
-                is_cancelled=self.is_stop_requested,
-                on_delta=self._snapshot_delta,
-            )
+            def invoke():
+                return self.service.stream_snapshot_with_metrics(
+                    self.context_snapshot,
+                    is_cancelled=self.is_stop_requested,
+                    on_delta=self._snapshot_delta,
+                )
+
+            if self._snapshot_invocation is not None:
+                result = self._snapshot_invocation(invoke)
+            else:
+                self._raise_if_stopped()
+                if not self._snapshot_entry():
+                    raise OpenAIChatServiceCancelled()
+                result = invoke()
             self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.FINAL, result))
         except OpenAIChatServiceCancelled:
-            self.request_stop()
+            # A generic service cancellation cannot prove a user stop cause.
             self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.CANCELLED))
         except Exception:
             self._publish_semantic_event(ChatExecutionEvent(
