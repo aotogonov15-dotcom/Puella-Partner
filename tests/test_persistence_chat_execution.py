@@ -885,3 +885,19 @@ def test_actual_unknown_and_inspection_never_open_provider_or_write_gate(uncerta
         assert not env.provider.calls and not inspection_env.provider.calls
     finally:
         inspection.close()
+
+
+def test_worker_allocation_reentry_cannot_commit_unregistered_execution(qapp):
+    observations = []
+    def factory(*a, **k):
+        observations.append(k["snapshot_entry"]())
+        assert not k["control"].provider_entry_committed
+        return ChatWorker(*a, **k)
+    env = setup(worker_factory=factory)
+    execution = prepare(env)
+    env.adapter.advance()
+    assert observations == [False] and env.provider.calls == []
+    assert not env.core.provider_entered(execution.ticket)
+    env.pool.run()
+    assert len(env.provider.calls) == 1
+    assert execution.control.provider_entry_committed and env.core.provider_entered(execution.ticket)

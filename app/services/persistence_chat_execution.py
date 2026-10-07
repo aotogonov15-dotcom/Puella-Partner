@@ -183,13 +183,15 @@ class PersistenceChatExecutionAdapter:
     def enter(self, execution: PersistenceChatExecution) -> bool:
         with self._lock, execution.fence._lock, self.registry._lock:
             self._exact(execution)
+            if not self._worker_bound(execution):
+                return False
             if self._known_stop(execution):
                 return False
 
             def evidence_commit(runtime_commit):
                 return self.owner.commit_provider_entry(
                     execution.ticket, execution.request, execution.snapshot,
-                    lambda: self._live_leaf(execution) and runtime_commit(),
+                    lambda: self._worker_bound(execution) and self._live_leaf(execution) and runtime_commit(),
                 )
 
             entered = execution.control.begin_provider_entry(
@@ -201,6 +203,15 @@ class PersistenceChatExecutionAdapter:
                     execution.preparation_failure = P.PROVIDER_ENTRY_REJECTED
                     self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
             return entered
+
+    @staticmethod
+    def _worker_bound(execution: PersistenceChatExecution) -> bool:
+        worker, handle = execution.worker, execution.handle
+        return (execution.dispatch_attempted and worker is not None and handle is not None
+                and worker.control is execution.control and handle.control is execution.control
+                and handle.identity.worker_identity == id(worker)
+                and handle.identity.interaction_id == execution.request.request_id
+                and not handle.is_completed())
 
     def cancel(self, execution: PersistenceChatExecution, cause: StopCause = StopCause.USER_CANCELLED) -> None:
         if type(cause) is not StopCause:

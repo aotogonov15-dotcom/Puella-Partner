@@ -37,6 +37,8 @@ bound worker は `stream_snapshot_with_metrics()` だけを使用し、legacy cu
 
 pure commit scope の lock 順序は adapter → fence → registry → control/global gate → core → storage → exact admission。storage guard は READY と既存 recipient/attempt identity/latch を保護し、最終 runtime leaf は stop/global gate、exact request/fence、exact activation を再確認する。runtime leaf が拒否すれば persistence entered は立たない。runtime commit と entered field の代入間には external callback、clock、SQL を挟まない。generation 更新は paired commit の後に行う。
 
+worker allocation 中の再入からは entry を許可しない。dispatch reservation、exact worker/control/handle identity、未帰還を入口と最終 pure leaf の双方で確認する。未登録の呼出しは preparation ticket を拒否 terminal に変えず、そのまま entry を閉じる。
+
 complete final も callback-capable semantic clock／evidence validation 後に exact live predicate を再確認する。semantic claim は外部 terminal callback より前に凍結する。late final、duplicate event、cancel、shutdown、storage failure は既決 payload/winner を置換しない。
 
 ## Stop、shutdown、物理帰還
