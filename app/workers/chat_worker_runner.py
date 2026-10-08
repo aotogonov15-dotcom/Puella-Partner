@@ -33,6 +33,7 @@ class ChatWorkerExecutionHandle:
         )
         self.control = worker.control
         self._completed = Event()
+        self.dispatch_rejected = False
 
     def request_stop(self) -> bool:
         return self.control.request_stop()
@@ -42,6 +43,10 @@ class ChatWorkerExecutionHandle:
 
     def _mark_completed(self) -> None:
         self._completed.set()
+
+    def _mark_rejected(self) -> None:
+        self.dispatch_rejected = True
+        self._mark_completed()
 
 
 class _TrackedChatRunnable(QRunnable):
@@ -55,9 +60,23 @@ class _TrackedChatRunnable(QRunnable):
         self._worker = worker
         self._handle = handle
         self._owner = owner
+        self._run_lock = Lock()
+        self._run_started = False
 
     @Slot()
     def run(self) -> None:
+        # A same-thread guard callback must not carry the outer entry locks
+        # into provider code. Keep this exact runnable available for its real
+        # dispatch, or pending if the dispatcher never drives it again.
+        # Observe control before taking _run_lock to avoid lock inversion.
+        if self._worker.control.provider_entry_in_progress:
+            return
+        # Same-thread/concurrent duplicate invocation of the reserved runnable
+        # cannot claim the outer frame's physical return.
+        with self._run_lock:
+            if self._run_started:
+                return
+            self._run_started = True
         try:
             self._worker.run()
         finally:
@@ -105,7 +124,7 @@ class ChatWorkerRunner(QObject):
         except Exception:
             with self._lock:
                 self._executions.pop(handle.identity, None)
-            handle._mark_completed()
+            handle._mark_rejected()
             raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
 
         try:
@@ -113,7 +132,7 @@ class ChatWorkerRunner(QObject):
         except ChatWorkerDispatchRejected:
             with self._lock:
                 self._executions.pop(handle.identity, None)
-            handle._mark_completed()
+            handle._mark_rejected()
             raise
         except Exception:
             # A lost dispatch return is not proof of non-acceptance. Keep the

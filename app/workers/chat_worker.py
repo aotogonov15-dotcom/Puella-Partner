@@ -221,6 +221,12 @@ class ChatWorkerControl:
         with self._state_lock:
             return self._provider_entry_committed
 
+    @property
+    def provider_entry_in_progress(self) -> bool:
+        """Coordination progress only; never an entry permit."""
+        with self._state_lock:
+            return self._provider_entry_in_progress
+
 
 class ChatWorkerSignals(QObject):
     """Signals emitted by ChatWorker."""
@@ -231,6 +237,29 @@ class ChatWorkerSignals(QObject):
     error_occurred = Signal(str, str, object)
     cancelled = Signal(str, object)
     finished = Signal(str)
+
+
+class ChatWorkerAllocation:
+    """Preexisting owner slot; factories publish side effects before callbacks.
+
+    A generic factory exception proves nothing. An injected factory can prove
+    pre-allocation rejection explicitly, or retain the exact worker here even
+    when its receipt/callback/return is lost. No dispatch is allowed in a factory.
+    """
+
+    def __init__(self) -> None:
+        self.worker: ChatWorker | None = None
+        self.proven_unallocated = False
+
+    def accept(self, worker: ChatWorker) -> None:
+        if self.proven_unallocated or (self.worker is not None and self.worker is not worker):
+            raise ValueError("allocation owner already settled or bound")
+        self.worker = worker
+
+    def reject_unallocated(self) -> None:
+        if self.worker is not None:
+            raise ValueError("an allocated worker cannot be rejected as unallocated")
+        self.proven_unallocated = True
 
 
 class ChatWorker(QRunnable):
@@ -252,8 +281,11 @@ class ChatWorker(QRunnable):
         snapshot_entry: Callable[[], bool] | None = None,
         snapshot_invocation: Callable[[Callable[[], object]], object] | None = None,
         semantic_event_ready: Callable[[], None] | None = None,
+        allocation: ChatWorkerAllocation | None = None,
     ) -> None:
         super().__init__()
+        if allocation is not None:
+            allocation.accept(self)
         self.service = service
         self.user_text = user_text
         self.instructions = instructions
@@ -280,7 +312,23 @@ class ChatWorker(QRunnable):
         self._semantic_events: list[ChatExecutionEvent] = []
         self._snapshot_invocation = snapshot_invocation
 
+    def dispose_unstarted(self) -> None:
+        """Settle an exact, never-run allocation; injected resources override this.
+
+        Cleanup must tolerate redelivery after callback return loss. Runner
+        rejection alone settles its handle, not these worker-owned references.
+        """
+        if hasattr(self, "control") and self.control.run_started:
+            raise RuntimeError("cannot dispose a worker whose run was invoked")
+        if hasattr(self, "control"):
+            self.control.request_stop()
+        self.context_snapshot = None
+        self.user_text = ""
+        self.instructions = None
+
     def pending_semantic_events(self) -> tuple[ChatExecutionEvent, ...]:
+        if not hasattr(self, "_event_lock"):
+            return ()  # allocation captured before constructor publication
         with self._event_lock:
             return tuple(self._semantic_events)
 

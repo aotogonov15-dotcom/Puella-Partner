@@ -20,8 +20,8 @@ from app.models.conversation import Conversation, ConversationState, TurnState
 from app.models.persistence import PreparationFailure as P, ProviderFailure as F, StopCause, TurnTicket
 from app.services.activation_owned_chat import ActivationOwnedChatRequest, ActivationOwnedChatRequestRegistry
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatService, OpenAIChatServiceCancelled
-from app.services.turn_persistence import PersistenceAdmissionClosed, TurnPersistenceOwner, TurnPreparationRegistration
-from app.workers.chat_worker import ChatProviderEntryGate, ChatWorker, ChatWorkerControl, ChatWorkerTerminalKind
+from app.services.turn_persistence import PreparationAcceptance, PersistenceAdmissionClosed, TurnPersistenceOwner, TurnPreparationRegistration
+from app.workers.chat_worker import ChatProviderEntryGate, ChatWorker, ChatWorkerAllocation, ChatWorkerControl, ChatWorkerTerminalKind
 from app.workers.chat_worker_runner import ChatWorkerDispatchRejected, ChatWorkerExecutionHandle, ChatWorkerRunner
 
 
@@ -57,6 +57,14 @@ class AllocationPhase(str, Enum):
     IN_PROGRESS = "in_progress"
     ALLOCATED = "allocated"
     REGISTERED = "registered"
+    UNCERTAIN = "uncertain"
+
+
+class InvocationPhase(str, Enum):
+    NOT_ASSIGNED = "not_assigned"
+    ASSIGNED = "assigned"
+    STARTED = "started"
+    RETURNED = "returned"
 
 
 @dataclass(eq=False)
@@ -69,7 +77,14 @@ class PersistenceChatExecution:
     accepted_at_us: int | None = None
     preparation_phase: PreparationPhase = PreparationPhase.UNACCEPTED
     entry_phase: EntryPhase = EntryPhase.NOT_STARTED
+    entry_coordinating: bool = False
     allocation_phase: AllocationPhase = AllocationPhase.NOT_STARTED
+    invocation_phase: InvocationPhase = InvocationPhase.NOT_ASSIGNED
+    invocation_failed: bool = False
+    invocation_owner: ChatWorker | None = field(default=None, repr=False)
+    allocation: ChatWorkerAllocation = field(default_factory=ChatWorkerAllocation, repr=False)
+    allocation_cleanup_completed: bool = False
+    cleaning_allocation: bool = False
     ticket: TurnTicket | None = None
     worker: ChatWorker | None = None
     handle: ChatWorkerExecutionHandle | None = None
@@ -90,9 +105,20 @@ class PersistenceChatExecution:
 
     @property
     def physical_returned(self) -> bool:
+        if self.invocation_phase in (InvocationPhase.ASSIGNED, InvocationPhase.STARTED):
+            return False
         if not self.dispatch_attempted:
-            return True
-        return self.dispatch_returned and self.handle is not None and self.handle.is_completed()
+            return (self.allocation_phase is AllocationPhase.NOT_STARTED and self.allocation.worker is None
+                    or self.allocation_cleanup_completed)
+        if self.handle is not None and self.handle.dispatch_rejected:
+            return self.dispatch_returned and self.allocation_cleanup_completed
+        return self.runner_returned
+
+    @property
+    def runner_returned(self) -> bool:
+        """Runner return evidence, independent of invocation/cleanup obligations."""
+        return (self.dispatch_returned and self.handle is not None
+                and not self.handle.dispatch_rejected and self.handle.is_completed())
 
 
 class PersistenceChatExecutionAdapter:
@@ -170,7 +196,7 @@ class PersistenceChatExecutionAdapter:
                 # Lookup absence alone cannot prove nonacceptance: retirement
                 # deliberately releases the core's request-owner reference.
                 execution.preparation_phase = PreparationPhase.UNCERTAIN
-                execution.ticket = execution.ticket or execution.registration.ticket
+                execution.ticket = execution.ticket or self._registered_ticket(execution)
                 if execution.ticket is not None:
                     execution.preparation_phase = PreparationPhase.ACCEPTED
                 else:
@@ -182,7 +208,8 @@ class PersistenceChatExecutionAdapter:
                         if execution.ticket is not None:
                             execution.preparation_phase = PreparationPhase.ACCEPTED
                     if (execution.ticket is None and (not core_called
-                            or (execution.registration.owner is self.owner and execution.registration.completed))):
+                            or (execution.registration.owner is self.owner
+                                and execution.registration.acceptance is PreparationAcceptance.UNACCEPTED))):
                         execution.preparation_phase = PreparationPhase.UNACCEPTED
                 if execution.preparation_phase is not PreparationPhase.UNACCEPTED:
                     execution.preparation_failure = P.PREPARATION_FAILED
@@ -191,6 +218,14 @@ class PersistenceChatExecutionAdapter:
             execution.preparation_phase = PreparationPhase.ACCEPTED
             self._known_stop(execution)
             return execution
+
+    @staticmethod
+    def _registered_ticket(execution):
+        registration = execution.registration
+        if registration is None:
+            return None
+        return (registration.registered_ticket if registration.acceptance is PreparationAcceptance.ACCEPTED
+                else registration.ticket)
 
     def _exact(self, execution: PersistenceChatExecution) -> None:
         if self._executions.get(execution.request) is not execution:
@@ -256,14 +291,28 @@ class PersistenceChatExecutionAdapter:
             # One coordinator owns the whole callback-capable entry attempt.
             # Nested/competing calls neither commit nor reject the outer duty.
             execution.entry_phase = EntryPhase.IN_PROGRESS
+            execution.entry_coordinating = True
             try:
                 if self._known_stop(execution):
                     return False
 
                 def evidence_commit(runtime_commit):
+                    def commit_with_invocation_owner():
+                        if not self._worker_bound(execution) or not self._live_leaf(execution):
+                            return False
+                        # Bind the exact obligation before the pure runtime
+                        # leaf. No observation/callback follows a successful
+                        # commit until assignment is visible to nested run().
+                        execution.invocation_owner = execution.worker
+                        if not runtime_commit():
+                            execution.invocation_owner = None
+                            return False
+                        execution.invocation_phase = InvocationPhase.ASSIGNED
+                        execution.entry_phase = EntryPhase.COMMITTED
+                        return True
                     return self.owner.commit_provider_entry(
                         execution.ticket, execution.request, execution.snapshot,
-                        lambda: self._worker_bound(execution) and self._live_leaf(execution) and runtime_commit(),
+                        commit_with_invocation_owner,
                     )
 
                 entered = execution.control.begin_provider_entry(
@@ -282,20 +331,36 @@ class PersistenceChatExecutionAdapter:
                     return True
                 raise
             finally:
-                execution.entry_phase = (EntryPhase.COMMITTED if execution.control.provider_entry_committed
-                                         else EntryPhase.REJECTED)
+                execution.entry_coordinating = False
+                if execution.entry_phase is EntryPhase.IN_PROGRESS:
+                    execution.entry_phase = EntryPhase.REJECTED
 
     def _invoke(self, execution: PersistenceChatExecution, invocation: Callable[[], object]) -> object:
         with self._lock:
             self._exact(execution)
             if execution.entry_phase is EntryPhase.NOT_STARTED:
-                self.enter(execution)
-            if execution.entry_phase is not EntryPhase.COMMITTED or not self._worker_bound(execution):
+                try:
+                    self.enter(execution)
+                except Exception:
+                    if execution.invocation_phase is not InvocationPhase.ASSIGNED:
+                        raise
+            if (execution.invocation_phase is not InvocationPhase.ASSIGNED
+                    or execution.entry_coordinating
+                    or execution.invocation_owner is not execution.worker):
                 raise OpenAIChatServiceCancelled()
             # A committed reservation belongs to this worker, including when
             # entry was driven before run(). Stop cannot erase that duty.
             execution.entry_phase = EntryPhase.INVOKED
-        return invocation()  # No adapter/authority lock across provider code.
+            execution.invocation_phase = InvocationPhase.STARTED
+        try:
+            return invocation()  # No adapter/authority lock across provider code.
+        except BaseException:
+            with self._lock:
+                execution.invocation_failed = True
+            raise
+        finally:
+            with self._lock:
+                execution.invocation_phase = InvocationPhase.RETURNED
 
     @staticmethod
     def _worker_bound(execution: PersistenceChatExecution) -> bool:
@@ -411,11 +476,22 @@ class PersistenceChatExecutionAdapter:
                 context_snapshot=snapshot, snapshot_entry=lambda: self.enter(execution),
                 snapshot_invocation=lambda call: self._invoke(execution, call),
                 semantic_event_ready=lambda: self._consume_events(execution),
+                allocation=execution.allocation,
             )
+            execution.allocation.accept(execution.worker)
             execution.allocation_phase = AllocationPhase.ALLOCATED
         except Exception:
+            execution.worker = execution.allocation.worker
+            if execution.worker is not None:
+                execution.allocation_phase = AllocationPhase.ALLOCATED
+            elif execution.allocation.proven_unallocated:
+                execution.allocation_phase = AllocationPhase.NOT_STARTED
+                return  # A proven pre-allocation failure may safely redrive.
+            else:
+                execution.allocation_phase = AllocationPhase.UNCERTAIN
             execution.preparation_failure = P.WORKER_ALLOCATION_FAILED
             self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
+            self._cleanup_allocation(execution)
             return
         self._consume_events(execution)
         if self._known_stop(execution) or not self._live(execution):
@@ -425,7 +501,10 @@ class PersistenceChatExecutionAdapter:
         # allocated worker remains owned through retirement without dispatch.
         if (self._known_stop(execution)
                 or self.owner.snapshot_for_execution(execution.ticket, execution.request) is not snapshot
-                or self._known_stop(execution)):
+                or self._known_stop(execution)
+                or not self.owner.commit_execution_admission(
+                    execution.ticket, execution.request, snapshot,
+                    lambda: self._live_leaf(execution) and not self._gate.closed)):
             self._stop_undispatched(execution)
             return
         # Reservation is visible even if start raises after accepted dispatch.
@@ -446,29 +525,47 @@ class PersistenceChatExecutionAdapter:
                 self.owner.provider_failed(execution.ticket, execution.request, F.ERROR)
         finally:
             execution.dispatch_returned = True
+        if not execution.dispatch_attempted or (execution.handle is not None and execution.handle.dispatch_rejected):
+            self._cleanup_allocation(execution)
 
     def _stop_undispatched(self, execution: PersistenceChatExecution) -> None:
         execution.control.request_stop()
         if not self._known_stop(execution):
             execution.preparation_failure = P.PROVIDER_ENTRY_REJECTED
             self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
+        self._cleanup_allocation(execution)
+
+    def _cleanup_allocation(self, execution: PersistenceChatExecution) -> None:
+        if (execution.worker is None or execution.allocation_cleanup_completed or execution.cleaning_allocation
+                or (execution.dispatch_attempted and
+                    (execution.handle is None or not execution.handle.dispatch_rejected))):
+            return
+        execution.cleaning_allocation = True
+        try:
+            execution.control.request_stop()
+            execution.worker.dispose_unstarted()
+            execution.allocation_cleanup_completed = True
+        finally:
+            execution.cleaning_allocation = False
 
     def _admit_allocation(self, execution: PersistenceChatExecution, snapshot: ChatContextSnapshot) -> bool:
         if self._known_stop(execution) or not self._live(execution):
             return False
+        if execution.allocation.proven_unallocated:
+            execution.allocation = ChatWorkerAllocation()
         with (execution.fence._lock, self.registry._lock, execution.control._state_lock,
               self._gate._state_lock, self.owner._lock):
             if (not self._live_leaf(execution) or self._gate.closed
                     or self.owner.snapshot_for_execution(execution.ticket, execution.request) is not snapshot):
                 return False
-            with execution.request.admission._scoped_start_guard(execution.request.activation_id) as allowed:
-                if (not allowed or not self._live_leaf(execution) or self._gate.closed
-                        or self.owner.snapshot_for(execution.ticket, execution.request) is not snapshot):
-                    return False
-                # Linearize allocation admission before calling the factory.
-                # This record owns its return, including callback revocation.
-                execution.allocation_phase = AllocationPhase.IN_PROGRESS
-                return True
+            def reserve_allocation():
+                with execution.request.admission._scoped_start_guard(execution.request.activation_id) as allowed:
+                    if not allowed or not self._live_leaf(execution) or self._gate.closed:
+                        return False
+                    execution.allocation_phase = AllocationPhase.IN_PROGRESS
+                    return True
+            return self.owner.commit_execution_admission(
+                execution.ticket, execution.request, snapshot, reserve_allocation)
 
     def _reserve(self, execution, handle):
         if (handle.control is not execution.control or handle.identity.worker_identity != id(execution.worker)
@@ -484,11 +581,15 @@ class PersistenceChatExecutionAdapter:
               self._gate._state_lock, self.owner._lock):
             if self.owner.snapshot_for_execution(execution.ticket, execution.request) is not execution.snapshot:
                 raise ChatWorkerDispatchRejected("exact registration has no ready snapshot")
-            with execution.request.admission._scoped_start_guard(execution.request.activation_id) as allowed:
-                if (not allowed or not self._live_leaf(execution) or self._gate.closed
-                        or self.owner.inspect(execution.ticket).semantic is not None):
-                    raise ChatWorkerDispatchRejected("exact registration is no longer live")
-                execution.allocation_phase = AllocationPhase.REGISTERED
+            def register():
+                with execution.request.admission._scoped_start_guard(execution.request.activation_id) as allowed:
+                    if not allowed or not self._live_leaf(execution) or self._gate.closed:
+                        return False
+                    execution.allocation_phase = AllocationPhase.REGISTERED
+                    return True
+            if not self.owner.commit_execution_admission(
+                    execution.ticket, execution.request, execution.snapshot, register):
+                raise ChatWorkerDispatchRejected("exact registration is no longer live")
 
     def advance(self) -> None:
         """Nonblocking progress, also after shutdown; no retry policy here."""
@@ -503,7 +604,7 @@ class PersistenceChatExecutionAdapter:
                         continue
                     try:
                         if execution.ticket is None:
-                            execution.ticket = (execution.registration.ticket if execution.registration is not None else None)
+                            execution.ticket = self._registered_ticket(execution)
                             if execution.ticket is None:
                                 execution.ticket = self.owner.ticket_for_request(execution.request)
                             if execution.ticket is None:
@@ -519,11 +620,16 @@ class PersistenceChatExecutionAdapter:
                 self._driving = False
 
     def _advance_execution(self, execution: PersistenceChatExecution) -> None:
+        if execution.worker is None and execution.allocation.worker is not None:
+            execution.worker = execution.allocation.worker
+            execution.allocation_phase = AllocationPhase.ALLOCATED
+        if execution.preparation_failure is not None or self.owner.inspect(execution.ticket).semantic is not None:
+            self._cleanup_allocation(execution)
         self._known_stop(execution)
         if execution.preparation_failure is not None and not self.owner.provider_entered(execution.ticket):
             self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
         self._consume_events(execution)
-        if (execution.dispatch_attempted and execution.physical_returned
+        if (execution.dispatch_attempted and execution.runner_returned
                 and self.owner.inspect(execution.ticket).semantic is None
                 and not execution.worker.pending_semantic_events()):
             # Physical return can expose a worker with no semantic/finished

@@ -32,6 +32,9 @@ from test_turn_persistence import CID, FakeStore, facts, uncertain_commit
 
 
 class GuardedStore(FakeStore):
+    def _execution_admission_open_locked(self, store_id):
+        return self.open and self.store_id == store_id
+
     @contextmanager
     def provider_entry_guard(self, store_id, attempts, *, mismatch_state):
         for aid, identity, recipient in attempts:
@@ -319,7 +322,8 @@ def test_preparation_failure_is_rejected(qapp, kind):
     assert decision.state is TurnState.REJECTED
     assert decision.reason_code == f"worker_{kind}_failed"
     assert not env.provider.calls
-    assert execution.physical_returned
+    # A generic factory failure cannot prove that no worker was allocated.
+    assert execution.physical_returned is (kind == "dispatch")
 
 
 @pytest.mark.parametrize("winner", ["cancel", "superseded", "shutdown", "final"])

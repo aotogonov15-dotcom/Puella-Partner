@@ -2312,6 +2312,10 @@ class ConversationStore:
                         raise StorageEvidenceMismatch("entry attempt identity changed")
             yield allowed
 
+    def _execution_admission_open_locked(self, store_id: str) -> bool:
+        """Pure predicate; caller must hold provider_entry_guard's storage lock."""
+        return self._phase is StoragePhase.READY and self._store_id == store_id
+
     def _latch_turn_evidence_mismatch_locked(self, attempt_id: str, *, mismatch_state=None) -> None:
         # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
         # generation failure may downgrade the contradiction or allow repair to

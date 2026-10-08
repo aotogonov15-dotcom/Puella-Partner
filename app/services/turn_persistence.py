@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from enum import Enum
 from hashlib import sha256
 from threading import RLock
 from time import monotonic, time_ns
@@ -48,12 +49,18 @@ class PersistenceObservationUnavailable(RuntimeError):
     """Owners changed during collection; unknown is never normalized to zero."""
 
 
+class PreparationAcceptance(str, Enum):
+    UNACCEPTED = "proven_unaccepted"
+    ACCEPTED = "accepted"
+    UNCERTAIN = "uncertain"
+
+
 @dataclass(slots=True)
 class TurnPreparationRegistration:
     """Caller-owned acceptance facts for one synchronous preparation attempt.
 
-    Core publishes the exact ticket before any submission/callback. Completion
-    without a ticket proves no initial duty was registered by this attempt.
+    Core retains an exact candidate before registration and acceptance before
+    receipt publication. Completion is only call-return progress, never proof.
     These facts grant neither storage write nor runtime execution authority.
     """
 
@@ -61,6 +68,8 @@ class TurnPreparationRegistration:
     owner: object | None = field(default=None, repr=False)
     ticket: TurnTicket | None = None
     completed: bool = False
+    acceptance: PreparationAcceptance = PreparationAcceptance.UNCERTAIN
+    registered_ticket: TurnTicket | None = field(default=None, repr=False)
 
 
 def _advance_generation_locked(owner) -> None:
@@ -222,9 +231,11 @@ class TurnPersistenceOwner:
                 if (type(registration) is not TurnPreparationRegistration
                         or registration.request_owner is not request_owner
                         or registration.owner is not None or registration.completed
-                        or registration.ticket is not None):
+                        or registration.ticket is not None or registration.registered_ticket is not None
+                        or registration.acceptance is not PreparationAcceptance.UNCERTAIN):
                     raise ValueError("preparation registration must be fresh and exact")
                 registration.owner = self
+                registration.acceptance = PreparationAcceptance.UNACCEPTED
             try:
                 return self._prepare(
                     conversation_id=conversation_id, character_id=character_id,
@@ -265,8 +276,14 @@ class TurnPersistenceOwner:
             # Complete registration and the physical reservation before any
             # adapter call. A reentrant stop sees this continuous owner.
             self._turns.add((gate.store_id, turn_id))
+            if registration is not None:
+                # These preallocated facts precede the side effect. A lost
+                # publication cannot turn a possibly registered duty absent.
+                registration.registered_ticket = ticket
+                registration.acceptance = PreparationAcceptance.UNCERTAIN
             self._tickets[ticket.ticket_id] = record
             if registration is not None:
+                registration.acceptance = PreparationAcceptance.ACCEPTED
                 registration.ticket = ticket
             _advance_generation_locked(self)
             try:
@@ -468,6 +485,29 @@ class TurnPersistenceOwner:
                 return (snapshot if allowed and not record.evidence_mismatch and record.block is None
                         and record.semantic is None and not self._shutdown and record.snapshot is snapshot
                         and record.request_owner is request_owner else None)
+
+    def commit_execution_admission(self, ticket: TurnTicket, request_owner: object,
+                                   snapshot: ChatContextSnapshot, acceptance) -> bool:
+        """Protect persistence eligibility through a pure allocation/registration leaf.
+
+        Snapshot reads can invoke callbacks. Revalidate the canonical ticket and
+        storage gate after those reads, in the same scope as responsibility
+        reservation. This supplies data eligibility, never runtime authority.
+        """
+        with self._lock:
+            record = self._record(ticket)
+            def current():
+                return (record.request_owner is request_owner and record.snapshot is snapshot
+                        and record.initial.confirmed and record.materialization is Materialization.CONFIRMED
+                        and record.semantic is None and not record.entered and not self._shutdown
+                        and not record.retired and record.block is None and not record.evidence_mismatch)
+            if not current() or not self._check_ticket_evidence(record) or not current():
+                return False
+            attempts = tuple((run.receipt.attempt_id, run.receipt.logical_identity, run.result_owner)
+                             for run in record.initial.writes if run.receipt is not None)
+            with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
+                return bool(allowed and current()
+                            and record.store._execution_admission_open_locked(ticket.store_id) and acceptance())
 
     def provider_entered(self, ticket: TurnTicket) -> bool:
         with self._lock:
