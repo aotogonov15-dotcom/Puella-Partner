@@ -15,6 +15,14 @@ class ChatWorkerDispatchRejected(RuntimeError):
     """A dispatcher positively rejected the runnable before acceptance."""
 
 
+class ChatWorkerRegistrationPending(RuntimeError):
+    """Exact reservation retained; pool submission was never attempted."""
+
+    def __init__(self, handle):
+        super().__init__("exact registration continuation pending")
+        self.handle = handle
+
+
 @dataclass(frozen=True)
 class ChatWorkerExecutionIdentity:
     """Identity of one exact worker execution, including reused interaction IDs."""
@@ -34,6 +42,9 @@ class ChatWorkerExecutionHandle:
         self.control = worker.control
         self._completed = Event()
         self.dispatch_rejected = False
+        self._dispatch_attempted = False
+        self._registration_in_progress = False
+        self.invocation_continuation_pending = False
 
     def request_stop(self) -> bool:
         return self.control.request_stop()
@@ -105,9 +116,11 @@ class ChatWorkerRunner(QObject):
             ChatWorkerExecutionIdentity,
             tuple[ChatWorkerExecutionHandle, _TrackedChatRunnable],
         ] = {}
+        self._continuations: dict[ChatWorkerExecutionIdentity, tuple[ChatWorkerExecutionHandle, _InvocationContinuation]] = {}
 
     def start(self, worker: ChatWorker, *,
-              on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None) -> ChatWorkerExecutionHandle:
+              on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
+              retain_registration: bool = False) -> ChatWorkerExecutionHandle:
         try:
             handle = ChatWorkerExecutionHandle(worker)
             runnable = _TrackedChatRunnable(worker, handle, self)
@@ -118,15 +131,42 @@ class ChatWorkerRunner(QObject):
                 raise ValueError("the exact chat worker execution is already live")
             self._executions[handle.identity] = (handle, runnable)
 
+        return self.resume(handle, on_reserved=on_reserved, retain_registration=retain_registration)
+
+    def resume(self, handle: ChatWorkerExecutionHandle, *,
+               on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
+               retain_registration: bool = True) -> ChatWorkerExecutionHandle:
+        """Continue the same reservation, never retry accepted/uncertain dispatch."""
+        with self._lock:
+            live = self._executions.get(handle.identity)
+            if live is None or live[0] is not handle or handle._dispatch_attempted:
+                raise ValueError("no undispatched exact reservation")
+            if handle._registration_in_progress:
+                raise ChatWorkerRegistrationPending(handle)
+            handle._registration_in_progress = True
+            runnable = live[1]
+
         try:
             if on_reserved is not None:
                 on_reserved(handle)
-        except Exception:
+        except Exception as exc:
+            if retain_registration and not isinstance(exc, ChatWorkerDispatchRejected):
+                raise ChatWorkerRegistrationPending(handle) from exc
             with self._lock:
                 self._executions.pop(handle.identity, None)
             handle._mark_rejected()
             raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
+        finally:
+            with self._lock:
+                handle._registration_in_progress = False
 
+        with self._lock:
+            live = self._executions.get(handle.identity)
+            if live is None or live[0] is not handle:
+                raise ChatWorkerDispatchRejected("exact reservation was settled before dispatch")
+            if handle._dispatch_attempted:
+                return handle
+            handle._dispatch_attempted = True
         try:
             self._thread_pool.start(runnable)
         except ChatWorkerDispatchRejected:
@@ -141,15 +181,55 @@ class ChatWorkerRunner(QObject):
             raise
         return handle
 
+    def reject_unstarted(self, handle: ChatWorkerExecutionHandle) -> None:
+        """Settle a reserved handle only with positive no-dispatch evidence."""
+        with self._lock:
+            live = self._executions.get(handle.identity)
+            if (live is None or live[0] is not handle or handle._dispatch_attempted
+                    or handle._registration_in_progress):
+                return
+            del self._executions[handle.identity]
+        handle._mark_rejected()
+
+    def continue_invocation(self, worker: ChatWorker, handle: ChatWorkerExecutionHandle, *, can_run) -> None:
+        """Next stage of the accepted exact execution, not another start/dispatch.
+
+        Only a proven not-started invocation handoff can be delivered again.
+        An uncertain pool submission retains this same continuation until return.
+        """
+        if (handle.control is not worker.control or handle.identity.worker_identity != id(worker)
+                or handle.dispatch_rejected or not handle.is_completed() or not worker.snapshot_invocation_pending()):
+            raise ValueError("no exact pending invocation handoff")
+        with self._lock:
+            if handle.identity in self._continuations:
+                return
+            job = _InvocationContinuation(worker, handle, self, can_run)
+            self._continuations[handle.identity] = (handle, job)
+            handle.invocation_continuation_pending = True
+        try:
+            self._thread_pool.start(job)
+        except ChatWorkerDispatchRejected:
+            self._invocation_continuation_returned(handle, job)
+            raise
+
+    def _invocation_continuation_returned(self, handle, job) -> None:
+        with self._lock:
+            held = self._continuations.get(handle.identity)
+            if held is None or held[0] is not handle or held[1] is not job:
+                return
+            del self._continuations[handle.identity]
+            handle.invocation_continuation_pending = False
+        self.execution_completed.emit(handle)
+
     def all_executions_completed(self) -> bool:
         """Return immediately; never wait for network or worker completion."""
         with self._lock:
-            return not self._executions
+            return not self._executions and not self._continuations
 
     @property
     def live_execution_count(self) -> int:
         with self._lock:
-            return len(self._executions)
+            return len(self._executions) + len(self._continuations)
 
     def _execution_returned(self, handle: ChatWorkerExecutionHandle) -> None:
         with self._lock:
@@ -159,3 +239,27 @@ class ChatWorkerRunner(QObject):
             del self._executions[handle.identity]
         handle._mark_completed()
         self.execution_completed.emit(handle)
+
+
+class _InvocationContinuation(QRunnable):
+    """Retained delivery stage for an already accepted worker/handle."""
+
+    def __init__(self, worker, handle, owner, can_run):
+        super().__init__()
+        self._worker, self._handle, self._owner = worker, handle, owner
+        self._can_run = can_run
+        self._lock = Lock()
+        self._started = False
+
+    @Slot()
+    def run(self):
+        if not self._can_run():
+            return  # accepted delivery remains owned; no authority lock into provider
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        try:
+            self._worker.continue_snapshot_invocation()
+        finally:
+            self._owner._invocation_continuation_returned(self._handle, self)

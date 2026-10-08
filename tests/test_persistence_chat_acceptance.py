@@ -427,7 +427,7 @@ def test_n4_factory_revocation_keeps_cleanup_but_prohibits_registration(qapp, ac
     assert env.runner.live_execution_count == 0
 
 
-def test_registration_return_loss_preserves_handle_and_worker_cleanup(qapp, monkeypatch):
+def test_registration_return_loss_preserves_handle_and_continues_dispatch(qapp, monkeypatch):
     env = setup()
     execution = prepare(env)
     reserved = env.adapter._reserve
@@ -437,9 +437,14 @@ def test_registration_return_loss_preserves_handle_and_worker_cleanup(qapp, monk
         raise MemoryError("synthetic registration return loss")
     monkeypatch.setattr(env.adapter, "_reserve", lost)
     env.adapter.advance()
-    assert execution.handle is not None and execution.handle.dispatch_rejected
+    handle = execution.handle
+    assert handle is not None and not handle.dispatch_rejected
     assert execution.allocation.worker is execution.worker
-    assert execution.allocation_cleanup_completed and execution.physical_returned
+    assert not execution.allocation_cleanup_completed and not execution.physical_returned
     assert not env.pool.jobs and not env.provider.calls
+    monkeypatch.setattr(env.adapter, "_reserve", reserved)
     env.adapter.advance()
-    assert execution.retired and env.runner.live_execution_count == 0
+    assert execution.handle is handle and len(env.pool.jobs) == 1
+    env.pool.run()
+    env.adapter.advance()
+    assert execution.retired and env.runner.live_execution_count == 0 and len(env.provider.calls) == 1

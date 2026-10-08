@@ -53,6 +53,26 @@ callback 失効や allocation return loss 後は exact worker の `dispose_unsta
 
 complete final も callback-capable semantic clock／evidence validation 後に exact live predicate を再確認する。semantic claim は外部 terminal callback より前に凍結する。late final、duplicate event、cancel、shutdown、storage failure は既決 payload/winner を置換しない。
 
+### Final leaf の受理証拠と continuation
+
+Control は構築時に `ChatProviderEntryAttempt` を確保する。exact control／activation／operation と execution responsibility を commit 前に結び付け、authoritative runtime leaf で `UNACCEPTED → UNCERTAIN → ACCEPTED` を記録する。runtime bit と ACCEPTED の確立後、inner exact admission guard を出る前に persistence entered と invocation assignment を公開する。inner guard の `__exit__`、receipt allocation、内部 assignment callback の失敗でも、core と adapter の finally が同じ slot の ACCEPTED を回収する。runtime bit、caller return、runner return のいずれも acceptance／全責任解消の代替にはしない。slot は authority を新設・延命しない。
+
+allocation／registration と runtime commit の最終 exact admission leaf は、core がその scope 限定で渡す `fresh` predicate を呼ぶ。canonical ticket の exact request／snapshot、initial COMMIT／materialization、未 entered／未 claim、shutdown／block／mismatch に加え、storage owner の `execution_admission_current_locked()` が READY、store binding、既存 attempt の logical identity／exact recipient／不可逆 latch を再確認する。この storage predicate は保持中の storage lock を再取得せず、observation、Future、SQL、外部 callback を呼ばない。guard 取得 callback の後に runtime request／fence／activation／stop/global gate も再確認する。freshness の結果を guard 外の runtime permit として保持しない。
+
+| Stage | 受理済み責任の再駆動 |
+|---|---|
+| PREPARE accepted | 同じ登録 slot／ticket を回収し、initial／snapshot／semantic 保存を core の advance で継続する。二重 prepare はしない。 |
+| allocation reservation | factory 未呼出しの pure reservation return loss は未割当を証明できる。同じ execution で最終 eligibility を再確認する。 |
+| ALLOCATED | snapshot／storage／registration の一時機械的例外後、advance は同じ exact worker から次の未完 stage へ戻る。二度目の factory は呼ばない。authority 喪失なら dispatch せず明示 cleanup の実帰還を待つ。 |
+| runner reservation／REGISTERED | opt-in `retain_registration` は pool 未呼出しを証明した `ChatWorkerRegistrationPending` と同じ handle を保持する。advance が `resume()` で最終 authority を確認し、未完 registration または dispatch へ進む。成立済み registration の field publication は繰り返さない。legacy start の rejection 契約は維持する。 |
+| dispatch accepted／uncertain | 同じ handle／runnable の実帰還と mailbox を回収する。一般 exception／return loss から再 submit しない。 |
+| runtime ACCEPTED／invocation ASSIGNED | 同じ slot から paired evidence／assignment を回収し、exact worker の invocation handoff を `_invoke()` へ接続する。元 runner の帰還後も未開始と証明できる handoff は、advance が同じ worker／handle の `continue_invocation()` delivery stage を予約する。worker.run／initial dispatch／registration／runtime commit を繰り返さない。delivery は既存 pool 上で authority lock の外から行い、一つの continuation をその実帰還まで保持する。 |
+| invocation STARTED／RETURNED | STARTED は再呼出し禁止。provider callable の帰還／例外と runner の物理帰還を別々に回収する。semantic／callback／retirement は同じ責任を再配送する。 |
+
+execution observation 内の mechanical evidence failure は authoritative rejection と区別して送出し、worker／handle を保持して同じ check を再駆動する。矛盾 latch は解除しない。allocation／commit／dispatch の acceptance が不明なら duplicate side effect と execution retirement を禁止し、canonical owner の責任を保持する。単なる進捗通知の不在や timeout を、未受理や物理帰還の証明にしない。
+
+`invocation_started` は exact commit slot の独立した事実であり、handoff を実行する前に立てて以後は再呼出しを禁止する。continuation の pool submission return loss は既存 delivery を保持し、再 submit しない。未開始 handoff の mechanical failure からは、その delivery の実帰還後に次の再配送を許す。元 runner が帰還済みでも `invocation_continuation_pending` が残れば physical_returned は成立しない。first-winner／worker-finished classification は維持し、continuation の後着 result が既決 semantic state／reason を置換することはない。
+
 ## Stop、shutdown、物理帰還
 
 entry coordination 中の runner 再入は worker.run を始めず、exact runnable を後続 dispatch または pending として保持する。direct worker callback が invocation handoff を失った場合も `ASSIGNED` の duty を retirement しない。provider は outer authority scope の外で呼び、invocation の例外帰還は `invocation_failed` として同じ duty に記録する。
@@ -66,6 +86,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_leaf_continuation.py` は R1〜R3 の inner admission acquisition／exit、commit receipt／assignment callback failure、uncertain commit、並行 commit、final storage／ticket／snapshot／runtime 失効、ALLOCATED と runner reservation の単発・反復 mechanical failure／回復、authority 喪失後 cleanup、SQLite latch と provider 中の threaded stop／storage observation を検証する。
 
 `tests/test_persistence_chat_acceptance.py` は N1〜N4 の commit／receipt／factory return loss、同一 thread・並行 runner、未観測 allocation、cleanup 再駆動、snapshot 後と factory 内の storage／runtime 失効を検証する。
 

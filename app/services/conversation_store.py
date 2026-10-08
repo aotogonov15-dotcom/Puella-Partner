@@ -2316,6 +2316,23 @@ class ConversationStore:
         """Pure predicate; caller must hold provider_entry_guard's storage lock."""
         return self._phase is StoragePhase.READY and self._store_id == store_id
 
+    def execution_admission_current_locked(self, store_id: str, attempts: tuple, *, mismatch_state) -> bool:
+        """Fresh canonical gate/provenance/latch predicate inside entry guard.
+
+        No lock acquisition or observer callback: composed final leaves already
+        hold the storage lock. Values are not reusable execution capabilities.
+        """
+        if not self._execution_admission_open_locked(store_id) or mismatch_state.evidence_mismatch:
+            return False
+        for aid, identity, recipient in attempts:
+            self._require_result_owner_locked(
+                aid, recipient, known_attempt=True, mismatch_state=mismatch_state)
+            tracking = self._turn_tracking[aid]
+            if tracking.logical_identity != identity:
+                self._latch_turn_evidence_mismatch_locked(aid, mismatch_state=mismatch_state)
+                raise StorageEvidenceMismatch("entry attempt identity changed")
+        return not mismatch_state.evidence_mismatch
+
     def _latch_turn_evidence_mismatch_locked(self, attempt_id: str, *, mismatch_state=None) -> None:
         # Set preallocated slots FIRST. No subsequent allocation, diagnostic or
         # generation failure may downgrade the contradiction or allow repair to

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import Enum
 from threading import Event, RLock
 from time import perf_counter
@@ -28,6 +29,24 @@ class ChatWorkerTerminalKind(str, Enum):
     SUCCESS = "success"
     ERROR = "error"
     CANCELLED = "cancelled"
+
+
+class ProviderEntryAcceptance(str, Enum):
+    UNACCEPTED = "proven_unaccepted"
+    UNCERTAIN = "uncertain"
+    ACCEPTED = "accepted"
+
+
+@dataclass(eq=False, slots=True)
+class ChatProviderEntryAttempt:
+    """Preallocated exact commit facts; call return is never acceptance proof."""
+
+    control: object
+    activation_id: ActivationId | None
+    operation_id: str | None
+    responsibility: object | None = field(default=None, repr=False)
+    acceptance: ProviderEntryAcceptance = ProviderEntryAcceptance.UNACCEPTED
+    invocation_started: bool = False
 
 
 class ChatProviderEntryGate:
@@ -93,6 +112,7 @@ class ChatWorkerControl:
         self._provider_entry_committed = False
         self._provider_entry_in_progress = False
         self._terminal_kind: ChatWorkerTerminalKind | None = None
+        self.provider_entry_attempt = ChatProviderEntryAttempt(self, activation_id, provider_operation_id)
 
     def request_stop(self) -> bool:
         """Request monotonic cooperative stop and claim cancellation if possible."""
@@ -135,6 +155,7 @@ class ChatWorkerControl:
         with self._state_lock:
             if (
                 self._provider_entry_committed
+                or self.provider_entry_attempt.acceptance is not ProviderEntryAcceptance.UNACCEPTED
                 or self._provider_entry_in_progress
                 or self._terminal_kind is not None
                 or self._stop_requested.is_set()
@@ -178,16 +199,34 @@ class ChatWorkerControl:
             finally:
                 self._provider_entry_in_progress = False
 
-    def _commit_provider_entry(self) -> bool:
+    def _commit_provider_entry(self, *, final_acceptance: Callable[[], bool] | None = None,
+                               on_accepted: Callable[[], None] | None = None) -> bool:
         # The authorization callback may re-enter request_stop() through the
         # same-thread RLock. Re-read every request-local monotonic blocker at
         # the actual commit point instead of trusting the pre-callback check.
-        if (
-            self._provider_entry_committed
-            or self._terminal_kind is not None
-            or self._stop_requested.is_set()
-            or self._provider_entry_gate.closed
-        ):
+        def current():
+            return (not self._provider_entry_committed
+                    and self.provider_entry_attempt.acceptance is ProviderEntryAcceptance.UNACCEPTED
+                    and self._terminal_kind is None and not self._stop_requested.is_set()
+                    and not self._provider_entry_gate._closed)
+
+        def accept():
+            # The guard's acquisition can reenter any of the composing owners.
+            if (not current()
+                    or (self._provider_entry_admission is not None
+                        and (self._provider_entry_admission._state != "open"
+                             or self._provider_entry_admission.activation_id != self._activation_id))
+                    or (final_acceptance is not None and not final_acceptance()) or not current()):
+                return False
+            attempt = self.provider_entry_attempt
+            attempt.acceptance = ProviderEntryAcceptance.UNCERTAIN
+            self._provider_entry_committed = True
+            attempt.acceptance = ProviderEntryAcceptance.ACCEPTED
+            if on_accepted is not None:
+                on_accepted()  # pure prebound field publication, before guard exit
+            return True
+
+        if not current():
             return False
         admission = self._provider_entry_admission
         if admission is not None:
@@ -196,10 +235,8 @@ class ChatWorkerControl:
             with admission._scoped_start_guard(self._activation_id) as allowed:
                 if not allowed:
                     return False
-                self._provider_entry_committed = True
-                return True
-        self._provider_entry_committed = True
-        return True
+                return accept()
+        return accept()
 
     def deliver_if_active(self, callback: Callable[[], None]) -> bool:
         """Linearize a callback against stop acceptance and terminal claims."""
@@ -374,6 +411,16 @@ class ChatWorker(QRunnable):
         finally:
             self._publish_semantic_event(ChatExecutionEvent(ChatExecutionEventKind.FINISHED))
             self.signals.finished.emit(self.interaction_id)
+
+    def snapshot_invocation_pending(self) -> bool:
+        attempt = self.control.provider_entry_attempt
+        return (self.context_snapshot is not None and attempt.responsibility is not None
+                and attempt.acceptance is ProviderEntryAcceptance.ACCEPTED and not attempt.invocation_started)
+
+    def continue_snapshot_invocation(self) -> None:
+        """Deliver the same committed handoff; never begin another worker.run."""
+        if self.snapshot_invocation_pending():
+            self._run_snapshot()
 
     def _snapshot_delta(self, delta: str) -> None:
         self._raise_if_stopped()

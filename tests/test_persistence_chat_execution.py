@@ -35,6 +35,9 @@ class GuardedStore(FakeStore):
     def _execution_admission_open_locked(self, store_id):
         return self.open and self.store_id == store_id
 
+    def execution_admission_current_locked(self, store_id, attempts, *, mismatch_state):
+        return self._execution_admission_open_locked(store_id) and not mismatch_state.evidence_mismatch
+
     @contextmanager
     def provider_entry_guard(self, store_id, attempts, *, mismatch_state):
         for aid, identity, recipient in attempts:

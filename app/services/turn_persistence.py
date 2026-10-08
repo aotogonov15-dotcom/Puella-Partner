@@ -431,7 +431,7 @@ class TurnPersistenceOwner:
         return decision
 
     def commit_provider_entry(self, ticket: TurnTicket, request_owner: object,
-                              snapshot: ChatContextSnapshot, runtime_commit) -> bool:
+                              snapshot: ChatContextSnapshot, runtime_commit, *, commit_accepted=lambda: False) -> bool:
         """Compose evidence with the existing runtime owner's pure entry leaf.
 
         Validation can re-enter stop/shutdown. Only after validation, under the
@@ -447,21 +447,36 @@ class TurnPersistenceOwner:
                         and record.semantic is None and not record.entered and not self._shutdown
                         and record.block is None and not record.evidence_mismatch)
 
-            if not current() or not self._check_ticket_evidence(record) or not current():
+            if not current() or not self._check_ticket_evidence(record, propagate_failure=True) or not current():
                 return False
             attempts = tuple((run.receipt.attempt_id, run.receipt.logical_identity, run.result_owner)
                              for run in record.initial.writes if run.receipt is not None)
+            def fresh():
+                return (current() and record.store.execution_admission_current_locked(
+                    ticket.store_id, attempts, mismatch_state=record) and current())
+
+            def entered():
+                record.entered = True
+
             try:
                 with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
-                    if not allowed or not current() or not runtime_commit():
+                    if not allowed or not fresh():
                         return False
-                    # No external/fallible work between these paired assignments.
-                    record.entered = True
+                    try:
+                        if not runtime_commit(fresh, entered):
+                            return False
+                    finally:
+                        # Acceptance facts survive the runtime guard/callback's
+                        # return loss; never infer this from the runtime bit.
+                        if commit_accepted():
+                            record.entered = True
             except _EvidenceMismatch:
                 record.evidence_mismatch = True
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                 return False
-            _advance_generation_locked(self)
+            finally:
+                if record.entered:
+                    _advance_generation_locked(self)
             return True
 
     def snapshot_for_execution(self, ticket: TurnTicket, request_owner: object) -> ChatContextSnapshot | None:
@@ -475,7 +490,7 @@ class TurnPersistenceOwner:
                 return None
             gate = record.store.observe()
             if (not gate.write_admission_open or gate.store_id != ticket.store_id
-                    or not self._check_ticket_evidence(record)
+                    or not self._check_ticket_evidence(record, propagate_failure=True)
                     or record.request_owner is not request_owner or record.semantic is not None or self._shutdown
                     or record.snapshot is not snapshot or record.block is not None):
                 return None
@@ -501,13 +516,15 @@ class TurnPersistenceOwner:
                         and record.initial.confirmed and record.materialization is Materialization.CONFIRMED
                         and record.semantic is None and not record.entered and not self._shutdown
                         and not record.retired and record.block is None and not record.evidence_mismatch)
-            if not current() or not self._check_ticket_evidence(record) or not current():
+            if not current() or not self._check_ticket_evidence(record, propagate_failure=True) or not current():
                 return False
             attempts = tuple((run.receipt.attempt_id, run.receipt.logical_identity, run.result_owner)
                              for run in record.initial.writes if run.receipt is not None)
             with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
-                return bool(allowed and current()
-                            and record.store._execution_admission_open_locked(ticket.store_id) and acceptance())
+                def fresh():
+                    return (current() and record.store.execution_admission_current_locked(
+                        ticket.store_id, attempts, mismatch_state=record) and current())
+                return bool(allowed and fresh() and acceptance(fresh))
 
     def provider_entered(self, ticket: TurnTicket) -> bool:
         with self._lock:
@@ -951,7 +968,7 @@ class TurnPersistenceOwner:
             and type(failure.sqlite_extended_code) is int \
             and failure.sqlite_extended_code & 0xff == failure.sqlite_primary_code
 
-    def _check_ticket_evidence(self, record: _Ticket) -> bool:
+    def _check_ticket_evidence(self, record: _Ticket, *, propagate_failure=False) -> bool:
         if record.evidence_mismatch or record.block is PersistenceBlock.EVIDENCE_MISMATCH:
             _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
             return False
@@ -978,6 +995,10 @@ class TurnPersistenceOwner:
             _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
             return False
         except Exception:
+            if propagate_failure:
+                # Execution observations have not accepted any new side effect.
+                # Preserve the existing worker and retry this same check.
+                raise
             _set_block(record, PersistenceBlock.HANDOFF_FAILED)
             return False
         return record.block is not PersistenceBlock.EVIDENCE_MISMATCH

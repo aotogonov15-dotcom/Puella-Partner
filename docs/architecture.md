@@ -392,6 +392,8 @@ core の pre-admission check は actual storage acceptance を証明しない。
 
 `inspect()` は最後に取り込んだ ticket/receipt/physical/reconciliation 状態を返す。`observe()` は storage と移管先の現在の読み取り専用観測を合成する。単調 generation の double collect で共通の安定区間を確認できなければ `PersistenceObservationUnavailable` を送出し、未知をゼロにしない。observation は結果回収、retry、authority 付与、close を実行しない。adapter の submission return を失った場合など、証拠不足の責任は BLOCKED として保持する。
 
+独立 adapter の最終 allocation／registration／runtime leaf は、同じ保護 scope 内で core の exact ticket／snapshot／materialization と storage owner の READY／provenance／latch を再確認する。Control の事前確保した exact commit attempt は inner guard の return loss より先に受理の事実を保持し、core と adapter は同じ責任へ entered evidence／invocation を回収する。runtime bit 単独から責任解消を推定しない。ALLOCATED と未 dispatch の runner reservation は terminal state ではなく、一時 mechanical failure 後に同じ worker／handle から次の未完 stage または cleanup へ再駆動する。acceptance 不明から重複 side effect は開始しない。詳細は [adapter の final leaf／continuation](persistence-chat-execution.md#final-leaf-の受理証拠と-continuation) に記す。これは既存 ownership 契約の clarification であり、新 authority、reason、write retry／recovery policy は追加しない。
+
 ### Owner core の矛盾 latch と publication boundary
 
 positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。
