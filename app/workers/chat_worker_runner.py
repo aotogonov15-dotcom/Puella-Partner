@@ -253,13 +253,13 @@ class _InvocationContinuation(QRunnable):
 
     @Slot()
     def run(self):
-        if not self._can_run():
-            return  # accepted delivery remains owned; no authority lock into provider
         with self._lock:
             if self._started:
                 return
             self._started = True
         try:
+            if not self._can_run():
+                return  # this delivery returned; the unstarted invocation remains assigned
             self._worker.continue_snapshot_invocation()
         finally:
             self._owner._invocation_continuation_returned(self._handle, self)

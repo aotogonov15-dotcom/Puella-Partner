@@ -540,3 +540,29 @@ def test_r1_continuation_duplicate_run_cannot_claim_physical_return(qapp, monkey
     env.pool.run()
     env.adapter.advance()
     assert len(env.provider.calls) == 1 and execution.retired
+
+
+@pytest.mark.parametrize("failure", ["closed_scope", "mechanical_failure"])
+def test_r1_continuation_guard_failure_redrives_only_unstarted_delivery(qapp, monkeypatch, failure):
+    env = setup()
+    execution = prepare(env)
+    pending_handoff(env, execution, monkeypatch)
+    env.adapter.advance()
+    job = env.pool.jobs[0]
+    def fault():
+        if failure == "mechanical_failure":
+            raise MemoryError("synthetic continuation guard failure")
+        return False
+    monkeypatch.setattr(job, "_can_run", fault)
+    if failure == "mechanical_failure":
+        with pytest.raises(MemoryError):
+            env.pool.run()
+    else:
+        env.pool.run()
+    assert not execution.handle.invocation_continuation_pending
+    assert execution.invocation_phase is InvocationPhase.ASSIGNED and not execution.physical_returned
+    env.adapter.advance()
+    assert len(env.pool.jobs) == 1 and env.pool.jobs[0] is not job
+    env.pool.run()
+    env.adapter.advance()
+    assert len(env.provider.calls) == 1 and execution.retired
