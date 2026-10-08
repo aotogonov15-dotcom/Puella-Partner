@@ -398,6 +398,10 @@ core の pre-admission check は actual storage acceptance を証明しない。
 
 独立 adapter の最終 allocation／registration／runtime leaf は、同じ保護 scope 内で core の exact ticket／snapshot／materialization と storage owner の READY／provenance／latch を再確認する。Control の事前確保した exact commit attempt は inner guard の return loss より先に受理の事実を保持し、core と adapter は同じ責任へ entered evidence／invocation を回収する。runtime bit 単独から責任解消を推定しない。ALLOCATED と未 dispatch の runner reservation は terminal state ではなく、一時 mechanical failure 後に同じ worker／handle から次の未完 stage または cleanup へ再駆動する。acceptance 不明から重複 side effect は開始しない。詳細は [adapter の final leaf／continuation](persistence-chat-execution.md#final-leaf-の受理証拠と-continuation) に記す。これは既存 ownership 契約の clarification であり、新 authority、reason、write retry／recovery policy は追加しない。
 
+明示 rejection も canonical evidence として exact runner owner に先に保持する。rejection/completion の publication settlement より前に map owner を解放せず、失敗時は同じ fact の公開だけを再駆動する。未受理 job の settlement に未発生の runnable return を要求しない。公開済み fact の return loss は再公開を要求せず、canonical Event/map observation で owner release を進める。
+
+action reservation は ownership であり、将来の execution authority ではない。`CALL_NOT_STARTED` の延期 allocation は factory call-start 直前に既存 canonical admission を再確認し、失効なら未呼出し reservation を settlement して既存 semantic/cleanup path へ接続する。確認や settlement の一時 failure は exact action に保持し、factory を重複実行しない。既に call-start 済みの allocation、accepted invocation、cleanup、claim 済み terminal callback は各既存責任に従い、current request の失効を理由に責任を消さない。
+
 ### Owner core の矛盾 latch と publication boundary
 
 positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。

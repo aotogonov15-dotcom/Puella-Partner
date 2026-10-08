@@ -106,6 +106,7 @@ class _ExecutionAction:
     returned: bool = False
     call: ExternalCall = field(default_factory=ExternalCall, repr=False)
     frame_active: bytearray = field(default_factory=lambda: bytearray(1), repr=False)
+    invalidated: bytearray = field(default_factory=lambda: bytearray(1), repr=False)
 
 
 @dataclass(eq=False)
@@ -170,7 +171,8 @@ class PersistenceChatExecution:
             return (self.allocation_phase is AllocationPhase.NOT_STARTED and self.allocation.worker is None
                     or self.allocation_cleanup_completed)
         if self.handle is not None and self.handle.dispatch_rejected:
-            return self.dispatch_returned and self.allocation_cleanup_completed
+            return (self.dispatch_returned and self.handle.is_return_settled()
+                    and self.allocation_cleanup_completed)
         if self.handle is not None and self.handle.worker_proven_unstarted:
             return self.runner_returned and self.allocation_cleanup_completed
         return self.runner_returned
@@ -843,7 +845,9 @@ class PersistenceChatExecutionAdapter:
         finally:
             action.frame_active[0] = 0
             with self._lock:
-                if not action.call.started:
+                if action.invalidated[0]:
+                    self._settle_invalidated_allocation(action)
+                elif not action.call.started:
                     # Wrapper entry is not the external call boundary. Keep
                     # this same reservation and retry only the unstarted call.
                     action.started = False
@@ -853,6 +857,13 @@ class PersistenceChatExecutionAdapter:
                     action.returned = True
                     if action.execution.pending_action is action:
                         self._settle_action(action)
+
+    def _settle_invalidated_allocation(self, action):
+        """Settle a proven uncalled reservation; retain it on publication loss."""
+        execution = action.execution
+        self._stop_undispatched(execution)
+        execution.allocation_phase = AllocationPhase.NOT_STARTED
+        execution.pending_action = None
 
     def _settle_action(self, action):
         """Publish an owned physical outcome; never call the external target."""
@@ -885,6 +896,13 @@ class PersistenceChatExecutionAdapter:
                     execution.handle = error.handle
             else:
                 execution.control.request_stop()
+                if isinstance(error, ChatWorkerDispatchRejected) and error.handle is not None:
+                    handle = error.handle
+                    if (handle.control is not execution.control or handle.identity.worker_identity != id(execution.worker)
+                            or handle.identity.interaction_id != execution.request.request_id
+                            or execution.handle is not None and execution.handle is not handle):
+                        raise ValueError("rejection replaced the exact execution handle")
+                    execution.handle = handle
                 if isinstance(error, ChatWorkerDispatchRejected) and execution.handle is None:
                     execution.dispatch_attempted = False
                 known_stop = self._known_stop(execution)
@@ -920,15 +938,24 @@ class PersistenceChatExecutionAdapter:
         # callbacks remain available during synchronous dispatch or provider IO.
         if action.kind == "allocate":
             snapshot = execution.snapshot
-            call_external(
-                action.call, self._factory,
-                self.service, snapshot.current_user_text, instructions=snapshot.instructions,
-                interaction_id=execution.request.request_id, control=execution.control,
-                context_snapshot=snapshot, snapshot_entry=lambda: self.enter(execution),
-                snapshot_invocation=lambda call: self._invoke(execution, call),
-                semantic_event_ready=lambda: self._semantic_event_ready(execution),
-                allocation=execution.allocation,
-            )
+            # Prepare callable/arguments first. Reservation owns the duty; it
+            # supplies no future authority, including after natural deferral.
+            invoke = self._factory
+            args = (self.service, snapshot.current_user_text)
+            options = dict(instructions=snapshot.instructions,
+                           interaction_id=execution.request.request_id, control=execution.control,
+                           context_snapshot=snapshot, snapshot_entry=lambda: self.enter(execution),
+                           snapshot_invocation=lambda call: self._invoke(execution, call),
+                           semantic_event_ready=lambda: self._semantic_event_ready(execution),
+                           allocation=execution.allocation)
+            with self._lock:
+                self._exact(execution)
+                if not self._admit_allocation(execution, snapshot):
+                    action.invalidated[0] = 1
+                    return
+            # Fresh canonical owners were checked at the call-start boundary.
+            # External execution carries none of their coordination locks.
+            call_external(action.call, invoke, *args, **options)
         elif action.kind == "dispatch":
             if execution.handle is None:
                 invoke, target = self.runner.start, execution.worker
@@ -954,7 +981,9 @@ class PersistenceChatExecutionAdapter:
     def _advance_execution(self, execution: PersistenceChatExecution, performed: set[str]):
         if execution.pending_action is not None:
             action = execution.pending_action
-            if action.call.physically_returned:
+            if action.invalidated[0]:
+                self._settle_invalidated_allocation(action)
+            elif action.call.physically_returned:
                 action.returned = True
                 self._settle_action(action)
             elif not action.frame_active[0] and not action.call.started:
@@ -989,8 +1018,8 @@ class PersistenceChatExecutionAdapter:
                      or self.runner.owns_invocation_continuation(execution.handle))
                 and "continuation_cleanup" not in performed):
             return self._reserve_action("continuation_cleanup", execution)
-        if (execution.handle is not None and not execution.handle.dispatch_rejected
-                and not execution.runner_returned and "runner_cleanup" not in performed):
+        if (execution.handle is not None and self.runner.owns_execution(execution.handle)
+                and "runner_cleanup" not in performed):
             return self._reserve_action("runner_cleanup", execution)
         self._known_stop(execution)
         if (execution.preparation_failure is not None and evidence_ready

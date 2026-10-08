@@ -646,7 +646,9 @@ def test_shared_original_runner_return_evidence_publication_redrives(qapp, monke
     env.adapter.advance()
     original = ChatWorkerExecutionHandle._mark_completed
     armed = [True]
+    publications = []
     def mark(handle):
+        publications.append(handle)
         if handle is execution.handle and armed[0]:
             if after_publication:
                 original(handle)
@@ -655,10 +657,18 @@ def test_shared_original_runner_return_evidence_publication_redrives(qapp, monke
     monkeypatch.setattr(ChatWorkerExecutionHandle, "_mark_completed", mark)
     with pytest.raises(MemoryError):
         env.pool.run()
+    assert env.runner.owns_execution(execution.handle)
     for _ in range(3):
         env.adapter.advance()
-    assert not execution.runner_returned and not execution.physical_returned and not execution.retired
-    assert env.runner.live_execution_count == 1 and len(env.provider.calls) == 1
+    if after_publication:
+        # Canonical completion survived caller return loss. Recovery releases
+        # the retained owner without publishing the same fact again.
+        assert execution.runner_returned and execution.physical_returned and execution.retired
+        assert publications == [execution.handle] and env.runner.live_execution_count == 0
+    else:
+        assert not execution.runner_returned and not execution.physical_returned and not execution.retired
+        assert env.runner.live_execution_count == 1
+    assert len(env.provider.calls) == 1
     armed[0] = False
     drive(env, lambda: execution.retired)
     assert env.runner.all_executions_completed() and len(env.provider.calls) == 1

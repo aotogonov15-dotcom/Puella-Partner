@@ -15,6 +15,12 @@ from app.workers.chat_action_lifecycle import ExternalCall, call_external
 class ChatWorkerDispatchRejected(RuntimeError):
     """A dispatcher positively rejected the runnable before acceptance."""
 
+    def __init__(self, message: str, *, handle=None):
+        super().__init__(message)
+        # The reservation callback may reject before publishing its handle.
+        # Carry the exact settlement owner even if publication also failed.
+        self.handle = handle
+
 
 class ChatWorkerRegistrationPending(RuntimeError):
     """Exact reservation retained; pool submission was never attempted."""
@@ -50,6 +56,9 @@ class ChatWorkerExecutionHandle:
         self._submission_call = ExternalCall(capture=False)
         self._worker_call = ExternalCall(capture=False)
         self._runnable_return_fact = bytearray(1)
+        # Explicit non-acceptance is canonical evidence, independent of both
+        # fallible rejection/completion publications and runnable return.
+        self._rejection_fact = bytearray(1)
         self.invocation_continuation_pending = False
 
     def request_stop(self) -> bool:
@@ -62,6 +71,10 @@ class ChatWorkerExecutionHandle:
         return self.is_completed() and (self._owner is None or not self._owner.owns_execution(self))
 
     @property
+    def rejection_confirmed(self) -> bool:
+        return bool(self._rejection_fact[0])
+
+    @property
     def worker_proven_unstarted(self) -> bool:
         return bool(self._runnable_return_fact[0]) and not self._worker_call.started
 
@@ -70,7 +83,6 @@ class ChatWorkerExecutionHandle:
 
     def _mark_rejected(self) -> None:
         self.dispatch_rejected = True
-        self._mark_completed()
 
 
 class _TrackedChatRunnable(QRunnable):
@@ -154,7 +166,9 @@ class ChatWorkerRunner(QObject):
         try:
             return self.resume(handle, on_reserved=on_reserved, retain_registration=retain_registration)
         except Exception as exc:
-            if (retain_registration and not handle._submission_call.started
+            if handle.rejection_confirmed:
+                raise ChatWorkerDispatchRejected("exact execution rejected dispatch", handle=handle) from exc
+            if (retain_registration and not handle.rejection_confirmed and not handle._submission_call.started
                     and self.owns_execution(handle)):
                 raise ChatWorkerRegistrationPending(handle) from exc
             raise
@@ -170,6 +184,8 @@ class ChatWorkerRunner(QObject):
                 live = self._executions.get(handle.identity)
                 if live is None or live[0] is not handle or handle._submission_call.started:
                     raise ValueError("no undispatched exact reservation")
+                if handle.rejection_confirmed:
+                    raise ChatWorkerDispatchRejected("exact reservation already rejected dispatch")
                 if handle._registration_owner[0] is not None:
                     raise ChatWorkerRegistrationPending(handle)
                 handle._registration_owner[0] = reservation
@@ -186,9 +202,7 @@ class ChatWorkerRunner(QObject):
             except Exception as exc:
                 if retain_registration and not isinstance(exc, ChatWorkerDispatchRejected):
                     raise ChatWorkerRegistrationPending(handle) from exc
-                with self._lock:
-                    self._executions.pop(handle.identity, None)
-                handle._mark_rejected()
+                self._reject_execution(handle)
                 raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
 
             with self._lock:
@@ -198,17 +212,13 @@ class ChatWorkerRunner(QObject):
             try:
                 self._submit_execution(handle, runnable)
             except ChatWorkerDispatchRejected:
-                with self._lock:
-                    self._executions.pop(handle.identity, None)
-                handle._mark_rejected()
+                self._reject_execution(handle)
                 raise
             except Exception as exc:
                 if not handle._submission_call.started:
                     if retain_registration:
                         raise ChatWorkerRegistrationPending(handle) from exc
-                    with self._lock:
-                        self._executions.pop(handle.identity, None)
-                    handle._mark_rejected()
+                    self._reject_execution(handle)
                     raise ChatWorkerDispatchRejected("submission preparation rejected dispatch") from exc
                 # A lost pool return is not proof of non-acceptance. Keep the
                 # exact handle/runnable until physical return is observed.
@@ -224,7 +234,7 @@ class ChatWorkerRunner(QObject):
                     try:
                         handle._registration_in_progress = False
                     except Exception as exc:
-                        if retain_registration and not handle._submission_call.started:
+                        if retain_registration and not handle.rejection_confirmed and not handle._submission_call.started:
                             raise ChatWorkerRegistrationPending(handle) from exc
                         raise
 
@@ -244,8 +254,17 @@ class ChatWorkerRunner(QObject):
             if (live is None or live[0] is not handle or handle._submission_call.started
                     or handle._registration_owner[0] is not None):
                 return
-            del self._executions[handle.identity]
-        handle._mark_rejected()
+            handle._rejection_fact[0] = 1
+        self._execution_returned(handle)
+
+    def _reject_execution(self, handle: ChatWorkerExecutionHandle) -> None:
+        with self._lock:
+            live = self._executions.get(handle.identity)
+            if live is None or live[0] is not handle:
+                return
+            # No owner release or fallible publication precedes this fact.
+            handle._rejection_fact[0] = 1
+        self._execution_returned(handle)
 
     def continue_invocation(self, worker: ChatWorker, handle: ChatWorkerExecutionHandle, *, can_run) -> None:
         """Next stage of the accepted exact execution, not another start/dispatch.
@@ -338,9 +357,11 @@ class ChatWorkerRunner(QObject):
             return held is not None and held[0] is handle
 
     def recover_execution_return(self, handle) -> None:
+        """Redrive physical-return OR explicit rejection settlement, never run."""
         with self._lock:
             held = self._executions.get(handle.identity)
-            returned = held is not None and held[0] is handle and held[1]._return_fact[0]
+            returned = (held is not None and held[0] is handle
+                        and (held[1]._return_fact[0] or handle.rejection_confirmed))
         if returned:
             self._execution_returned(handle)
 
@@ -371,10 +392,18 @@ class ChatWorkerRunner(QObject):
     def _execution_returned(self, handle: ChatWorkerExecutionHandle) -> None:
         with self._lock:
             live = self._executions.get(handle.identity)
-            if live is None or live[0] is not handle or not live[1]._return_fact[0]:
+            if (live is None or live[0] is not handle
+                    or not (live[1]._return_fact[0] or handle.rejection_confirmed)):
                 return
-            live[1]._returned = True
-            handle._mark_completed()
+            # ACTIVE → rejection publication pending → completion publication
+            # pending → settled → owner released. Already published facts are
+            # acknowledgements even when their caller return was lost.
+            if live[1]._return_fact[0]:
+                live[1]._returned = True
+            if handle.rejection_confirmed and not handle.dispatch_rejected:
+                handle._mark_rejected()
+            if not handle._completed.is_set():
+                handle._mark_completed()
             del self._executions[handle.identity]
         self.execution_completed.emit(handle)
 
