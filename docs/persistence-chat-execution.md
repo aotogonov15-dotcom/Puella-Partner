@@ -22,7 +22,7 @@ event loop は `advance()` を繰り返し呼ぶ。処理は nonblocking で、`
 | TurnPersistenceOwner | initial/terminal の論理保存責任、validated evidence、original snapshot、semantic first-winner、frozen payload、retry／reconciliation、storage physical observation |
 | ChatWorkerControl | stop/global gate/exact activation の runtime provider-entry commit |
 | ChatWorker | snapshot 専用 provider path、typed event の volatile mailbox。claim／受領失敗時に同じ event を保持 |
-| ChatWorkerRunner | dispatch 前に予約した exact handle、worker.run の物理帰還 |
+| ChatWorkerRunner | runner registration の受理証拠と exact handle、registration/submission frame と worker.run の物理帰還 |
 | ConversationStore | storage admission、SQLite/QThread、canonical result/history、delivery／retirement |
 
 store close、Session、TTS、Speech start authority、AppClose、QApplication.quit は adapter が所有しない。raw delta は Speech start permit ではない。callback は caller の event loop から `advance()` 中に呼ばれ、本文を含まない terminal decision を通知する。callback が例外を返せば同じ decision を再配送するため、受領側は重複に対応する。
@@ -81,6 +81,22 @@ runtime `ACCEPTED`、persistence entered evidence、exact worker への invocati
 
 evidence pending 中も割当済み invocation は最大一回だけ実行できる。final／provider failure／generic finished は mailbox に保持し、evidence failure を `preparation_failed` や `worker_finished_before_entry` へ分類しない。core も proven accepted entry への REJECTED claim を拒否する。typed cancel／shutdown が先に winner を確定した場合はそれを維持する。未完 evidence は core の `pending_handoffs` と ticket retirement barrier、および adapter の completion barrier に残る。保存完了だけでこの責任を解消しない。
 
+### Runner registration と frame return
+
+adapter は execution の構築時に `ChatWorkerRegistration` を確保し、runner call 前に exact runner/worker へ固定する。runner は map insertion 前から同じ receipt に candidate handle/runnable を保持し、insertion 直前に受理不明、正常 insertion 直後に登録済みの fact を固定長 slot へ記録する。guard exit、receipt publication、`on_reserved` 入口、adapter handle handoff の failure は登録済みの fact を取り消さない。map entry の成立と caller への handle publication は別である。
+
+| Registration observation | 許される次の stage |
+|---|---|
+| proven unregistered | registration frame の帰還と runner の authoritative map 不在確認後、同じ receipt/worker/candidate の registration だけを再駆動する。 |
+| registered | 同じ receipt の canonical handle を回収する。二重 registration はせず、pool 未開始なら same-handle resume または cleanup へ進む。 |
+| acceptance uncertain | lock/lookup の一時 failure や生存中 frame を不在証明にしない。duplicate registration と retirement を禁止し、lock 外の `registration_recovery` action で exact map observation を継続する。 |
+
+registration frame と continuation submission frame の owner token は、開始前に確保した exact `bytearray` の帰還 slot を持つ。frame body を出た finally の先頭で、runner lock、allocation、field publication に依存せず帰還を記録する。`FRAME_ACTIVE → FRAME_PHYSICALLY_RETURNED → OWNER_RELEASE_PUBLICATION_PENDING → OWNER_RELEASED` を区別し、帰還後に owner-clear lock/publication が失敗しても、後続 resume/cleanup が stale token を回収する。帰還 slot が false の生存中 token は回収しない。古い finally は、回復中に予約された別の exact frame token を clear しない。
+
+同期 pool で runnable が先に帰還しても、registration/submission frame が生存する間は exact map owner を解放しない。frame 帰還と必要な completion/rejection publication の settlement を確認してから map release と lock 外の progress signal へ進む。rejection helper 自体が失敗した場合の既存 recovery boundary は維持する。帰還済み token の判定だけを行う read-only observation は field publication/callback を実行しない。
+
+recovery 中の authority 喪失は、invocation が未受理なら exact handle の未 dispatch rejection と同じ worker の cleanup/physical settlement へ接続する。既に runtime ACCEPTED の invocation は、一時 delivery/continuation rejection や後着 stop だけでは消滅せず、安全な再配送で同じ worker の未開始 duty を継続する。provider call は最大一回。これらは既存責任の機械的回復であり、runtime/storage/retry authority を追加しない。
+
 ### Continuation submission と外部実行
 
 runner の continuation map は登録の証拠であり、pool submission の受理証拠ではない。同じ job に submit frame の exact owner、実際の pool call 開始／帰還 slot、accepted／returned の公開値を保持する。reservation の publication 前から finally まで frame owner が責任を持ち、終了時は公開 flag の clear より先に primitive owner slot を解放する。reservation 成立直後、pending flag、submit helper、reservation clear の一時 failure でも、実際の pool call が未開始なら次の advance が同じ job/worker/handle を submit する。`_submission_in_progress` や attempted の公開値だけで永久 pending にしない。callable／引数の準備後の wrapper が pool call 開始を記録し、正常帰還は accepted の証拠になる。開始後の一般 exception／return loss は uncertain として同じ delivery の実帰還だけを待ち、二度 submit しない。並行呼出しは生存中の frame owner へ合流する。
@@ -115,7 +131,7 @@ dispatch action は `on_reserved` の入口で exact handle を事前確保 rece
 |---|---|---|
 | entry evidence | Control の ACCEPTED slot と prebound core probe、同じ ticket/request/execution | record_provider_entry と canonical entered 確認。pending 中は core/adapter retirement を禁止。 |
 | allocation | adapter の同じ action／outcome と ChatWorkerAllocation の exact worker | factory 正常帰還後は publication のみ。proven unallocated だけ再割当、uncertain は owner 保持。 |
-| registration | runner map の同じ handle/runnable と registration frame owner | pool 未開始の same-handle resume または未開始 cleanup。予約 flag の failure で責任を失わない。 |
+| registration | execution が事前確保した receipt の acceptance/candidate、runner map、exact frame の帰還 slot | authoritative 不在だけ registration redrive。登録済み handle を回収し、pool 未開始の same-handle resume または cleanup。受理不明は観測責任を保持。 |
 | continuation submission | runner map の同じ job/handle、submit frame owner、pool call slot | proven unsubmitted は同じ job を再 submit。accepted/uncertain は実帰還、returned は cleanup のみ。 |
 | dispatch | adapter action と runner の同じ reserved handle/runnable | 未開始 action／registration は再駆動。pool 受理不明は runnable の実帰還を保持。 |
 | provider invocation | runtime slot、invocation_owner、invocation frame／call slot | accepted exact handoff の proven unstarted frame のみ再配送。実 call 開始後は callable の帰還／例外を待ち再実行禁止。 |
@@ -137,6 +153,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_registration_recovery.py` は E1/E2 の insertion 前/後、guard exit、callback 前、exact handle/receipt publication failure、反復 lookup failure と受理不明、frame 帰還後の owner-clear lock/publication failure、active frame の並行 resume、帰還 cleanup の再入と新 frame 保護、同期 pool の settlement-before-release、cancel/shutdown、request ID 再利用、および受理済み invocation の一時 continuation rejection 後の再配送を検証する。
 
 `tests/test_persistence_chat_review_corrections.py` は D1〜D3 の拒否 helper entry/lock 前の fact retention、反復 publication failure、成功後 return loss、typed rejection error 構築 failure、allocation commit と全主要失効の threaded 両順序、commit 後の guard/helper/wrapper loss、実 SQLite close、DirectConnection callback の同一/別 thread cancel/shutdown/advance/reentry、cleanup と rejection action の return publication loss を検証する。
 

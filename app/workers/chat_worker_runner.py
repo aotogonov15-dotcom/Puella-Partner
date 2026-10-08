@@ -38,6 +38,45 @@ class ChatWorkerExecutionIdentity:
     worker_identity: int
 
 
+class ChatWorkerRegistration:
+    """Caller-owned, session-local registration proof, before handle handoff.
+
+    The fixed candidate/acceptance slots survive insertion/guard/publication
+    failure. Only an authoritative runner observation can resolve uncertainty.
+    This receipt grants no execution authority and is never rebound to another worker.
+    """
+
+    def __init__(self):
+        self._binding = [None, None, None]  # runner, exact worker, identity
+        self._candidate = [None, None]  # exact handle, runnable
+        self._acceptance = bytearray(1)  # 0 proven unregistered, 1 uncertain, 2 registered
+        self._frame_owner = [None]
+        self.handle = None  # fallible caller publication, not acceptance proof
+
+    def bind(self, runner, worker):
+        if self._binding[0] is not None:
+            if self._binding[0] is not runner or self._binding[1] is not worker:
+                raise ValueError("registration receipt must retain its exact runner/worker")
+            return
+        identity = ChatWorkerExecutionIdentity(worker.interaction_id, id(worker))
+        self._binding[1] = worker
+        self._binding[2] = identity
+        self._binding[0] = runner
+
+    @property
+    def registered_handle(self):
+        return self._candidate[0] if self._acceptance[0] == 2 else None
+
+    @property
+    def acceptance_uncertain(self):
+        return self._acceptance[0] == 1
+
+    @property
+    def frame_active(self):
+        frame = self._frame_owner[0]
+        return frame is not None and not frame[0]
+
+
 class ChatWorkerExecutionHandle:
     """Control and nonblocking completion view independent of QRunnable lifetime."""
 
@@ -152,18 +191,44 @@ class ChatWorkerRunner(QObject):
 
     def start(self, worker: ChatWorker, *,
               on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
-              retain_registration: bool = False) -> ChatWorkerExecutionHandle:
+              retain_registration: bool = False,
+              registration: ChatWorkerRegistration | None = None) -> ChatWorkerExecutionHandle:
+        registration = registration if registration is not None else ChatWorkerRegistration()
+        registration.bind(self, worker)
+        frame = bytearray(1)  # owned before allocation/insertion; returned before any cleanup
+        owned = False
         try:
-            handle = ChatWorkerExecutionHandle(worker, self)
-            runnable = _TrackedChatRunnable(worker, handle, self)
-        except Exception:
-            raise ChatWorkerDispatchRejected("execution allocation rejected dispatch") from None
-        with self._lock:
-            if handle.identity in self._executions:
-                raise ValueError("the exact chat worker execution is already live")
-            self._executions[handle.identity] = (handle, runnable)
+            with self._lock:
+                if registration.frame_active or registration.acceptance_uncertain:
+                    raise ChatWorkerRegistrationPending(registration.registered_handle)
+                if (registration.registered_handle is not None
+                        or registration._binding[2] in self._executions):
+                    raise ValueError("the exact chat worker execution is already registered")
+                registration._frame_owner[0] = frame
+                owned = True
+            if registration._candidate[0] is None:
+                try:
+                    handle = ChatWorkerExecutionHandle(worker, self)
+                    runnable = _TrackedChatRunnable(worker, handle, self)
+                except Exception:
+                    raise ChatWorkerDispatchRejected("execution allocation rejected dispatch") from None
+                registration._candidate[1] = runnable
+                registration._candidate[0] = handle
+            handle, runnable = registration._candidate
+            with self._lock:
+                if handle.identity in self._executions:
+                    raise ValueError("the exact chat worker execution is already live")
+                # The candidate is already retained before the acceptance
+                # boundary. A failing __setitem__ may have inserted it.
+                registration._acceptance[0] = 1
+                self._executions[handle.identity] = (handle, runnable)
+                registration._acceptance[0] = 2
+        finally:
+            if owned:
+                frame[0] = 1
 
         try:
+            self._publish_registration(registration)
             return self.resume(handle, on_reserved=on_reserved, retain_registration=retain_registration)
         except Exception as exc:
             if handle.rejection_confirmed:
@@ -173,12 +238,47 @@ class ChatWorkerRunner(QObject):
                 raise ChatWorkerRegistrationPending(handle) from exc
             raise
 
+    @staticmethod
+    def _publish_registration(registration):
+        registration.handle = registration.registered_handle
+
+    def recover_registration(self, registration: ChatWorkerRegistration) -> None:
+        """Observe exact acceptance, never register/dispatch or infer from a failed lookup."""
+        if registration._binding[0] is not self:
+            raise ValueError("registration belongs to another runner")
+        with self._lock:
+            if registration.frame_active:
+                return
+            if registration.acceptance_uncertain:
+                held = self._executions.get(registration._binding[2])
+                if held is None:
+                    registration._acceptance[0] = 0
+                elif (held[0] is registration._candidate[0]
+                      and held[1] is registration._candidate[1]):
+                    registration._acceptance[0] = 2
+                else:
+                    raise ValueError("registration map replaced the exact candidate")
+            registration._frame_owner[0] = None
+        self._publish_registration(registration)
+
+    @staticmethod
+    def _recover_frame_locked(owner, target, flag):
+        """Returned owner tokens are stale; active frames cannot be stolen."""
+        frame = owner[0]
+        if frame is not None:
+            if not frame[0]:
+                return False
+            owner[0] = None
+        setattr(target, flag, False)
+        return True
+
     def resume(self, handle: ChatWorkerExecutionHandle, *,
                on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
                retain_registration: bool = True) -> ChatWorkerExecutionHandle:
         """Continue the same reservation, never retry accepted/uncertain dispatch."""
-        reservation = object()
+        reservation = bytearray(1)
         owned = False
+        rejection_settlement_deferred = False
         try:
             with self._lock:
                 live = self._executions.get(handle.identity)
@@ -186,7 +286,7 @@ class ChatWorkerRunner(QObject):
                     raise ValueError("no undispatched exact reservation")
                 if handle.rejection_confirmed:
                     raise ChatWorkerDispatchRejected("exact reservation already rejected dispatch")
-                if handle._registration_owner[0] is not None:
+                if not self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress"):
                     raise ChatWorkerRegistrationPending(handle)
                 handle._registration_owner[0] = reservation
                 owned = True
@@ -207,6 +307,7 @@ class ChatWorkerRunner(QObject):
                 # publication, or construction of the caller's typed error.
                 handle._rejection_fact[0] = 1
                 self._reject_execution(handle)
+                rejection_settlement_deferred = True
                 raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
 
             with self._lock:
@@ -218,6 +319,7 @@ class ChatWorkerRunner(QObject):
             except ChatWorkerDispatchRejected:
                 handle._rejection_fact[0] = 1
                 self._reject_execution(handle)
+                rejection_settlement_deferred = True
                 raise
             except Exception as exc:
                 if not handle._submission_call.started:
@@ -225,6 +327,7 @@ class ChatWorkerRunner(QObject):
                         raise ChatWorkerRegistrationPending(handle) from exc
                     handle._rejection_fact[0] = 1
                     self._reject_execution(handle)
+                    rejection_settlement_deferred = True
                     raise ChatWorkerDispatchRejected("submission preparation rejected dispatch") from exc
                 # A lost pool return is not proof of non-acceptance. Keep the
                 # exact handle/runnable until physical return is observed.
@@ -233,16 +336,25 @@ class ChatWorkerRunner(QObject):
             return handle
         finally:
             if owned:
+                # Physical return precedes fallible runner lock/publication.
+                # Keep this exact frame fact even if owner cleanup never ran.
+                reservation[0] = 1
                 with self._lock:
                     # Canonical frame ownership is released even if the
                     # registration flag's clear publication fails.
-                    handle._registration_owner[0] = None
-                    try:
-                        handle._registration_in_progress = False
-                    except Exception as exc:
-                        if retain_registration and not handle.rejection_confirmed and not handle._submission_call.started:
-                            raise ChatWorkerRegistrationPending(handle) from exc
-                        raise
+                    if handle._registration_owner[0] is reservation:
+                        handle._registration_owner[0] = None
+                        try:
+                            handle._registration_in_progress = False
+                        except Exception as exc:
+                            if retain_registration and not handle.rejection_confirmed and not handle._submission_call.started:
+                                raise ChatWorkerRegistrationPending(handle) from exc
+                            raise
+                # A failed rejection helper retains its existing recovery
+                # boundary. Only settle here if it returned normally, or if
+                # the runnable itself returned during synchronous submission.
+                if rejection_settlement_deferred or handle._runnable_return_fact[0]:
+                    self._execution_returned(handle)
 
     def _submit_execution(self, handle, runnable) -> None:
         submit = self._thread_pool.start
@@ -257,9 +369,12 @@ class ChatWorkerRunner(QObject):
         """Settle a reserved handle only with positive no-dispatch evidence."""
         with self._lock:
             live = self._executions.get(handle.identity)
+            frame = handle._registration_owner[0]
             if (live is None or live[0] is not handle or handle._submission_call.started
-                    or handle._registration_owner[0] is not None):
+                    or frame is not None and not frame[0]):
                 return
+            # Proven unsubmitted + returned/absent frame is the rejection
+            # boundary. Retain it before stale-owner/flag publication can fail.
             handle._rejection_fact[0] = 1
         self._execution_returned(handle)
 
@@ -278,7 +393,7 @@ class ChatWorkerRunner(QObject):
                 or handle.dispatch_rejected or not handle.is_completed()):
             raise ValueError("no exact pending invocation handoff")
         pending = worker.snapshot_invocation_pending()
-        reservation = object()
+        reservation = bytearray(1)
         owned = False
         try:
             with self._lock:
@@ -294,7 +409,8 @@ class ChatWorkerRunner(QObject):
                     self._continuations[handle.identity] = (handle, job)
                 cleanup = bool(job._return_fact[0])
                 if not cleanup:
-                    if job._submission_owner[0] is not None or job._submission_call.started:
+                    if (not self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress")
+                            or job._submission_call.started):
                         return  # live submit frame or accepted/uncertain call
                     job._submission_owner[0] = reservation
                     owned = True
@@ -313,9 +429,13 @@ class ChatWorkerRunner(QObject):
             raise
         finally:
             if owned:
+                reservation[0] = 1
                 with self._lock:
-                    job._submission_owner[0] = None
-                    job._submission_in_progress = False
+                    if job._submission_owner[0] is reservation:
+                        job._submission_owner[0] = None
+                        job._submission_in_progress = False
+                if job._return_fact[0]:
+                    self._invocation_continuation_returned(handle, job)
 
     def _submit_invocation_continuation(self, job) -> None:
         # The field is publication; the primitive call slot is the actual
@@ -334,6 +454,8 @@ class ChatWorkerRunner(QObject):
         with self._lock:
             held = self._continuations.get(handle.identity)
             job = held[1] if held is not None and held[0] is handle else None
+            if job is not None:
+                self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress")
         if job is not None and job._return_fact[0]:
             self._invocation_continuation_returned(handle, job)
 
@@ -350,8 +472,10 @@ class ChatWorkerRunner(QObject):
             if held is None:
                 return True
             job = held[1]
+            frame = job._submission_owner[0]
             return (held[0] is handle and not job._return_fact[0]
-                    and job._submission_owner[0] is None and not job._submission_call.started)
+                    and (frame is None or bool(frame[0]))
+                    and not job._submission_call.started)
 
     def owns_execution(self, handle) -> bool:
         with self._lock:
@@ -362,6 +486,8 @@ class ChatWorkerRunner(QObject):
         """Redrive physical-return OR explicit rejection settlement, never run."""
         with self._lock:
             held = self._executions.get(handle.identity)
+            if held is not None and held[0] is handle:
+                self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress")
             returned = (held is not None and held[0] is handle
                         and (held[1]._return_fact[0] or handle.rejection_confirmed))
         if returned:
@@ -373,6 +499,8 @@ class ChatWorkerRunner(QObject):
             if held is None or held[0] is not handle or held[1] is not job:
                 return
             if not job._return_fact[0]:
+                return
+            if not self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress"):
                 return
             job._returned = True
             # Keep ownership until both publications complete. A temporary
@@ -396,6 +524,8 @@ class ChatWorkerRunner(QObject):
             live = self._executions.get(handle.identity)
             if (live is None or live[0] is not handle
                     or not (live[1]._return_fact[0] or handle.rejection_confirmed)):
+                return
+            if not self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress"):
                 return
             # ACTIVE → rejection publication pending → completion publication
             # pending → settled → owner released. Already published facts are

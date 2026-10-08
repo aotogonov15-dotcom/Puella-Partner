@@ -22,7 +22,7 @@ from app.services.activation_owned_chat import ActivationOwnedChatRequest, Activ
 from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatService, OpenAIChatServiceCancelled
 from app.services.turn_persistence import PreparationAcceptance, PersistenceAdmissionClosed, TurnPersistenceOwner, TurnPreparationRegistration
 from app.workers.chat_worker import ChatProviderEntryGate, ChatWorker, ChatWorkerAllocation, ChatWorkerControl, ChatWorkerTerminalKind, ProviderEntryAcceptance
-from app.workers.chat_worker_runner import ChatWorkerDispatchRejected, ChatWorkerExecutionHandle, ChatWorkerRunner, ChatWorkerRegistrationPending
+from app.workers.chat_worker_runner import ChatWorkerDispatchRejected, ChatWorkerExecutionHandle, ChatWorkerRunner, ChatWorkerRegistration, ChatWorkerRegistrationPending
 from app.workers.chat_action_lifecycle import ExternalCall, call_external
 
 
@@ -132,6 +132,7 @@ class PersistenceChatExecution:
     invocation_call: ExternalCall = field(default_factory=lambda: ExternalCall(capture=False), repr=False)
     invocation_frame: bytearray = field(default_factory=lambda: bytearray(2), repr=False)
     allocation: ChatWorkerAllocation = field(default_factory=ChatWorkerAllocation, repr=False)
+    runner_registration: ChatWorkerRegistration = field(default_factory=ChatWorkerRegistration, repr=False)
     allocation_cleanup_completed: bool = False
     cleaning_allocation: bool = False
     ticket: TurnTicket | None = None
@@ -155,9 +156,11 @@ class PersistenceChatExecution:
 
     @property
     def physical_returned(self) -> bool:
+        if self.runner_registration.acceptance_uncertain or self.runner_registration.frame_active:
+            return False
         if self.invocation_continuation_pending:
             return False
-        if self.pending_action is not None and self.pending_action.kind in ("allocate", "dispatch", "continuation", "cleanup", "reject_unstarted"):
+        if self.pending_action is not None and self.pending_action.kind in ("allocate", "dispatch", "registration_recovery", "continuation", "cleanup", "reject_unstarted"):
             return False
         if (self.control.provider_entry_attempt.acceptance is ProviderEntryAcceptance.ACCEPTED
                 and not self.entry_evidence_confirmed):
@@ -195,8 +198,8 @@ class PersistenceChatExecutionAdapter:
     Lock order: adapter → fence → registry → control/global gate → core →
     storage → exact admission. Callback-capable checks precede the pure entry
     leaf; no provider or external UI callback executes inside that leaf.
-    Injected runners must publish an exact handle through on_reserved before
-    dispatch and maintain that handle until physical return, including errors.
+    Injected runners must retain exact registration acceptance in the supplied
+    receipt before handle publication, and the handle until physical settlement.
     on_terminal runs from advance() after claim and must tolerate redelivery.
     """
 
@@ -916,7 +919,7 @@ class PersistenceChatExecutionAdapter:
                 self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
             action.prepared_call = None  # returned calls no longer need duplicate input/snapshot references
         elif action.kind == "dispatch":
-            handle = action.reserved_handle[0]
+            handle = execution.runner_registration.registered_handle or action.reserved_handle[0]
             if handle is not None:
                 if (handle.control is not execution.control or handle.identity.worker_identity != id(execution.worker)
                         or handle.identity.interaction_id != execution.request.request_id
@@ -930,6 +933,15 @@ class PersistenceChatExecutionAdapter:
                 execution.dispatch_attempted = False
                 if execution.handle is None:
                     execution.handle = error.handle
+            elif (not isinstance(error, ChatWorkerDispatchRejected)
+                  and execution.runner_registration._binding[0] is self.runner
+                  and (execution.handle is None
+                       or (not execution.handle._submission_call.started
+                           and not execution.handle.rejection_confirmed))):
+                # Registration return/publication loss is not dispatch rejection.
+                # Uncertainty retains the observation duty; a proven absent map
+                # permits redrive, and a registered candidate permits only resume.
+                execution.dispatch_attempted = execution.runner_registration.acceptance_uncertain
             else:
                 execution.control.request_stop()
                 if isinstance(error, ChatWorkerDispatchRejected) and error.handle is not None:
@@ -955,6 +967,16 @@ class PersistenceChatExecutionAdapter:
             execution.notified = True
         elif action.kind == "continuation_cleanup":
             execution.invocation_continuation_pending = self.runner.owns_invocation_continuation(execution.handle)
+        elif action.kind == "registration_recovery":
+            handle = execution.runner_registration.registered_handle
+            if handle is not None:
+                if (handle.control is not execution.control or handle.identity.worker_identity != id(execution.worker)
+                        or handle.identity.interaction_id != execution.request.request_id
+                        or execution.handle is not None and execution.handle is not handle):
+                    raise ValueError("registration recovery replaced the exact handle")
+                execution.handle = handle
+            if not execution.runner_registration.acceptance_uncertain:
+                execution.dispatch_attempted = handle is not None and handle._submission_call.started
         self._publish_action_return(action)
 
     @staticmethod
@@ -1004,12 +1026,16 @@ class PersistenceChatExecutionAdapter:
                 self._reserve(execution, handle)
             if execution.handle is None:
                 invoke, target = self.runner.start, execution.worker
-                options = {"on_reserved": reserved, "retain_registration": True}
+                execution.runner_registration.bind(self.runner, execution.worker)
+                options = {"on_reserved": reserved, "retain_registration": True,
+                           "registration": execution.runner_registration}
             else:
                 invoke, target = self.runner.resume, execution.handle
                 options = {"on_reserved": reserved}
             execution.dispatch_attempted = True
             call_external(action.call, invoke, target, **options)
+        elif action.kind == "registration_recovery":
+            call_external(action.call, self.runner.recover_registration, execution.runner_registration)
         elif action.kind == "continuation":
             call_external(action.call, self.runner.continue_invocation, execution.worker, execution.handle,
                           can_run=lambda: not self._authority_scope_owned(execution))
@@ -1044,6 +1070,10 @@ class PersistenceChatExecutionAdapter:
                 return action
             else:
                 return None  # exact call/frame is still active or uncertain
+        if execution.runner_registration.acceptance_uncertain:
+            if "registration_recovery" not in performed:
+                return self._reserve_action("registration_recovery", execution)
+            return None
         self._recover_invocation_return(execution)
         attempt = execution.control.provider_entry_attempt
         if attempt.acceptance is ProviderEntryAcceptance.ACCEPTED and attempt.responsibility is execution:
