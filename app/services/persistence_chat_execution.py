@@ -221,7 +221,8 @@ class PersistenceChatExecutionAdapter:
 
     @property
     def _driving(self):
-        return self._drive_owner[0] is not None
+        frame = self._drive_owner[0]
+        return frame is not None and not frame[0]
 
     def _after_unlock(self):
         if self._advance_requested and not self._driving:
@@ -795,7 +796,7 @@ class PersistenceChatExecutionAdapter:
             if not self._driving:
                 self._advance_requested = True
             return
-        reservation = object()
+        reservation = bytearray(1)
         owned = False
         try:
             with self._lock:
@@ -835,8 +836,13 @@ class PersistenceChatExecutionAdapter:
                 self.owner.advance()
         finally:
             if owned:
+                # The progress frame returned even if its owner-clear lock
+                # acquisition/publication fails. A later drive may replace
+                # this stale token, but a live frame still owns progress.
+                reservation[0] = 1
                 with self._lock:
-                    self._drive_owner[0] = None
+                    if self._drive_owner[0] is reservation:
+                        self._drive_owner[0] = None
 
     @staticmethod
     def _reserve_action(kind, execution, decision=None):

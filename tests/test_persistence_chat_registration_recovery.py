@@ -611,3 +611,101 @@ def test_e1_recovery_publication_loss_retains_canonical_acceptance(qapp, monkeyp
     armed[0] = False
     finish(env, execution)
     assert execution.handle is handle and len(env.provider.calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["dispatch", "continuation", "cleanup", "terminal"])
+@pytest.mark.parametrize("failures", [1, 3])
+def test_e2_adapter_driver_return_survives_owner_clear_lock_failure(qapp, monkeypatch, stage, failures):
+    workers, cleanups, notifications = [], [], []
+    class ResourceWorker(ChatWorker):
+        def dispose_unstarted(self):
+            cleanups.append(self)
+            super().dispose_unstarted()
+    def factory(*a, **k):
+        worker = ResourceWorker(*a, **k)
+        workers.append(worker)
+        if stage == "cleanup":
+            env.adapter.cancel(execution)
+        return worker
+    env = setup(worker_factory=factory, on_terminal=lambda *a: notifications.append(a[1]))
+    execution = prepare(env)
+    if stage == "continuation":
+        pending_handoff(env, execution, monkeypatch)
+    elif stage == "terminal":
+        env.adapter.advance()
+        env.pool.run()
+    calls, armed = [0], [0]
+    advance = env.core.advance
+    acquire = env.adapter._lock.acquire
+    def core_advance():
+        advance()
+        calls[0] += 1
+        if calls[0] == 2:
+            armed[0] = failures  # next acquire is the driver's finally cleanup
+    def lock(*a, **k):
+        if armed[0]:
+            armed[0] -= 1
+            raise MemoryError("synthetic driver owner-clear lock failure")
+        return acquire(*a, **k)
+    monkeypatch.setattr(env.core, "advance", core_advance)
+    monkeypatch.setattr(env.adapter._lock, "acquire", lock)
+    with pytest.raises(MemoryError):
+        env.adapter.advance()
+    owner = env.adapter._drive_owner[0]
+    assert not env.adapter._driving
+    assert owner is not None and owner[0] == 1
+    armed[0] = 0
+    finish(env, execution)
+    for _ in range(3):
+        env.adapter.advance()
+    assert env.adapter._drive_owner[0] is None
+    assert workers == [execution.worker] and len(notifications) == 1
+    assert cleanups == ([execution.worker] if stage == "cleanup" else [])
+    assert len(env.provider.calls) == int(stage != "cleanup")
+
+
+def test_e2_old_driver_finally_cannot_release_new_active_driver(qapp, monkeypatch):
+    env = setup()
+    execution = prepare(env)
+    acquire = env.adapter._lock.acquire
+    cleanup = env.runner.recover_execution_return
+    entered, release = Event(), Event()
+    owners, threads, errors, armed = [], [], [], [True]
+    def blocked(handle):
+        if armed[0]:
+            return cleanup(handle)
+        owners.append(env.adapter._drive_owner[0])
+        entered.set()
+        assert release.wait(3)
+        cleanup(handle)
+    monkeypatch.setattr(env.runner, "recover_execution_return", blocked)
+    def reentry(*a, **k):
+        owner = env.adapter._drive_owner[0]
+        if armed[0] and owner is not None and owner[0]:
+            armed[0] = False
+            owners.append(owner)
+            def other():
+                try:
+                    env.adapter.advance()
+                except BaseException as exc:
+                    errors.append(exc)
+            thread = Thread(target=other)
+            threads.append(thread)
+            thread.start()
+            assert entered.wait(2)
+        return acquire(*a, **k)
+    monkeypatch.setattr(env.adapter._lock, "acquire", reentry)
+    try:
+        env.adapter.advance()
+        assert len(owners) == 2 and owners[0][0] == 1
+        assert env.adapter._drive_owner[0] is owners[1] and owners[1][0] == 0
+        env.adapter.advance()  # active replacement driver still owns progress
+        assert env.adapter._drive_owner[0] is owners[1]
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(3)
+    assert not errors and all(not thread.is_alive() for thread in threads)
+    monkeypatch.setattr(env.runner, "recover_execution_return", cleanup)
+    finish(env, execution)
+    assert len(env.provider.calls) == 1

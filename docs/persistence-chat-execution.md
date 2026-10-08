@@ -93,6 +93,8 @@ adapter は execution の構築時に `ChatWorkerRegistration` を確保し、ru
 
 registration frame と continuation submission frame の owner token は、開始前に確保した exact `bytearray` の帰還 slot を持つ。frame body を出た finally の先頭で、runner lock、allocation、field publication に依存せず帰還を記録する。`FRAME_ACTIVE → FRAME_PHYSICALLY_RETURNED → OWNER_RELEASE_PUBLICATION_PENDING → OWNER_RELEASED` を区別し、帰還後に owner-clear lock/publication が失敗しても、後続 resume/cleanup が stale token を回収する。帰還 slot が false の生存中 token は回収しない。古い finally は、回復中に予約された別の exact frame token を clear しない。
 
+adapter の outermost progress driver も同じ帰還 slot を持つ。終了時の adapter lock 取得 failure が `_driving` を永久に true にしないよう、frame body の帰還を owner clear より先に記録する。後続 advance は帰還済み token だけを置き換え、古い finally は新しい生存中 driver を clear しない。dispatch/continuation/cleanup/terminal action の帰還証拠と外部 callback の lock-free boundary は従来どおり保持する。
+
 同期 pool で runnable が先に帰還しても、registration/submission frame が生存する間は exact map owner を解放しない。frame 帰還と必要な completion/rejection publication の settlement を確認してから map release と lock 外の progress signal へ進む。rejection helper 自体が失敗した場合の既存 recovery boundary は維持する。帰還済み token の判定だけを行う read-only observation は field publication/callback を実行しない。
 
 recovery 中の authority 喪失は、invocation が未受理なら exact handle の未 dispatch rejection と同じ worker の cleanup/physical settlement へ接続する。既に runtime ACCEPTED の invocation は、一時 delivery/continuation rejection や後着 stop だけでは消滅せず、安全な再配送で同じ worker の未開始 duty を継続する。provider call は最大一回。これらは既存責任の機械的回復であり、runtime/storage/retry authority を追加しない。
@@ -154,7 +156,7 @@ worker の finished event/signal、runner の物理帰還、invocation／allocat
 
 ## 検証と限界
 
-`tests/test_persistence_chat_registration_recovery.py` は E1/E2 の insertion 前/後、guard exit、callback 前、exact handle/receipt publication failure、反復 lookup failure と受理不明、frame 帰還後の owner-clear lock/publication failure、active frame の並行 resume、帰還 cleanup の再入と新 frame 保護、同期 pool の settlement-before-release、cancel/shutdown、request ID 再利用、および受理済み invocation の一時 continuation rejection 後の再配送を検証する。
+`tests/test_persistence_chat_registration_recovery.py` は E1/E2 の insertion 前/後、guard exit、callback 前、exact handle/receipt publication failure、反復 lookup failure と受理不明、frame 帰還後の owner-clear lock/publication failure、active frame の並行 resume、帰還 cleanup の再入と新 frame 保護、同期 pool の settlement-before-release、cancel/shutdown、request ID 再利用、受理済み invocation の一時 continuation rejection 後の再配送、および adapter driver 帰還後の owner-clear lock failure と新 driver 保護を検証する。
 
 `tests/test_persistence_chat_review_corrections.py` は D1〜D3 の拒否 helper entry/lock 前の fact retention、反復 publication failure、成功後 return loss、typed rejection error 構築 failure、allocation commit と全主要失効の threaded 両順序、commit 後の guard/helper/wrapper loss、実 SQLite close、DirectConnection callback の同一/別 thread cancel/shutdown/advance/reentry、cleanup と rejection action の return publication loss を検証する。
 
