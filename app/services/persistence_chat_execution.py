@@ -94,6 +94,7 @@ class PersistenceChatExecution:
     allocation_phase: AllocationPhase = AllocationPhase.NOT_STARTED
     invocation_phase: InvocationPhase = InvocationPhase.NOT_ASSIGNED
     invocation_failed: bool = False
+    invocation_continuation_pending: bool = False
     invocation_owner: ChatWorker | None = field(default=None, repr=False)
     allocation: ChatWorkerAllocation = field(default_factory=ChatWorkerAllocation, repr=False)
     allocation_cleanup_completed: bool = False
@@ -119,6 +120,8 @@ class PersistenceChatExecution:
 
     @property
     def physical_returned(self) -> bool:
+        if self.invocation_continuation_pending:
+            return False
         if self.pending_action is not None and self.pending_action.kind in ("allocate", "dispatch", "continuation", "cleanup"):
             return False
         if (self.control.provider_entry_attempt.acceptance is ProviderEntryAcceptance.ACCEPTED
@@ -143,7 +146,7 @@ class PersistenceChatExecution:
     def runner_returned(self) -> bool:
         """Runner return evidence, independent of invocation/cleanup obligations."""
         return (self.dispatch_returned and self.handle is not None
-                and not self.handle.dispatch_rejected and self.handle.is_completed())
+                and not self.handle.dispatch_rejected and self.handle.is_return_settled())
 
 
 class PersistenceChatExecutionAdapter:
@@ -855,6 +858,10 @@ class PersistenceChatExecutionAdapter:
                                             can_run=lambda: not self._lock._is_owned())
         elif action.kind == "continuation_cleanup":
             self.runner.recover_invocation_continuation(execution.handle)
+            with self._lock:
+                execution.invocation_continuation_pending = self.runner.owns_invocation_continuation(execution.handle)
+        elif action.kind == "runner_cleanup":
+            self.runner.recover_execution_return(execution.handle)
         elif action.kind == "cleanup":
             self._run_cleanup(execution)
         elif action.kind == "terminal":
@@ -892,9 +899,14 @@ class PersistenceChatExecutionAdapter:
             action = self._cleanup_allocation(execution) if "cleanup" not in performed else None
             if action is not None:
                 return action
-        if (execution.handle is not None and execution.handle.invocation_continuation_pending
+        if (execution.handle is not None
+                and (execution.invocation_continuation_pending or execution.handle.invocation_continuation_pending
+                     or self.runner.owns_invocation_continuation(execution.handle))
                 and "continuation_cleanup" not in performed):
             return self._reserve_action("continuation_cleanup", execution)
+        if (execution.handle is not None and not execution.handle.dispatch_rejected
+                and not execution.runner_returned and "runner_cleanup" not in performed):
+            return self._reserve_action("runner_cleanup", execution)
         self._known_stop(execution)
         if (execution.preparation_failure is not None and evidence_ready
                 and attempt.acceptance is not ProviderEntryAcceptance.ACCEPTED
@@ -904,6 +916,7 @@ class PersistenceChatExecutionAdapter:
         if (execution.invocation_phase is InvocationPhase.ASSIGNED and not execution.entry_coordinating
                 and execution.runner_returned and execution.worker.snapshot_invocation_pending()
                 and "continuation" not in performed):
+            execution.invocation_continuation_pending = True
             return self._reserve_action("continuation", execution)
         if (execution.dispatch_attempted and execution.runner_returned
                 and evidence_ready

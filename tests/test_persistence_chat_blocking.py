@@ -611,3 +611,54 @@ def test_shared_dispatch_return_flag_publication_redrives_from_action(qapp, monk
     armed[0] = False
     drive(env, lambda: execution.retired)
     assert execution.dispatch_returned and len(env.provider.calls) == 1
+
+
+def test_b2_cleanup_flag_return_loss_cannot_hide_retained_map_owner(qapp, monkeypatch):
+    from app.workers.chat_worker_runner import ChatWorkerExecutionHandle
+    env = setup()
+    execution = prepare(env)
+    pending_handoff(env, execution, monkeypatch)
+    env.adapter.advance()
+    original = ChatWorkerExecutionHandle.__setattr__
+    armed = [True]
+    def publish(handle, name, value):
+        original(handle, name, value)
+        if handle is execution.handle and name == "invocation_continuation_pending" and not value and armed[0]:
+            raise MemoryError("synthetic cleanup flag return loss after publication")
+    monkeypatch.setattr(ChatWorkerExecutionHandle, "__setattr__", publish)
+    with pytest.raises(MemoryError):
+        env.pool.run()
+    for _ in range(3):
+        env.adapter.advance()
+    assert env.runner.live_execution_count == 1 and not execution.handle.invocation_continuation_pending
+    assert not execution.physical_returned and not execution.retired
+    assert len(env.provider.calls) == 1
+    armed[0] = False
+    drive(env, lambda: execution.retired)
+    assert env.runner.all_executions_completed() and len(env.provider.calls) == 1
+
+
+@pytest.mark.parametrize("after_publication", [False, True])
+def test_shared_original_runner_return_evidence_publication_redrives(qapp, monkeypatch, after_publication):
+    from app.workers.chat_worker_runner import ChatWorkerExecutionHandle
+    env = setup()
+    execution = prepare(env)
+    env.adapter.advance()
+    original = ChatWorkerExecutionHandle._mark_completed
+    armed = [True]
+    def mark(handle):
+        if handle is execution.handle and armed[0]:
+            if after_publication:
+                original(handle)
+            raise MemoryError("synthetic runner return evidence publication loss")
+        original(handle)
+    monkeypatch.setattr(ChatWorkerExecutionHandle, "_mark_completed", mark)
+    with pytest.raises(MemoryError):
+        env.pool.run()
+    for _ in range(3):
+        env.adapter.advance()
+    assert not execution.runner_returned and not execution.physical_returned and not execution.retired
+    assert env.runner.live_execution_count == 1 and len(env.provider.calls) == 1
+    armed[0] = False
+    drive(env, lambda: execution.retired)
+    assert env.runner.all_executions_completed() and len(env.provider.calls) == 1

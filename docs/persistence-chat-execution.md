@@ -89,6 +89,10 @@ initial dispatch でも、registration callback／submit helper／attempted fiel
 
 実帰還後の pending flag publication が失敗しても、returned を先に記録して map owner を保持する。advance は cleanup だけを再駆動し、invocation や submission を繰り返さない。明示的な未受理 rejection と、実帰還した未開始 delivery だけが次の delivery を許す。timeout、空の queue、callback 不在は未受理証拠ではない。
 
+handle の pending flag が false になった直後の return loss も、map owner の解放を証明しない。adapter は delivery の予約時から独立した pending responsibility を保持し、`owns_invocation_continuation()` の exact map observation が不在を確認してから解放する。cleanup の再駆動は handle flag が false でも行い、runner が同じ job を保持している間の adapter retirement を禁止する。
+
+元 runnable の worker.run 帰還も、completion flag の publication と map owner の解放を分離する。wrapper は帰還の事実を先に保持し、completion publication が失敗すれば同じ runnable/handle から `recover_execution_return()` を再駆動する。completion flag が true でも exact map ownership が残れば `is_return_settled()` は false である。worker.run や provider を再実行して帰還証拠を作らず、実帰還前の completion callback にも依存しない。
+
 adapter は lock 内で exact execution と次の action を予約し、lock 外で factory、runner start/resume、continuation submission、worker cleanup、terminal callback を呼ぶ。action は開始と帰還を分離して保持するため、外部呼出し前の配送失敗は同じ予約から再駆動でき、帰還の field publication 失敗では cleanup だけを続ける。`_driving` は二重 advance を防ぐ進捗予約であり、cancel／shutdown を遮る lock ではない。同期 injected pool では advance の stack 上で provider が動き得るが、authority lock は持ち越さない。coordination callback からの同一 stack invocation も閉じ、accepted handoff は後続の lock 外 delivery へ残す。
 
 | 責任 | 受理証拠と exact owner | continuation と settlement |

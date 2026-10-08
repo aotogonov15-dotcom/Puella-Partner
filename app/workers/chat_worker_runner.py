@@ -34,12 +34,13 @@ class ChatWorkerExecutionIdentity:
 class ChatWorkerExecutionHandle:
     """Control and nonblocking completion view independent of QRunnable lifetime."""
 
-    def __init__(self, worker: ChatWorker) -> None:
+    def __init__(self, worker: ChatWorker, owner: ChatWorkerRunner | None = None) -> None:
         self.identity = ChatWorkerExecutionIdentity(
             interaction_id=worker.interaction_id,
             worker_identity=id(worker),
         )
         self.control = worker.control
+        self._owner = owner
         self._completed = Event()
         self.dispatch_rejected = False
         self._dispatch_attempted = False
@@ -51,6 +52,9 @@ class ChatWorkerExecutionHandle:
 
     def is_completed(self) -> bool:
         return self._completed.is_set()
+
+    def is_return_settled(self) -> bool:
+        return self.is_completed() and (self._owner is None or not self._owner.owns_execution(self))
 
     def _mark_completed(self) -> None:
         self._completed.set()
@@ -73,6 +77,7 @@ class _TrackedChatRunnable(QRunnable):
         self._owner = owner
         self._run_lock = Lock()
         self._run_started = False
+        self._returned = False
 
     @Slot()
     def run(self) -> None:
@@ -93,6 +98,7 @@ class _TrackedChatRunnable(QRunnable):
         finally:
             # This wrapper observes ChatWorker.run() returning; the worker's own
             # finished signal is emitted earlier, from inside that method.
+            self._returned = True
             self._owner._execution_returned(self._handle)
 
 
@@ -122,7 +128,7 @@ class ChatWorkerRunner(QObject):
               on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
               retain_registration: bool = False) -> ChatWorkerExecutionHandle:
         try:
-            handle = ChatWorkerExecutionHandle(worker)
+            handle = ChatWorkerExecutionHandle(worker, self)
             runnable = _TrackedChatRunnable(worker, handle, self)
         except Exception:
             raise ChatWorkerDispatchRejected("execution allocation rejected dispatch") from None
@@ -266,6 +272,24 @@ class ChatWorkerRunner(QObject):
         if job is not None and job._returned:
             self._invocation_continuation_returned(handle, job)
 
+    def owns_invocation_continuation(self, handle) -> bool:
+        """Canonical exact map ownership; a handle flag is only publication."""
+        with self._lock:
+            held = self._continuations.get(handle.identity)
+            return held is not None and held[0] is handle
+
+    def owns_execution(self, handle) -> bool:
+        with self._lock:
+            held = self._executions.get(handle.identity)
+            return held is not None and held[0] is handle
+
+    def recover_execution_return(self, handle) -> None:
+        with self._lock:
+            held = self._executions.get(handle.identity)
+            returned = held is not None and held[0] is handle and held[1]._returned
+        if returned:
+            self._execution_returned(handle)
+
     def _invocation_continuation_returned(self, handle, job) -> None:
         with self._lock:
             held = self._continuations.get(handle.identity)
@@ -291,10 +315,10 @@ class ChatWorkerRunner(QObject):
     def _execution_returned(self, handle: ChatWorkerExecutionHandle) -> None:
         with self._lock:
             live = self._executions.get(handle.identity)
-            if live is None or live[0] is not handle:
+            if live is None or live[0] is not handle or not live[1]._returned:
                 return
+            handle._mark_completed()
             del self._executions[handle.identity]
-        handle._mark_completed()
         self.execution_completed.emit(handle)
 
 
