@@ -402,6 +402,10 @@ core の pre-admission check は actual storage acceptance を証明しない。
 
 action reservation は ownership であり、将来の execution authority ではない。`CALL_NOT_STARTED` の延期 allocation は factory call-start 直前に既存 canonical admission を再確認し、失効なら未呼出し reservation を settlement して既存 semantic/cleanup path へ接続する。確認や settlement の一時 failure は exact action に保持し、factory を重複実行しない。既に call-start 済みの allocation、accepted invocation、cleanup、claim 済み terminal callback は各既存責任に従い、current request の失効を理由に責任を消さない。
 
+[ADR-0004](decisions/0004-allocation-call-start.md) により、allocation の authoritative linearization point は既存 authority owners の fresh validation と同じ保護境界で exact action に記録する `CALL_START_COMMITTED` とする。commit 前の revoke/cancel は factory=0、commit 後は exact action の準備済み factory invocation duty を exactly once で継続し、失効後の registration/dispatch/provider を禁止して exact worker cleanup/physical settlement へ進める。commit と実呼出し開始/帰還/publication は独立した機械的事実であり、allocation 成功や runtime/provider-entry authority ではない。factory と外部 API は全 authority locks の外で実行する。
+
+runner の external rejection fact は、helper/lock/publication/error 構築より先に、拒否を確定した catch 境界で exact handle の事前確保 slot に保持する。rejection/completion publication の settlement 後に runner map owner を解放する。adapter は未 dispatch rejection も独立 action として lock 内で予約し、`reject_unstarted()` と同期 completion callback は outermost adapter unlock 後に実行する。
+
 ### Owner core の矛盾 latch と publication boundary
 
 positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。

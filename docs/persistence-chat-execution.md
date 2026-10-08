@@ -1,6 +1,6 @@
 # 独立した保存対応 Chat execution adapter
 
-`PersistenceChatExecutionAdapter` は、受理済み exact Chat request を initial 保存から provider 実行、semantic terminal、terminal 保存へ接続する。`main.py` と `MainWindow` の default composition では使用しない。ADR-0001〜0003 の authority、first-winner、original history、retry、物理責任を維持する。
+`PersistenceChatExecutionAdapter` は、受理済み exact Chat request を initial 保存から provider 実行、semantic terminal、terminal 保存へ接続する。`main.py` と `MainWindow` の default composition では使用しない。ADR-0001〜0003 の authority、first-winner、original history、retry、物理責任を維持し、allocation の線形化点は [ADR-0004](decisions/0004-allocation-call-start.md) に従う。
 
 ## 呼出し契約
 
@@ -101,7 +101,13 @@ adapter は lock 内で exact execution と次の action を予約し、coordina
 
 reservation は ownership だけを保持し、将来の external call authority を与えない。延期された `allocate` も、callable／引数の準備後、factory の call-start 直前に既存の `commit_execution_admission()` と exact activation leaf を通す。exact execution/request、fence、activation、stop/shutdown/global gate、ticket の未 claim／未 entered／initial COMMIT／materialization、original snapshot/request binding、storage READY／store binding／evidence latch を canonical owners から再確認する。機械的な確認 failure は同じ未呼出し action を保持する。失効を確認した場合は固定 slot に invalidation fact を記録し、factory／worker／registration／dispatch を開始せず既存 semantic stop と予約 settlement を進める。settlement publication の失敗も同じ action で再駆動し、worker physical pending を残さない。core の storage/BLOCKED 責任の解消は別である。factory 内で失効した場合は既に call-start 済みであり、従来どおり exact allocated worker の cleanup を追跡する。
 
+allocation の authoritative call-start は、その fresh validation と同じ保護境界の最終 leaf で exact action の事前確保 slot に記録する `CALL_START_COMMITTED` である。`RESERVED / CALL_NOT_STARTED → CALL_START_COMMITTED → EXTERNAL_CALL_ENTERED → RETURNED → PUBLICATION_SETTLED` を区別する。準備済み callable/arguments と original snapshot を同じ action に保持してから commit し、guard/helper の return loss 後もそれを回収する。commit 前に線形化した revoke/cancel は factory=0、commit 後の revoke は既存の factory invocation duty を消さず、その exact worker の registration/dispatch/provider を禁止して cleanup へ接続する。実呼出しの開始 slot が未開始の同じ action だけを再駆動し、call 開始後に retry/rollback しない。factory は全 authority locks の外で呼ぶ。commit は allocation 成功、runtime/provider-entry authority、guard 外へ持ち出せる freshness boolean/token ではない。
+
 runner の明示的な reservation／pool rejection、`reject_unstarted()` の未 dispatch rejection は、それ自体が canonical evidence である。exact handle の事前確保した rejection slot を先に確定し、`ACTIVE → REJECTED_SETTLEMENT_PENDING → COMPLETION_SETTLEMENT_PENDING → SETTLED → OWNER_RELEASED` 相当の順で進める。rejection fact、`dispatch_rejected` publication、completion Event、runner map release は別の責任であり、後二つの publication が揃うまで exact handle/runnable を map に保持する。reservation callback が handle を公開する前に拒否した場合も、`start()` の既存 typed `ChatWorkerDispatchRejected` は exact handle を伴って adapter に渡す。adapter は identity を照合して同じ settlement owner を受領する。`recover_execution_return()` は実 runnable return に加え、明示 rejection の settlement も再駆動する。未受理 job に runnable return を要求せず、既に観測可能な rejection/completion を caller return loss によって再公開しない。adapter は rejection 後も map owner が残れば recovery と retirement barrier を維持する。continuation completion、allocation cleanup、physical return、terminal callback acknowledgement も canonical fact → publication/settlement → owner release の順を保つ。runner の completion signal は lock 外の進捗通知であり、canonical completion Event/map observation の代替にはしない。
+
+external callback/pool が拒否を確定した catch 境界で、helper の取得/呼出し、runner lock bookkeeping、typed error の構築より先に rejection fact を exact handle の固定 slot へ記録する。fallible な `_reject_execution()` は publication/settlement だけを行う。未 dispatch cleanup は adapter lock 内で exact `reject_unstarted` action を予約し、lock 外で runner API を呼んでから outcome を merge する。runner start/resume、return/continuation recovery、未開始 rejection、worker cleanup、completion notification に adapter lock を継承させない。callback reentry/別 thread stop と成功後 return loss も同じ action/handle の責任に合流する。
+
+dispatch action は `on_reserved` の入口で exact handle を事前確保 receipt に保持してから fallible な adapter registration を行う。runner の rejection error 構築自体が失敗した場合や、runner map release 後に helper return を失った場合も、同じ action の receipt から handle を回収する。未開始 rejection/worker cleanup の action は予約時の exact handle/worker に bind し、callback 中の再入で別 target へ切り替えない。
 
 元 runnable の開始 publication が worker.run より前に失敗した場合、wrapper の帰還と worker 未呼出しを別々に保持する。runner map の return publication を回収し、同じ worker の未開始 allocation を明示 cleanup する。runner map owner が残る間は、worker cleanup 済みでも adapter retirement を禁止する。continuation wrapper の未開始帰還も accepted invocation duty を消さず、既存契約どおり次の delivery に接続する。
 
@@ -131,6 +137,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_review_corrections.py` は D1〜D3 の拒否 helper entry/lock 前の fact retention、反復 publication failure、成功後 return loss、typed rejection error 構築 failure、allocation commit と全主要失効の threaded 両順序、commit 後の guard/helper/wrapper loss、実 SQLite close、DirectConnection callback の同一/別 thread cancel/shutdown/advance/reentry、cleanup と rejection action の return publication loss を検証する。
 
 `tests/test_persistence_chat_settlement.py` は F1/F2 の明示 reservation／pool／未 dispatch／continuation rejection、rejection/completion publication の反復 failure と成功後 return loss、settlement 中の別 thread cancel/shutdown、自然な activation scope による allocation 延期後の全主要 authority/data eligibility 失効、healthy deferred allocation、call-start 確認と失効予約 settlement の failure、factory 内失効後の exact cleanup を検証する。
 

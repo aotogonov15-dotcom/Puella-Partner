@@ -202,6 +202,10 @@ class ChatWorkerRunner(QObject):
             except Exception as exc:
                 if retain_registration and not isinstance(exc, ChatWorkerDispatchRejected):
                     raise ChatWorkerRegistrationPending(handle) from exc
+                # The callback has already proved non-acceptance. Retain that
+                # fact in the preallocated exact owner before any helper/lock,
+                # publication, or construction of the caller's typed error.
+                handle._rejection_fact[0] = 1
                 self._reject_execution(handle)
                 raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
 
@@ -212,12 +216,14 @@ class ChatWorkerRunner(QObject):
             try:
                 self._submit_execution(handle, runnable)
             except ChatWorkerDispatchRejected:
+                handle._rejection_fact[0] = 1
                 self._reject_execution(handle)
                 raise
             except Exception as exc:
                 if not handle._submission_call.started:
                     if retain_registration:
                         raise ChatWorkerRegistrationPending(handle) from exc
+                    handle._rejection_fact[0] = 1
                     self._reject_execution(handle)
                     raise ChatWorkerDispatchRejected("submission preparation rejected dispatch") from exc
                 # A lost pool return is not proof of non-acceptance. Keep the
@@ -258,12 +264,8 @@ class ChatWorkerRunner(QObject):
         self._execution_returned(handle)
 
     def _reject_execution(self, handle: ChatWorkerExecutionHandle) -> None:
-        with self._lock:
-            live = self._executions.get(handle.identity)
-            if live is None or live[0] is not handle:
-                return
-            # No owner release or fallible publication precedes this fact.
-            handle._rejection_fact[0] = 1
+        # Retention belongs to the boundary that detected the rejection, not
+        # this fallible publication helper. Recovery needs no runnable return.
         self._execution_returned(handle)
 
     def continue_invocation(self, worker: ChatWorker, handle: ChatWorkerExecutionHandle, *, can_run) -> None:
