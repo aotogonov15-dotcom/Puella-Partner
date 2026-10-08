@@ -73,6 +73,34 @@ execution observation 内の mechanical evidence failure は authoritative rejec
 
 `invocation_started` は exact commit slot の独立した事実であり、handoff を実行する前に立てて以後は再呼出しを禁止する。continuation の pool submission return loss は既存 delivery を保持し、再 submit しない。未開始 handoff の mechanical failure からは、その delivery の実帰還後に次の再配送を許す。元 runner が帰還済みでも `invocation_continuation_pending` が残れば physical_returned は成立しない。first-winner／worker-finished classification は維持し、continuation の後着 result が既決 semantic state／reason を置換することはない。
 
+### Paired entry evidence の収束
+
+runtime `ACCEPTED`、persistence entered evidence、exact worker への invocation assignment、invocation 開始／帰還、semantic winner は独立した事実である。core は runtime side effect より先に、その leaf に結び付いた pure acceptance probe を ticket に保持する。entered publication と同期 finally が一時的に失敗しても、この probe と adapter の `entry_evidence_confirmed` が同じ execution の未完 handoff を追跡する。`advance()` と mailbox drain は `record_provider_entry()` を再駆動し、caller return を失った場合は canonical entered field を確認する。runtime bit 単独は記録証拠に使わない。
+
+この再記録は既に受理された entry の evidence-only handoff であり、stop／shutdown／先行 semantic claim 後にも同じ exact ticket/request の事実を記録できる。現在の storage READY や snapshot を再取得して実行を認可する処理ではない。storage mismatch latch、write admission、retry／reconciliation policy はそのまま維持する。leaf 内では field publication のみを行い、generation 更新は composing guard を出た後に行う。
+
+evidence pending 中も割当済み invocation は最大一回だけ実行できる。final／provider failure／generic finished は mailbox に保持し、evidence failure を `preparation_failed` や `worker_finished_before_entry` へ分類しない。core も proven accepted entry への REJECTED claim を拒否する。typed cancel／shutdown が先に winner を確定した場合はそれを維持する。未完 evidence は core の `pending_handoffs` と ticket retirement barrier、および adapter の completion barrier に残る。保存完了だけでこの責任を解消しない。
+
+### Continuation submission と外部実行
+
+runner の continuation map は登録の証拠であり、pool submission の受理証拠ではない。同じ job に submission in progress、attempted、accepted、returned の事実を保持する。pending flag publication や submit helper の例外で pool call 未実行を証明できる場合は、次の advance が同じ job/worker/handle を submit する。pool call 直前に attempted を確立し、正常 return で accepted を記録する。attempted 後の一般 exception／return loss は uncertain として同じ delivery の実帰還だけを待ち、二度 submit しない。並行呼出しは in progress reservation へ合流する。
+
+initial dispatch でも、registration callback／submit helper／attempted field publication の失敗が pool call より前だと証明できる場合、opt-in `retain_registration` は同じ handle を `ChatWorkerRegistrationPending` として保持する。pool call 後の一般 exception は従来どおり uncertain である。adapter の action reservation field と ALLOCATED publication が中断した場合も、同じ pending action／allocation slot の exact worker から未完 publication を収束させる。map entry、phase、caller return の一つだけで「queue 受理済み」や「factory 未呼出し」を推測しない。
+
+実帰還後の pending flag publication が失敗しても、returned を先に記録して map owner を保持する。advance は cleanup だけを再駆動し、invocation や submission を繰り返さない。明示的な未受理 rejection と、実帰還した未開始 delivery だけが次の delivery を許す。timeout、空の queue、callback 不在は未受理証拠ではない。
+
+adapter は lock 内で exact execution と次の action を予約し、lock 外で factory、runner start/resume、continuation submission、worker cleanup、terminal callback を呼ぶ。action は開始と帰還を分離して保持するため、外部呼出し前の配送失敗は同じ予約から再駆動でき、帰還の field publication 失敗では cleanup だけを続ける。`_driving` は二重 advance を防ぐ進捗予約であり、cancel／shutdown を遮る lock ではない。同期 injected pool では advance の stack 上で provider が動き得るが、authority lock は持ち越さない。coordination callback からの同一 stack invocation も閉じ、accepted handoff は後続の lock 外 delivery へ残す。
+
+| 責任 | 受理証拠と exact owner | continuation と settlement |
+|---|---|---|
+| entry evidence | Control の ACCEPTED slot と prebound core probe、同じ ticket/request/execution | record_provider_entry と canonical entered 確認。pending 中は core/adapter retirement を禁止。 |
+| continuation submission | runner map の同じ job/handle、attempted/accepted/uncertain | proven unsubmitted は同じ job を再 submit。accepted/uncertain は実帰還、returned は cleanup のみ。 |
+| dispatch | adapter action と runner の同じ reserved handle/runnable | 未開始 action／registration は再駆動。pool 受理不明は runnable の実帰還を保持。 |
+| invocation | runtime slot、invocation_owner、invocation_started | ASSIGNED の未開始 handoff のみ再配送。STARTED は callable の帰還／例外を待ち再実行禁止。 |
+| semantic/callback | worker の同じ mailbox event、core の frozen first-winner | evidence 収束後に event を受領。claim 後の terminal callback を lock 外で再配送。 |
+
+lock graph の commit 側は adapter → fence → registry → control/global gate → core → storage → exact activation admission を維持する。core/storage/Future の evidence ingestion は既存の protection を使い、Future publication callback はその publication lock を解放した後に実行する。runner は pool call、reservation callback、completion signal の前に runner lock を解放する。worker mailbox は通知前に event lock を解放する。provider callable と terminal callback には adapter、request/fence/activation、control、runner、core、storage、Future lock を持ち越さない。runtime leaf の内部 publication/probe は pure field inspection/update に限り、SQL、外部 callback、provider call は許さない。
+
 ## Stop、shutdown、物理帰還
 
 entry coordination 中の runner 再入は worker.run を始めず、exact runnable を後続 dispatch または pending として保持する。direct worker callback が invocation handoff を失った場合も `ASSIGNED` の duty を retirement しない。provider は outer authority scope の外で呼び、invocation の例外帰還は `invocation_failed` として同じ duty に記録する。
@@ -86,6 +114,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_blocking.py` は B1〜B3 の entered field／recording method の単発・連続 failure と return loss、final/error/cancel/shutdown、core retirement barrier、登録済み未 submit job の再駆動と submission uncertainty、並行 continuation、帰還 cleanup failure、同期 start/resume/continuation、provider からの同一／別 thread cancel/shutdown/advance、factory/cleanup/terminal reentry、予約 action の配送／帰還 publication loss、通常 QThreadPool と一時 SQLite を検証する。
 
 `tests/test_persistence_chat_leaf_continuation.py` は R1〜R3 の inner admission acquisition／exit、commit receipt／assignment callback failure、uncertain commit、並行 commit、final storage／ticket／snapshot／runtime 失効、ALLOCATED と runner reservation の単発・反復 mechanical failure／回復、authority 喪失後 cleanup、SQLite latch と provider 中の threaded stop／storage observation を検証する。
 

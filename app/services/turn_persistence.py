@@ -13,6 +13,7 @@ from enum import Enum
 from hashlib import sha256
 from threading import RLock
 from time import monotonic, time_ns
+from typing import Callable
 from uuid import uuid4
 
 from app.models.chat_context import ChatContextSnapshot, ContextValidationError, build_recent_pairs_context
@@ -182,6 +183,8 @@ class _Ticket:
     raw_history: InitialHistoryInput | None = None
     confirmed_seq: int | None = None
     entered: bool = False
+    entry_commit_accepted: Callable[[], bool] | None = field(default=None, repr=False)
+    entry_coordinating: bool = False
     saving_stopped: bool = False
     handoff_active: bool = False
     materialization: Materialization = Materialization.UNCONFIRMED
@@ -370,6 +373,19 @@ class TurnPersistenceOwner:
         """
         with self._lock:
             record = self._record(ticket)
+            if record.request_owner is not request_owner:
+                return False
+            if record.entry_commit_accepted is not None:
+                # Prebound at the composing leaf, before runtime acceptance.
+                # This records an existing fact, even after stop/semantic claim;
+                # it neither rechecks nor restores execution/write authority.
+                if not record.entry_commit_accepted():
+                    return False
+                if not record.entered:
+                    record.entered = True
+                    if not record.entry_coordinating:
+                        _advance_generation_locked(self)
+                return True
             if (record.request_owner is not request_owner or record.semantic is not None or self._shutdown
                     or not record.initial.confirmed or record.snapshot is None or record.block is not None):
                 return False
@@ -387,6 +403,9 @@ class TurnPersistenceOwner:
                assistant: str | None = None, *, final_acceptance=None) -> TerminalDecision | None:
         if record.semantic is not None:
             return record.semantic
+        if (state is TurnState.REJECTED and record.entry_commit_accepted is not None
+                and record.entry_commit_accepted()):
+            raise RuntimeError("accepted entry evidence handoff is pending")
         assert record.data is not None
         try:
             now = self._utc()
@@ -421,6 +440,9 @@ class TurnPersistenceOwner:
             return record.semantic
         if final_acceptance is not None and not final_acceptance():
             return None
+        if (state is TurnState.REJECTED and record.entry_commit_accepted is not None
+                and record.entry_commit_accepted()):
+            raise RuntimeError("accepted entry cannot become a preparation rejection")
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
@@ -431,7 +453,7 @@ class TurnPersistenceOwner:
         return decision
 
     def commit_provider_entry(self, ticket: TurnTicket, request_owner: object,
-                              snapshot: ChatContextSnapshot, runtime_commit, *, commit_accepted=lambda: False) -> bool:
+                              snapshot: ChatContextSnapshot, runtime_commit, *, commit_accepted=None) -> bool:
         """Compose evidence with the existing runtime owner's pure entry leaf.
 
         Validation can re-enter stop/shutdown. Only after validation, under the
@@ -456,25 +478,35 @@ class TurnPersistenceOwner:
                     ticket.store_id, attempts, mismatch_state=record) and current())
 
             def entered():
-                record.entered = True
+                if commit_accepted is None:
+                    record.entered = True  # compatibility: synchronous evidence callback
+                else:
+                    self.record_provider_entry(ticket, request_owner)
 
             try:
                 with record.store.provider_entry_guard(ticket.store_id, attempts, mismatch_state=record) as allowed:
                     if not allowed or not fresh():
                         return False
+                    # Retain the exact acceptance probe before any runtime side
+                    # effect. A lost evidence publication keeps a handoff barrier.
+                    record.entry_coordinating = True
                     try:
+                        record.entry_commit_accepted = commit_accepted
                         if not runtime_commit(fresh, entered):
                             return False
                     finally:
                         # Acceptance facts survive the runtime guard/callback's
                         # return loss; never infer this from the runtime bit.
-                        if commit_accepted():
-                            record.entered = True
+                        if commit_accepted is not None and commit_accepted():
+                            self.record_provider_entry(ticket, request_owner)
+                        else:
+                            record.entry_commit_accepted = None
             except _EvidenceMismatch:
                 record.evidence_mismatch = True
                 _set_block(record, PersistenceBlock.EVIDENCE_MISMATCH)
                 return False
             finally:
+                record.entry_coordinating = False
                 if record.entered:
                     _advance_generation_locked(self)
             return True
@@ -1315,6 +1347,7 @@ class TurnPersistenceOwner:
 
     def _finish(self, record: _Ticket) -> None:
         if (record.outcome is LogicalOutcome.UNRESOLVED or record.handoff_active or record.raw_history is not None
+                or (record.entry_commit_accepted is not None and not record.entered)
                 or record.block is PersistenceBlock.EVIDENCE_MISMATCH
                 or any(not run.complete for op in (record.initial, record.terminal) for run in op.writes)
                 or any(op.retry_at is not None or op.reconciliation_required
@@ -1340,6 +1373,7 @@ class TurnPersistenceOwner:
         record.terminal_command = None
         record.snapshot = None
         record.request_owner = None
+        record.entry_commit_accepted = None
         _set_block(record, None)
         _advance_generation_locked(self)
 
@@ -1409,6 +1443,7 @@ class TurnPersistenceOwner:
                       and (r.submitting or r.submission_owner.accepted or r.submission_owner.acceptance_uncertain)
                       for op in operations for r in op.reconciliations),
                 sum(s.pending_handoffs for s in stores) + sum(record.handoff_active for record in active)
+                + sum(record.entry_commit_accepted is not None and not record.entered for record in active)
                 + sum(record.raw_history is not None for record in active)
                 + sum(run.result is not None and not run.ingested for op in operations for run in op.writes)
                 + sum(not r.ingested and (r.result is not None or r.submission_owner.pending_result is not None)

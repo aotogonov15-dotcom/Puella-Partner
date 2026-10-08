@@ -147,39 +147,52 @@ class ChatWorkerRunner(QObject):
             runnable = live[1]
 
         try:
-            if on_reserved is not None:
-                on_reserved(handle)
-        except Exception as exc:
-            if retain_registration and not isinstance(exc, ChatWorkerDispatchRejected):
-                raise ChatWorkerRegistrationPending(handle) from exc
+            try:
+                if on_reserved is not None:
+                    on_reserved(handle)
+            except Exception as exc:
+                if retain_registration and not isinstance(exc, ChatWorkerDispatchRejected):
+                    raise ChatWorkerRegistrationPending(handle) from exc
+                with self._lock:
+                    self._executions.pop(handle.identity, None)
+                handle._mark_rejected()
+                raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
+
             with self._lock:
-                self._executions.pop(handle.identity, None)
-            handle._mark_rejected()
-            raise ChatWorkerDispatchRejected("reservation callback rejected dispatch")
+                live = self._executions.get(handle.identity)
+                if live is None or live[0] is not handle:
+                    raise ChatWorkerDispatchRejected("exact reservation was settled before dispatch")
+            try:
+                self._submit_execution(handle, runnable)
+            except ChatWorkerDispatchRejected:
+                with self._lock:
+                    self._executions.pop(handle.identity, None)
+                handle._mark_rejected()
+                raise
+            except Exception as exc:
+                if not handle._dispatch_attempted:
+                    if retain_registration:
+                        raise ChatWorkerRegistrationPending(handle) from exc
+                    with self._lock:
+                        self._executions.pop(handle.identity, None)
+                    handle._mark_rejected()
+                    raise ChatWorkerDispatchRejected("submission preparation rejected dispatch") from exc
+                # A lost pool return is not proof of non-acceptance. Keep the
+                # exact handle/runnable until physical return is observed.
+                handle.request_stop()
+                raise
+            return handle
         finally:
             with self._lock:
                 handle._registration_in_progress = False
 
-        with self._lock:
-            live = self._executions.get(handle.identity)
-            if live is None or live[0] is not handle:
-                raise ChatWorkerDispatchRejected("exact reservation was settled before dispatch")
-            if handle._dispatch_attempted:
-                return handle
-            handle._dispatch_attempted = True
+    def _submit_execution(self, handle, runnable) -> None:
         try:
-            self._thread_pool.start(runnable)
-        except ChatWorkerDispatchRejected:
-            with self._lock:
-                self._executions.pop(handle.identity, None)
-            handle._mark_rejected()
-            raise
+            handle._dispatch_attempted = True
         except Exception:
-            # A lost dispatch return is not proof of non-acceptance. Keep the
-            # reserved exact handle/runnable until physical return is observed.
-            handle.request_stop()
+            handle._dispatch_attempted = False  # pool call has not been reached
             raise
-        return handle
+        self._thread_pool.start(runnable)
 
     def reject_unstarted(self, handle: ChatWorkerExecutionHandle) -> None:
         """Settle a reserved handle only with positive no-dispatch evidence."""
@@ -198,27 +211,71 @@ class ChatWorkerRunner(QObject):
         An uncertain pool submission retains this same continuation until return.
         """
         if (handle.control is not worker.control or handle.identity.worker_identity != id(worker)
-                or handle.dispatch_rejected or not handle.is_completed() or not worker.snapshot_invocation_pending()):
+                or handle.dispatch_rejected or not handle.is_completed()):
             raise ValueError("no exact pending invocation handoff")
+        pending = worker.snapshot_invocation_pending()
         with self._lock:
-            if handle.identity in self._continuations:
-                return
-            job = _InvocationContinuation(worker, handle, self, can_run)
-            self._continuations[handle.identity] = (handle, job)
-            handle.invocation_continuation_pending = True
+            held = self._continuations.get(handle.identity)
+            if held is not None:
+                if held[0] is not handle or held[1]._worker is not worker:
+                    raise ValueError("continuation identity mismatch")
+                job = held[1]
+            else:
+                if not pending or worker.control.provider_entry_attempt.invocation_started:
+                    raise ValueError("no exact pending invocation handoff")
+                job = _InvocationContinuation(worker, handle, self, can_run)
+                self._continuations[handle.identity] = (handle, job)
+            if job._returned:
+                cleanup = True
+            else:
+                cleanup = False
+                if job._submission_in_progress or job._submission_attempted:
+                    return  # accepted or uncertain: only physical return can settle it
+                job._submission_in_progress = True
+        if cleanup:
+            self._invocation_continuation_returned(handle, job)
+            return
         try:
-            self._thread_pool.start(job)
+            # Publication/helper failures here positively precede submission.
+            # Keep the same registered job and redrive only this missing stage.
+            handle.invocation_continuation_pending = True
+            self._submit_invocation_continuation(job)
         except ChatWorkerDispatchRejected:
             self._invocation_continuation_returned(handle, job)
             raise
+        finally:
+            with self._lock:
+                job._submission_in_progress = False
+
+    def _submit_invocation_continuation(self, job) -> None:
+        # This bit is the external acceptance-uncertainty boundary. No callback
+        # or helper lies between it and the pool call; never retry after it.
+        try:
+            job._submission_attempted = True
+        except Exception:
+            job._submission_attempted = False  # pure publication preceded the pool call
+            raise
+        self._thread_pool.start(job)
+        job._submission_accepted = True
+
+    def recover_invocation_continuation(self, handle) -> None:
+        """Redrive returned delivery cleanup; never submit or invoke a worker."""
+        with self._lock:
+            held = self._continuations.get(handle.identity)
+            job = held[1] if held is not None and held[0] is handle else None
+        if job is not None and job._returned:
+            self._invocation_continuation_returned(handle, job)
 
     def _invocation_continuation_returned(self, handle, job) -> None:
         with self._lock:
             held = self._continuations.get(handle.identity)
             if held is None or held[0] is not handle or held[1] is not job:
                 return
-            del self._continuations[handle.identity]
+            job._returned = True
+            # Keep ownership until both publications complete. A temporary
+            # pending-flag failure is cleanup work, not a reason to resubmit.
             handle.invocation_continuation_pending = False
+            del self._continuations[handle.identity]
         self.execution_completed.emit(handle)
 
     def all_executions_completed(self) -> bool:
@@ -250,6 +307,10 @@ class _InvocationContinuation(QRunnable):
         self._can_run = can_run
         self._lock = Lock()
         self._started = False
+        self._submission_in_progress = False
+        self._submission_attempted = False
+        self._submission_accepted = False
+        self._returned = False
 
     @Slot()
     def run(self):
