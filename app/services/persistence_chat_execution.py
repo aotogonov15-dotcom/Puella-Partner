@@ -105,11 +105,16 @@ class _ExecutionAction:
     started: bool = False
     returned: bool = False
     call: ExternalCall = field(default_factory=ExternalCall, repr=False)
-    frame_active: bytearray = field(default_factory=lambda: bytearray(1), repr=False)
+    frame_owner: list = field(default_factory=lambda: [None], repr=False)
     invalidated: bytearray = field(default_factory=lambda: bytearray(1), repr=False)
     allocation_start_commit: bytearray = field(default_factory=lambda: bytearray(1), repr=False)
     prepared_call: tuple | None = field(default=None, repr=False)
     reserved_handle: list = field(default_factory=lambda: [None], repr=False)
+
+    @property
+    def frame_active(self):
+        frame = self.frame_owner[0]
+        return frame is not None and not frame[0]
 
 
 @dataclass(eq=False)
@@ -130,7 +135,7 @@ class PersistenceChatExecution:
     invocation_continuation_pending: bool = False
     invocation_owner: ChatWorker | None = field(default=None, repr=False)
     invocation_call: ExternalCall = field(default_factory=lambda: ExternalCall(capture=False), repr=False)
-    invocation_frame: bytearray = field(default_factory=lambda: bytearray(2), repr=False)
+    invocation_frame_owner: list = field(default_factory=lambda: [None], repr=False)
     allocation: ChatWorkerAllocation = field(default_factory=ChatWorkerAllocation, repr=False)
     runner_registration: ChatWorkerRegistration = field(default_factory=ChatWorkerRegistration, repr=False)
     allocation_cleanup_completed: bool = False
@@ -486,56 +491,67 @@ class PersistenceChatExecutionAdapter:
             # A callback inside coordination may deliver a worker on this same
             # stack. Leave its accepted handoff pending for unlocked delivery.
             raise OpenAIChatServiceCancelled()
-        with self._lock:
-            self._exact(execution)
-            if execution.entry_phase is EntryPhase.NOT_STARTED:
-                try:
-                    self.enter(execution)
-                except Exception:
-                    if execution.invocation_phase is not InvocationPhase.ASSIGNED:
-                        raise
-            if (execution.invocation_phase is not InvocationPhase.ASSIGNED
-                    or execution.control.provider_entry_attempt.invocation_started
-                    or execution.invocation_frame[0]
-                    or execution.entry_coordinating
-                    or execution.invocation_owner is not execution.worker):
-                raise OpenAIChatServiceCancelled()
-            # A committed reservation belongs to this worker, including when
-            # entry was driven before run(). Stop cannot erase that duty.
-            execution.invocation_frame[0] = 1
+        frame = bytearray(1)  # this exact delivery's physical return, before owner publication
+        owned = False
         try:
+            with self._lock:
+                self._exact(execution)
+                if execution.entry_phase is EntryPhase.NOT_STARTED:
+                    try:
+                        self.enter(execution)
+                    except Exception:
+                        if execution.invocation_phase is not InvocationPhase.ASSIGNED:
+                            raise
+                self._recover_invocation_return(execution)
+                previous = execution.invocation_frame_owner[0]
+                if (execution.invocation_phase is not InvocationPhase.ASSIGNED
+                        or execution.control.provider_entry_attempt.invocation_started
+                        or (previous is not None and not previous[0])
+                        or execution.entry_coordinating
+                        or execution.invocation_owner is not execution.worker):
+                    raise OpenAIChatServiceCancelled()
+                # Protection already covers this guard's exit. Stop cannot
+                # erase the accepted duty, including a proven uncalled delivery.
+                execution.invocation_frame_owner[0] = frame
+                owned = True
             with self._lock:
                 execution.entry_phase = EntryPhase.INVOKED
                 execution.control.provider_entry_attempt.invocation_started = True
                 execution.invocation_phase = InvocationPhase.STARTED
             return call_external(execution.invocation_call, invocation)
         except BaseException:
-            with self._lock:
-                execution.invocation_failed = True
+            if owned:
+                with self._lock:
+                    execution.invocation_failed = True
             raise
         finally:
-            execution.invocation_frame[1] = 1
-            execution.invocation_frame[0] = 0
-            with self._lock:
-                try:
-                    self._recover_invocation_return(execution)
-                except Exception:
-                    pass  # canonical physical facts are recovered by advance
+            if owned:
+                # No lock, publication, or callback precedes this fixed slot.
+                # Cleanup failure leaves a returned owner, never a fake active one.
+                frame[0] = 1
+                with self._lock:
+                    if execution.invocation_frame_owner[0] is frame:
+                        try:
+                            self._recover_invocation_return(execution)
+                        except Exception:
+                            pass  # advance recovers the same physical facts
 
     @staticmethod
     def _recover_invocation_return(execution):
         facts = execution.invocation_call.facts
-        if execution.invocation_frame[0]:
+        frame = execution.invocation_frame_owner[0]
+        if frame is not None and not frame[0]:
             return
         if facts[1]:
             execution.invocation_failed = not bool(facts[2])
             execution.invocation_phase = InvocationPhase.RETURNED
-        elif execution.invocation_frame[1] and not facts[0]:
+        elif frame is not None and frame[0] and not facts[0]:
             # Only a frame that positively never reached the provider call
             # can restore this already accepted exact invocation handoff.
             execution.control.provider_entry_attempt.invocation_started = False
             execution.invocation_phase = InvocationPhase.ASSIGNED
             execution.entry_phase = EntryPhase.COMMITTED
+        execution.invocation_frame_owner[0] = None
 
     @staticmethod
     def _worker_bound(execution: PersistenceChatExecution) -> bool:
@@ -855,13 +871,18 @@ class PersistenceChatExecutionAdapter:
     def _run_action(self, action: _ExecutionAction) -> bool | None:
         if self._authority_scope_owned(action.execution):
             return False
-        with self._lock:
-            self._exact(action.execution)
-            if (action.execution.pending_action is not action or action.frame_active[0]
-                    or action.call.started):
-                return
-            action.frame_active[0] = 1
+        frame = bytearray(1)
+        owned = False
         try:
+            with self._lock:
+                self._exact(action.execution)
+                if (action.execution.pending_action is not action or action.frame_active
+                        or action.call.started):
+                    return
+                # Owner publication and the guard's potentially failing exit
+                # are both inside the guaranteed physical-return scope.
+                action.frame_owner[0] = frame
+                owned = True
             with self._lock:
                 # Field publication is not call-start evidence. Canonical
                 # frame ownership was reserved before any fallible assignment.
@@ -874,25 +895,29 @@ class PersistenceChatExecutionAdapter:
                 action.started = True
             self._execute_action(action)
         except Exception:
-            if not action.call.physically_returned or action.kind not in ("allocate", "dispatch"):
+            if (not owned or not action.call.physically_returned
+                    or action.kind not in ("allocate", "dispatch")):
                 raise
             # These typed outcomes are handled by settlement below. Continue
             # the same drive to cleanup, preserving the existing failure path.
         finally:
-            action.frame_active[0] = 0
-            with self._lock:
-                if action.invalidated[0]:
-                    self._settle_invalidated_allocation(action)
-                elif not action.call.started:
-                    # Wrapper entry is not the external call boundary. Keep
-                    # this same reservation and retry only the unstarted call.
-                    action.started = False
-                    if action.kind == "dispatch":
-                        action.execution.dispatch_attempted = False
-                elif action.call.physically_returned:
-                    action.returned = True
-                    if action.execution.pending_action is action:
-                        self._settle_action(action)
+            if owned:
+                frame[0] = 1
+                with self._lock:
+                    # An old returned frame cannot publish over or release a
+                    # replacement that reentered during cleanup acquisition.
+                    if action.frame_owner[0] is frame:
+                        if action.invalidated[0]:
+                            self._settle_invalidated_allocation(action)
+                        elif not action.call.started:
+                            action.started = False
+                            if action.kind == "dispatch":
+                                action.execution.dispatch_attempted = False
+                        elif action.call.physically_returned:
+                            action.returned = True
+                            if action.execution.pending_action is action:
+                                self._settle_action(action)
+                        action.frame_owner[0] = None
 
     def _settle_invalidated_allocation(self, action):
         """Settle a proven uncalled reservation; retain it on publication loss."""
@@ -901,6 +926,7 @@ class PersistenceChatExecutionAdapter:
         action.prepared_call = None
         execution.allocation_phase = AllocationPhase.NOT_STARTED
         execution.pending_action = None
+        action.frame_owner[0] = None
 
     def _settle_action(self, action):
         """Publish an owned physical outcome; never call the external target."""
@@ -995,6 +1021,7 @@ class PersistenceChatExecutionAdapter:
         elif action.kind == "terminal":
             execution.notifying = False
         execution.pending_action = None
+        action.frame_owner[0] = None
 
     def _execute_action(self, action: _ExecutionAction) -> None:
         execution = action.execution
@@ -1064,12 +1091,14 @@ class PersistenceChatExecutionAdapter:
     def _advance_execution(self, execution: PersistenceChatExecution, performed: set[str]):
         if execution.pending_action is not None:
             action = execution.pending_action
+            if action.frame_active:
+                return None  # the exact wrapper is still executing, even after call return
             if action.invalidated[0]:
                 self._settle_invalidated_allocation(action)
             elif action.call.physically_returned:
                 action.returned = True
                 self._settle_action(action)
-            elif not action.frame_active[0] and not action.call.started:
+            elif not action.call.started:
                 action.started = False
                 if action.kind == "dispatch":
                     execution.dispatch_attempted = False

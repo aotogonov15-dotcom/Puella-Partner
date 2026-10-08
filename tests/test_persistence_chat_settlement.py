@@ -98,7 +98,7 @@ def defer_allocation(env, execution):
         env.adapter.advance()
         action = execution.pending_action
         assert action is not None and action.kind == "allocate"
-        assert not action.call.started and not action.frame_active[0]
+        assert not action.call.started and not action.frame_active
         assert execution.allocation_phase is AllocationPhase.IN_PROGRESS
         assert execution.worker is None
     return action

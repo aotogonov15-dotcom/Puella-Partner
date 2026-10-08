@@ -95,6 +95,26 @@ registration frame と continuation submission frame の owner token は、開�
 
 adapter の outermost progress driver も同じ帰還 slot を持つ。終了時の adapter lock 取得 failure が `_driving` を永久に true にしないよう、frame body の帰還を owner clear より先に記録する。後続 advance は帰還済み token だけを置き換え、古い finally は新しい生存中 driver を clear しない。dispatch/continuation/cleanup/terminal action の帰還証拠と外部 callback の lock-free boundary は従来どおり保持する。
 
+### Frame owner の activation と guard exit
+
+frame ownership は guaranteed return accounting の成立後にのみ開始する。adapter の外部 action と accepted invocation delivery は、guard enter 前に exact frame の固定長帰還 slot を確保し、owner publication とその guard exit を含む scope 全体を `try/finally` で囲む。owner token は同じ帰還 slot の identity に bind する。lock の release 自体が成功してから `__exit__` が例外を出す場合も、finally の先頭で primitive slot に帰還を記録してから fallible な owner cleanup/publication を行う。owner を取得しなかった再入／early return は他の frame の帰還を記録しない。
+
+| Frame state | 観測と回収 |
+|---|---|
+| `FRAME_NOT_ACTIVE` | owner 未取得。予約 action／accepted invocation responsibility は残る。 |
+| `FRAME_ACTIVE` | exact token の帰還 slot が false。この wrapper が実行中なので回収／置換しない。external call の開始とは別である。 |
+| `FRAME_PHYSICALLY_RETURNED` | wrapper の finally が固定長 slot に帰還を記録した。external call 未開始なら同じ exact duty のみ safe redrive できる。 |
+| `OWNER_CLEANUP_PENDING` | 帰還済み token を保持し、lock/field publication の回復を待つ。stale token のみ回収可能で、古い finally は新しい token を clear しない。 |
+| `SETTLED` | 必要な outcome publication と frame owner release が完了した。action/runner/core の他の責任の終了証明とは別である。 |
+
+guard exit が provider call より前に失敗した accepted invocation は、帰還済み exact frame と call-start slot の未開始事実から `ASSIGNED` へ戻す。同じ runtime ACCEPTED responsibility、worker、ticket、original snapshot を維持し、runtime commit／worker.run を繰り返さず continuation delivery を行う。call-start 済みなら provider を再実行せず、exact physical return と semantic/cleanup 責任を回収する。acceptance uncertain は引き続き observation/BLOCKED の責任であり、未開始と推測しない。
+
+元 runnable と invocation continuation の `run()` も、active publication と run guard exit を同じ finally で保護する。guard exit failure による未呼出し帰還は、元 runnable なら exact worker の未開始 cleanup、continuation なら同じ accepted invocation の次の delivery へ接続する。adapter driver、runner registration/submission は既存の frame 帰還 model を維持する。entry coordination と semantic mailbox drain は flag の set/clear を guard 内の try/finally で完了してから guard を出るため、guard exit failure だけで active flag を残さない。admission leaf の commit slot は frame owner ではなく、既存 ADR-0004／runtime acceptance duty の証拠である。
+
+これらは process 内の機械的回復に限る。新 authority、reason、retry/recovery policy を追加せず、factory/provider/callback の lock-free boundary と first-winner を維持する。
+
+### Frame 帰還後の runner settlement
+
 同期 pool で runnable が先に帰還しても、registration/submission frame が生存する間は exact map owner を解放しない。frame 帰還と必要な completion/rejection publication の settlement を確認してから map release と lock 外の progress signal へ進む。rejection helper 自体が失敗した場合の既存 recovery boundary は維持する。帰還済み token の判定だけを行う read-only observation は field publication/callback を実行しない。
 
 recovery 中の authority 喪失は、invocation が未受理なら exact handle の未 dispatch rejection と同じ worker の cleanup/physical settlement へ接続する。既に runtime ACCEPTED の invocation は、一時 delivery/continuation rejection や後着 stop だけでは消滅せず、安全な再配送で同じ worker の未開始 duty を継続する。provider call は最大一回。これらは既存責任の機械的回復であり、runtime/storage/retry authority を追加しない。
@@ -155,6 +175,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_frame_activation.py` は A1/A2 の owner publication guard について、実 lock release 後の例外、全主要 action、反復 fault、同一 thread 再入／並行 advance、cancel/shutdown、帰還後の cleanup lock failure、古い finally と新 owner の競合、provider call 前／後の return loss、実 provider 例外、active provider、accepted invocation と continuation rejection、runner runnable/continuation と outer driver の同型境界、および entry/mailbox guard exit を検証する。正常帰還した external target と provider は重複呼出しせず、未開始の exact duty のみ安全に再駆動する。
 
 `tests/test_persistence_chat_registration_recovery.py` は E1/E2 の insertion 前/後、guard exit、callback 前、exact handle/receipt publication failure、反復 lookup failure と受理不明、frame 帰還後の owner-clear lock/publication failure、active frame の並行 resume、帰還 cleanup の再入と新 frame 保護、同期 pool の settlement-before-release、cancel/shutdown、request ID 再利用、受理済み invocation の一時 continuation rejection 後の再配送、および adapter driver 帰還後の owner-clear lock failure と新 driver 保護を検証する。
 

@@ -410,6 +410,8 @@ runner registration の map side effect と handle handoff は分離する。exe
 
 registration/submission frame の物理帰還は、exact frame の固定長 primitive slot に runner lock/publication より先に記録する。生存中 owner と、帰還済みだが owner-clear 未完の stale token を区別し、後者だけを後続 resume/cleanup で回収する。新しく予約された frame を古い finally が解放せず、同期 runnable 帰還でも frame 帰還と completion/rejection settlement より前に map owner を消さない。受理済み invocation は一時 continuation rejection で消滅せず、同じ worker の未開始 duty を安全に再配送して provider 最大一回を維持する。詳細は [runner registration と frame return](persistence-chat-execution.md#runner-registration-と-frame-return) に記す。ADR-0004、既存 authority/retry/recovery semantics は変更しない。
 
+frame owner の activation は guaranteed return accounting の成立後に行う。adapter action／accepted invocation、runner runnable／continuation は owner publication と guard exit を同じ `try/finally` で保護し、実 lock release 後の例外でも、exact frame の帰還 fact を owner cleanup/publication より先に確定する。生存中 owner を回収せず、帰還済み stale owner のみを回収し、未開始と証明できる同じ action／accepted invocation duty だけを安全に再駆動する。call 開始済みなら重複呼出しを禁止する。状態区分と guard-exit recovery は [frame lifecycle](persistence-chat-execution.md#frame-owner-の-activation-と-guard-exit) に記す。これは既存 ownership の clarification であり、新 authority／semantic reason／recovery semantics を追加しない。
+
 ### Owner core の矛盾 latch と publication boundary
 
 positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。

@@ -151,20 +151,23 @@ class _TrackedChatRunnable(QRunnable):
             return
         # Same-thread/concurrent duplicate invocation of the reserved runnable
         # cannot claim the outer frame's physical return.
-        with self._run_lock:
-            if self._frame_active[0] or self._return_fact[0]:
-                return
-            self._frame_active[0] = 1
+        owned = False
         try:
+            with self._run_lock:
+                if self._frame_active[0] or self._return_fact[0]:
+                    return
+                self._frame_active[0] = 1
+                owned = True
             self._run_started = True
             call_external(self._handle._worker_call, self._worker.run)
         finally:
             # The wrapper physically returned from worker.run, or positively
             # never called it. Both retain publication/cleanup duties. The
             # worker's finished signal alone proves neither fact.
-            self._return_fact[0] = 1
-            self._frame_active[0] = 0
-            self._owner._execution_returned(self._handle)
+            if owned:
+                self._return_fact[0] = 1
+                self._frame_active[0] = 0
+                self._owner._execution_returned(self._handle)
 
 
 class ChatWorkerRunner(QObject):
@@ -560,16 +563,19 @@ class _InvocationContinuation(QRunnable):
 
     @Slot()
     def run(self):
-        with self._lock:
-            if self._frame_active[0] or self._return_fact[0]:
-                return
-            self._frame_active[0] = 1
+        owned = False
         try:
+            with self._lock:
+                if self._frame_active[0] or self._return_fact[0]:
+                    return
+                self._frame_active[0] = 1
+                owned = True
             self._started = True
             if not self._can_run():
                 return  # this delivery returned; the unstarted invocation remains assigned
             self._worker.continue_snapshot_invocation()
         finally:
-            self._return_fact[0] = 1
-            self._frame_active[0] = 0
-            self._owner._invocation_continuation_returned(self._handle, self)
+            if owned:
+                self._return_fact[0] = 1
+                self._frame_active[0] = 0
+                self._owner._invocation_continuation_returned(self._handle, self)

@@ -358,7 +358,7 @@ def test_c4_proven_uncalled_dispatch_redrives_or_cleans_same_owner(qapp, monkeyp
     for _ in range(3):
         env.adapter.advance()
         assert actions and execution.pending_action is actions[0]
-        assert not actions[0].call.facts[0] and not actions[0].frame_active[0]
+        assert not actions[0].call.facts[0] and not actions[0].frame_active
         assert not env.pool.jobs and env.runner.live_execution_count == 0
     worker = execution.worker
     armed[0] = False
