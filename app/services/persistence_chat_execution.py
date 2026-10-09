@@ -95,6 +95,37 @@ class InvocationPhase(str, Enum):
     RETURNED = "returned"
 
 
+@dataclass(frozen=True, slots=True)
+class ChatExecutionShutdownObservation:
+    """Body-free read-only aggregate; no runnable or execution authority."""
+
+    new_admission_closed: bool
+    pending_preparations: int
+    pending_workers: int
+    pending_actions: int
+    pending_invocations: int
+    pending_semantic_events: int
+    pending_callback_acknowledgements: int
+    pending_cleanup: int
+    pending_registry_retirements: int
+    obligation_generation: int
+
+    @property
+    def settled(self) -> bool:
+        return self.new_admission_closed and not any((
+            self.pending_preparations, self.pending_workers, self.pending_actions,
+            self.pending_invocations, self.pending_semantic_events,
+            self.pending_callback_acknowledgements, self.pending_cleanup,
+            self.pending_registry_retirements,
+        ))
+
+    @property
+    def progress_pending(self) -> bool:
+        return bool(self.pending_preparations or self.pending_workers or self.pending_actions
+                    or self.pending_invocations or self.pending_semantic_events
+                    or self.pending_callback_acknowledgements or self.pending_cleanup)
+
+
 @dataclass(eq=False)
 class _ExecutionAction:
     """Reserved under coordination; executed after releasing all authority locks."""
@@ -219,10 +250,12 @@ class PersistenceChatExecutionAdapter:
         self._gate = provider_entry_gate or ChatProviderEntryGate()
         self._factory, self._on_terminal = worker_factory, on_terminal
         self._lock = _CoordinationLock(self._after_unlock)
+        self._observation_lock = self._lock._lock
         self._executions: dict[ActivationOwnedChatRequest, PersistenceChatExecution] = {}
         self._shutdown = False
         self._drive_owner = [None]
         self._advance_requested = False
+        self._observation_generation = 0
 
     @property
     def _driving(self):
@@ -245,6 +278,7 @@ class PersistenceChatExecutionAdapter:
         fence: ChatExecutionFence, accepted_at_us: int | None = None,
     ) -> PersistenceChatExecution:
         with self._lock:
+            self._observation_generation += 1
             if self._shutdown:
                 raise PersistenceAdmissionClosed("adapter shutdown is latched")
             if predecessor_resolved is not True:
@@ -375,6 +409,7 @@ class PersistenceChatExecutionAdapter:
 
     def enter(self, execution: PersistenceChatExecution) -> bool:
         with self._lock, execution.fence._lock, self.registry._lock:
+            self._observation_generation += 1
             self._exact(execution)
             if not self._worker_bound(execution):
                 return False
@@ -568,6 +603,7 @@ class PersistenceChatExecutionAdapter:
         if type(cause) is not StopCause:
             raise TypeError("stop cause must be typed")
         with self._lock:
+            self._observation_generation += 1
             self._exact(execution)
             if execution.stop_cause is None:
                 execution.stop_cause = cause
@@ -575,10 +611,16 @@ class PersistenceChatExecutionAdapter:
             if execution.ticket is not None:
                 self.owner.cancel(execution.ticket, cause)
 
-    def shutdown(self) -> None:
-        with self._lock:
+    def latch_shutdown(self) -> None:
+        with self._observation_lock:
             self._shutdown = True
             self._gate.close()
+            self.owner.latch_shutdown()
+            self._observation_generation += 1
+
+    def shutdown(self) -> None:
+        self.latch_shutdown()
+        with self._lock:
             for execution in self._executions.values():
                 execution.control.request_stop()
             self.owner.shutdown()
@@ -604,6 +646,8 @@ class PersistenceChatExecutionAdapter:
         # A guard/registration callback may have delivered a worker on an outer
         # authority stack. Retain its mailbox and avoid a reverse lock edge.
         if not self._authority_scope_owned(execution):
+            with self._lock:
+                self._observation_generation += 1
             self._consume_events(execution)
         elif self._lock._is_owned() and not self._driving:
             self._advance_requested = True
@@ -824,6 +868,7 @@ class PersistenceChatExecutionAdapter:
             with self._lock:
                 if self._driving:
                     return
+                self._observation_generation += 1
                 self._drive_owner[0] = reservation
                 owned = True
             with self._lock:
@@ -1195,3 +1240,29 @@ class PersistenceChatExecutionAdapter:
     def pending_worker_count(self) -> int:
         with self._lock:
             return sum(not execution.physical_returned for execution in self._executions.values())
+
+    def observe_shutdown(self) -> ChatExecutionShutdownObservation:
+        # Bypass coordination's after-unlock progress hook: observation must
+        # never drive actions, acknowledge a mailbox or call external code.
+        with self._observation_lock:
+            active = tuple(e for e in self._executions.values() if not e.retired)
+            return ChatExecutionShutdownObservation(
+                self._shutdown and self._gate.closed,
+                sum(e.ticket is None or e.preparation_phase in
+                    (PreparationPhase.IN_PROGRESS, PreparationPhase.UNCERTAIN) for e in active),
+                sum(e.handle is not None and not e.handle.is_return_settled() for e in active),
+                sum(e.pending_action is not None or e.runner_registration.frame_active
+                    or e.runner_registration.acceptance_uncertain for e in active)
+                + int(self._drive_owner[0] is not None or self._advance_requested),
+                sum(e.invocation_phase in (InvocationPhase.ASSIGNED, InvocationPhase.STARTED)
+                    or e.invocation_continuation_pending
+                    or e.control.provider_entry_attempt.acceptance is ProviderEntryAcceptance.UNCERTAIN
+                    or (e.control.provider_entry_attempt.acceptance is ProviderEntryAcceptance.ACCEPTED
+                        and not e.entry_evidence_confirmed)
+                    or (e.handle is not None and e.handle.invocation_continuation_pending) for e in active),
+                sum(len(e.worker.pending_semantic_events()) if e.worker is not None else 0 for e in active),
+                sum(not e.notified or e.notifying for e in active),
+                sum(not e.physical_returned for e in active),
+                len(active),
+                self._observation_generation,
+            )

@@ -637,14 +637,27 @@ class TurnPersistenceOwner:
             return self._claim(record, TurnState.FAILED if record.entered else TurnState.REJECTED,
                                "worker_finished_without_result" if record.entered else "worker_finished_before_entry")
 
-    def shutdown(self) -> None:
+    def latch_shutdown(self) -> None:
+        """Callback-free admission latch, before semantic claim/close actions."""
         with self._lock:
             if not self._shutdown:
                 self._closed = self._shutdown = True
                 _advance_generation_locked(self)
+
+    def shutdown(self) -> None:
+        self.latch_shutdown()
+        with self._lock:
             for record in self._tickets.values():
                 if record.semantic is None and not record.retired:
                     self._claim(record, TurnState.INTERRUPTED, "app_shutdown")
+
+    def storage_owners(self) -> tuple[ConversationStore, ...]:
+        """Exact storage lifecycle owners, including later inspection owners.
+
+        No ticket, payload, connection or execution authority is exposed.
+        """
+        with self._lock:
+            return tuple(self._stores)
 
     def _validate_receipt(self, record: _Ticket, operation: PersistenceOperation, receipt,
                           store: ConversationStore, attempt_id: str | None) -> None:

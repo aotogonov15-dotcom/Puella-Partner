@@ -1,0 +1,133 @@
+# Optional persistence shutdown participant
+
+`PersistenceShutdownParticipant` は、注入した composition の保存責任を既存
+`AppCloseCoordinator` の runtime barrier に合成する。default `main.py` と
+`MainWindow` の通常送信は legacy path のまま。Conversation 自動作成・選択、
+history UI、held request/draft、Speech body handoff、schema、R2/R3/B1/R5 は追加しない。
+ADR-0001〜0005 の authority、first-winner、retry、physical ownership、executor
+boundary を維持する。
+
+## Exact ownership と使用 API
+
+`PersistenceShutdownRegistration(owner, adapter=None)` を participant の作成時、
+または shutdown 前の `register()` に渡す。同じ owner/adapter の重複登録は冪等。
+同じ owner に異なる driver、または別 owner の adapter を結び付けると拒否する。
+shutdown 後は登録を変更できない。`AppCloseCoordinator(..., persistence=participant)`
+が終了判定を合成する。participant 不在なら既存の終了 path を維持する。
+
+| Owner | 責任 |
+|---|---|
+| AppCloseCoordinator | global admission、runtime 全 owner の barrier、最終 quit authority |
+| Participant | exact registration、Qt progress scheduling、観測の合成、exact close-job、body-free blocker 通知 |
+| TurnPersistenceOwner | semantic winner、initial/terminal、retry/非変更照合、history/receipt/unsaved body |
+| Adapter | worker、invocation、action/continuation、mailbox、callback acknowledgement、registry retirement |
+| ConversationStore | SQLite、connection/exclusive ownership、storage owner QThread の物理終了 |
+
+core の `storage_owners()` は関連する exact storage lifecycle owner の tuple を返す。
+後から core に登録された inspection owner も含む。connection、ticket 本文、private
+maps、runner-private runnable を公開しない。persistent ID と observation generation
+は不活性な相関値であり、execution/write authority を付与しない。
+
+## Shutdown と progress
+
+AppClose の global latch が成立した後、callback-capable admission closer より前に
+participant の `latch_shutdown()` を呼ぶ。全登録 owner/adapter の callback-free
+latch を揃えてから `begin_shutdown()` が canonical shutdown を実行する。
+未 claim は core の `INTERRUPTED / app_shutdown`、既決 winner はそのまま。
+adapter は preparation/provider-entry を閉じ、worker に cooperative stop を要求する。
+initial wait 後の late COMMIT も同じ frozen terminal の保存へ接続し、provider を再開しない。
+
+`drive()` は Qt thread で nonblocking な `adapter.advance()` を主要 drive とする。
+adapter 不在の場合だけ `owner.advance()` を呼ぶ。participant は terminal、retry
+classification/budget、UNKNOWN 解決、inspection write recovery を再実装しない。
+core の `next_retry_at()` に合わせて single-shot QTimer を wake し、write retry は
+core の既存 predicate と 100ms/500ms budget が判断する。
+
+runner completion と `notify_progress()` は wakeup のヒント。再入・重複通知は
+coalesce し、通知だけで責任を解消しない。進捗がない mechanical/physical 待ちと
+一時 failure は 50ms から最大 1s の間隔で再観測する。idle な logical BLOCKED や
+recipient retention だけでは timer を回さない。外部で既存 core API による非変更
+照合などを追加した場合は `notify_progress()` で再駆動する。publication failure は
+同じ責任を保持し、通知の再配送を行う。
+
+## Adapter の body-free aggregate
+
+`observe_shutdown()` は結果回収・advance・callback・mailbox acknowledgement を
+行わず、同じ coordination mutex で aggregate を読む。after-unlock drive hook を
+起動しない。すべての値は bool/int であり、worker/input/snapshot/runnable を含まない。
+
+| Field | 残る責任 |
+|---|---|
+| new_admission_closed | preparation と provider-entry の shutdown latch |
+| pending_preparations | ticket 未回収、IN_PROGRESS、acceptance UNCERTAIN |
+| pending_workers | exact handle の runner return/map settlement 未完 |
+| pending_actions | action、registration frame/uncertainty、progress owner/continuation |
+| pending_invocations | accepted/uncertain entry、entered evidence、ASSIGNED/STARTED invocation、continuation |
+| pending_semantic_events | worker mailbox の未受領 event |
+| pending_callback_acknowledgements | terminal callback の未受領・実行中 |
+| pending_cleanup | allocation/invocation/worker の物理回収未完 |
+| pending_registry_retirements | exact execution/request retirement 未完 |
+| obligation_generation | preparation/entry/stop/progress 境界で進む session-local generation |
+
+`pending_worker_count()==0` は adapter settlement の証明にならない。callback の
+正常帰還とその acknowledgement、worker finished、runner return、cleanup、registry
+release は別の責任。private delivery は configured executor だけが実行し、participant
+から直接 run しない。
+
+## Preclose drain と async close
+
+`PersistenceObservation.drained` は admission closed、logical/physical/handoff/private
+retention の全ゼロ、retry/照合なしを要する。`settled` はそれに全 storage の physical
+close を加える。通常 close の開始条件に `settled` を使わず、全登録 core の drained、
+全 adapter の settled と storage の未回収責任ゼロを再確認する。close 前に generation
+を再確認し、initial/terminal admission、retry、late evidence を先に drain する。
+
+FAILED/INSPECTION/CLOSING の canonical storage owner は write admission が既に
+閉じているため、logical obligation が残っても mandatory physical close を進める。
+これは logical success や discard consent ではない。UNKNOWN、evidence mismatch、
+inspection-only residual PENDING は barrier に残る。必要な receipt/history の回収と
+private retention も core が引き続き所有する。
+
+participant は store ごとに exact `_CloseJob` を thread start 前に登録する。
+requested、accepted/uncertain launch、API executing/returned、result publication、
+settlement を別々に保持する。`ConversationStore.close()` は専用 Python thread から
+呼び、GUI thread を待たせない。実 SQLite close、exclusive owner release は従来どおり
+storage QThread が実行し、close API がその QThread completion を確認する。
+
+API result/return slot だけで close-job の物理帰還を証明しない。close worker の
+Thread identity と `is_alive()==False`、API 帰還 fact、publication、canonical storage
+physical observation が揃って settlement となる。正常 API 帰還後の launch return loss
+や publication failure は同じ job の観測/公開を再駆動し、close を重複開始しない。
+positive な exception return と thread 実帰還を確認した失敗だけが、同じ job/store の
+canonical close を再駆動できる。受理不明の thread は保持し、duplicate launch しない。
+
+## Final quit と BLOCKED
+
+participant は core/adapter/store を double collect し、安定した共通区間が得られない
+場合は fail closed とする。core は関連 recipient の retention/generation も合成する。
+未保存データが `NonMaterializedDataOwner` に受領済みでも、その保持責任は残る。
+timeout、close、cancelled Future は同意や本文破棄ではない。
+
+AppClose は quit queue 直前と queued callback で全 runtime/storage barrier と最新
+generation を再確認する。state/status、window authorize/close の同期 callback 後も
+再確認する。quit publication 中の再入は除外し、late generation/obligation があれば
+provisional quit を取り消して DRAINING/BLOCKED に戻る。`QApplication.quit()` を
+実行した後の quit claim は一回だけ。window callback の後に延期した場合も owner と
+本文保持責任を残す。
+
+保存に関する blocker/diagnostic は固定 code のみ。本文、prompt、SQL parameter、
+raw exception、秘密をログへ出さない。physical close 済みでも logical BLOCKED、
+通知/観測 failure、body retention、callback/retirement 未完なら safe exit としない。
+
+## 検証と限界
+
+`tests/test_persistence_shutdown.py` は fake owner/adapter と一時 SQLite で、各独立軸、
+late COMMIT、first-winner、NOT_MATERIALIZED retention、UNKNOWN/矛盾/inspection、
+finished/return 分離、callback acknowledgement、preparation/dispatch uncertainty、
+close/publication/return loss、serial lock、Qt event loop、retry deadline、generation、
+quit callback 再入、既存 runtime barrier、default 非統合を検証する。
+
+実 API/GPU/TTS、製品の保存付き送信、restart recovery はこの検証に含まない。
+永久的な受理不明・物理 failure・未保存データ保持・UNKNOWN は BLOCKED のままになり得る。
+process death、primitive slot/interpreter 破損、ADR-0005 の private direct-run misuse
+に対する bounded shutdown は保証しない。

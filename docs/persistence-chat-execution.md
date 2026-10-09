@@ -35,7 +35,7 @@ store close、Session、TTS、Speech start authority、AppClose、QApplication.q
 
 private `_candidate` / `_owner` / runner maps の introspection や executor からの private-object capture により delivery または bound `run` を取得・保持・再公開し、外部 callback が直接実行することは unsupported / out-of-contract である。旧 direct submitted-runnable counterexample はこの分類とし、その多重実行・physical-return semantics は保証しない。Python object に対する security isolation や private access の完全隔離ではなく supported API contract である。
 
-以下の delivery entry/return/settlement の保証は、この executor boundary 内に適用する。callback 帰還、notification、cancel/shutdown/advance は queued/active delivery の実帰還を代替しない。同期配送でも submission/registration frame、completion publication、map release、accepted invocation と allocation cleanup の責任を独立して回収する。old handle/notification/delivery return を current generation に適用しない。将来の MainWindow にも private runnable/bound `run` を渡さず、default application と AppClose への統合は後続のままとする。
+以下の delivery entry/return/settlement の保証は、この executor boundary 内に適用する。callback 帰還、notification、cancel/shutdown/advance は queued/active delivery の実帰還を代替しない。同期配送でも submission/registration frame、completion publication、map release、accepted invocation と allocation cleanup の責任を独立して回収する。old handle/notification/delivery return を current generation に適用しない。将来の MainWindow にも private runnable/bound `run` を渡さず、default application の保存付き送信は後続のままとする。AppClose には optional participant を注入できる。
 
 ## Snapshot と provider result
 
@@ -226,4 +226,8 @@ worker の finished event/signal、runner の物理帰還、invocation／allocat
 
 `tests/test_persistence_chat_execution.py` と `tests/test_persistence_chat_execution_corrections.py` は fake provider と一時 SQLite を使用する。normal one-turn、original history/provenance、DB/profile/UI 変更と history reread 禁止、initial UNKNOWN/mismatch/missing history/non-READY、retry deadline/budget、entry/prepare/registration/semantic の再入・競合、typed final/cancel、first-winner、late COMMIT、callback／retirement／prepare・entry・dispatch return loss、snapshot 取得中と factory 内の失効、logical と physical の分離、default 非接続を検証する。
 
-実 API/GPU/TTS smoke、R1 製品 admission、storage-integrated AppClose、restart replay、inspection-only からの write recovery は対象外。UNKNOWN、矛盾、nonretryable failure、未観測 physical return の責任は保持する。timeout や storage close を安全終了や discard の代替にしない。
+実 API/GPU/TTS smoke、R1 製品 admission、restart replay、inspection-only からの write recovery は対象外。optional AppClose 接続は [persistence shutdown](persistence-shutdown.md) を参照する。UNKNOWN、矛盾、nonretryable failure、未観測 physical return の責任は保持する。timeout や storage close を安全終了や discard の代替にしない。
+
+## Optional shutdown composition
+
+`latch_shutdown()` は callback-free に new preparation/provider entry と core admission を閉じる。`shutdown()` が canonical claim と cooperative stop を行う。`observe_shutdown()` は本文を含まない typed aggregate で、preparation uncertainty、allocated/registered worker、action/continuation、invocation/evidence、mailbox、terminal callback acknowledgement、physical cleanup、registry retirement と generation を分ける。読み取り時に advance/acknowledgement を行わない。`pending_worker_count()==0` だけでは settlement としない。具体的な終了順序と async close は [participant 契約](persistence-shutdown.md) に記す。private delivery の configured-executor boundary と core の policy は変更しない。

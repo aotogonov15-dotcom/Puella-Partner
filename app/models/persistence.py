@@ -121,11 +121,15 @@ class PersistenceObservation:
     obligation_generation: int
 
     @property
-    def settled(self) -> bool:
+    def drained(self) -> bool:
+        """保存義務の close 前条件。physical close は別の責任。"""
         return (self.new_admission_closed and not self.unresolved_logical_tickets
                 and not self.pending_physical_work and not self.pending_handoffs
-                and not self.pending_private_retention and not self.retry_or_reconciliation_pending
-                and self.storage_physically_closed)
+                and not self.pending_private_retention and not self.retry_or_reconciliation_pending)
+
+    @property
+    def settled(self) -> bool:
+        return self.drained and self.storage_physically_closed
 
 
 @dataclass(frozen=True, slots=True)

@@ -111,11 +111,12 @@ uv run pytest
 
 `uv` が使える環境では `uv run pytest` も便宜的に利用できます。
 
-Turn persistence の volatile owner core は `app/services/turn_persistence.py` にあります。C1C の storage primitive の上で initial から terminal、retry、非変更照合、history/snapshot handoff と物理 retirement を追跡します。独立した保存対応 Chat execution adapter は `app/services/persistence_chat_execution.py` にあります。default application では使用していません。UI/AppClose への接続は後続です。API と境界は [architecture の owner core 節](docs/architecture.md#owner-core-の実装-api)、adapter の呼出し契約は [execution adapter](docs/persistence-chat-execution.md) を参照してください。fake と一時 SQLite store による検証に実 OpenAI API、GPU、TTS は不要です。
+Turn persistence の volatile owner core は `app/services/turn_persistence.py` にあります。C1C の storage primitive の上で initial から terminal、retry、非変更照合、history/snapshot handoff と物理 retirement を追跡します。独立した保存対応 Chat execution adapter は `app/services/persistence_chat_execution.py` にあります。optional な [persistence shutdown participant](docs/persistence-shutdown.md) を `AppCloseCoordinator` に注入すると、保存責任と非同期 storage close を終了 barrier に含めます。default application の通常送信は legacy path のままで、owner/adapter/participant は自動生成しません。製品 UI への保存統合は後続です。API と境界は [architecture の owner core 節](docs/architecture.md#owner-core-の実装-api)、adapter の呼出し契約は [execution adapter](docs/persistence-chat-execution.md) を参照してください。fake と一時 SQLite store による検証に実 OpenAI API、GPU、TTS は不要です。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_turn_persistence.py
 .\.venv\Scripts\python.exe -m pytest tests\test_persistence_chat_execution.py
+.\.venv\Scripts\python.exe -m pytest tests\test_persistence_shutdown.py
 ```
 
 作業前後の状態確認は [AGENTS.md](AGENTS.md) と [repository-state helper](scripts/verify_repo_state.ps1) を参照してください。承認済み設計は [architecture.md](docs/architecture.md)、判断理由は [ADRs](docs/decisions/) にあります。実 OpenAI API と実 Irodori/GPU smoke は、それぞれのタスクで明示的な許可を得てから実行します。

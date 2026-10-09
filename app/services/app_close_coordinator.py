@@ -18,6 +18,7 @@ from app.services.character_activation_orchestrator import (
 )
 from app.services.character_session_manager import CharacterSessionManager
 from app.services.tts_service import TtsService
+from app.services.persistence_shutdown import PersistenceShutdownParticipant
 
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,7 @@ class AppCloseCoordinator(QObject):
         playback_queue: AudioPlaybackQueue | None = None,
         audio_player: AudioPlayer,
         tts_service: TtsService,
+        persistence: PersistenceShutdownParticipant | None = None,
         blocked_diagnostic_ms: int = DEFAULT_BLOCKED_DIAGNOSTIC_MS,
         schedule_soon: _ScheduleSoon | None = None,
         schedule_later: _ScheduleLater | None = None,
@@ -102,6 +104,11 @@ class AppCloseCoordinator(QObject):
         self._playback_queue = playback_queue
         self._audio_player = audio_player
         self._tts_service = tts_service
+        self._persistence = persistence
+        self._persistence_progress_in_progress = False
+        self._last_persistence_observation = None
+        self._queued_persistence_generation = None
+        self._quit_committing = False
         self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
         self._schedule_soon_callback = schedule_soon or _qt_schedule_soon
         self._schedule_later_callback = schedule_later or _qt_schedule_later
@@ -153,6 +160,8 @@ class AppCloseCoordinator(QObject):
         shutdown_steps: list[tuple[str, str, Callable[[], object]]] = [
             ("chat_admission", "chat", window.begin_shutdown),
         ]
+        if persistence is not None:
+            shutdown_steps.insert(0, ("persistence", "persistence", persistence.begin_shutdown))
         if pipeline is not None:
             shutdown_steps.append(("pipeline", "pipeline", pipeline.shutdown))
         shutdown_steps.append(
@@ -289,6 +298,8 @@ class AppCloseCoordinator(QObject):
                 if callable(latch_tts):
                     latch_tts()
                 self._state = AppCloseState.DRAINING
+            if self._persistence is not None:
+                self._invoke_shutdown_step("persistence_latch", self._persistence.latch_shutdown)
             for close_admission in self._admission_steps:
                 close_admission()
             self.state_changed.emit(AppCloseState.DRAINING)
@@ -310,7 +321,8 @@ class AppCloseCoordinator(QObject):
 
         if self._state in {AppCloseState.RUNNING, AppCloseState.QUIT_REQUESTED}:
             return
-        if self._registry_close_in_progress or self._activation_cleanup_in_progress:
+        if (self._registry_close_in_progress or self._activation_cleanup_in_progress
+                or self._persistence_progress_in_progress):
             # Both progress drives can synchronously publish notifications.
             # The current reevaluation reads their result, so feeding those
             # notifications back would create a zero-tick retry loop.
@@ -346,6 +358,7 @@ class AppCloseCoordinator(QObject):
             (self._audio_player, "quiescence_changed"),
             (self._audio_player, "source_release_failed"),
             (self._tts_service, "quiescence_changed"),
+            (self._persistence, "progress_changed"),
         )
         for owner, signal_name in notifications:
             if owner is None:
@@ -366,8 +379,12 @@ class AppCloseCoordinator(QObject):
         try:
             callback()
         except Exception as exc:
-            self._shutdown_errors[step_name] = str(exc) or type(exc).__name__
-            logger.exception("Application shutdown step failed: %s", step_name)
+            if step_name.startswith("persistence"):
+                self._shutdown_errors[step_name] = "persistence shutdown failed"
+                logger.error("Persistence shutdown step failed")
+            else:
+                self._shutdown_errors[step_name] = str(exc) or type(exc).__name__
+                logger.exception("Application shutdown step failed: %s", step_name)
         else:
             self._shutdown_errors.pop(step_name, None)
 
@@ -378,6 +395,9 @@ class AppCloseCoordinator(QObject):
             step_name: callback
             for step_name, _owner_name, callback in self._shutdown_steps
         }
+        self._step_owners["persistence_latch"] = "persistence"
+        if self._persistence is not None:
+            callbacks["persistence_latch"] = self._persistence.latch_shutdown
         for step_name in tuple(self._shutdown_errors):
             callback = callbacks.get(step_name)
             if callback is not None:
@@ -523,6 +543,7 @@ class AppCloseCoordinator(QObject):
             self.schedule_reevaluation()
 
     def _reevaluate(self) -> None:
+        self._drive_persistence()
         self._drive_activation_cleanup()
         self._retry_player_pending_releases()
         blockers = self._collect_owner_blockers()
@@ -721,7 +742,34 @@ class AppCloseCoordinator(QObject):
             owner_name = self._step_owners.get(step_name, step_name)
             if owner_name not in blockers:
                 blockers.append(owner_name)
+        if self._persistence is not None:
+            try:
+                observation = self._persistence.observe()
+                self._last_persistence_observation = observation
+                persistence_blockers = observation.blockers
+                if not observation.settled and not persistence_blockers:
+                    persistence_blockers = ("persistence.unsettled",)
+            except Exception:
+                self._observation_errors["persistence"] = "persistence observation failed"
+                persistence_blockers = ("persistence.observation",)
+            else:
+                self._observation_errors.pop("persistence", None)
+            blockers.extend(persistence_blockers)
         return tuple(blockers)
+
+    def _drive_persistence(self) -> None:
+        if self._persistence is None:
+            return
+        self._persistence_progress_in_progress = True
+        try:
+            self._persistence.drive()
+        except Exception:
+            self._shutdown_errors["persistence_progress"] = "persistence progress failed"
+            self._step_owners["persistence_progress"] = "persistence"
+        else:
+            self._shutdown_errors.pop("persistence_progress", None)
+        finally:
+            self._persistence_progress_in_progress = False
 
     @staticmethod
     def _read_bool(owner: object, attribute_name: str) -> bool:
@@ -760,6 +808,21 @@ class AppCloseCoordinator(QObject):
             return False
         blockers = self._collect_owner_blockers()
         registry_closed = self._registry_closed()
+        if self._persistence is not None:
+            previous = self._last_persistence_observation
+            # A later predicate may reenter and change an earlier owner. Use
+            # another full collection and the current generation, not a signal.
+            blockers = self._merge_blockers(blockers, self._collect_owner_blockers())
+            registry_closed = registry_closed and self._registry_closed()
+            try:
+                latest = self._persistence.observe()
+            except Exception:
+                self._observation_errors["persistence"] = "persistence observation failed"
+                return False
+            if (previous is None or previous != self._last_persistence_observation
+                    or latest != self._last_persistence_observation
+                    or self._state is AppCloseState.RUNNING):
+                return False
         return (
             not blockers
             and not self._observation_errors
@@ -769,12 +832,20 @@ class AppCloseCoordinator(QObject):
     def _schedule_quit(self) -> None:
         if self._quit_scheduled or self._quit_requested:
             return
+        if self._persistence is not None:
+            if not self._final_ready():
+                self.schedule_reevaluation()
+                return
+            self._queued_persistence_generation = self._last_persistence_observation.obligation_generation
         self._quit_scheduled = True
         self._schedule_soon_callback(self._request_quit_if_still_ready)
 
     def _request_quit_if_still_ready(self) -> None:
         self._quit_scheduled = False
-        if self._quit_requested:
+        if self._quit_requested or self._quit_committing:
+            return
+        if self._persistence is not None:
+            self._request_persistence_quit()
             return
         if not self._final_ready():
             blockers = self._collect_owner_blockers()
@@ -796,6 +867,52 @@ class AppCloseCoordinator(QObject):
             self._window.close()
         finally:
             self._app.quit()
+
+    def _request_persistence_quit(self) -> None:
+        self._quit_committing = True
+        try:
+            if (not self._final_ready()
+                    or self._last_persistence_observation.obligation_generation
+                    != self._queued_persistence_generation):
+                self._defer_persistence_quit()
+                return
+            # Window, state and status callbacks can synchronously publish late
+            # evidence. Claim reentry exclusion, then recheck after each frame.
+            self._quit_requested = True
+            self._transition(AppCloseState.QUIT_REQUESTED)
+            if not self._persistence_quit_still_ready():
+                self._defer_persistence_quit()
+                return
+            self._window.authorize_final_close()
+            if not self._persistence_quit_still_ready():
+                self._defer_persistence_quit()
+                return
+            self._window.close()
+            if not self._persistence_quit_still_ready():
+                self._defer_persistence_quit()
+                return
+            self._diagnostic_scheduled = self._retry_scheduled = False
+            self._app.quit()
+        finally:
+            self._quit_committing = False
+
+    def _persistence_quit_still_ready(self) -> bool:
+        return (self._final_ready() and self._state is AppCloseState.QUIT_REQUESTED
+                and self._last_persistence_observation.obligation_generation
+                == self._queued_persistence_generation)
+
+    def _defer_persistence_quit(self) -> None:
+        self._quit_requested = False
+        # QUIT_REQUESTED was provisional during callback-capable publication;
+        # QApplication.quit has not been called. The optional barrier may revoke
+        # it on late evidence without changing the legacy transition contract.
+        if self._state is AppCloseState.QUIT_REQUESTED:
+            self._state = AppCloseState.QUIESCENT
+        blockers = self._collect_owner_blockers()
+        if not self._registry_closed():
+            blockers = self._merge_blockers(blockers, ("registry",))
+        self._record_waiting(blockers or ("persistence.generation",))
+        self.schedule_reevaluation()
 
     def _transition(self, target: AppCloseState) -> None:
         if target is self._state:

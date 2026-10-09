@@ -473,6 +473,7 @@ def make_harness(
     *,
     blocked_owner: str | None = None,
     registry_exists: bool = False,
+    persistence=None,
 ) -> Harness:
     order: list[str] = []
     scheduler = ManualScheduler()
@@ -516,6 +517,7 @@ def make_harness(
         playback_queue=queue,  # type: ignore[arg-type]
         audio_player=player,  # type: ignore[arg-type]
         tts_service=tts,  # type: ignore[arg-type]
+        persistence=persistence,
         blocked_diagnostic_ms=1234,
         schedule_soon=scheduler.schedule_soon,
         schedule_later=scheduler.schedule_later,

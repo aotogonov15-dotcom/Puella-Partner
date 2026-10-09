@@ -25,14 +25,14 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | persistence orchestration / ticket core | 実装済み。[typed model](../app/models/persistence.py)、[continuous owner](../app/services/turn_persistence.py)、[regressions](../tests/test_turn_persistence.py)。論理責任、semantic winner、original history/snapshot、条件付き non-materialization、typed retry、非変更照合、終了 observation を提供する。UI/provider/AppClose への接続は含まない。 |
 | 独立 Chat execution adapter | 実装済み。[adapter](../app/services/persistence_chat_execution.py)、[呼出し契約](persistence-chat-execution.md)、[fake / 一時 SQLite tests](../tests/test_persistence_chat_execution.py)。accepted exact request、解決済み predecessor、READY / LIVE binding を前提に original snapshot、composed provider-entry、typed semantic event と terminal 保存を接続する。default application では使用しない。 |
 | R1 / 製品 provider・UI integration | 未実装。save-wait、held request/draft、Conversation policy と製品 wiring は後続。独立 adapter はこれらを実装せず、既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
-| storage-integrated AppClose | 未実装。既存 AppClose の runtime barrier と C1C の storage close は存在するが、ticket と storage をアプリ終了へ合成する層は後続。 |
+| storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信は legacy path を維持し、製品の保存付き送信は未統合。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
 | C1AX | `StartResult` の詳細な typed failure classification／startup・inspection stage は独立した未実装 slice。B1/R5 の具体分岐前に必須だが ticket core の前提ではない。 |
 
 storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。C1C receipt には [typed failure facts と physical observation](../app/models/storage_progress.py) を追加した。`SQLITE_PROVEN_NONCOMMIT` という reason だけでは BUSY/LOCKED を証明せず、取得できた numeric SQLite code を別に用いる。C1B の failure surface および C1AX の startup 分類は変更していない。
 
-ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring、storage-integrated AppClose はその契約を利用する後続 slice とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
+ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring は後続 slice とし、optional storage-integrated AppClose はその契約を利用する独立 participant とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
 
 ## Phase C/D の実行基盤
 
@@ -366,7 +366,7 @@ runtime ACCEPTED 後の entered evidence publication failure は、同じ exact 
 
 runner continuation の登録、submit frame の予約、実際の pool call 開始／受理／帰還と publication を区別する。予約 flag の成立／clear failure でも canonical frame owner と事前確保した call slot から責任を回収する。pool call 未実行を証明できる場合だけ同じ job を再 submit し、accepted／uncertain submission は物理帰還まで保持する。adapter は exact 外部 action を coordination lock 内で予約し、この thread の outermost RLock scope が完全解放された後に factory、runner start/resume、continuation submission、worker cleanup、terminal callback を drain する。outer scope 内の再入 advance／semantic notification は延期する。action wrapper entry と runner の実呼出しは別であり、runner 未呼出しなら同じ action/worker/handle を再駆動する。外部 target の物理帰還は固定長 primitive slot に先に記録し、fallible な field publication が失敗しても正常帰還した target を再実行せず publication だけを回収する。worker 未呼出しの runnable 帰還は未開始 allocation cleanup へ接続するが、runner map owner の解放も retirement の必須条件とする。同期 dispatcher と callback 再入でも provider へ authority lock を持ち越さず、first-winner、既存 authority／retry／recovery semantics を維持する。詳細な exact owner・lifecycle・lock graph は [execution adapter](persistence-chat-execution.md#continuation-submission-と外部実行) に記す。
 
-allocation は事前確保した `ChatWorkerAllocation` slot に exact worker を登録してから factory callback／return を公開する。未 dispatch allocation も物理責任であり、未開始 worker の明示 cleanup 帰還が必要である。factory が未割当を証明した場合だけ安全に再駆動し、未観測 allocation の可能性が残れば duplicate factory と retirement を禁止する。`commit_execution_admission()` は最終 snapshot 取得後に canonical ticket／materialization／未 claim／storage READY と既存 runtime leaf を同じ guard 内で確認する。factory 後と runner registration 時も再確認し、失効後は cleanup だけを進める。default composition と storage-integrated AppClose は引き続き後続範囲である。
+allocation は事前確保した `ChatWorkerAllocation` slot に exact worker を登録してから factory callback／return を公開する。未 dispatch allocation も物理責任であり、未開始 worker の明示 cleanup 帰還が必要である。factory が未割当を証明した場合だけ安全に再駆動し、未観測 allocation の可能性が残れば duplicate factory と retirement を禁止する。`commit_execution_admission()` は最終 snapshot 取得後に canonical ticket／materialization／未 claim／storage READY と既存 runtime leaf を同じ guard 内で確認する。factory 後と runner registration 時も再確認し、失効後は cleanup だけを進める。default composition の保存付き送信は後続範囲である。optional な storage-integrated AppClose は独立 participant を注入して利用する。
 
 `advance()` は待機せず、保持済み結果の回収、明示 history handoff、pure snapshot 構築、許可された write と retirement を進める。`next_retry_at()` の monotonic deadline は呼出し側の event loop が扱う。backoff 用 thread、transaction、storage queue job は作らない。snapshot は accepted exact request owner に結び付き、`snapshot_for()` は不活性なデータを返す。semantic claim 後は frozen command の digest を保持し、core 内の snapshot 本文を解放する。
 
@@ -662,7 +662,7 @@ storage-settled はアプリ全体の barrier の一つにすぎない。`AppClo
 
 ### Ticket core が公開する typed observation
 
-次は将来の storage-integrated AppClose が読む最小の observation 契約であり、現在の `AppCloseCoordinator` に接続済みの API ではない。core は関係する storage owner・handoff 先の観測を合成し、本文、SQL、raw exception を公開せず、同じ observation generation に対する整合した値を返す。取得失敗・不明値をゼロ/完了へ正規化しない。
+次は optional storage-integrated AppClose participant が読む最小の observation 契約である。core は関係する storage owner・handoff 先の観測を合成し、本文、SQL、raw exception を公開せず、同じ observation generation に対する整合した値を返す。取得失敗・不明値をゼロ/完了へ正規化しない。adapter の実行責任と participant の close-job／通知責任も [独立の aggregate](persistence-shutdown.md) として合成し、default application には注入しない。
 
 | Field | 型と意味 |
 |---|---|
@@ -691,6 +691,6 @@ R3/B1 が未実装の段階では、retry 不可・枯渇、解消できない U
 
 class/module の配置、正確な UI 文言、OS 固有の durable publication 手段、個々の race-test 関数名、内部 helper 名は、別途承認されなければ実装選択である。全 race matrix を逐語転載しないが、上記の順序・結果・数値・状態・物理境界を満たすテストで検証する。
 
-C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiring、storage-integrated AppClose は後続である。既存の Phase C/D runtime authority／AppClose と、未実装の保存統合を区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
+C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiring は後続である。storage-integrated AppClose は optional participant として実装し、default 通常送信への保存統合とは区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
 
 ticket の具象 API/class 配置、non-materialized-data owner の UI/service への配置、typed failure/observation の具象型と通知手段は実装時に定める。inspection-only からの same-session terminalization／limited write recovery は採用せず、導入するなら別 ADR が必要である。これらの未決事項を、既存の正の一意 seq、provider-entry 前の PENDING COMMIT、terminal の一回限りの意味、v1 reason domain、immutable snapshot、物理所有権の緩和に使わない。
