@@ -722,6 +722,12 @@ class PersistenceChatExecutionAdapter:
         return self._cleanup_allocation(execution, performed)
 
     def _cleanup_allocation(self, execution: PersistenceChatExecution, performed=()):
+        # A returned original delivery can prove worker.run was uncalled while
+        # the runtime already assigned an invocation to this exact worker.
+        # Keep its snapshot/resources through that duty's canonical recovery.
+        if (execution.control.provider_entry_attempt.acceptance is ProviderEntryAcceptance.ACCEPTED
+                and execution.invocation_phase in (InvocationPhase.ASSIGNED, InvocationPhase.STARTED)):
+            return
         if (not execution.dispatch_attempted and execution.handle is not None
                 and self.runner.owns_execution(execution.handle)):
             # Only reserve here: rejection can emit a synchronous completion

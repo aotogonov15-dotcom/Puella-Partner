@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from threading import Event, Lock
 from typing import Callable
@@ -140,19 +141,30 @@ class _TrackedChatRunnable(QRunnable):
         self._returned = False
         self._return_fact = handle._runnable_return_fact
         self._frame_active = bytearray(1)
+        # One exact runnable is one delivery generation. The built-in pop
+        # claims its preallocated return slot without a coordination lock.
+        self._delivery_entry = deque((self._return_fact,))
+        self._delivery_entered = bytearray(1)
 
     @Slot()
     def run(self) -> None:
-        # A same-thread guard callback must not carry the outer entry locks
-        # into provider code. Keep this exact runnable available for its real
-        # dispatch, or pending if the dispatcher never drives it again.
-        # Observe control before taking _run_lock to avoid lock inversion.
-        if self._worker.control.provider_entry_in_progress:
-            return
-        # Same-thread/concurrent duplicate invocation of the reserved runnable
-        # cannot claim the outer frame's physical return.
+        frame = None
+        entry_callback = False
         owned = False
         try:
+            try:
+                frame = self._delivery_entry.pop()
+            except IndexError:
+                return  # active/returned delivery; duplicates own no return fact
+            self._delivery_entered[0] = 1
+            # Protection precedes the getter, its lock/exit, and owner acquire.
+            # A successful true observation under the control RLock proves a
+            # same-thread entry callback, not the pool's unlocked delivery.
+            # Keep that callback from consuming the real delivery generation.
+            if self._worker.control.provider_entry_in_progress:
+                entry_callback = True
+                return
+            # Observe control before taking _run_lock to avoid lock inversion.
             with self._run_lock:
                 if self._frame_active[0] or self._return_fact[0]:
                     return
@@ -164,10 +176,17 @@ class _TrackedChatRunnable(QRunnable):
             # The wrapper physically returned from worker.run, or positively
             # never called it. Both retain publication/cleanup duties. The
             # worker's finished signal alone proves neither fact.
-            if owned:
-                self._return_fact[0] = 1
-                self._frame_active[0] = 0
-                self._owner._execution_returned(self._handle)
+            if frame is not None:
+                if entry_callback:
+                    self._delivery_entered[0] = 0
+                    self._delivery_entry.append(frame)
+                else:
+                    frame[0] = 1  # ownerless return is also a physical fact
+                    self._frame_active[0] = 0
+                    # Ownerless entry failure may still be on a coordination
+                    # callback stack. Canonical recovery settles its map later.
+                    if owned:
+                        self._owner._execution_returned(self._handle)
 
 
 class ChatWorkerRunner(QObject):
@@ -560,11 +579,19 @@ class _InvocationContinuation(QRunnable):
         self._returned = False
         self._return_fact = bytearray(1)
         self._frame_active = bytearray(1)
+        self._delivery_entry = deque((self._return_fact,))
+        self._delivery_entered = bytearray(1)
 
     @Slot()
     def run(self):
+        frame = None
         owned = False
         try:
+            try:
+                frame = self._delivery_entry.pop()
+            except IndexError:
+                return
+            self._delivery_entered[0] = 1
             with self._lock:
                 if self._frame_active[0] or self._return_fact[0]:
                     return
@@ -575,7 +602,8 @@ class _InvocationContinuation(QRunnable):
                 return  # this delivery returned; the unstarted invocation remains assigned
             self._worker.continue_snapshot_invocation()
         finally:
-            if owned:
-                self._return_fact[0] = 1
+            if frame is not None:
+                frame[0] = 1
                 self._frame_active[0] = 0
-                self._owner._invocation_continuation_returned(self._handle, self)
+                if owned:
+                    self._owner._invocation_continuation_returned(self._handle, self)

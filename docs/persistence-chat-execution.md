@@ -111,6 +111,20 @@ guard exit が provider call より前に失敗した accepted invocation は、
 
 元 runnable と invocation continuation の `run()` も、active publication と run guard exit を同じ finally で保護する。guard exit failure による未呼出し帰還は、元 runnable なら exact worker の未開始 cleanup、continuation なら同じ accepted invocation の次の delivery へ接続する。adapter driver、runner registration/submission は既存の frame 帰還 model を維持する。entry coordination と semantic mailbox drain は flag の set/clear を guard 内の try/finally で完了してから guard を出るため、guard exit failure だけで active flag を残さない。admission leaf の commit slot は frame owner ではなく、既存 ADR-0004／runtime acceptance duty の証拠である。
 
+accepted pool delivery の physical-return accounting は、frame owner acquisition より前に開始する。各 runnable/job は構築時に exact handle/worker と帰還 slot を固定し、job object とその一回限りの entry token が delivery generation を識別する。`run()` の先頭の保護 scope で built-in deque の token を取得してから、control getter、getter 内 lock、runner の run-owner lock、guard exit、body publication へ進む。帰還 fact は owner 未取得でも finally の固定長 slot 書込みで確定し、allocation、runner/control/adapter lock、exception 構築、callback 成功を要求しない。slot/interpreter 自体の破損は既存の process 内 recovery の対象外である。
+
+| Delivery fact | 他の事実との区別と settlement |
+|---|---|
+| `DELIVERY_ACCEPTED` | pool call の受理。`RUNNABLE_ENTERED` や owner acquisition を証明しない。 |
+| `RUNNABLE_ENTERED` | exact delivery が entry token を取得した。owner 未取得の実行中 delivery も map に保持し、duplicate callback に token を渡さない。 |
+| `FRAME_OWNER_ACQUIRED` | run-owner guard 内の active publication。delivery lifetime の開始ではない。 |
+| `FRAME_BODY_STARTED` | worker/continuation body への publication。provider call-start とは別である。 |
+| `RUNNABLE_PHYSICALLY_RETURNED` | owner 未取得の failure も含む exact delivery の帰還 fact。元 delivery の再 submit/run は禁止。 |
+| `RETURN_PUBLICATION_SETTLED` | completion/pending publication と submission/registration frame の cleanup が成立した。failure は同じ帰還 fact から再駆動する。 |
+| `MAP_OWNER_RELEASED` | exact map entry の解放。古い job の帰還を新しい job/generation、別 worker、再利用 request ID に適用しない。 |
+
+control getter が正常に true を返す既存の同一 thread entry-scope callback は pool の unlocked delivery ではなく、entry token を戻して外側の coordination に合流する。その getter/lock/exit 自体の failure はこの正常 callback 判定を成立させず、帰還 fact を保持する。owner 未取得の failure は fallible な map publication を後続の canonical recovery に任せる。continuation が未呼出しで帰還しても runtime ACCEPTED responsibility は残り、同じ worker の次の独立 delivery generation へ接続する。元 delivery の owner 前帰還時点で invocation が既に ASSIGNED/STARTED なら、worker.run 未呼出しの事実だけで snapshot/resource cleanup を行わず、その accepted duty の帰還後に既存 cleanup を行う。
+
 これらは process 内の機械的回復に限る。新 authority、reason、retry/recovery policy を追加せず、factory/provider/callback の lock-free boundary と first-winner を維持する。
 
 ### Frame 帰還後の runner settlement
@@ -175,6 +189,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_delivery_return.py` は original の entry/getter/getter acquire/実 release 後 exit/owner acquire 前/owner acquire/owner exit/body publication と continuation の対応境界、cancel/shutdown/並行 recovery、ownerless active delivery と duplicate callback、反復 return publication/runner cleanup lock failure、古い continuation 世代の帰還、request ID 再利用、preaccepted original の invocation/snapshot retention、および実 QThreadPool delivery を検証する。
 
 `tests/test_persistence_chat_frame_activation.py` は A1/A2 の owner publication guard について、実 lock release 後の例外、全主要 action、反復 fault、同一 thread 再入／並行 advance、cancel/shutdown、帰還後の cleanup lock failure、古い finally と新 owner の競合、provider call 前／後の return loss、実 provider 例外、active provider、accepted invocation と continuation rejection、runner runnable/continuation と outer driver の同型境界、および entry/mailbox guard exit を検証する。正常帰還した external target と provider は重複呼出しせず、未開始の exact duty のみ安全に再駆動する。
 
