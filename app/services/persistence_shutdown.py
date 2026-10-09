@@ -212,7 +212,8 @@ class PersistenceShutdownParticipant(QObject):
         owners, adapters, _stores, observations = first
         jobs = tuple(self._jobs.values())
         generations = (self._generation, *(o.obligation_generation for o in owners),
-                       *(a.obligation_generation for a in adapters), *(s.generation for s in observations))
+                       *(a.obligation_generation for a in adapters),
+                       *(a.executor_generation for a in adapters), *(s.generation for s in observations))
         return PersistenceShutdownObservation(
             self._closing and self._latches_complete and self._shutdown_complete,
             owners, adapters, observations,
@@ -368,7 +369,8 @@ class PersistenceShutdownParticipant(QObject):
             # calls themselves are not evidence that retry polling should reset.
             signature = (tuple(replace(o, obligation_generation=0) for o in observation.owners),
                          tuple(replace(s, generation=0) for s in observation.stores),
-                         tuple(replace(a, obligation_generation=0) for a in observation.adapters),
+                         tuple(replace(a, obligation_generation=0, executor_generation=0)
+                             for a in observation.adapters),
                          observation.pending_close_jobs,
                          observation.failed_close_jobs, observation.pending_notifications, observation.failures)
             if signature != self._last_observation:

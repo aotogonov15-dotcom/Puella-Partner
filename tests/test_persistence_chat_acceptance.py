@@ -183,7 +183,7 @@ def test_n1_concurrent_and_same_thread_duplicate_runner_cannot_claim_return(qapp
     errors = []
     def run():
         try:
-            job.run()
+            env.pool.run()
         except BaseException as exc:
             errors.append(exc)
     thread = Thread(target=run)
@@ -198,6 +198,7 @@ def test_n1_concurrent_and_same_thread_duplicate_runner_cannot_claim_return(qapp
         release.set()
         thread.join(3)
     assert not thread.is_alive() and not errors
+    env.runner.recover_executor_resources()
     assert execution.handle.is_completed()
     assert execution.physical_returned and len(env.provider.calls) == 1
 

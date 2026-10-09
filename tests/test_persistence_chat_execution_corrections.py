@@ -595,7 +595,7 @@ def test_dispatch_return_loss_after_inline_invocation_keeps_first_winner(qapp, m
     env = setup()
     execution = prepare(env)
     def inline_then_lose_return(job):
-        job.run()
+        env.pool.deliver(job)
         raise RuntimeError("synthetic return loss after physical worker return")
     monkeypatch.setattr(env.pool, "start", inline_then_lose_return)
     env.adapter.advance()
@@ -618,6 +618,8 @@ def test_dispatcher_callback_cannot_enter_before_worker_or_dispatch_return(qapp,
     def dispatch(job):
         nested.append(env.adapter.enter(execution))
         if outcome == "rejected":
+            from app.workers.chat_delivery_executor import Acceptance
+            env.pool._exact(job._executor_reservation).acceptance = Acceptance.REJECTED
             raise ChatWorkerDispatchRejected("synthetic positive rejection")
         start(job)
         if outcome == "return_loss":

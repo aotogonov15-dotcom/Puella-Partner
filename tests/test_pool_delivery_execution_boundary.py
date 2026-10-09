@@ -192,6 +192,7 @@ def test_configured_synchronous_executor_retains_exact_duty(
     env.provider.hook = provider_callback
 
     class SynchronousExecutor:
+        synchronous_delivery = True
         @checked(errors)
         def start(self, job):
             submissions.append(id(job))

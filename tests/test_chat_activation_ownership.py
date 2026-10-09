@@ -1101,6 +1101,9 @@ def test_f2_e_g_shutdown_wins_provider_entry_before_adversarial_listener(
     assert handle._completed.wait(2.0)  # type: ignore[attr-defined]
     qapp.processEvents()
 
+    from receipt_executor_helpers import drain_runner
+    assert drain_runner(runner)
+
     assert adversarial_observations == [(True, False, 0)]
     assert responses.stream_calls == []
     assert not provider_entered.is_set()
@@ -1141,6 +1144,9 @@ def test_f2_f_provider_entry_wins_then_shutdown_stops_active_work_safely(
     resume_provider.set()
     assert handle._completed.wait(2.0)  # type: ignore[attr-defined]
     qapp.processEvents()
+
+    from receipt_executor_helpers import drain_runner
+    assert drain_runner(runner)
 
     assert len(responses.stream_calls) == 1
     assert worker.terminal_kind is ChatWorkerTerminalKind.CANCELLED

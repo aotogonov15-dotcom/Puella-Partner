@@ -404,7 +404,7 @@ def test_e2_synchronous_return_keeps_map_until_submission_frame_return(qapp, mon
         env.adapter.advance()
     env.runner.execution_completed.connect(completed, Qt.ConnectionType.DirectConnection)
     def synchronous(job):
-        job.run()
+        env.pool.deliver(job)
         owner = job._handle._registration_owner if stage == "registration" else job._submission_owner
         observations.append(owner[0])
         assert owner[0] is not None and owner[0][0] == 0

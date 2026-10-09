@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-10-09)
 
-帰還証明の契約は後続の [ADR-0006](0006-executor-owned-physical-return.md) で拡張した。configured-executor-only boundary と private delivery 非公開は維持する。executor-owned post-return receipt backend は未実装であり、F1/F2/F3 は未解決、storage-integrated AppClose feature branch は not merge-ready である。
+帰還証明の契約は後続の [ADR-0006](0006-executor-owned-physical-return.md) で拡張した。configured-executor-only boundary と private delivery 非公開は維持する。executor-owned post-return receipt backend と F1/F2/F3 の修正を承認済み実装タスクで追加した。具体 API と検証は [実装契約](../executor-post-return.md) を参照する。feature branch は独立審査待ちである。
 
 ## Context
 
@@ -46,13 +46,13 @@ submission acceptance uncertainty / return loss は再 submit の根拠ではな
 
 ## Consequences / MainWindow integration
 
-B案の boundary canonicalization は既存 ownership と同期 executor support を維持し、runtime authority を新設しない。後続 ADR-0006 の receipt 契約への適合には別途 production 実装を要する。将来の MainWindow は canonical handle/receipt/observation を保持し、進捗通知後に exact owner/generation と全 barrier を再確認する。private runnable や bound `run` を UI callback、signal、adapter field、公開 getter に渡してはならない。現在 optional storage-integrated AppClose participant は実装済みだが、executor receipt barrier は未実装、default app の保存付き送信は disabled である。
+B案の boundary canonicalization は既存 ownership と同期 executor support を維持し、runtime authority を新設しない。後続 ADR-0006 の production 実装で receipt barrier を追加した。MainWindow は canonical handle/receipt/observation を保持し、receipt completion と独立 cleanup 進捗の通知後に exact owner/generation と全 barrier を再確認する。private runnable や bound `run` を UI callback、signal、adapter field、公開 getter に渡してはならない。optional storage-integrated AppClose participant と executor receipt barrier は実装済みで、default app の保存付き送信は disabled である。
 
 [ADR-0001](0001-activation-authority.md) の runtime authority、[ADR-0002](0002-physical-ownership.md) の logical/physical 分離、[ADR-0003](0003-persistence-orchestration.md) の first-winner・retry/reconciliation/storage policy、[ADR-0004](0004-allocation-call-start.md) の allocation call-start は変更しない。schema、semantic reason、保存方針も変更しない。
 
 ## Verification
 
-以下は既存 tests の対象範囲であり、run 自体の外側 post-return receipt や ADR-0006 適合を証明しない。正式 QThreadPool original/continuation の supported-path F1 は private direct-run misuse と別であり、既存 coverage を理由に解決済みとしない。
+以下は boundary tests の対象範囲である。run 自体の外側 receipt、専有 pool/resource/barrier の検証は別途 [ADR-0006 実装検証](../../tests/test_executor_post_return_receipt.py) に追加した。正式 QThreadPool original/continuation の supported-path F1 は private direct-run misuse と区別して再現・修正を検証する。
 
 [boundary tests](../../tests/test_pool_delivery_execution_boundary.py) は実 callback payload、handle/receipt public surface、同期 executor の original/continuation と exactly-once/reentry/return loss/cancel、実 QThreadPool の queued/active delivery と cancel/shutdown/advance、generation isolation、production AST dependency を固定する。
 

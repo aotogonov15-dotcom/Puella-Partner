@@ -4,11 +4,11 @@ Status: Accepted (2026-10-09)
 
 採用方式: **A＋D — executor-owned exact post-return receipt と初期 Qt single-delivery 専有 QThreadPool**。
 
-本 ADR はユーザー承認済み設計の正本化である。production implementation は今回未承認であり、executor receipt backend と resource 上限は未実装、F1/F2/F3 は未解決、storage-integrated AppClose feature branch は **not merge-ready**、default persistence sending は **disabled** である。既存 optional participant／adapter の存在を本契約への適合証明としない。
+本 ADR はユーザー承認済み設計の正本である。後続の承認済み実装タスクで executor receipt backend、resource 上限、runner/adapter/AppClose 接続と F1/F2/F3 修正を追加した。具体 API・責任境界・検証は [実装契約](../executor-post-return.md) を参照する。feature branch は独立審査待ちで、default persistence sending は **disabled** である。
 
 ## Context
 
-現行 [ChatWorkerRunner](../../app/workers/chat_worker_runner.py) の original `_AcceptedChatDelivery` と continuation `_InvocationContinuation` は、runnable 自身の `finally` で帰還 slot を設定し、runner の completion publication／map release を進める。しかし、その `finally` も `runnable.run()` の実行フレーム内にある。実際の `run()` が帰還する前に runner／[adapter](../../app/services/persistence_chat_execution.py) が settled になり得る。
+採用前の [ChatWorkerRunner](../../app/workers/chat_worker_runner.py) の original `_AcceptedChatDelivery` と continuation `_InvocationContinuation` は、runnable 自身の `finally` で帰還 slot を設定し、runner の completion publication／map release を進めていた。しかし、その `finally` も `runnable.run()` の実行フレーム内にある。実際の `run()` が帰還する前に runner／[adapter](../../app/services/persistence_chat_execution.py) が settled になり得た。
 
 設計変更の動機は、正式 QThreadPool の original／continuation で再現した **supported-path F1** である。[ADR-0005](0005-pool-delivery-execution-boundary.md) が対象外とした private submitted-runnable の外部 callback による direct-run misuse とは異なる。configured executor による正規配送の欠陥を、private access の境界で対象外にしない。既存 tests の通過や内部 return slot は新契約の実装済み証明ではない。F2/F3 も本正本化では解決しない。
 
@@ -78,7 +78,7 @@ request ID や Python object ID 単独で exact delivery を識別しない。or
 | dispatch return loss／acceptance uncertainty | exact ticket と責任を保持して observe／recover する。duplicate submit を禁止する。 |
 | cancel／shutdown | admission と協調停止を制御するが、受理済み責任・帰還証拠・cleanup を暗黙破棄しない。 |
 
-未対応 executor や証拠を取得できない executor を暗黙に成功／settled と扱わない。新規受理は fail closed とし、既に存在する accepted／uncertain 責任は保持する。具体的な適合検査・設定エラー surface は後続実装で定める。
+未対応 executor や証拠を取得できない executor を暗黙に成功／settled と扱わない。新規受理は fail closed とし、既に存在する accepted／uncertain 責任は保持する。具体的な適合検査・設定エラー surface は [実装契約](../executor-post-return.md) に記す。
 
 ### Resource ownership と saturation
 
@@ -127,14 +127,14 @@ receipt は process 内で保持・照会・再取得可能とする。executor 
 
 schema、reason domain、保存 policy、R1／R2／R3／B1／R5、default application composition は変更しない。private runnable を公開 API にしない。
 
-## Consequences / implementation pending
+## Consequences / implementation
 
-本契約は accepted architecture decision であり、現行 runnable 内部 finally に依存した settlement は契約への適合を満たしていない。production／tests は今回変更しない。Qt receipt backend、同期・非同期 executor の適合、resource 上限、receipt retention／recovery／ack、runner／adapter／AppClose への接続と failure 検証は後続の承認済み実装タスクで行う。F1/F2/F3 は未解決であり、storage-integrated AppClose feature branch を merge-ready にしない。
+本契約は accepted architecture decision である。内部 finally は entry/body の補助事実に限定し、外側 executor receipt を settlement の前提とした。Qt backend、同期・非同期 executor の適合、resource 上限、receipt retention/recovery/ack、runner/adapter/AppClose 接続と F1/F2/F3 の fault-injection 検証を後続の承認済み実装タスクで追加した。独立審査・merge/push はこの実装タスクに含まない。
 
-具体的な数値・scheduling、API／型／適合検査、evidence holder と observer cleanup owner の配置は未決である。実装選択を本契約や ADR-0001〜0005 の authority／保存／semantic policy の緩和に使わない。追加の architecture decision が必要なら別途承認を受ける。
+具体的な数値・scheduling、API/型/適合検査、holder と cleanup owner の配置は [実装契約](../executor-post-return.md) に記す。実装選択を本契約や ADR-0001〜0005 の authority／保存／semantic policy の緩和に使わない。追加の architecture decision が必要なら別途承認を受ける。
 
 ## References / change policy
 
-[Architecture](../architecture.md#phase-cd-の実行基盤)、[execution adapter](../persistence-chat-execution.md#executor-owned-post-return-receipt承認済み未実装)、[persistence shutdown](../persistence-shutdown.md#adr-0006-の-executor-barrier承認済み未実装)。現行実装の照合 baseline は `065993481a432580795b0e7ca423f1390053bf48`。既存テストの範囲と新契約の未実装状態は各文書で区別する。
+[Architecture](../architecture.md#phase-cd-の実行基盤)、[execution adapter](../persistence-chat-execution.md#executor-owned-post-return-receipt実装済み)、[persistence shutdown](../persistence-shutdown.md#adr-0006-の-executor-barrier実装済み)。採用前の照合 baseline は `065993481a432580795b0e7ca423f1390053bf48`。現在の実装と新契約の検証は [実装契約](../executor-post-return.md) に記す。
 
 帰還証拠の authority、exact acceptance／identity、retention／handoff、resource／終了条件を変更する場合は承認済み設計変更と ADR の改訂または新 ADR を要する。

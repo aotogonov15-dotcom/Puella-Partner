@@ -27,6 +27,7 @@ from app.services.persistence_chat_execution import ChatExecutionFence, Persiste
 from app.services.turn_persistence import PersistenceAdmissionClosed, TurnPersistenceOwner
 from app.workers.chat_worker import ChatWorker
 from app.workers.chat_worker_runner import ChatWorkerDispatchRejected, ChatWorkerRunner
+from app.workers.chat_delivery_executor import ReceiptExecutor, Acceptance
 
 from test_turn_persistence import CID, FakeStore, facts, uncertain_commit
 
@@ -45,18 +46,48 @@ class GuardedStore(FakeStore):
         yield self.open and self.store_id == store_id
 
 
-class ManualPool:
+class ManualPool(ReceiptExecutor):
     def __init__(self):
+        super().__init__()
         self.jobs = []
         self.error = None
 
     def start(self, job):
         if self.error:
+            if isinstance(self.error, ChatWorkerDispatchRejected):
+                # This fake positively knows it has not queued or run anything.
+                ticket = self._exact(job._executor_reservation)
+                ticket.acceptance = Acceptance.REJECTED
             raise self.error
+        self._accepted(self._exact(job._executor_reservation))
         self.jobs.append(job)
 
+    def submit(self, reservation):
+        ticket = self._claim(reservation)
+        if ticket is not None:
+            self.start(ticket.target)
+
+    def deliver(self, job):
+        """Configured fake executor, outside the actual accepted run frame."""
+        failed = True
+        try:
+            result = job.run()
+            failed = False
+            return result
+        finally:
+            self.publish_return(job._executor_reservation)
+            if not failed:
+                self.notify(job._executor_reservation)
+
+    def _dispose(self, ticket):
+        # The test fixture takes ownership of probe objects for late/stale
+        # fault injection. It releases them at teardown, after actual return.
+        ticket.target = ticket.notify = None
+        ticket.cleanup_done = True
+        self._generation += 1
+
     def run(self):
-        self.jobs.pop(0).run()
+        self.deliver(self.jobs.pop(0))
 
 
 class Provider:

@@ -109,6 +109,12 @@ class ChatExecutionShutdownObservation:
     pending_cleanup: int
     pending_registry_retirements: int
     obligation_generation: int
+    pending_executor_deliveries: int = 0
+    pending_executor_handoffs: int = 0
+    pending_executor_cleanup: int = 0
+    executor_conflicts: int = 0
+    executor_generation: int = 0
+    pending_registry_release_retries: int = 0
 
     @property
     def settled(self) -> bool:
@@ -117,13 +123,18 @@ class ChatExecutionShutdownObservation:
             self.pending_invocations, self.pending_semantic_events,
             self.pending_callback_acknowledgements, self.pending_cleanup,
             self.pending_registry_retirements,
+            self.pending_executor_deliveries, self.pending_executor_handoffs,
+            self.pending_executor_cleanup, self.executor_conflicts,
         ))
 
     @property
     def progress_pending(self) -> bool:
         return bool(self.pending_preparations or self.pending_workers or self.pending_actions
                     or self.pending_invocations or self.pending_semantic_events
-                    or self.pending_callback_acknowledgements or self.pending_cleanup)
+                    or self.pending_callback_acknowledgements or self.pending_cleanup
+                    or self.pending_registry_release_retries
+                    or self.pending_executor_deliveries or self.pending_executor_handoffs
+                    or self.pending_executor_cleanup or self.executor_conflicts)
 
 
 @dataclass(eq=False)
@@ -179,6 +190,7 @@ class PersistenceChatExecution:
     dispatch_attempted: bool = False
     dispatch_returned: bool = False
     retired: bool = False
+    _registry_release_pending: bool = field(default=False, repr=False)
     notified: bool = False
     notifying: bool = False
     consuming_events: bool = False
@@ -617,6 +629,7 @@ class PersistenceChatExecutionAdapter:
             self._shutdown = True
             self._gate.close()
             self.owner.latch_shutdown()
+            self.runner.close_new_admission()
             if first_shutdown:
                 self._observation_generation += 1
 
@@ -860,6 +873,7 @@ class PersistenceChatExecutionAdapter:
 
     def advance(self) -> None:
         """Nonblocking progress, also after shutdown; no retry policy here."""
+        self.runner.recover_executor_resources()
         if self._lock._is_owned():
             if not self._driving:
                 self._advance_requested = True
@@ -914,6 +928,7 @@ class PersistenceChatExecutionAdapter:
                 with self._lock:
                     if self._drive_owner[0] is reservation:
                         self._drive_owner[0] = None
+                self.runner.recover_executor_resources()
 
     @staticmethod
     def _reserve_action(kind, execution, decision=None):
@@ -1226,11 +1241,13 @@ class PersistenceChatExecutionAdapter:
                      or self.owner.provider_entered(execution.ticket))
                 and execution.notified
                 and (execution.worker is None or not execution.worker.pending_semantic_events())):
+            execution._registry_release_pending = True  # before fallible lock/release/publication
             with self.registry._lock:
                 self.registry.release(execution.request)
                 if self.registry._is_authoritative_locked(execution.request):
                     return
             execution.retired = True
+            execution._registry_release_pending = False
             execution._snapshot = None
             execution.submission = None
             if execution.worker is not None:
@@ -1250,6 +1267,7 @@ class PersistenceChatExecutionAdapter:
         # never drive actions, acknowledge a mailbox or call external code.
         with self._observation_lock:
             active = tuple(e for e in self._executions.values() if not e.retired)
+            executors = self.runner.observe_executor_shutdown()
             return ChatExecutionShutdownObservation(
                 self._shutdown and self._gate.closed,
                 sum(e.ticket is None or e.preparation_phase in
@@ -1269,4 +1287,10 @@ class PersistenceChatExecutionAdapter:
                 sum(not e.physical_returned for e in active),
                 len(active),
                 self._observation_generation,
+                sum(o.pending_deliveries for o in executors),
+                sum(o.pending_handoffs for o in executors),
+                sum(o.pending_cleanup for o in executors),
+                sum(o.conflicts for o in executors),
+                sum(o.generation for o in executors),
+                sum(e._registry_release_pending for e in active),
             )

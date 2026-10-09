@@ -100,6 +100,30 @@ def collect_cancelled_and_finished(worker: ChatWorker) -> None:
     worker.signals.finished.emit(worker.interaction_id)
 
 
+def test_executor_cleanup_remains_in_window_barrier_after_record_retirement(qapp):
+    class CleanupAwareRunner(ManualExecutionRunner):
+        executor_progress_changed = Signal()
+        cleanup_pending = True
+
+        def all_executions_completed(self):
+            return super().all_executions_completed() and not self.cleanup_pending
+
+    runner = CleanupAwareRunner()
+    window = make_window(runner)
+    changes = []
+    window.chat_quiescence_changed.connect(lambda: changes.append(window.chat_quiescent))
+    worker = submit(window, "cleanup barrier")
+    collect_cancelled_and_finished(worker)
+    runner.complete(worker)
+    assert not window._chat_records and window.live_chat_worker_count == 0
+    assert not window.chat_quiescent and not window.chat_worker_runs_completed
+    runner.cleanup_pending = False
+    runner.executor_progress_changed.emit()
+    assert window.chat_quiescent and window.chat_worker_runs_completed
+    assert changes[-1] is True
+    window.deleteLater()
+
+
 def test_app_shutdown_closes_admission_and_stops_all_live_and_waiting_chat(
     qapp: QApplication,
 ) -> None:

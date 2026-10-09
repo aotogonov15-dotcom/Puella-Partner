@@ -11,6 +11,7 @@ from app.workers.chat_worker import ChatWorkerControl
 from test_persistence_chat_execution import prepare, setup
 from test_persistence_chat_leaf_continuation import pending_handoff
 from test_persistence_chat_registration_recovery import finish
+from receipt_executor_helpers import PoolProbeExecutor, wait_probe_pool
 
 
 class DeliveryLockFault:
@@ -391,6 +392,9 @@ def test_real_qthreadpool_ownerless_return_probe(qapp, monkeypatch, stage, bound
         pending_handoff(env, execution, monkeypatch)
     errors, jobs = [], []
     class ProbePool(QThreadPool):
+        def waitForDone(self, timeout_ms):
+            return wait_probe_pool(self, timeout_ms)
+
         def start(self, job):
             jobs.append(job)
             job.setAutoDelete(False)
@@ -404,11 +408,15 @@ def test_real_qthreadpool_ownerless_return_probe(qapp, monkeypatch, stage, bound
             monkeypatch.setattr(type(job), "run", observed)
             super().start(job)
     pool = ProbePool()
+    pool.receipt_executor = PoolProbeExecutor(pool)
     env.runner._thread_pool = pool
     env.adapter.advance()
     assert pool.waitForDone(3_000)
     assert len(errors) == 1 and len(jobs) == 1 and jobs[0]._return_fact[0]
     assert not jobs[0]._frame_active[0] and not env.provider.calls
+    for ticket in tuple(pool.receipt_executor._tickets.values()):
+        ticket.observer.join(3)
+        assert not ticket.observer.is_alive()
     # Recovery uses the canonical manual pool to expose the next generation.
     env.runner._thread_pool = env.pool
     finish(env, execution)

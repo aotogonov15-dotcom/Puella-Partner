@@ -503,7 +503,7 @@ def test_c4_started_uncertain_or_accepted_dispatch_is_never_repeated(qapp, monke
     if accepted:
         env.pool.run()
     else:
-        submitted[0].run()
+        env.pool.deliver(submitted[0])
     finish(env, execution)
     assert len(submitted) == 1 and execution.handle is handle and execution.worker is worker
 

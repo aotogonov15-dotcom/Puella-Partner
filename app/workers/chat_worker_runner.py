@@ -4,16 +4,21 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from typing import Callable
+from uuid import uuid4
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
 
 from app.workers.chat_worker import ChatWorker
 from app.workers.chat_action_lifecycle import ExternalCall, call_external
+from app.workers.chat_delivery_executor import (
+    Acceptance, DeliveryBinding, DeliveryReservation, ExecutorCapacity,
+    ExecutorRejected, QtDeliveryExecutor, SynchronousDeliveryExecutor, require_receipt_executor,
+)
 
 
-class ChatWorkerDispatchRejected(RuntimeError):
+class ChatWorkerDispatchRejected(ExecutorRejected):
     """A dispatcher positively rejected the runnable before acceptance."""
 
     def __init__(self, message: str, *, handle=None):
@@ -100,6 +105,9 @@ class ChatWorkerExecutionHandle:
         # fallible rejection/completion publications and runnable return.
         self._rejection_fact = bytearray(1)
         self.invocation_continuation_pending = False
+        self._execution_generation = uuid4().hex
+        self._delivery_generation = 0
+        self._executor_reservations = []
 
     def request_stop(self) -> bool:
         return self.control.request_stop()
@@ -108,6 +116,8 @@ class ChatWorkerExecutionHandle:
         return self._completed.is_set()
 
     def is_return_settled(self) -> bool:
+        # Executor cleanup has a continuous owner and an aggregate barrier even
+        # after this exact receipt/map handoff. Completion does not erase it.
         return self.is_completed() and (self._owner is None or not self._owner.owns_execution(self))
 
     @property
@@ -144,7 +154,7 @@ class _TrackedChatRunnable:
 
 
 class _AcceptedChatDelivery(QRunnable):
-    """Only this exact pool runnable may claim/publish its physical return."""
+    """Exact entry/body facts; only the outside executor proves run return."""
     def __init__(
         self,
         worker: ChatWorker,
@@ -164,6 +174,7 @@ class _AcceptedChatDelivery(QRunnable):
         # jobs/frames have no entry token or write access to this return slot.
         self._delivery_entry = deque((self._return_fact,))
         self._delivery_entered = bytearray(1)
+        self._executor_reservation = owner._new_delivery_reservation(handle, "ORIGINAL")
 
     @Slot()
     def run(self) -> None:
@@ -193,7 +204,7 @@ class _AcceptedChatDelivery(QRunnable):
             # never called it. Both retain publication/cleanup duties. The
             # worker's finished signal alone proves neither fact.
             if frame is not None:
-                frame[0] = 1  # ownerless return is also a physical fact
+                frame[0] = 1  # body/entry fact; exterior receipt proves run return
                 self._frame_active[0] = 0
                 # Ownerless entry failure retains the return independently of
                 # runner/control/adapter locks. Recovery settles its map later.
@@ -205,17 +216,35 @@ class ChatWorkerRunner(QObject):
     """Run chat work on an isolated pool and expose read-only completion state."""
 
     execution_completed = Signal(object)
+    executor_progress_changed = Signal()
+    _executor_progress = Signal()
 
     def __init__(
         self,
         *,
         parent: QObject | None = None,
         thread_pool: QThreadPool | None = None,
+        executor=None,
+        executor_capacity: int = 8,
     ) -> None:
         super().__init__(parent)
-        self._thread_pool = (
-            thread_pool if thread_pool is not None else QThreadPool(self)
-        )
+        # Fixed QObject/QTimer lifecycle owner. This runner is not moved across
+        # Qt threads. No transient QThread wrapper is needed by worker callbacks.
+        self._lifecycle_thread_id = get_ident()
+        if thread_pool is not None and executor is not None:
+            raise ValueError("choose executor or legacy synchronous thread_pool")
+        self._thread_pool = executor if executor is not None else (
+            thread_pool if thread_pool is not None else QtDeliveryExecutor(capacity=executor_capacity))
+        self._configured_source = self._configured_executor = None
+        self._recipient = uuid4().hex
+        self._executor_reservations = []
+        self._executor_timer = QTimer(self)
+        self._executor_timer.setSingleShot(True)
+        self._executor_timer.timeout.connect(self._poll_executor)
+        self._executor_progress.connect(self._poll_executor, Qt.ConnectionType.QueuedConnection)
+        self._executor_retry_ms = 50
+        self._new_admission_closed = False
+        self._get_executor()  # incompatible async injection fails before registration
         self._lock = Lock()
         self._executions: dict[
             ChatWorkerExecutionIdentity,
@@ -223,11 +252,128 @@ class ChatWorkerRunner(QObject):
         ] = {}
         self._continuations: dict[ChatWorkerExecutionIdentity, tuple[ChatWorkerExecutionHandle, _InvocationContinuation]] = {}
 
+    def _get_executor(self):
+        source = self._thread_pool
+        source = getattr(source, "receipt_executor", source)
+        if source is not self._configured_source:
+            if getattr(source, "synchronous_delivery", False) is True:
+                backend = SynchronousDeliveryExecutor(source.start)
+            else:
+                backend = require_receipt_executor(source)
+            self._configured_source, self._configured_executor = source, backend
+        return self._configured_executor
+
+    def _new_delivery_reservation(self, handle, kind):
+        handle._delivery_generation += 1
+        return DeliveryReservation(DeliveryBinding(
+            handle.identity.interaction_id, handle.identity.worker_identity, id(handle),
+            handle._execution_generation, kind, handle._delivery_generation), self._recipient)
+
+    def _submit_delivery(self, target, call):
+        reservation = target._executor_reservation
+        backend = reservation.executor or self._get_executor()
+        backend.reserve(reservation, target, target._delivery_entered,
+                        lambda: self._executor_return_hint(target._handle, reservation))
+        if reservation not in self._executor_reservations:
+            self._executor_reservations.append(reservation)
+            if reservation.binding.kind == "ORIGINAL":
+                target._handle._executor_reservations.append(reservation)
+        if get_ident() == self._lifecycle_thread_id:
+            self._executor_timer.start(50)  # lost notifications still have a driver
+        else:
+            self._executor_progress.emit()
+        call_external(call, backend.submit, reservation)
+
+    def _executor_return_hint(self, handle, reservation):
+        # Receipt exists outside run; observer cleanup is deliberately not
+        # required to publish completion. GUI owns later pool/object disposal.
+        try:
+            if reservation.binding.kind == "ORIGINAL":
+                self._execution_returned(handle)
+            else:
+                with self._lock:
+                    held = self._continuations.get(handle.identity)
+                if held is not None and held[0] is handle:
+                    self._invocation_continuation_returned(handle, held[1])
+        finally:
+            self._executor_progress.emit()
+
+    def _receipt_received(self, target):
+        reservation = target._executor_reservation
+        if reservation.executor is None or reservation._ticket is None:
+            return False
+        backend = reservation.executor
+        facts = backend.observe(reservation)
+        receipt = facts.receipt
+        if facts.conflict or reservation._conflict:
+            reservation._conflict = True
+            return False
+        if receipt is None:
+            return False
+        ticket = reservation._ticket
+        if (receipt.session != backend.session or receipt.ticket_id != ticket.ticket_id
+                or receipt.binding != reservation.binding or not facts.entered
+                or facts.acceptance is not Acceptance.ACCEPTED
+                or reservation._receipt is not None and reservation._receipt != receipt):
+            reservation._conflict = True
+            return False
+        reservation._receipt = receipt  # recipient retention precedes fallible ack
+        backend.acknowledge(reservation, receipt, self._recipient)
+        return backend.observe(reservation).acknowledged
+
+    def close_new_admission(self):
+        self._new_admission_closed = True
+        self._get_executor().close_new_admission()
+        for reservation in tuple(self._executor_reservations):
+            reservation.executor.close_new_admission()
+
+    def observe_executor_shutdown(self):
+        backends = tuple(dict.fromkeys([self._configured_executor,
+            *(r.executor for r in self._executor_reservations)]))
+        return tuple(backend.observe_shutdown() for backend in backends)
+
+    def recover_executor_resources(self):
+        if get_ident() == self._lifecycle_thread_id:
+            self._poll_executor(resources_only=True)
+
+    @Slot()
+    def _poll_executor(self, *, resources_only=False):
+        self._executor_timer.stop()
+        released = False
+        for reservation in tuple(self._executor_reservations):
+            try:
+                backend = reservation.executor
+                backend.recover(reservation)
+                with self._lock:
+                    live = (*self._executions.values(), *self._continuations.values())
+                handle = next((h for h, _ in live
+                               if id(h) == reservation.binding.handle_identity), None)
+                if handle is not None and not resources_only:
+                    if reservation.binding.kind == "ORIGINAL":
+                        self.recover_execution_return(handle)
+                    else:
+                        self.recover_invocation_continuation(handle)
+                backend.release(reservation)
+                if backend.observe(reservation).released:
+                    self._executor_reservations.remove(reservation)
+                    released = True
+            except Exception:
+                continue  # retain exact evidence/resource obligation
+        if self._executor_reservations:
+            self._executor_retry_ms = min(1000, self._executor_retry_ms * 2)
+            self._executor_timer.start(self._executor_retry_ms)
+        else:
+            self._executor_retry_ms = 50
+        if released:
+            self.executor_progress_changed.emit()  # independent cleanup handoff wakeup
+
     def start(self, worker: ChatWorker, *,
               on_reserved: Callable[[ChatWorkerExecutionHandle], None] | None = None,
               retain_registration: bool = False,
               registration: ChatWorkerRegistration | None = None) -> ChatWorkerExecutionHandle:
         registration = registration if registration is not None else ChatWorkerRegistration()
+        if self._new_admission_closed:
+            raise ChatWorkerDispatchRejected("runner admission closed")
         registration.bind(self, worker)
         frame = bytearray(1)  # owned before allocation/insertion; returned before any cleanup
         owned = False
@@ -351,6 +497,12 @@ class ChatWorkerRunner(QObject):
             try:
                 self._submit_execution(handle, runnable)
             except ChatWorkerDispatchRejected:
+                delivery_reservation = runnable._delivery._executor_reservation
+                if (delivery_reservation.executor is not None and delivery_reservation._ticket is not None
+                        and delivery_reservation.executor.observe(delivery_reservation).acceptance
+                        in (Acceptance.ACCEPTED, Acceptance.UNCERTAIN)):
+                    handle.request_stop()
+                    raise RuntimeError("accepted executor delivery cannot become rejection") from None
                 handle._rejection_fact[0] = 1
                 self._reject_execution(handle)
                 rejection_settlement_deferred = True
@@ -389,16 +541,30 @@ class ChatWorkerRunner(QObject):
                 # the runnable itself returned during synchronous submission.
                 if rejection_settlement_deferred or handle._runnable_return_fact[0]:
                     self._execution_returned(handle)
+                self.recover_executor_resources()
 
     def _submit_execution(self, handle, runnable) -> None:
-        submit = self._thread_pool.start
         delivery = runnable._delivery  # exact instance prepared before call-start
         try:
             handle._dispatch_attempted = True
         except Exception:
             handle._dispatch_attempted = False  # pool call has not been reached
             raise
-        call_external(handle._submission_call, submit, delivery)
+        try:
+            self._submit_delivery(delivery, handle._submission_call)
+        except ExecutorCapacity as exc:
+            raise ChatWorkerDispatchRejected("executor positively refused new admission") from exc
+        except ChatWorkerDispatchRejected:
+            raise  # preserve the original retained handle / construction boundary
+        except ExecutorRejected as exc:
+            raise ChatWorkerDispatchRejected("executor reported nonacceptance") from exc
+        except Exception:
+            reservation = delivery._executor_reservation
+            if (reservation.executor is not None and reservation._ticket is not None
+                    and reservation.executor.observe(reservation).acceptance is Acceptance.RESERVED
+                    and handle._submission_call.physically_returned):
+                handle._submission_call = ExternalCall(capture=False)
+            raise
 
     def reject_unstarted(self, handle: ChatWorkerExecutionHandle) -> None:
         """Settle a reserved handle only with positive no-dispatch evidence."""
@@ -442,7 +608,7 @@ class ChatWorkerRunner(QObject):
                         raise ValueError("no exact pending invocation handoff")
                     job = _InvocationContinuation(worker, handle, self, can_run)
                     self._continuations[handle.identity] = (handle, job)
-                cleanup = bool(job._return_fact[0])
+                cleanup = bool(job._rejected[0]) or self._receipt_received(job)
                 if not cleanup:
                     if (not self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress")
                             or job._submission_call.started):
@@ -459,7 +625,12 @@ class ChatWorkerRunner(QObject):
             handle.invocation_continuation_pending = True
             self._submit_invocation_continuation(job)
         except ChatWorkerDispatchRejected:
-            job._return_fact[0] = 1  # explicit positive no-acceptance settlement
+            delivery_reservation = job._executor_reservation
+            if (delivery_reservation.executor is not None and delivery_reservation._ticket is not None
+                    and delivery_reservation.executor.observe(delivery_reservation).acceptance
+                    in (Acceptance.ACCEPTED, Acceptance.UNCERTAIN)):
+                raise RuntimeError("accepted executor continuation cannot become rejection") from None
+            job._rejected[0] = 1  # no fabricated run-return fact
             self._invocation_continuation_returned(handle, job)
             raise
         finally:
@@ -475,13 +646,24 @@ class ChatWorkerRunner(QObject):
     def _submit_invocation_continuation(self, job) -> None:
         # The field is publication; the primitive call slot is the actual
         # acceptance-uncertainty boundary after callable/argument preparation.
-        submit = self._thread_pool.start
         try:
             job._submission_attempted = True
         except Exception:
             job._submission_attempted = False  # pure publication preceded the pool call
             raise
-        call_external(job._submission_call, submit, job)
+        try:
+            self._submit_delivery(job, job._submission_call)
+        except ChatWorkerDispatchRejected:
+            raise
+        except ExecutorRejected as exc:
+            raise ChatWorkerDispatchRejected("executor reported continuation nonacceptance") from exc
+        except Exception:
+            reservation = job._executor_reservation
+            if (reservation.executor is not None and reservation._ticket is not None
+                    and reservation.executor.observe(reservation).acceptance is Acceptance.RESERVED
+                    and job._submission_call.physically_returned):
+                job._submission_call = ExternalCall(capture=False)
+            raise
         job._submission_accepted = True
 
     def recover_invocation_continuation(self, handle) -> None:
@@ -491,7 +673,7 @@ class ChatWorkerRunner(QObject):
             job = held[1] if held is not None and held[0] is handle else None
             if job is not None:
                 self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress")
-        if job is not None and job._return_fact[0]:
+        if job is not None:
             self._invocation_continuation_returned(handle, job)
 
     def owns_invocation_continuation(self, handle) -> bool:
@@ -524,7 +706,7 @@ class ChatWorkerRunner(QObject):
             if held is not None and held[0] is handle:
                 self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress")
             returned = (held is not None and held[0] is handle
-                        and (held[1]._delivery._return_fact[0] or handle.rejection_confirmed))
+                        and (self._receipt_received(held[1]._delivery) or handle.rejection_confirmed))
         if returned:
             self._execution_returned(handle)
 
@@ -533,7 +715,7 @@ class ChatWorkerRunner(QObject):
             held = self._continuations.get(handle.identity)
             if held is None or held[0] is not handle or held[1] is not job:
                 return
-            if not job._return_fact[0]:
+            if not (job._rejected[0] or self._receipt_received(job)):
                 return
             if not self._recover_frame_locked(job._submission_owner, job, "_submission_in_progress"):
                 return
@@ -547,7 +729,8 @@ class ChatWorkerRunner(QObject):
     def all_executions_completed(self) -> bool:
         """Return immediately; never wait for network or worker completion."""
         with self._lock:
-            return not self._executions and not self._continuations
+            return (not self._executions and not self._continuations
+                    and all(o.settled for o in self.observe_executor_shutdown()))
 
     @property
     def live_execution_count(self) -> int:
@@ -558,10 +741,14 @@ class ChatWorkerRunner(QObject):
         with self._lock:
             live = self._executions.get(handle.identity)
             if (live is None or live[0] is not handle
-                    or not (live[1]._delivery._return_fact[0] or handle.rejection_confirmed)):
+                    or not (self._receipt_received(live[1]._delivery) or handle.rejection_confirmed)):
                 return
             if not self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress"):
                 return
+            reservation = live[1]._delivery._executor_reservation
+            if (handle.rejection_confirmed and reservation._ticket is not None
+                    and reservation.executor.observe(reservation).acceptance is Acceptance.RESERVED):
+                reservation.executor.reject(reservation)
             # ACTIVE → rejection publication pending → completion publication
             # pending → settled → owner released. Already published facts are
             # acknowledgements even when their caller return was lost.
@@ -594,6 +781,8 @@ class _InvocationContinuation(QRunnable):
         self._frame_active = bytearray(1)
         self._delivery_entry = deque((self._return_fact,))
         self._delivery_entered = bytearray(1)
+        self._rejected = bytearray(1)
+        self._executor_reservation = owner._new_delivery_reservation(handle, "CONTINUATION")
 
     @Slot()
     def run(self):

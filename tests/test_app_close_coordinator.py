@@ -4072,6 +4072,7 @@ def test_c6_close_event_after_provider_failure(
             pass
 
     class InlineExecutor:
+        synchronous_delivery = True
         def start(self, worker: object) -> None:
             worker.run()  # type: ignore[attr-defined]
 

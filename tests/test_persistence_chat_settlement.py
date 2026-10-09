@@ -270,7 +270,8 @@ def test_f1_continuation_rejection_keeps_completion_publication_owner(qapp, monk
     winner = env.core.inspect(execution.ticket).semantic
     for _ in range(3):
         env.adapter.advance()
-        assert env.runner._continuations[handle.identity][1] is job and job._return_fact[0]
+        assert env.runner._continuations[handle.identity][1] is job and job._rejected[0]
+        assert not job._return_fact[0]  # rejection never fabricates a run return
         assert not execution.physical_returned and not execution.retired
         assert not env.pool.jobs and not env.provider.calls
     armed[0] = False

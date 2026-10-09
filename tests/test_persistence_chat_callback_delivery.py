@@ -9,6 +9,7 @@ from PySide6.QtCore import QRunnable, QThreadPool, Qt
 from app.workers.chat_worker import ChatWorkerControl
 from test_persistence_chat_execution import prepare, setup
 from test_persistence_chat_leaf_continuation import pending_handoff
+from receipt_executor_helpers import PoolProbeExecutor, wait_probe_pool
 
 
 class QueueBlocker(QRunnable):
@@ -26,11 +27,15 @@ class RecordingPool(QThreadPool):
         super().__init__()
         self.setMaxThreadCount(1)
         self.jobs = []
+        self.receipt_executor = PoolProbeExecutor(self)
 
     def start(self, job):
         job.setAutoDelete(False)
         self.jobs.append(job)
         super().start(job)
+
+    def waitForDone(self, timeout_ms):
+        return wait_probe_pool(self, timeout_ms)
 
 
 @contextmanager
@@ -45,12 +50,18 @@ def queued(env):
     finally:
         blocker.release.set()
         assert pool.waitForDone(3_000)
+        # Join only in test teardown; GUI production uses nonblocking reaping.
+        for ticket in tuple(pool.receipt_executor._tickets.values()):
+            if ticket.observer is not None:
+                ticket.observer.join(3)
 
 
 def finish_real(env, execution, pool, *, provider_limit=1):
     for _ in range(20):
         env.adapter.advance()
         assert pool.waitForDone(3_000)
+        from PySide6.QtTest import QTest
+        QTest.qWait(1)
         if execution.retired:
             break
     assert execution.retired and execution.physical_returned

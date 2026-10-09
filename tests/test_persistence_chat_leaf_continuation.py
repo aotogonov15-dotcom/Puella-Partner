@@ -559,6 +559,7 @@ def test_r1_continuation_guard_failure_redrives_only_unstarted_delivery(qapp, mo
             env.pool.run()
     else:
         env.pool.run()
+    env.runner.recover_invocation_continuation(execution.handle)
     assert not execution.handle.invocation_continuation_pending
     assert execution.invocation_phase is InvocationPhase.ASSIGNED and not execution.physical_returned
     env.adapter.advance()

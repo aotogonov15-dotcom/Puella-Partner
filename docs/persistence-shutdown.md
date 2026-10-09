@@ -6,10 +6,9 @@
 history UI、held request/draft、Speech body handoff、schema、R2/R3/B1/R5 は追加しない。
 ADR-0001〜0005 の authority、first-winner、retry、physical ownership、executor
 boundary を維持し、帰還証明は [ADR-0006](decisions/0006-executor-owned-physical-return.md)
-の承認済み契約で拡張する。executor receipt backend と barrier 接続、resource 上限は
-未実装、F1/F2/F3 は未解決、storage-integrated AppClose feature branch は not merge-ready、
-default persistence sending は disabled。以下の現行 participant API の説明は、
-ADR-0006 適合済みという保証ではない。
+の承認済み契約で拡張する。executor receipt backend と barrier 接続、resource 上限、
+F1/F2/F3 修正を実装した。具体 API と検証は [実装契約](executor-post-return.md) を参照する。
+feature branch は独立審査待ちで、default persistence sending は disabled。
 
 ## Exact ownership と使用 API
 
@@ -25,7 +24,7 @@ shutdown 後は登録を変更できない。`AppCloseCoordinator(..., persisten
 | Participant | exact registration、Qt progress scheduling、観測の合成、exact close-job、body-free blocker 通知 |
 | TurnPersistenceOwner | semantic winner、initial/terminal、retry/非変更照合、history/receipt/unsaved body |
 | Adapter | worker、invocation、action/continuation、mailbox、callback acknowledgement、registry retirement |
-| Configured executor（ADR-0006、未実装） | exact ticket の acceptance/未帰還、retained receipt/handoff、observer/pool/runnable cleanup、resource 上限 |
+| Configured executor（ADR-0006） | exact ticket の acceptance/未帰還、retained receipt/handoff、observer/pool/runnable cleanup、resource 上限 |
 | ConversationStore | SQLite、connection/exclusive ownership、storage owner QThread の物理終了 |
 
 core の `storage_owners()` は関連する exact storage lifecycle owner の tuple を返す。
@@ -73,6 +72,12 @@ recipient retention だけでは timer を回さない。外部で既存 core AP
 | pending_cleanup | allocation/invocation/worker の物理回収未完 |
 | pending_registry_retirements | exact execution/request retirement 未完 |
 | obligation_generation | preparation/entry/stop/progress 境界で進む session-local generation |
+| pending_executor_deliveries | RESERVED、acceptance uncertainty、accepted exact delivery の receipt 未取得 |
+| pending_executor_handoffs | receipt publication/recipient acknowledgement 未完 |
+| pending_executor_cleanup | observer/pool/runnable cleanup と holder release 未完 |
+| executor_conflicts | exact binding/receipt の矛盾。後着成功で解除しない |
+| executor_generation | executor の責任変化。participant の final generation に合成 |
+| pending_registry_release_retries | retirement-ready の exact request に実際に release を開始した後の未完責任 |
 
 shutdown latch の重複、閉鎖後に拒否した新規 preparation、retirement 完了後の空の
 advance は generation を進めない。quit callback の同じ canonical 操作への再入が
@@ -83,19 +88,19 @@ advance は generation を進めない。quit callback の同じ canonical 操�
 release は別の責任。private delivery は configured executor だけが実行し、participant
 から直接 run しない。
 
-## ADR-0006 の executor barrier（承認済み・未実装）
+## ADR-0006 の executor barrier（実装済み）
 
 accepted exact chat delivery の physical return は、その run frame 外にいる configured
 executor の観測 owner が証明する。runner は exact post-return receipt と既存独立責任の
 解消前に settled にせず、adapter aggregate は未帰還 ticket、acceptance uncertainty、
 receipt publication/handoff と executor cleanup を含める。AppClose は observer/pool/runnable
 の独立した cleanup と未完 evidence 責任も最終 quit barrier に含め、generation と全 owner
-を再確認する必要がある。現行 aggregate/API への具体的接続は未実装である。
+を再確認する。runner map handoff 後も executor aggregate と generation を合成する。
 
 初期 Qt backend は single-delivery 専有 QThreadPool とし、exact runnable だけを投入、
 membership 固定、追加投入・accepted delivery の外部削除・再投入禁止、GUI 外で drain と
-actual entry/exact identity を確認する。resource 上限と saturation 時の fail-closed は必須
-だが、数値と scheduling policy は未決・未実装。証拠取得・保持・通知は observer 自身の
+actual entry/exact identity を確認する。resource 上限は8 reservation。original は上限時に
+未受理拒否、continuation は同じ義務を保持して待つ。証拠取得・保持・通知は observer 自身の
 cleanup と別であり、observer 帰還の確認を delivery receipt 公開の前提にして循環させない。
 
 semantic terminal、storage COMMIT、delivery return、observer cleanup は独立条件である。
@@ -113,9 +118,8 @@ close を加える。通常 close の開始条件に `settled` を使わず、�
 全 adapter の settled と storage の未回収責任ゼロを再確認する。close 前に generation
 を再確認し、initial/terminal admission、retry、late evidence を先に drain する。
 
-上記は現行 close 開始 predicate である。ADR-0006 適合には executor receipt と未帰還・
-cleanup/evidence 責任を加える必要があり、現行 adapter の settled は内部 finally に
-依存するため supported-path F1 が残る。現行 boolean だけを安全終了の証明にしない。
+上記 close 開始 predicate は executor receipt と未帰還/cleanup/evidence aggregate も
+含む。内部 finally や runner map/worker 件数のゼロだけで安全終了を証明しない。
 
 FAILED/INSPECTION/CLOSING の canonical storage owner は write admission が既に
 閉じているため、logical obligation が残っても mandatory physical close を進める。
@@ -151,8 +155,11 @@ AppClose は quit queue 直前と queued callback で全 runtime/storage barrier
 generation を再確認する。state/status、window authorize/close の同期 callback 後も
 再確認する。quit publication 中の再入は除外し、late generation/obligation があれば
 provisional quit を取り消して DRAINING/BLOCKED に戻る。`QApplication.quit()` を
-実行した後の quit claim は一回だけ。window callback の後に延期した場合も owner と
-本文保持責任を残す。
+実行した後の quit claim は一回だけ。authorize/close の例外後、actual teardown が始まって
+いなければ provisional claim を解除し、既存の有界 backoff で全 barrier/generation を再確認する。
+正常帰還済みの authorize/close 段階は再実行せず、途中の例外は window の冪等な操作を再評価する。
+quit は finally で無条件に呼ばない。quit API の呼出し開始後は再呼出ししない。
+window callback の後に延期した場合も owner と本文保持責任を残す。
 
 保存に関する blocker/diagnostic は固定 code のみ。本文、prompt、SQL parameter、
 raw exception、秘密をログへ出さない。physical close 済みでも logical BLOCKED、
@@ -160,8 +167,10 @@ raw exception、秘密をログへ出さない。physical close 済みでも log
 
 ## 検証と限界
 
-以下は現行 tests の範囲であり、ADR-0006 の receipt/backend/resource 上限と barrier
-接続の実装検証ではない。F1/F2/F3 は未解決であり、本 docs-only 正本化で解決済みにしない。
+`tests/test_executor_post_return_receipt.py` は専有実 QThreadPool の original/continuation、
+delivery tail/observer callback 保持、通知/receipt/dispatch/ack/release loss、stale/conflict、
+resource 上限/cleanup/GUI tick、F2 自動回復と idle BLOCKED、F3 例外後回復と late blocker、
+quit exactly once を検証する。既存 tests の削除・skip・assertion 緩和は行わない。
 
 `tests/test_persistence_shutdown.py` は fake owner/adapter と一時 SQLite で、各独立軸、
 late COMMIT、first-winner、NOT_MATERIALIZED retention、UNKNOWN/矛盾/inspection、

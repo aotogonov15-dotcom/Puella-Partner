@@ -28,7 +28,8 @@ class BlockingChatService:
 
 
 def wait_for_runner(runner: ChatWorkerRunner) -> None:
-    assert runner._thread_pool.waitForDone(2_000)
+    from receipt_executor_helpers import drain_runner
+    assert drain_runner(runner, 2_000)
 
 
 def test_finished_signal_precedes_runner_physical_completion(

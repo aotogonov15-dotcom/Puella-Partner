@@ -141,6 +141,9 @@ class MainWindow(QMainWindow):
             lambda: self.chat_quiescent,
             self.chat_quiescence_changed,
         )
+        executor_progress = getattr(self._thread_pool, "executor_progress_changed", None)
+        if executor_progress is not None:
+            executor_progress.connect(self._on_chat_executor_progress)
         self._timer = timer
         self._chat_request_started_at: float | None = None
         self._chat_interaction_id: str | None = None
@@ -431,14 +434,23 @@ class MainWindow(QMainWindow):
 
     @property
     def chat_quiescent(self) -> bool:
-        return self._chat_starts_in_progress == 0 and not self._chat_records
+        return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and self._chat_executor_settled())
 
     @property
     def chat_worker_runs_completed(self) -> bool:
         """Nonblocking owner surface for physical chat-runner completion."""
         if self._chat_starts_in_progress:
             return False
-        return self.live_chat_worker_count == 0
+        return self.live_chat_worker_count == 0 and self._chat_executor_settled()
+
+    def _chat_executor_settled(self) -> bool:
+        observe = getattr(self._thread_pool, "all_executions_completed", None)
+        return not callable(observe) or observe()
+
+    @Slot()
+    def _on_chat_executor_progress(self) -> None:
+        self._quiescence.notify()
 
     def _build_ui(self) -> None:
         central_widget = QWidget()

@@ -83,7 +83,7 @@ def test_b3_synchronous_dispatch_does_not_block_threaded_cancel(qapp):
         observed.append(cancelled.wait(1))
 
     env.provider.hook = hook
-    env.pool.start = lambda job: job.run()
+    env.pool.start = env.pool.deliver
     env.adapter.advance()
     for thread in threads:
         thread.join(2)
@@ -275,7 +275,7 @@ def test_b2_uncertain_or_accepted_return_loss_never_resubmits(qapp, monkeypatch,
     job = submitted[0]
     assert job._submission_attempted and not job._submission_accepted
     # Only explicit physical return can resolve an uncertain submission.
-    job.run()
+    env.pool.deliver(job)
     drive(env, lambda: execution.retired)
     assert len(submitted) == len(env.provider.calls) == 1
 
@@ -381,7 +381,7 @@ def test_b3_all_synchronous_external_paths_release_authority_locks(qapp, monkeyp
             callback()
         assert not execution.physical_returned
     env.provider.hook = hook
-    env.pool.start = lambda job: job.run()
+    env.pool.start = env.pool.deliver
     env.adapter.advance()
     for thread in threads:
         thread.join(2)
@@ -409,7 +409,8 @@ def test_b3_qthreadpool_and_sqlite_provider_boundary(sqlite_store, qapp):
         thread.join(2)
     env.provider.hook = hook
     drive(env, lambda: execution.retired)
-    assert env.runner._thread_pool.waitForDone(2000)
+    from receipt_executor_helpers import drain_runner
+    assert drain_runner(env.runner, 2000)
     assert observed == [True, True] and len(env.provider.calls) == 1
     assert env.core.inspect(execution.ticket).semantic.state is TurnState.SUCCEEDED
 
@@ -490,7 +491,7 @@ def test_b3_returned_action_publication_loss_never_repeats_dispatch(qapp, monkey
             raise MemoryError("synthetic dispatch return publication loss")
         original(exact, name, value)
     monkeypatch.setattr(PersistenceChatExecution, "__setattr__", publish)
-    env.pool.start = lambda job: job.run()
+    env.pool.start = env.pool.deliver
     env.adapter.advance()
     assert execution.pending_action.returned and len(env.provider.calls) == 1
     for _ in range(3):
@@ -603,7 +604,7 @@ def test_shared_dispatch_return_flag_publication_redrives_from_action(qapp, monk
             raise MemoryError("synthetic dispatch return flag publication failure")
         original(exact, name, value)
     monkeypatch.setattr(PersistenceChatExecution, "__setattr__", publish)
-    env.pool.start = lambda job: job.run()
+    env.pool.start = env.pool.deliver
     for _ in range(3):
         env.adapter.advance()
     assert execution.pending_action.returned and not execution.dispatch_returned

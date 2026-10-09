@@ -109,6 +109,10 @@ class AppCloseCoordinator(QObject):
         self._last_persistence_observation = None
         self._queued_persistence_generation = None
         self._quit_committing = False
+        self._provisional_close_failed = False
+        self._final_close_authorized = False
+        self._final_window_closed = False
+        self._app_quit_invoked = False
         self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
         self._schedule_soon_callback = schedule_soon or _qt_schedule_soon
         self._schedule_later_callback = schedule_later or _qt_schedule_later
@@ -487,6 +491,7 @@ class AppCloseCoordinator(QObject):
             or self._shutdown_errors
             or self._observation_errors
             or self._registry_close_error
+            or self._provisional_close_failed
         )
 
     def _owner_retry_needed(self, owner: object | None, name: str) -> bool:
@@ -832,6 +837,8 @@ class AppCloseCoordinator(QObject):
     def _schedule_quit(self) -> None:
         if self._quit_scheduled or self._quit_requested:
             return
+        if self._provisional_close_failed and self._retry_scheduled:
+            return  # unrelated progress must not bypass the delayed failure retry
         if self._persistence is not None:
             if not self._final_ready():
                 self.schedule_reevaluation()
@@ -883,16 +890,34 @@ class AppCloseCoordinator(QObject):
             if not self._persistence_quit_still_ready():
                 self._defer_persistence_quit()
                 return
-            self._window.authorize_final_close()
+            if not self._final_close_authorized:
+                self._window.authorize_final_close()
+                self._final_close_authorized = True
             if not self._persistence_quit_still_ready():
                 self._defer_persistence_quit()
                 return
-            self._window.close()
+            if not self._final_window_closed:
+                closed = self._window.close()
+                if closed is False:
+                    raise RuntimeError("final window close declined")
+                self._final_window_closed = True
             if not self._persistence_quit_still_ready():
                 self._defer_persistence_quit()
                 return
             self._diagnostic_scheduled = self._retry_scheduled = False
+            self._provisional_close_failed = False
+            if self._about_to_quit_observed or self._app_quit_invoked:
+                return
+            self._app_quit_invoked = True
             self._app.quit()
+        except Exception:
+            # authorize/close may fail before or after their side effect. Their
+            # idempotent window contract permits recovery only while actual
+            # QApplication teardown has not begun. Never quit in a finally.
+            if not self._about_to_quit_observed and not self._app_quit_invoked:
+                self._defer_persistence_quit(schedule=False)
+                self._schedule_retry_if_needed()
+            logger.error("Provisional application close failed")
         finally:
             self._quit_committing = False
 
@@ -901,7 +926,7 @@ class AppCloseCoordinator(QObject):
                 and self._last_persistence_observation.obligation_generation
                 == self._queued_persistence_generation)
 
-    def _defer_persistence_quit(self) -> None:
+    def _defer_persistence_quit(self, *, schedule=True) -> None:
         self._quit_requested = False
         # QUIT_REQUESTED was provisional during callback-capable publication;
         # QApplication.quit has not been called. The optional barrier may revoke
@@ -912,7 +937,10 @@ class AppCloseCoordinator(QObject):
         if not self._registry_closed():
             blockers = self._merge_blockers(blockers, ("registry",))
         self._record_waiting(blockers or ("persistence.generation",))
-        self.schedule_reevaluation()
+        if schedule:
+            self.schedule_reevaluation()
+        else:
+            self._provisional_close_failed = True
 
     def _transition(self, target: AppCloseState) -> None:
         if target is self._state:
