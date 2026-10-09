@@ -145,6 +145,15 @@ def start(participant, harness):
     harness.scheduler.run_all()
 
 
+def wait_for_gui_tick(ticks):
+    # Windows timer delivery need not occur within a fixed 20ms sleep. Keep
+    # close held throughout and require actual event-loop progress by deadline.
+    deadline = monotonic() + 2
+    while not ticks and monotonic() < deadline:
+        QTest.qWait(5)
+    assert ticks, "Qt timer did not progress while close was held"
+
+
 def test_optional_absence_preserves_legacy_exactly_once(qapp):
     harness = make_harness(qapp)
     harness.coordinator.request_close()
@@ -398,7 +407,9 @@ def test_close_during_gui_event_loop_does_not_block(qapp):
     try:
         start(participant, harness)
         assert owner.store.entered.wait(2)
-        QTest.qWait(20)
+        assert participant._jobs[owner.store].thread.is_alive()
+        ticks.clear()
+        wait_for_gui_tick(ticks)
         assert ticks and not harness.app.quit_calls
         assert all(t == get_ident() for t in ticks)
     finally:
@@ -697,7 +708,9 @@ def test_gui_keeps_progress_while_close_waits_on_serial_lock(tmp_path, qapp):
     store._close_serial.acquire()  # independent fault: physical API waits
     try:
         start(participant, harness)
-        QTest.qWait(25)
+        assert participant._jobs[store].thread.is_alive()
+        ticks.clear()
+        wait_for_gui_tick(ticks)
         assert ticks and not harness.app.quit_calls and not store.observe().physically_closed
     finally:
         store._close_serial.release()
