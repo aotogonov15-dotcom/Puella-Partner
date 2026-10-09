@@ -69,6 +69,10 @@ recipient retention だけでは timer を回さない。外部で既存 core AP
 | pending_registry_retirements | exact execution/request retirement 未完 |
 | obligation_generation | preparation/entry/stop/progress 境界で進む session-local generation |
 
+shutdown latch の重複、閉鎖後に拒否した新規 preparation、retirement 完了後の空の
+advance は generation を進めない。quit callback の同じ canonical 操作への再入が
+新しい義務を作らない場合、終了判定を永久に失効させない。
+
 `pending_worker_count()==0` は adapter settlement の証明にならない。callback の
 正常帰還とその acknowledgement、worker finished、runner return、cleanup、registry
 release は別の責任。private delivery は configured executor だけが実行し、participant

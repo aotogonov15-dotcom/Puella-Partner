@@ -278,9 +278,9 @@ class PersistenceChatExecutionAdapter:
         fence: ChatExecutionFence, accepted_at_us: int | None = None,
     ) -> PersistenceChatExecution:
         with self._lock:
-            self._observation_generation += 1
             if self._shutdown:
                 raise PersistenceAdmissionClosed("adapter shutdown is latched")
+            self._observation_generation += 1
             if predecessor_resolved is not True:
                 raise ValueError("predecessor persistence dependency must already be resolved")
             if (type(request) is not ActivationOwnedChatRequest or type(submission) is not ChatSubmission
@@ -613,10 +613,12 @@ class PersistenceChatExecutionAdapter:
 
     def latch_shutdown(self) -> None:
         with self._observation_lock:
+            first_shutdown = not self._shutdown
             self._shutdown = True
             self._gate.close()
             self.owner.latch_shutdown()
-            self._observation_generation += 1
+            if first_shutdown:
+                self._observation_generation += 1
 
     def shutdown(self) -> None:
         self.latch_shutdown()
@@ -868,7 +870,9 @@ class PersistenceChatExecutionAdapter:
             with self._lock:
                 if self._driving:
                     return
-                self._observation_generation += 1
+                if (any(not e.retired for e in self._executions.values())
+                        or self._drive_owner[0] is not None or self._advance_requested):
+                    self._observation_generation += 1
                 self._drive_owner[0] = reservation
                 owned = True
             with self._lock:

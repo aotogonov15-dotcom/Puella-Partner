@@ -577,6 +577,27 @@ def test_duplicate_shutdown_and_notifications_keep_single_close_and_quit(qapp):
     assert owner.store.calls == harness.app.quit_calls == 1
 
 
+def test_settled_adapter_reentrant_shutdown_advance_and_rejected_prepare_allow_quit(qapp):
+    env = setup(ShutdownStore())
+    prepare(env)
+    participant, harness = compose(qapp, env.core, env.adapter)
+    callbacks = []
+    def duplicate_operations(state):
+        if state is AppCloseState.QUIT_REQUESTED:
+            before = env.adapter.observe_shutdown()
+            for _ in range(3):
+                env.adapter.shutdown()
+                env.adapter.advance()
+                with pytest.raises(PersistenceAdmissionClosed):
+                    prepare(env)
+            assert env.adapter.observe_shutdown() == before
+            callbacks.append(state)
+    harness.coordinator.state_changed.connect(duplicate_operations)
+    start(participant, harness)
+    wait_for(participant, harness, lambda: harness.app.quit_calls == 1)
+    assert callbacks == [AppCloseState.QUIT_REQUESTED] and env.store.close_calls == 1
+
+
 def test_temporary_sqlite_terminal_commit_precedes_owner_thread_close(tmp_path, qapp, monkeypatch):
     from app.services import conversation_store as storage
     close_threads, release_threads = [], []
