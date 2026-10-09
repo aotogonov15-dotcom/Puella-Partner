@@ -36,6 +36,10 @@ ticket core は C1B/C1C と pure builder の上で論理所有権を実装する
 
 ## Phase C/D の実行基盤
 
+ChatWorkerRunner の original / continuation delivery の supported execution boundary は [ADR-0005](decisions/0005-pool-delivery-execution-boundary.md) の B案に従う。delivery は runner-private physical execution object であり、runner-configured executor だけが実行する。同期 `start(job) → job.run()` と非同期 QThreadPool の両方を support する。callback/observer/adapter/将来の MainWindow は canonical handle / receipt / observation を使い、private runnable や bound `run` を取得・保持・再公開して直接実行しない。private introspection/capture による direct-run counterexample は out-of-contract とし、その多重実行・physical-return semantics は保証しない。Python object の security isolation ではない。
+
+`on_terminal` は mutable な execution record と frozen decision を受け取る。callback の帰還や通知、cancel/shutdown/advance は queued/active delivery の実帰還を証明せず、registration/submission frame、帰還 publication、exact map release、invocation/cleanup と generation の物理条件を維持する。詳細は [adapter の boundary](persistence-chat-execution.md#pool-delivery-execution-boundaryb案) を参照する。ADR-0001〜0004 の authority/storage/retry/semantic 契約と default app 非統合は変更しない。
+
 - `ActivationId` が実行権限の基礎であり、受理済み `CharacterActivationPlan` の入力は不変。Chat は exact `ActivationOwnedChatRequest` と registry、worker、provider-entry gate によって認可される。provider-entry と stop/fence は順序付けられ、古い callback は新 request を操作できない。
 - request の論理 terminal と worker の物理帰還は別。`finished` signal だけでは runner の帰還や exact record の回収を証明しない。
 - `CharacterSession` と TTS `Runtime` の寿命は異なる。Product Speech は受理済み request/voice の provenance を要する。Runtime は zero-or-one の Character LoRA を不変に保持し、別 adapter へその場で切り替えない。

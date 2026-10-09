@@ -27,6 +27,16 @@ event loop は `advance()` を繰り返し呼ぶ。処理は nonblocking で、`
 
 store close、Session、TTS、Speech start authority、AppClose、QApplication.quit は adapter が所有しない。raw delta は Speech start permit ではない。callback は caller の event loop から `advance()` 中に呼ばれ、本文を含まない terminal decision を通知する。callback が例外を返せば同じ decision を再配送するため、受領側は重複に対応する。
 
+## Pool Delivery Execution Boundary（B案）
+
+[ADR-0005](decisions/0005-pool-delivery-execution-boundary.md) により、runner が生成する original / continuation delivery は runner-private physical execution object とし、実行権限を runner-configured executor に限定する。executor は同期・非同期の両方を support し、configured `start(job)` 内の `job.run()` は正規配送である。
+
+`on_reserved(handle)` と `execution_completed(handle)` は exact handle、`on_terminal(execution, decision)` は mutable な `PersistenceChatExecution` と frozen decision、continuation `can_run()` は引数なしである。callback/observer/adapter/MainWindow は canonical handle、registration receipt、owner observation と recovery API を使う。handle/receipt の documented public surface に physical runnable getter はない。callback が immutable value だけを受け取るという契約ではない。
+
+private `_candidate` / `_owner` / runner maps の introspection や executor からの private-object capture により delivery または bound `run` を取得・保持・再公開し、外部 callback が直接実行することは unsupported / out-of-contract である。旧 direct submitted-runnable counterexample はこの分類とし、その多重実行・physical-return semantics は保証しない。Python object に対する security isolation や private access の完全隔離ではなく supported API contract である。
+
+以下の delivery entry/return/settlement の保証は、この executor boundary 内に適用する。callback 帰還、notification、cancel/shutdown/advance は queued/active delivery の実帰還を代替しない。同期配送でも submission/registration frame、completion publication、map release、accepted invocation と allocation cleanup の責任を独立して回収する。old handle/notification/delivery return を current generation に適用しない。将来の MainWindow にも private runnable/bound `run` を渡さず、default application と AppClose への統合は後続のままとする。
+
 ## Snapshot と provider result
 
 adapter は core の original snapshot を一度だけ exact object として bind する。provider builder は canonical order の historical user/assistant pairs と最後の accepted current user、accepted instructions のみを使う。SQLite、現在 profile、UI history／editor を再取得しない。後続の DB mutation や profile/input 変更は snapshot を変更しない。
@@ -188,9 +198,11 @@ generic CANCELLED、`OpenAIChatServiceCancelled`、cooperative stop flag は use
 
 Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す。明示 `ChatWorkerDispatchRejected` は未受理の事実であり、一般 exception／return loss は未受理を証明しない。後者では handle/runnable を保持し、stop を要求して実帰還まで追跡する。不明な dispatch が実帰還を示さない場合は physical pending のままとする。
 
-worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
+worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。supported executor 配送中の canonical callback 再入／並行 observation は外側 delivery の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_pool_delivery_execution_boundary.py` は ADR-0005 の callback payload / public API surface、同期 executor、実 QThreadPool の canonical observation と stop/advance、generation isolation、production dependency を検証する。以下の既存 fault-injection coverage はすべて維持する。private job/map/slot を使う diagnostic probe は public API 契約の証拠とは区別し、外部 callback による private submitted runnable の direct run を support する根拠にはしない。
 
 `tests/test_persistence_chat_callback_delivery.py` は実 QThreadPool の唯一 thread を別 job で塞ぎ、queue 内 original の callback getter/lock failure、cancel/shutdown/反復 advance、entry 未受理／受理済みの両方で owner と未帰還 fact を保持することを検証する。callback frame/getter/lock/return と actual delivery の overlap、cancel/shutdown/並行 advance、block 解除後の settlement、continuation の独立 generation と旧世代の遅延帰還、request ID 再利用も実 pool で検証する。accepted delivery の重複 submit、provider の重複呼出し、permanent pending を許さない。
 
