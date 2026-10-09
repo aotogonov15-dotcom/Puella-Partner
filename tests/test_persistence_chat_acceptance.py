@@ -21,7 +21,7 @@ def test_n1_postcommit_nested_runner_preserves_invocation(qapp, monkeypatch):
         assert not any(lock._is_owned() for lock in locks)
     env.provider.hook = outside_locks
     env.adapter.advance()
-    job = env.pool.jobs[0]
+    job = env.runner._executions[execution.handle.identity][1]
     original = env.store.provider_entry_guard
     armed = [True]
 

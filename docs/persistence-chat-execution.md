@@ -22,7 +22,7 @@ event loop は `advance()` を繰り返し呼ぶ。処理は nonblocking で、`
 | TurnPersistenceOwner | initial/terminal の論理保存責任、validated evidence、original snapshot、semantic first-winner、frozen payload、retry／reconciliation、storage physical observation |
 | ChatWorkerControl | stop/global gate/exact activation の runtime provider-entry commit |
 | ChatWorker | snapshot 専用 provider path、typed event の volatile mailbox。claim／受領失敗時に同じ event を保持 |
-| ChatWorkerRunner | runner registration の受理証拠と exact handle、registration/submission frame と worker.run の物理帰還 |
+| ChatWorkerRunner | runner registration の受理証拠と exact handle、registration/submission frame、exact accepted pool delivery と worker.run の独立した物理帰還 |
 | ConversationStore | storage admission、SQLite/QThread、canonical result/history、delivery／retirement |
 
 store close、Session、TTS、Speech start authority、AppClose、QApplication.quit は adapter が所有しない。raw delta は Speech start permit ではない。callback は caller の event loop から `advance()` 中に呼ばれ、本文を含まない terminal decision を通知する。callback が例外を返せば同じ decision を再配送するため、受領側は重複に対応する。
@@ -111,19 +111,21 @@ guard exit が provider call より前に失敗した accepted invocation は、
 
 元 runnable と invocation continuation の `run()` も、active publication と run guard exit を同じ finally で保護する。guard exit failure による未呼出し帰還は、元 runnable なら exact worker の未開始 cleanup、continuation なら同じ accepted invocation の次の delivery へ接続する。adapter driver、runner registration/submission は既存の frame 帰還 model を維持する。entry coordination と semantic mailbox drain は flag の set/clear を guard 内の try/finally で完了してから guard を出るため、guard exit failure だけで active flag を残さない。admission leaf の commit slot は frame owner ではなく、既存 ADR-0004／runtime acceptance duty の証拠である。
 
-accepted pool delivery の physical-return accounting は、frame owner acquisition より前に開始する。各 runnable/job は構築時に exact handle/worker と帰還 slot を固定し、job object とその一回限りの entry token が delivery generation を識別する。`run()` の先頭の保護 scope で built-in deque の token を取得してから、control getter、getter 内 lock、runner の run-owner lock、guard exit、body publication へ進む。帰還 fact は owner 未取得でも finally の固定長 slot 書込みで確定し、allocation、runner/control/adapter lock、exception 構築、callback 成功を要求しない。slot/interpreter 自体の破損は既存の process 内 recovery の対象外である。
+callback / observation frame と accepted pool delivery frame は別の identity と寿命を持つ。original の registration/observation job (`_TrackedChatRunnable`) は pool に渡さず、構築時に結び付けた別の exact runnable (`_AcceptedChatDelivery`) だけを submit する。observation job の `run()` は control getter を観測するだけであり、delivery entry token / return slot を取得・返却・確定しない。callback の正常帰還、getter/lock failure、cancel/shutdown、completion notification は、queue 内の runnable の entry/return を証明しない。
+
+accepted pool delivery の physical-return accounting は、frame owner acquisition より前に開始する。exact runnable instance とその一回限りの entry token が submission generation を識別し、registration job、handle、worker と同じ execution に構築時から固定する。pool call の受理または受理不明後に instance を置き換えない。actual runnable の `run()` だけが、その generation の entry token を取得してから control getter、getter 内 lock、run-owner lock、guard exit、body publication へ進む。duplicate は同じ exact generation が既に actual entry/return 済みという fact で判定し、callback ownership を判定根拠にしない。帰還 fact は owner 未取得でも actual runnable の finally が固定長 slot へ確定し、allocation、runner/control/adapter lock、exception 構築、callback 成功を要求しない。slot/interpreter 自体の破損は既存の process 内 recovery の対象外である。
 
 | Delivery fact | 他の事実との区別と settlement |
 |---|---|
 | `DELIVERY_ACCEPTED` | pool call の受理。`RUNNABLE_ENTERED` や owner acquisition を証明しない。 |
-| `RUNNABLE_ENTERED` | exact delivery が entry token を取得した。owner 未取得の実行中 delivery も map に保持し、duplicate callback に token を渡さない。 |
+| `RUNNABLE_ENTERED` | exact accepted runnable instance が entry token を取得した。owner 未取得の実行中 delivery も map に保持する。callback/observation はこの token を持たない。 |
 | `FRAME_OWNER_ACQUIRED` | run-owner guard 内の active publication。delivery lifetime の開始ではない。 |
 | `FRAME_BODY_STARTED` | worker/continuation body への publication。provider call-start とは別である。 |
 | `RUNNABLE_PHYSICALLY_RETURNED` | owner 未取得の failure も含む exact delivery の帰還 fact。元 delivery の再 submit/run は禁止。 |
 | `RETURN_PUBLICATION_SETTLED` | completion/pending publication と submission/registration frame の cleanup が成立した。failure は同じ帰還 fact から再駆動する。 |
 | `MAP_OWNER_RELEASED` | exact map entry の解放。古い job の帰還を新しい job/generation、別 worker、再利用 request ID に適用しない。 |
 
-control getter が正常に true を返す既存の同一 thread entry-scope callback は pool の unlocked delivery ではなく、entry token を戻して外側の coordination に合流する。その getter/lock/exit 自体の failure はこの正常 callback 判定を成立させず、帰還 fact を保持する。owner 未取得の failure は fallible な map publication を後続の canonical recovery に任せる。continuation が未呼出しで帰還しても runtime ACCEPTED responsibility は残り、同じ worker の次の独立 delivery generation へ接続する。元 delivery の owner 前帰還時点で invocation が既に ASSIGNED/STARTED なら、worker.run 未呼出しの事実だけで snapshot/resource cleanup を行わず、その accepted duty の帰還後に既存 cleanup を行う。
+callback/observation の failure だけでは delivery return publication / settlement へ進まない。actual runnable が entry coordination 中に同期配送された場合も、その exact delivery は物理帰還を保持する。actual delivery の owner 未取得 failure は帰還 fact を先に保持し、fallible な map publication を後続の canonical recovery に任せる。continuation は既存どおり各 job が独立した generation / entry / return slot を持ち、submission frame の帰還とは混同しない。continuation が未呼出しで帰還しても runtime ACCEPTED responsibility は残り、同じ worker の次の独立 delivery generation へ接続する。元 delivery の owner 前帰還時点で invocation が既に ASSIGNED/STARTED なら、worker.run 未呼出しの事実だけで snapshot/resource cleanup を行わず、その accepted duty の帰還後に既存 cleanup を行う。
 
 これらは process 内の機械的回復に限る。新 authority、reason、retry/recovery policy を追加せず、factory/provider/callback の lock-free boundary と first-winner を維持する。
 
@@ -189,6 +191,8 @@ Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す�
 worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。reserved runnable の同一 thread 再入／並行 duplicate run は外側 run の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+`tests/test_persistence_chat_callback_delivery.py` は実 QThreadPool の唯一 thread を別 job で塞ぎ、queue 内 original の callback getter/lock failure、cancel/shutdown/反復 advance、entry 未受理／受理済みの両方で owner と未帰還 fact を保持することを検証する。callback frame/getter/lock/return と actual delivery の overlap、cancel/shutdown/並行 advance、block 解除後の settlement、continuation の独立 generation と旧世代の遅延帰還、request ID 再利用も実 pool で検証する。accepted delivery の重複 submit、provider の重複呼出し、permanent pending を許さない。
 
 `tests/test_persistence_chat_delivery_return.py` は original の entry/getter/getter acquire/実 release 後 exit/owner acquire 前/owner acquire/owner exit/body publication と continuation の対応境界、cancel/shutdown/並行 recovery、ownerless active delivery と duplicate callback、反復 return publication/runner cleanup lock failure、古い continuation 世代の帰還、request ID 再利用、preaccepted original の invocation/snapshot retention、および実 QThreadPool delivery を検証する。
 

@@ -414,6 +414,8 @@ frame owner の activation は guaranteed return accounting の成立後に行�
 
 accepted runnable delivery の寿命は frame owner acquisition より前に始まる。exact job/generation の事前確保 entry/return slot は control getter と owner lock/guard exit を含む全 delivery work より先に有効になり、owner 未取得の帰還も lock/allocation/callback に依存せず記録する。実行中 ownerless delivery を早期回収せず、帰還済み delivery は再 submit せず publication/settlement 後に exact map owner を解放する。accepted invocation が残れば同じ worker/snapshot を次の canonical delivery へ保持し、古い世代の帰還 fact を新 delivery や再利用 request ID に流用しない。registration の受理証拠と runnable の帰還証拠は独立である。
 
+callback / observation frame は accepted pool delivery frame と別の identity / generation を持つ。original の observation job と pool 専用 runnable instance を分離し、callback は delivery entry/return slot を借用・返却しない。actual accepted runnable instance だけが自分の entry と physical return を確定する。callback getter/lock failure、cancel/shutdown、completion callback の帰還だけでは queued runnable を returned とせず、map owner と retirement barrier を維持する。continuation の各 job、registration/submission frame、adapter cleanup/callback action もそれぞれの exact 帰還 slot を保持する。generation は機械的な相関だけであり、runtime/provider/storage/semantic authority は与えない。
+
 ### Owner core の矛盾 latch と publication boundary
 
 positive な ownership／provenance／bundle／history／snapshot 矛盾は、判定 branch 内で exact な既存 attempt または ticket の `evidence_mismatch` slot を先に `True` にする。その後に typed exception を生成する。tracking 欠落時も attempt、部分 admission 時も admission が保持する exact attempt を使い、tracking と ticket は責任の継続中に同じ矛盾を保持する。新しい set／dict entry、diagnostic、exception、generation increment の成功を latch の前提にしない。`turn_evidence_mismatch()` はこの正の事実を例外生成なしで読み、core は機械的例外の後にも矛盾を認識する。通常の allocation／取得失敗だけでは slot を立てず、世代更新失敗も独立した fail-closed／redrive とする。

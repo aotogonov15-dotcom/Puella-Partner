@@ -125,7 +125,26 @@ class ChatWorkerExecutionHandle:
         self.dispatch_rejected = True
 
 
-class _TrackedChatRunnable(QRunnable):
+class _TrackedChatRunnable:
+    """Registration/observation job; it is never submitted to the pool.
+
+    Reentrant callbacks can observe entry coordination through this job, but
+    cannot enter or return its accepted delivery. The pool owns a separate
+    exact runnable instance for this worker/handle/submission generation.
+    """
+
+    def __init__(self, worker, handle, owner):
+        self._worker = worker
+        self._delivery = _AcceptedChatDelivery(worker, handle, owner)
+
+    def run(self) -> None:
+        # Observation failure/return has no delivery lifetime to publish.
+        # In particular it never borrows, restores, or writes a delivery slot.
+        self._worker.control.provider_entry_in_progress
+
+
+class _AcceptedChatDelivery(QRunnable):
+    """Only this exact pool runnable may claim/publish its physical return."""
     def __init__(
         self,
         worker: ChatWorker,
@@ -141,15 +160,14 @@ class _TrackedChatRunnable(QRunnable):
         self._returned = False
         self._return_fact = handle._runnable_return_fact
         self._frame_active = bytearray(1)
-        # One exact runnable is one delivery generation. The built-in pop
-        # claims its preallocated return slot without a coordination lock.
+        # This exact pool runnable is the submission generation. Observation
+        # jobs/frames have no entry token or write access to this return slot.
         self._delivery_entry = deque((self._return_fact,))
         self._delivery_entered = bytearray(1)
 
     @Slot()
     def run(self) -> None:
         frame = None
-        entry_callback = False
         owned = False
         try:
             try:
@@ -157,12 +175,10 @@ class _TrackedChatRunnable(QRunnable):
             except IndexError:
                 return  # active/returned delivery; duplicates own no return fact
             self._delivery_entered[0] = 1
-            # Protection precedes the getter, its lock/exit, and owner acquire.
-            # A successful true observation under the control RLock proves a
-            # same-thread entry callback, not the pool's unlocked delivery.
-            # Keep that callback from consuming the real delivery generation.
+            # Actual delivery accounting precedes getters/locks/publications.
+            # A synchronous delivery during entry coordination also physically
+            # returns; its unstarted worker/invocation duty is settled later.
             if self._worker.control.provider_entry_in_progress:
-                entry_callback = True
                 return
             # Observe control before taking _run_lock to avoid lock inversion.
             with self._run_lock:
@@ -177,16 +193,12 @@ class _TrackedChatRunnable(QRunnable):
             # never called it. Both retain publication/cleanup duties. The
             # worker's finished signal alone proves neither fact.
             if frame is not None:
-                if entry_callback:
-                    self._delivery_entered[0] = 0
-                    self._delivery_entry.append(frame)
-                else:
-                    frame[0] = 1  # ownerless return is also a physical fact
-                    self._frame_active[0] = 0
-                    # Ownerless entry failure may still be on a coordination
-                    # callback stack. Canonical recovery settles its map later.
-                    if owned:
-                        self._owner._execution_returned(self._handle)
+                frame[0] = 1  # ownerless return is also a physical fact
+                self._frame_active[0] = 0
+                # Ownerless entry failure retains the return independently of
+                # runner/control/adapter locks. Recovery settles its map later.
+                if owned:
+                    self._owner._execution_returned(self._handle)
 
 
 class ChatWorkerRunner(QObject):
@@ -380,12 +392,13 @@ class ChatWorkerRunner(QObject):
 
     def _submit_execution(self, handle, runnable) -> None:
         submit = self._thread_pool.start
+        delivery = runnable._delivery  # exact instance prepared before call-start
         try:
             handle._dispatch_attempted = True
         except Exception:
             handle._dispatch_attempted = False  # pool call has not been reached
             raise
-        call_external(handle._submission_call, submit, runnable)
+        call_external(handle._submission_call, submit, delivery)
 
     def reject_unstarted(self, handle: ChatWorkerExecutionHandle) -> None:
         """Settle a reserved handle only with positive no-dispatch evidence."""
@@ -511,7 +524,7 @@ class ChatWorkerRunner(QObject):
             if held is not None and held[0] is handle:
                 self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress")
             returned = (held is not None and held[0] is handle
-                        and (held[1]._return_fact[0] or handle.rejection_confirmed))
+                        and (held[1]._delivery._return_fact[0] or handle.rejection_confirmed))
         if returned:
             self._execution_returned(handle)
 
@@ -545,15 +558,15 @@ class ChatWorkerRunner(QObject):
         with self._lock:
             live = self._executions.get(handle.identity)
             if (live is None or live[0] is not handle
-                    or not (live[1]._return_fact[0] or handle.rejection_confirmed)):
+                    or not (live[1]._delivery._return_fact[0] or handle.rejection_confirmed)):
                 return
             if not self._recover_frame_locked(handle._registration_owner, handle, "_registration_in_progress"):
                 return
             # ACTIVE → rejection publication pending → completion publication
             # pending → settled → owner released. Already published facts are
             # acknowledgements even when their caller return was lost.
-            if live[1]._return_fact[0]:
-                live[1]._returned = True
+            if live[1]._delivery._return_fact[0]:
+                live[1]._delivery._returned = True
             if handle.rejection_confirmed and not handle.dispatch_rejected:
                 handle._mark_rejected()
             if not handle._completed.is_set():

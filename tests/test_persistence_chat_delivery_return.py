@@ -352,10 +352,11 @@ def test_late_original_return_isolated_from_reused_request_id(qapp, monkeypatch)
     assert len(env.provider.calls) == 1
 
 
-def test_entry_callback_getter_failure_keeps_return_and_defers_locked_publication(qapp, monkeypatch):
+def test_entry_callback_getter_failure_preserves_queued_delivery(qapp, monkeypatch):
     env = setup()
     execution = prepare(env)
     job = submitted(env, execution, monkeypatch, "original")
+    observation = env.runner._executions[execution.handle.identity][1]
     notified = []
     def completion(handle):
         assert handle is execution.handle
@@ -371,14 +372,14 @@ def test_entry_callback_getter_failure_keeps_return_and_defers_locked_publicatio
             if execution.control.provider_entry_committed:
                 install_fault(monkeypatch, execution, job, "original", "getter")
                 with pytest.raises(MemoryError):
-                    job.run()
-                assert job._return_fact[0] and not job._frame_active[0]
+                    observation.run()
+                assert not job._return_fact[0] and not job._delivery_entered[0]
                 assert not notified and not execution.handle.is_completed()
     monkeypatch.setattr(env.store, "provider_entry_guard", callback)
     assert env.adapter.enter(execution)
-    env.pool.run()  # duplicate cannot restart this physically returned delivery
+    env.pool.run()  # only the accepted delivery now enters and returns
     finish(env, execution)
-    assert len(env.provider.calls) == 1 and len(notified) == 2
+    assert len(env.provider.calls) == 1 and len(notified) == 1
 
 
 @pytest.mark.parametrize("stage", ["original", "continuation"])

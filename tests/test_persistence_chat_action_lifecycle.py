@@ -420,14 +420,14 @@ def test_c3_outcome_publication_failure_keeps_normal_return(qapp, monkeypatch, s
 
 @pytest.mark.parametrize("stage", ["runner", "continuation"])
 def test_c3_runnable_return_fact_precedes_returned_publication(qapp, monkeypatch, stage):
-    from app.workers.chat_worker_runner import _TrackedChatRunnable
+    from app.workers.chat_worker_runner import _AcceptedChatDelivery
     env = setup()
     execution = prepare(env)
     if stage == "continuation":
         pending_handoff(env, execution, monkeypatch)
     env.adapter.advance()
     job = env.pool.jobs[0]
-    cls = _TrackedChatRunnable if stage == "runner" else _InvocationContinuation
+    cls = _AcceptedChatDelivery if stage == "runner" else _InvocationContinuation
     original = cls.__setattr__
     armed = [True]
     def publish(runnable, name, value):
@@ -545,14 +545,14 @@ def test_shared_runner_registration_reservation_is_recoverable(qapp, monkeypatch
 @pytest.mark.parametrize("stage", ["runner", "continuation"])
 @pytest.mark.parametrize("after_publication", [False, True])
 def test_shared_runnable_entry_publication_failure_reaches_cleanup(qapp, monkeypatch, stage, after_publication):
-    from app.workers.chat_worker_runner import _TrackedChatRunnable
+    from app.workers.chat_worker_runner import _AcceptedChatDelivery
     env = setup()
     execution = prepare(env)
     if stage == "continuation":
         pending_handoff(env, execution, monkeypatch)
     env.adapter.advance()
     job = env.pool.jobs[0]
-    cls, target = (_TrackedChatRunnable, "_run_started") if stage == "runner" else (_InvocationContinuation, "_started")
+    cls, target = (_AcceptedChatDelivery, "_run_started") if stage == "runner" else (_InvocationContinuation, "_started")
     original = cls.__setattr__
     def publish(runnable, name, value):
         if runnable is job and name == target and value:
@@ -597,18 +597,18 @@ def test_c2_accepted_submission_publication_failure_never_resubmits(qapp, monkey
 
 
 def test_shared_unstarted_worker_cleanup_keeps_runner_publication_owner(qapp, monkeypatch):
-    from app.workers.chat_worker_runner import _TrackedChatRunnable
+    from app.workers.chat_worker_runner import _AcceptedChatDelivery
     env = setup()
     execution = prepare(env)
     env.adapter.advance()
     job = env.pool.jobs[0]
-    original = _TrackedChatRunnable.__setattr__
+    original = _AcceptedChatDelivery.__setattr__
     armed = [True]
     def publish(runnable, name, value):
         if runnable is job and value and (name == "_run_started" or name == "_returned" and armed[0]):
             raise MemoryError("synthetic unstarted worker and runner publication failure")
         original(runnable, name, value)
-    monkeypatch.setattr(_TrackedChatRunnable, "__setattr__", publish)
+    monkeypatch.setattr(_AcceptedChatDelivery, "__setattr__", publish)
     with pytest.raises(MemoryError):
         env.pool.run()
     env.adapter.cancel(execution)

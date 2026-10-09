@@ -149,7 +149,7 @@ def test_r1_inner_commit_preserves_exact_assignment(qapp, monkeypatch, fault):
                 assert env.core.provider_entered(execution.ticket)
                 assert execution.invocation_phase is InvocationPhase.ASSIGNED
                 if fault == "runner":
-                    env.pool.jobs[0].run()
+                    env.runner._executions[execution.handle.identity][1].run()
                     assert not execution.handle.is_completed()
                 elif fault in ("stop", "shutdown"):
                     revoke(env, execution, fault)
