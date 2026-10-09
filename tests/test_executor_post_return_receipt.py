@@ -291,6 +291,42 @@ def test_bare_async_executor_fails_before_admission(qapp):
     assert calls == []
 
 
+def test_real_main_window_legacy_send_waits_for_executor_cleanup(qapp, monkeypatch):
+    from test_app_close_coordinator import make_activated_window
+    calls = []
+    class Service:
+        accepts_new_requests = True
+        def generate_reply_with_metrics(self, user_text, **kwargs):
+            calls.append(user_text)
+            return OpenAIChatResult("legacy synthetic reply", ChatTimingMetrics())
+    window = make_activated_window(chat_service=Service())
+    runner = window._thread_pool
+    backend = runner._get_executor()
+    publish = backend._publish_cleanup
+    held = [True]
+    def pending(ticket):
+        if held[0]:
+            raise MemoryError("synthetic cleanup publication delay")
+        return publish(ticket)
+    monkeypatch.setattr(backend, "_publish_cleanup", pending)
+    try:
+        window.message_input.setText("legacy synthetic input")
+        window.send_current_message()
+        eventually(lambda: "legacy synthetic reply" in window.history_edit.toPlainText())
+        assert calls == ["legacy synthetic input"]
+        assert not window.chat_quiescent and not runner.all_executions_completed()
+        assert backend.observe_shutdown().pending_cleanup == 1
+        held[0] = False
+        eventually(lambda: window.chat_quiescent)
+        assert runner.all_executions_completed() and backend.observe_shutdown().settled
+        assert calls == ["legacy synthetic input"]
+    finally:
+        held[0] = False
+        assert drain_runner(runner)
+        window.authorize_final_close()
+        window.close()
+
+
 def test_threaded_progress_survives_foreign_qt_wrapper_failure(qapp, monkeypatch):
     env = setup()
     execution = prepare(env)

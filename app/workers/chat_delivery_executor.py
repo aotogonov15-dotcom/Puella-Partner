@@ -22,6 +22,21 @@ class Acceptance(str, Enum):
     REJECTED = "rejected"
 
 
+class _CleanupPhase(str, Enum):
+    READY = "ready"
+    DELETING = "deleting"
+    UNKNOWN = "unknown"
+    DELETED = "deleted"  # retained lifetime evidence; publication still pending
+    COMPLETE = "complete"
+
+
+@dataclass(eq=False)
+class _ResourceCleanup:
+    phase: _CleanupPhase = _CleanupPhase.READY
+    resource: object = field(default=None, repr=False)
+    delete_committed: bool = False
+
+
 class ExecutorCapacity(RuntimeError):
     """No reservation/acceptance occurred; an existing duty can wait."""
 
@@ -107,6 +122,9 @@ class _Ticket:
     pool: object = field(default=None, repr=False)
     observer: Thread | None = field(default=None, repr=False)
     cleanup_done: bool = False
+    cleanup_active: bool = False
+    pool_cleanup: _ResourceCleanup = field(default_factory=_ResourceCleanup, repr=False)
+    target_cleanup: _ResourceCleanup = field(default_factory=_ResourceCleanup, repr=False)
     drained: bool = False
 
 
@@ -252,14 +270,89 @@ class ReceiptExecutor:
 
     def _dispose(self, ticket):
         # Only after external drain and observer termination. No blocking join.
-        if ticket.pool is not None:
-            shiboken6.delete(ticket.pool)
-            ticket.pool = None
-        if ticket.target is not None:
-            shiboken6.delete(ticket.target)
-            ticket.target = None
-        ticket.observer = ticket.notify = None
         with self._lock:
+            if ticket.cleanup_done or ticket.cleanup_active:
+                return  # reentry joins the exact in-flight cleanup, never deletes
+            ticket.cleanup_active = True
+            self._generation += 1
+        try:
+            if not self._dispose_resource(ticket.pool_cleanup, ticket.pool):
+                return
+            if not self._dispose_resource(ticket.target_cleanup, ticket.target):
+                return
+            self._publish_cleanup(ticket)
+        finally:
+            with self._lock:
+                for cleanup in (ticket.pool_cleanup, ticket.target_cleanup):
+                    if cleanup.phase is _CleanupPhase.DELETING:
+                        cleanup.phase = _CleanupPhase.UNKNOWN
+                        self._generation += 1
+                ticket.cleanup_active = False
+
+    def _dispose_resource(self, cleanup, resource):
+        with self._lock:
+            if cleanup.phase is _CleanupPhase.COMPLETE:
+                return True
+            invoke = cleanup.phase is _CleanupPhase.READY
+            if invoke:
+                cleanup.resource = resource  # exact wrapper survives caller return loss
+                if resource is None:
+                    cleanup.phase = _CleanupPhase.COMPLETE
+                    self._generation += 1
+                    return True
+        if invoke:
+            # A pre-existing invalid wrapper is not evidence of our deletion.
+            # Observation failure here is retryable: no delete was committed.
+            if not shiboken6.isValid(resource):
+                with self._lock:
+                    cleanup.phase = _CleanupPhase.UNKNOWN
+                    self._generation += 1
+                return False
+            with self._lock:
+                # Linearization point: after this, only lifetime observation and
+                # publication may be redriven, even if the call never returns.
+                cleanup.delete_committed = True
+                cleanup.phase = _CleanupPhase.DELETING
+                self._generation += 1
+            self._delete_resource(cleanup)  # Qt/destruction callbacks outside lock
+        if cleanup.phase in (_CleanupPhase.DELETING, _CleanupPhase.UNKNOWN):
+            # UNKNOWN without a committed delete cannot supply our proof.
+            if not cleanup.delete_committed:
+                return False
+            if shiboken6.isValid(cleanup.resource):
+                return False  # call outcome unknown; never blindly delete again
+            self._retain_deleted(cleanup)
+        self._publish_resource_cleanup(cleanup)
+        return cleanup.phase is _CleanupPhase.COMPLETE
+
+    @staticmethod
+    def _delete_resource(cleanup):
+        shiboken6.delete(cleanup.resource)
+
+    def _retain_deleted(self, cleanup):
+        # Same exclusively owned wrapper, after the deletion frame unwound.
+        # autoDelete=False / fixed pool membership exclude a second Qt owner.
+        with self._lock:
+            cleanup.phase = _CleanupPhase.DELETED
+            self._generation += 1
+
+    def _publish_resource_cleanup(self, cleanup):
+        with self._lock:
+            if cleanup.phase is _CleanupPhase.DELETED:
+                cleanup.phase = _CleanupPhase.COMPLETE
+                self._generation += 1
+
+    def _publish_cleanup(self, ticket):
+        # Retain references locally so releasing Python objects cannot invoke
+        # finalizers while holding the authority lock. Observer is already dead.
+        retained = (ticket.pool, ticket.target, ticket.observer, ticket.notify,
+                    ticket.pool_cleanup.resource, ticket.target_cleanup.resource)
+        with self._lock:
+            if (ticket.pool_cleanup.phase is not _CleanupPhase.COMPLETE
+                    or ticket.target_cleanup.phase is not _CleanupPhase.COMPLETE):
+                return
+            ticket.pool = ticket.target = ticket.observer = ticket.notify = None
+            ticket.pool_cleanup.resource = ticket.target_cleanup.resource = None
             ticket.cleanup_done = True
             self._generation += 1
 

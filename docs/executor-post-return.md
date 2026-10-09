@@ -41,6 +41,16 @@ receipt の成立は observer 自身の帰還を要求しない。通知 callbac
 
 runner と child QTimer の lifecycle owner は構築 thread に固定する。default composition では GUI thread で構築し、QObject を別 thread へ移動しない。worker/cancel/observer callback は Python thread ID の比較で scheduling を選び、Qt `currentThread()`/`QObject.thread()` の一時 wrapper を生成・親付けせず、GUI owner だけが resource を reap する。
 
+### Exact cleanup ownership（P1 修正）
+
+pool/runnable ごとに予約時から cleanup cell を保持し、`READY`（削除前）、`DELETING`（削除責任を確保済み）、`UNKNOWN`（呼出し・寿命証拠が不明）、`DELETED`（削除の寿命証拠を保持、公開待ち）、`COMPLETE`（個別公開済み）を区別する。exact wrapper と `delete_committed` は caller return より先に保持する。削除の線形化点は executor lock 内の `delete_committed=True` / `DELETING` への遷移であり、以後同じ対象に delete を再呼出ししない。
+
+ticket 全体の `cleanup_active` が pool と runnable の削除・証拠公開・最終公開を一つの実行責任へまとめる。実 QThreadPool の `destroyed` callback から runner recovery に同期再入しても実行中の owner へ合流する。Qt delete と寿命観測は lock 外で行い、pool/runnable/observer/notify の参照は両対象の公開と最終 cleanup 公開まで保持する。observer 自身の終了は従来どおり削除前の独立条件である。
+
+削除成功直後に primitive/helper の return または証拠公開を失った場合、確保済みの同じ削除責任と exact wrapper を再観測する。[Shiboken の delete/isValid 契約](https://doc.qt.io/qtforpython-6.11/shiboken6/shibokenmodule.html) に基づき、専有・parentless pool、固定 membership、`autoDelete=False`、外部削除・wrapper invalidation 禁止の supported path で、削除フレームが退出した後の wrapper invalidity を同じ実行の寿命証拠として保持する。`destroyed` signal や invalidity は delivery の帰還証明には使わない。wrapper の寿命観測が失敗する、まだ valid、または own delete の確保前から invalid なら cleanup pending のままとし、盲目的な再削除・settled・capacity release・quit を許さない。証拠公開の再駆動は削除を再実行しない。
+
+`tests/test_executor_cleanup_ownership.py` は実Qt検証を subprocess に隔離する。original/continuation、pool/runnable 双方の再入、native delete 直後の return loss、寿命証拠保持・個別/最終公開の failure、観測 failure と unknown outcome を検証する。未完 cleanup 中の owner/barrier と参照保持、回復後の exact receipt/generation、各対象の delete 一回、quit 一回を確認する。`tests/executor_cleanup_subprocess.py` の診断用 `--baseline` は指定旧HEADの disposal だけを読み出し、旧P1の access violation を隔離して再現できる（通常 pytest では実行しない）。UNKNOWN inspection のテストは storage close と receipt に加え、owner が保持する exact attempt の complete observation と pending physical work ゼロを待つ。意図的な owner settlement 遅延でも production の reconciliation 拒否を維持する。
+
 初期上限8は、既存の一件送信中心の composition に headroom を残しつつ、同時に所有する Qt worker/observer を最大各8へ制限する保守的な値である。最適 throughput 値を主張しない。固定長8 slot に RESERVED、未帰還、不明、cleanup pending、handoff 未完、conflict をすべて数え、隠れた executor queue は設けない。original の上限到達は submit 前の正の拒否。continuation の容量不足は同じ未呼出し義務を保持し、容量解放後に進める。accepted invocation の取消や成功扱いはしない。
 
 runner は50msから最大1sへ backoff する single-shot QTimer で通知喪失、receipt/ack/release publication、observer cleanup を再観測する。新しい submit は早い観測を予約できる。永久 pending/conflict は責任を保持し、有界 poll を行う。再観測は business write retry/budget を変更しない。終了 observer の観測が失敗した場合は、同じ pool の観測だけを再開する。observer 起動自体が永久に不明なら新 observer/target を重複起動せず BLOCKED を維持する。

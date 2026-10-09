@@ -752,13 +752,22 @@ def test_all_shutdown_latches_precede_reentrant_claim_callbacks(qapp):
     assert first.store.calls == second.store.calls == 1
 
 
-def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(tmp_path, qapp, monkeypatch):
+@pytest.mark.parametrize("owner_settlement_delayed", [False, True])
+def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
+        tmp_path, qapp, monkeypatch, owner_settlement_delayed):
     armed = [False]
     uncertain_commit(monkeypatch, armed)
     source = ConversationStore(app_root=tmp_path / "PuellaPartner")
     assert source.start().result(5).ready
     source.create_conversation(CreateConversationCommand(source.store_id, CID, "character", 100)).future.result(5)
     core = TurnPersistenceOwner(source)
+    settlement_held = [owner_settlement_delayed]
+    acknowledge = source.acknowledge_turn_result
+    def held_acknowledgement(*args, **kwargs):
+        if settlement_held[0]:
+            raise MemoryError("synthetic owner attempt settlement delay")
+        return acknowledge(*args, **kwargs)
+    monkeypatch.setattr(source, "acknowledge_turn_result", held_acknowledgement)
     armed[0] = True
     ticket = core.prepare(conversation_id=CID, character_id="character", user_text="synthetic input",
                           instructions="synthetic persona", request_owner=object(), accepted_at_us=101)
@@ -766,10 +775,26 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(tmp_pa
     inspector = None
     try:
         start(participant, harness)
-        wait_for(participant, harness, lambda: source.observe().physically_closed and bool(core.inspect(ticket).initial_receipts))
+        if owner_settlement_delayed:
+            wait_for(participant, harness, lambda: source.observe().physically_closed
+                     and bool(core.inspect(ticket).initial_receipts))
+            attempts = core.inspect(ticket).physical_attempts
+            assert not (attempts and all(attempt.complete for attempt in attempts))
+            inspector = ConversationStore(app_root=source._app_root)
+            with pytest.raises(ValueError, match="original attempt settlement"):
+                core.request_reconciliation(ticket, PersistenceOperation.INITIAL, inspector)
+            settlement_held[0] = False
+        def original_attempt_settled():
+            observation = core.inspect(ticket)
+            return (source.observe().physically_closed and bool(observation.initial_receipts)
+                    and bool(observation.physical_attempts)
+                    and all(attempt.complete for attempt in observation.physical_attempts)
+                    and core.observe().pending_physical_work == 0)
+        wait_for(participant, harness, original_attempt_settled)
         original = core.inspect(ticket).initial_receipts[0]
         assert original.attempt_durability is D.UNKNOWN and not harness.app.quit_calls
-        inspector = ConversationStore(app_root=source._app_root)
+        if inspector is None:
+            inspector = ConversationStore(app_root=source._app_root)
         assert not inspector.start_initial_inspection(source, original).result(5).ready
         assert inspector.phase is StoragePhase.INSPECTION
         database = source._app_root / "conversations/conversations.sqlite3"
@@ -783,6 +808,8 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(tmp_pa
         assert core.inspect(ticket).initial_receipts == (original,)
         assert not core.inspect(ticket).terminal_receipts and database.read_bytes() == before
     finally:
+        settlement_held[0] = False
+        core.advance()
         if inspector is not None:
             inspector.close()
         source.close()
