@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-10-09)
 
+帰還証明の契約は後続の [ADR-0006](0006-executor-owned-physical-return.md) で拡張した。configured-executor-only boundary と private delivery 非公開は維持する。executor-owned post-return receipt backend は未実装であり、F1/F2/F3 は未解決、storage-integrated AppClose feature branch は not merge-ready である。
+
 ## Context
 
 ChatWorkerRunner は original delivery と invocation continuation の実帰還を、worker finished、semantic terminal、submission frame の帰還、publication、map owner release から分離して追跡する。callback が private な submitted runnable または bound `run` を捕捉して直接呼ぶと、configured executor による actual delivery より先にその generation の entry token を取得できる。旧 direct submitted-runnable counterexample はこの経路を使っていた。
@@ -12,7 +14,7 @@ ChatWorkerRunner は original delivery と invocation continuation の実帰還�
 
 ### Supported API boundary
 
-runner が生成する original `_AcceptedChatDelivery` と continuation `_InvocationContinuation` は **runner-private physical execution object** である。その `run` の実行権限は **runner-configured executor** に限る。executor は同期でも非同期でもよい。例えば configured executor の `start(job)` がその場で `job.run()` を実行することは supported である。executor は受理した exact delivery の配送・実帰還を担当し、callback/observer へ runnable や bound `run` を再公開しない。
+runner が生成する original `_AcceptedChatDelivery` と continuation `_InvocationContinuation` は **runner-private physical execution object** である。その `run` の実行権限は **runner-configured executor** に限る。executor は同期でも非同期でもよい。例えば configured executor の `start(job)` がその場で `job.run()` を実行することは supported である。ADR-0006 により同期 executor も exact run の外側から帰還を証明し、非同期 executor は receipt protocol への適合を要する。bare `start(job)` だけでは十分ではない。executor は受理した exact delivery の配送・実帰還を担当し、callback/observer へ runnable や bound `run` を再公開しない。
 
 callback、observer、adapter、将来の MainWindow は canonical handle / receipt / observation API を使う。
 
@@ -36,7 +38,7 @@ private `_candidate`、handle `_owner`、runner maps、registration/observation 
 
 ### Physical return / settlement と generation
 
-supported executor 配送では exact delivery generation ごとに entry と実帰還を追跡する。queue 内・実行中の delivery を callback の帰還、getter failure、notification、cancel/shutdown/advance、worker finished、semantic first-winner だけで物理完了にしない。owner-before failure と guard-exit failure も実帰還 fact を保持し、publication/recovery/map release は別に完了させる。同期 executor で delivery が先に帰還しても、生存中 registration/submission frame の責任を先取りしない。
+supported executor 配送では exact delivery generation ごとに entry と実帰還を追跡する。ADR-0006 では accepted delivery の実行フレーム外にいる configured executor の観測 owner が exact post-return receipt を保持・提供する。runnable 内部 finally の slot、completion callback、map 削除、Future 完了、terminal COMMIT は代替証拠にならない。queue 内・実行中の delivery を callback の帰還、getter failure、notification、cancel/shutdown/advance、worker finished、semantic first-winner だけで物理完了にしない。owner-before failure と guard-exit failure も外側 receipt を要し、publication/recovery/map release は別に完了させる。同期 executor で delivery が先に帰還しても、生存中 registration/submission frame の責任を先取りしない。
 
 submission acceptance uncertainty / return loss は再 submit の根拠ではない。未呼出しの証明がある same duty のみ再駆動し、実 call 開始後に provider/worker を重複実行しない。未開始 continuation の帰還は既存 ACCEPTED invocation duty を消さず、独立した次 delivery generation へ接続する。old handle、old notification、old delivery return は current generation の帰還・ownership・settlement を証明しない。runner の帰還後も invocation、allocation cleanup、callback acknowledgement、core/storage retirement の責任が残れば execution は retirement しない。
 
@@ -44,11 +46,13 @@ submission acceptance uncertainty / return loss は再 submit の根拠ではな
 
 ## Consequences / MainWindow integration
 
-B案は既存 ownership と同期 executor support を維持し、runtime authority の新設や production 実装の変更を要しない。将来の MainWindow は canonical handle/receipt/observation を保持し、進捗通知後に exact owner/generation と全 barrier を再確認する。private runnable や bound `run` を UI callback、signal、adapter field、公開 getter に渡してはならない。default app integration と storage-integrated AppClose は後続のままである。
+B案の boundary canonicalization は既存 ownership と同期 executor support を維持し、runtime authority を新設しない。後続 ADR-0006 の receipt 契約への適合には別途 production 実装を要する。将来の MainWindow は canonical handle/receipt/observation を保持し、進捗通知後に exact owner/generation と全 barrier を再確認する。private runnable や bound `run` を UI callback、signal、adapter field、公開 getter に渡してはならない。現在 optional storage-integrated AppClose participant は実装済みだが、executor receipt barrier は未実装、default app の保存付き送信は disabled である。
 
 [ADR-0001](0001-activation-authority.md) の runtime authority、[ADR-0002](0002-physical-ownership.md) の logical/physical 分離、[ADR-0003](0003-persistence-orchestration.md) の first-winner・retry/reconciliation/storage policy、[ADR-0004](0004-allocation-call-start.md) の allocation call-start は変更しない。schema、semantic reason、保存方針も変更しない。
 
 ## Verification
+
+以下は既存 tests の対象範囲であり、run 自体の外側 post-return receipt や ADR-0006 適合を証明しない。正式 QThreadPool original/continuation の supported-path F1 は private direct-run misuse と別であり、既存 coverage を理由に解決済みとしない。
 
 [boundary tests](../../tests/test_pool_delivery_execution_boundary.py) は実 callback payload、handle/receipt public surface、同期 executor の original/continuation と exactly-once/reentry/return loss/cancel、実 QThreadPool の queued/active delivery と cancel/shutdown/advance、generation isolation、production AST dependency を固定する。
 

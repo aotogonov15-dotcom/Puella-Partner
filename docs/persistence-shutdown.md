@@ -5,7 +5,11 @@
 `MainWindow` の通常送信は legacy path のまま。Conversation 自動作成・選択、
 history UI、held request/draft、Speech body handoff、schema、R2/R3/B1/R5 は追加しない。
 ADR-0001〜0005 の authority、first-winner、retry、physical ownership、executor
-boundary を維持する。
+boundary を維持し、帰還証明は [ADR-0006](decisions/0006-executor-owned-physical-return.md)
+の承認済み契約で拡張する。executor receipt backend と barrier 接続、resource 上限は
+未実装、F1/F2/F3 は未解決、storage-integrated AppClose feature branch は not merge-ready、
+default persistence sending は disabled。以下の現行 participant API の説明は、
+ADR-0006 適合済みという保証ではない。
 
 ## Exact ownership と使用 API
 
@@ -21,6 +25,7 @@ shutdown 後は登録を変更できない。`AppCloseCoordinator(..., persisten
 | Participant | exact registration、Qt progress scheduling、観測の合成、exact close-job、body-free blocker 通知 |
 | TurnPersistenceOwner | semantic winner、initial/terminal、retry/非変更照合、history/receipt/unsaved body |
 | Adapter | worker、invocation、action/continuation、mailbox、callback acknowledgement、registry retirement |
+| Configured executor（ADR-0006、未実装） | exact ticket の acceptance/未帰還、retained receipt/handoff、observer/pool/runnable cleanup、resource 上限 |
 | ConversationStore | SQLite、connection/exclusive ownership、storage owner QThread の物理終了 |
 
 core の `storage_owners()` は関連する exact storage lifecycle owner の tuple を返す。
@@ -78,6 +83,28 @@ advance は generation を進めない。quit callback の同じ canonical 操�
 release は別の責任。private delivery は configured executor だけが実行し、participant
 から直接 run しない。
 
+## ADR-0006 の executor barrier（承認済み・未実装）
+
+accepted exact chat delivery の physical return は、その run frame 外にいる configured
+executor の観測 owner が証明する。runner は exact post-return receipt と既存独立責任の
+解消前に settled にせず、adapter aggregate は未帰還 ticket、acceptance uncertainty、
+receipt publication/handoff と executor cleanup を含める。AppClose は observer/pool/runnable
+の独立した cleanup と未完 evidence 責任も最終 quit barrier に含め、generation と全 owner
+を再確認する必要がある。現行 aggregate/API への具体的接続は未実装である。
+
+初期 Qt backend は single-delivery 専有 QThreadPool とし、exact runnable だけを投入、
+membership 固定、追加投入・accepted delivery の外部削除・再投入禁止、GUI 外で drain と
+actual entry/exact identity を確認する。resource 上限と saturation 時の fail-closed は必須
+だが、数値と scheduling policy は未決・未実装。証拠取得・保持・通知は observer 自身の
+cleanup と別であり、observer 帰還の確認を delivery receipt 公開の前提にして循環させない。
+
+semantic terminal、storage COMMIT、delivery return、observer cleanup は独立条件である。
+内部 finally、completion callback、Future 完了、map 削除、callback 帰還は receipt を代替
+しない。lost notification、delayed receipt、publication/acknowledgement return loss は
+retained evidence と同じ ticket で observe/recover し、duplicate submit しない。conflicting
+evidence は保持して fail closed。cancel/shutdown、timeout、永久 blocking で accepted/uncertain
+責任を破棄せず、不明をゼロ/成功へ変換しない。詳細は ADR-0006 を正本とする。
+
 ## Preclose drain と async close
 
 `PersistenceObservation.drained` は admission closed、logical/physical/handoff/private
@@ -85,6 +112,10 @@ retention の全ゼロ、retry/照合なしを要する。`settled` はそれに
 close を加える。通常 close の開始条件に `settled` を使わず、全登録 core の drained、
 全 adapter の settled と storage の未回収責任ゼロを再確認する。close 前に generation
 を再確認し、initial/terminal admission、retry、late evidence を先に drain する。
+
+上記は現行 close 開始 predicate である。ADR-0006 適合には executor receipt と未帰還・
+cleanup/evidence 責任を加える必要があり、現行 adapter の settled は内部 finally に
+依存するため supported-path F1 が残る。現行 boolean だけを安全終了の証明にしない。
 
 FAILED/INSPECTION/CLOSING の canonical storage owner は write admission が既に
 閉じているため、logical obligation が残っても mandatory physical close を進める。
@@ -105,6 +136,10 @@ physical observation が揃って settlement となる。正常 API 帰還後の
 positive な exception return と thread 実帰還を確認した失敗だけが、同じ job/store の
 canonical close を再駆動できる。受理不明の thread は保持し、duplicate launch しない。
 
+この close-job return は exact Python thread と storage lifecycle の証拠であり、
+original/continuation chat delivery の executor receipt とは別である。close-job/store の
+物理終了から chat 帰還を推定せず、chat receipt から storage close 完了も推定しない。
+
 ## Final quit と BLOCKED
 
 participant は core/adapter/store を double collect し、安定した共通区間が得られない
@@ -124,6 +159,9 @@ raw exception、秘密をログへ出さない。physical close 済みでも log
 通知/観測 failure、body retention、callback/retirement 未完なら safe exit としない。
 
 ## 検証と限界
+
+以下は現行 tests の範囲であり、ADR-0006 の receipt/backend/resource 上限と barrier
+接続の実装検証ではない。F1/F2/F3 は未解決であり、本 docs-only 正本化で解決済みにしない。
 
 `tests/test_persistence_shutdown.py` は fake owner/adapter と一時 SQLite で、各独立軸、
 late COMMIT、first-winner、NOT_MATERIALIZED retention、UNKNOWN/矛盾/inspection、

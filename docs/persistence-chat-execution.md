@@ -2,6 +2,8 @@
 
 `PersistenceChatExecutionAdapter` は、受理済み exact Chat request を initial 保存から provider 実行、semantic terminal、terminal 保存へ接続する。`main.py` と `MainWindow` の default composition では使用しない。ADR-0001〜0003 の authority、first-winner、original history、retry、物理責任を維持し、allocation の線形化点は [ADR-0004](decisions/0004-allocation-call-start.md) に従う。
 
+[ADR-0006](decisions/0006-executor-owned-physical-return.md) は accepted architecture decision であり、executor receipt backend と resource 上限、adapter aggregate／AppClose への接続は未実装である。F1/F2/F3 は未解決、storage-integrated AppClose feature branch は not merge-ready、default persistence sending は disabled。以下の現行 API／slot／tests の説明は、新しい post-return 契約への適合済み保証ではない。
+
 ## 呼出し契約
 
 呼出し側は `ActivationOwnedChatRequestRegistry` で受理済みの exact request、受理時の不変 `ChatSubmission`、READY store に対応する LIVE `Conversation`、捕捉した binding の `ChatExecutionFence` を渡す。`predecessor_resolved=True` は呼出し側ですでに先行 Turn の persistence dependency が解決済みであるという明示的な前提であり、adapter 内部に WAIT_PREDECESSOR_STORAGE、held request、draft、会話自動作成を実装しない。前提違反、失効 request、非 LIVE binding、非 READY store は preparation を拒否する。
@@ -22,20 +24,31 @@ event loop は `advance()` を繰り返し呼ぶ。処理は nonblocking で、`
 | TurnPersistenceOwner | initial/terminal の論理保存責任、validated evidence、original snapshot、semantic first-winner、frozen payload、retry／reconciliation、storage physical observation |
 | ChatWorkerControl | stop/global gate/exact activation の runtime provider-entry commit |
 | ChatWorker | snapshot 専用 provider path、typed event の volatile mailbox。claim／受領失敗時に同じ event を保持 |
-| ChatWorkerRunner | runner registration の受理証拠と exact handle、registration/submission frame、exact accepted pool delivery と worker.run の独立した物理帰還 |
+| ChatWorkerRunner | runner registration の受理証拠と exact handle、registration/submission frame、delivery と worker.run の独立追跡。ADR-0006 の executor receipt による settlement は未実装 |
+| configured executor（ADR-0006、未実装） | exact ticket の reservation/acceptance、run frame 外の post-return evidence、receipt 保持/照会/回復/ack、observer/pool/runnable cleanup と上限 |
 | ConversationStore | storage admission、SQLite/QThread、canonical result/history、delivery／retirement |
 
 store close、Session、TTS、Speech start authority、AppClose、QApplication.quit は adapter が所有しない。raw delta は Speech start permit ではない。callback は caller の event loop から `advance()` 中に呼ばれ、本文を含まない terminal decision を通知する。callback が例外を返せば同じ decision を再配送するため、受領側は重複に対応する。
 
 ## Pool Delivery Execution Boundary（B案）
 
-[ADR-0005](decisions/0005-pool-delivery-execution-boundary.md) により、runner が生成する original / continuation delivery は runner-private physical execution object とし、実行権限を runner-configured executor に限定する。executor は同期・非同期の両方を support し、configured `start(job)` 内の `job.run()` は正規配送である。
+[ADR-0005](decisions/0005-pool-delivery-execution-boundary.md) により、runner が生成する original / continuation delivery は runner-private physical execution object とし、実行権限を runner-configured executor に限定する。同期 executor は引き続き support し、configured executor 内の `job.run()` は正規配送である。ADR-0006 では帰還を exact run の外側から観測する責任も要し、非同期 injected executor は receipt protocol への適合を必須とする。bare `start(job)` のみの executor を無条件互換としない。
 
 `on_reserved(handle)` と `execution_completed(handle)` は exact handle、`on_terminal(execution, decision)` は mutable な `PersistenceChatExecution` と frozen decision、continuation `can_run()` は引数なしである。callback/observer/adapter/MainWindow は canonical handle、registration receipt、owner observation と recovery API を使う。handle/receipt の documented public surface に physical runnable getter はない。callback が immutable value だけを受け取るという契約ではない。
 
 private `_candidate` / `_owner` / runner maps の introspection や executor からの private-object capture により delivery または bound `run` を取得・保持・再公開し、外部 callback が直接実行することは unsupported / out-of-contract である。旧 direct submitted-runnable counterexample はこの分類とし、その多重実行・physical-return semantics は保証しない。Python object に対する security isolation や private access の完全隔離ではなく supported API contract である。
 
-以下の delivery entry/return/settlement の保証は、この executor boundary 内に適用する。callback 帰還、notification、cancel/shutdown/advance は queued/active delivery の実帰還を代替しない。同期配送でも submission/registration frame、completion publication、map release、accepted invocation と allocation cleanup の責任を独立して回収する。old handle/notification/delivery return を current generation に適用しない。将来の MainWindow にも private runnable/bound `run` を渡さず、default application の保存付き送信は後続のままとする。AppClose には optional participant を注入できる。
+delivery entry/return/settlement の契約は、この executor boundary 内に適用するが、現行 finally ベースの帰還証明には supported-path F1 が残る。callback 帰還、notification、cancel/shutdown/advance は queued/active delivery の実帰還を代替しない。同期配送でも submission/registration frame、completion publication、map release、accepted invocation と allocation cleanup の責任を独立して回収する。old handle/notification/delivery return を current generation に適用しない。将来の MainWindow にも private runnable/bound `run` を渡さず、default application の保存付き送信は後続のままとする。AppClose には optional participant を注入できる。
+
+## Executor-owned post-return receipt（承認済み・未実装）
+
+[ADR-0006](decisions/0006-executor-owned-physical-return.md) の A＋D に従い、accepted exact delivery の physical return は、その run frame 外にいる configured executor の観測 owner が証明する。runner は exact post-return receipt の検証・受領と既存独立責任の解消まで settled にしない。内部 finally、completion callback、map 削除、Future 完了、semantic terminal、terminal COMMIT は receipt の代替にならない。
+
+executor session、request/worker/handle binding、execution generation、ORIGINAL/CONTINUATION、delivery generation、exact ticket を固定する。reservation と execution acceptance は別であり、dispatch return loss 後は同じ ticket を observe/recover し、duplicate submit しない。positive な unaccepted evidence だけが rejection settlement を許す。duplicate receipt は冪等、stale は旧 ticket に限定、conflicting evidence は保持して fail closed とする。receipt の retained holder と exact recipient acknowledgement を回収可能にし、publication/ack return loss は同じ証拠へ合流する。通知は wakeup のヒントである。
+
+初期 real Qt backend は single-delivery 専有 QThreadPool。exact runnable のみ、membership 固定、追加投入・accepted delivery の外部削除・再投入禁止とし、GUI 外で drain と actual entry/exact identity を確認する。証拠取得・保持・通知は observer cleanup と分け、observer 自身の帰還を receipt 公開の前提にしない。observer/pool/runnable cleanup は独立した barrier 責任である。autoDelete/object destruction は共通帰還証拠にしない。
+
+resource 上限と saturation 時の fail-closed は必須だが、数値と scheduling policy は未決・未実装。cancel/shutdown や永久 blocking は accepted/uncertain ticket を消さず、証拠不明を成功にせず、timeout を discard consent にしない。adapter の aggregate と AppClose 最終 quit barrier に未帰還 ticket、receipt handoff、executor cleanup を含める接続も未実装である。詳細な責任と failure 規則は ADR-0006 を正本とする。
 
 ## Snapshot と provider result
 
@@ -76,7 +89,7 @@ allocation／registration と runtime commit の最終 exact admission leaf は�
 | ALLOCATED | snapshot／storage／registration の一時機械的例外後、advance は同じ exact worker から次の未完 stage へ戻る。二度目の factory は呼ばない。authority 喪失なら dispatch せず明示 cleanup の実帰還を待つ。 |
 | runner reservation／REGISTERED | opt-in `retain_registration` は pool 未呼出しを証明した `ChatWorkerRegistrationPending` と同じ handle を保持する。advance が `resume()` で最終 authority を確認し、未完 registration または dispatch へ進む。成立済み registration の field publication は繰り返さない。legacy start の rejection 契約は維持する。 |
 | dispatch accepted／uncertain | 同じ handle／runnable の実帰還と mailbox を回収する。一般 exception／return loss から再 submit しない。 |
-| runtime ACCEPTED／invocation ASSIGNED | 同じ slot から paired evidence／assignment を回収し、exact worker の invocation handoff を `_invoke()` へ接続する。元 runner の帰還後も未開始と証明できる handoff は、advance が同じ worker／handle の `continue_invocation()` delivery stage を予約する。worker.run／initial dispatch／registration／runtime commit を繰り返さない。delivery は既存 pool 上で authority lock の外から行い、一つの continuation をその実帰還まで保持する。 |
+| runtime ACCEPTED／invocation ASSIGNED | 同じ slot から paired evidence／assignment を回収し、exact worker の invocation handoff を `_invoke()` へ接続する。元 runner の帰還後も未開始と証明できる handoff は、advance が同じ worker／handle の `continue_invocation()` delivery stage を予約する。worker.run／initial dispatch／registration／runtime commit を繰り返さない。現行 delivery は既存 pool 上で authority lock の外から行うが、ADR-0006 適合には各 delivery の専有 backend と exact post-return receipt が必要である。 |
 | invocation STARTED／RETURNED | STARTED は再呼出し禁止。provider callable の帰還／例外と runner の物理帰還を別々に回収する。semantic／callback／retirement は同じ責任を再配送する。 |
 
 execution observation 内の mechanical evidence failure は authoritative rejection と区別して送出し、worker／handle を保持して同じ check を再駆動する。矛盾 latch は解除しない。allocation／commit／dispatch の acceptance が不明なら duplicate side effect と execution retirement を禁止し、canonical owner の責任を保持する。単なる進捗通知の不在や timeout を、未受理や物理帰還の証明にしない。
@@ -107,6 +120,8 @@ adapter の outermost progress driver も同じ帰還 slot を持つ。終了時
 
 ### Frame owner の activation と guard exit
 
+以下の内部 frame slot は現行 bookkeeping の説明であり、accepted runnable の run frame 外の post-return receipt ではない。delivery settlement には ADR-0006 の証拠を別途要する。
+
 frame ownership は guaranteed return accounting の成立後にのみ開始する。adapter の外部 action と accepted invocation delivery は、guard enter 前に exact frame の固定長帰還 slot を確保し、owner publication とその guard exit を含む scope 全体を `try/finally` で囲む。owner token は同じ帰還 slot の identity に bind する。lock の release 自体が成功してから `__exit__` が例外を出す場合も、finally の先頭で primitive slot に帰還を記録してから fallible な owner cleanup/publication を行う。owner を取得しなかった再入／early return は他の frame の帰還を記録しない。
 
 | Frame state | 観測と回収 |
@@ -119,11 +134,11 @@ frame ownership は guaranteed return accounting の成立後にのみ開始す�
 
 guard exit が provider call より前に失敗した accepted invocation は、帰還済み exact frame と call-start slot の未開始事実から `ASSIGNED` へ戻す。同じ runtime ACCEPTED responsibility、worker、ticket、original snapshot を維持し、runtime commit／worker.run を繰り返さず continuation delivery を行う。call-start 済みなら provider を再実行せず、exact physical return と semantic/cleanup 責任を回収する。acceptance uncertain は引き続き observation/BLOCKED の責任であり、未開始と推測しない。
 
-元 runnable と invocation continuation の `run()` も、active publication と run guard exit を同じ finally で保護する。guard exit failure による未呼出し帰還は、元 runnable なら exact worker の未開始 cleanup、continuation なら同じ accepted invocation の次の delivery へ接続する。adapter driver、runner registration/submission は既存の frame 帰還 model を維持する。entry coordination と semantic mailbox drain は flag の set/clear を guard 内の try/finally で完了してから guard を出るため、guard exit failure だけで active flag を残さない。admission leaf の commit slot は frame owner ではなく、既存 ADR-0004／runtime acceptance duty の証拠である。
+現行の元 runnable と invocation continuation の `run()` は、active publication と run guard exit を同じ finally で保護するが、この内部 slot は run 自体の post-return を証明しない。ADR-0006 では guard exit failure による未呼出しの場合も外側 receipt を待ち、元 runnable なら exact worker の未開始 cleanup、continuation なら同じ accepted invocation の次の delivery へ接続する。adapter driver、runner registration/submission の既存 frame bookkeeping と delivery の executor receipt は別である。entry coordination と semantic mailbox drain は flag の set/clear を guard 内の try/finally で完了してから guard を出る。admission leaf の commit slot は frame owner ではなく、既存 ADR-0004／runtime acceptance duty の証拠である。
 
 callback / observation frame と accepted pool delivery frame は別の identity と寿命を持つ。original の registration/observation job (`_TrackedChatRunnable`) は pool に渡さず、構築時に結び付けた別の exact runnable (`_AcceptedChatDelivery`) だけを submit する。observation job の `run()` は control getter を観測するだけであり、delivery entry token / return slot を取得・返却・確定しない。callback の正常帰還、getter/lock failure、cancel/shutdown、completion notification は、queue 内の runnable の entry/return を証明しない。
 
-accepted pool delivery の physical-return accounting は、frame owner acquisition より前に開始する。exact runnable instance とその一回限りの entry token が submission generation を識別し、registration job、handle、worker と同じ execution に構築時から固定する。pool call の受理または受理不明後に instance を置き換えない。actual runnable の `run()` だけが、その generation の entry token を取得してから control getter、getter 内 lock、run-owner lock、guard exit、body publication へ進む。duplicate は同じ exact generation が既に actual entry/return 済みという fact で判定し、callback ownership を判定根拠にしない。帰還 fact は owner 未取得でも actual runnable の finally が固定長 slot へ確定し、allocation、runner/control/adapter lock、exception 構築、callback 成功を要求しない。slot/interpreter 自体の破損は既存の process 内 recovery の対象外である。
+accepted pool delivery の accounting は、frame owner acquisition より前に開始する。exact runnable instance とその一回限りの entry token が現行 submission generation を識別し、registration job、handle、worker と同じ execution に構築時から固定する。pool call の受理または受理不明後に instance を置き換えない。actual runnable の `run()` が entry token を取得してから control getter、getter 内 lock、run-owner lock、guard exit、body publication へ進む。duplicate 判定に callback ownership を使わない。現行 finally は owner 未取得でも固定長 slot を記録するが、その時点はまだ run frame 内であり、physical return の確定証拠ではない。ADR-0006 の外側 executor receipt と internal entry/worker-call facts を照合して settlement する必要がある。slot/interpreter 自体の破損は既存の process 内 recovery の対象外である。
 
 | Delivery fact | 他の事実との区別と settlement |
 |---|---|
@@ -131,17 +146,17 @@ accepted pool delivery の physical-return accounting は、frame owner acquisit
 | `RUNNABLE_ENTERED` | exact accepted runnable instance が entry token を取得した。owner 未取得の実行中 delivery も map に保持する。callback/observation はこの token を持たない。 |
 | `FRAME_OWNER_ACQUIRED` | run-owner guard 内の active publication。delivery lifetime の開始ではない。 |
 | `FRAME_BODY_STARTED` | worker/continuation body への publication。provider call-start とは別である。 |
-| `RUNNABLE_PHYSICALLY_RETURNED` | owner 未取得の failure も含む exact delivery の帰還 fact。元 delivery の再 submit/run は禁止。 |
-| `RETURN_PUBLICATION_SETTLED` | completion/pending publication と submission/registration frame の cleanup が成立した。failure は同じ帰還 fact から再駆動する。 |
+| `RUNNABLE_PHYSICALLY_RETURNED` | ADR-0006 では owner 未取得の failure も含む外側 executor の exact post-return receipt を要する。現行 finally slot 単独では成立しない。元 delivery の再 submit/run は禁止。 |
+| `RETURN_PUBLICATION_SETTLED` | exact receipt の検証・受領、completion/pending publication と submission/registration frame の cleanup が成立した状態。failure は同じ retained evidence から再駆動する。新 receipt 接続は未実装。 |
 | `MAP_OWNER_RELEASED` | exact map entry の解放。古い job の帰還を新しい job/generation、別 worker、再利用 request ID に適用しない。 |
 
-callback/observation の failure だけでは delivery return publication / settlement へ進まない。actual runnable が entry coordination 中に同期配送された場合も、その exact delivery は物理帰還を保持する。actual delivery の owner 未取得 failure は帰還 fact を先に保持し、fallible な map publication を後続の canonical recovery に任せる。continuation は既存どおり各 job が独立した generation / entry / return slot を持ち、submission frame の帰還とは混同しない。continuation が未呼出しで帰還しても runtime ACCEPTED responsibility は残り、同じ worker の次の独立 delivery generation へ接続する。元 delivery の owner 前帰還時点で invocation が既に ASSIGNED/STARTED なら、worker.run 未呼出しの事実だけで snapshot/resource cleanup を行わず、その accepted duty の帰還後に既存 cleanup を行う。
+callback/observation の failure だけでは delivery return publication / settlement へ進まない。entry coordination 中の同期配送や owner 未取得 failure も、外側 executor が exact post-return evidence を保持し、fallible な map publication を後続の canonical recovery に接続する設計である。continuation の各 job は独立した generation / entry / executor ticket を持ち、submission frame の帰還とは混同しない。continuation が未呼出しで帰還しても runtime ACCEPTED responsibility は残り、receipt 確認後に同じ worker の次の独立 delivery generation へ接続する。元 delivery の帰還時点で invocation が既に ASSIGNED/STARTED なら、worker.run 未呼出しの事実だけで snapshot/resource cleanup を行わず、その accepted duty の帰還後に既存 cleanup を行う。外側 receipt の取得・保持・回収は現行実装にはない。
 
 これらは process 内の機械的回復に限る。新 authority、reason、retry/recovery policy を追加せず、factory/provider/callback の lock-free boundary と first-winner を維持する。
 
 ### Frame 帰還後の runner settlement
 
-同期 pool で runnable が先に帰還しても、registration/submission frame が生存する間は exact map owner を解放しない。frame 帰還と必要な completion/rejection publication の settlement を確認してから map release と lock 外の progress signal へ進む。rejection helper 自体が失敗した場合の既存 recovery boundary は維持する。帰還済み token の判定だけを行う read-only observation は field publication/callback を実行しない。
+同期 executor で runnable が先に帰還しても、registration/submission frame が生存する間は exact map owner を解放しない。ADR-0006 では accepted delivery の exact post-return receipt、frame 帰還と必要な completion/rejection publication の settlement を確認してから map release と lock 外の progress signal へ進む。未受理と正当に証明された rejection は未発生の runnable return を要求しない。rejection helper 自体が失敗した場合の既存 recovery boundary は維持する。read-only observation は field publication/callback を実行しない。
 
 recovery 中の authority 喪失は、invocation が未受理なら exact handle の未 dispatch rejection と同じ worker の cleanup/physical settlement へ接続する。既に runtime ACCEPTED の invocation は、一時 delivery/continuation rejection や後着 stop だけでは消滅せず、安全な再配送で同じ worker の未開始 duty を継続する。provider call は最大一回。これらは既存責任の機械的回復であり、runtime/storage/retry authority を追加しない。
 
@@ -198,9 +213,11 @@ generic CANCELLED、`OpenAIChatServiceCancelled`、cooperative stop flag は use
 
 Runner は `on_reserved` で dispatch 前に exact handle を adapter へ渡す。明示 `ChatWorkerDispatchRejected` は未受理の事実であり、一般 exception／return loss は未受理を証明しない。後者では handle/runnable を保持し、stop を要求して実帰還まで追跡する。不明な dispatch が実帰還を示さない場合は physical pending のままとする。
 
-worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。supported executor 配送中の canonical callback 再入／並行 observation は外側 delivery の物理帰還を先取りしない。event がなくても `runner_returned` を観測したら、既知 stop/shutdown を優先して core の worker_finished を呼ぶ。core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が揃ってから execution を回収する。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
+worker の finished event/signal、runner の物理帰還、invocation／allocation cleanup obligation は別。ADR-0006 では supported executor 配送中も exact receipt 前の runner settlement を禁止する。現行 `runner_returned` は内部 finally と handle/map settlement に依存するため、run frame 外の証明ではない。現行は event がなくてもこの field を観測して既知 stop/shutdown を優先し core の worker_finished を呼ぶが、receipt 適合と F1 の修正は未実装である。execution 回収には receipt と core retirement、全 physical obligation、mailbox の受領、terminal callback の受領、exact registry release が必要である。retirement/callback failure は同じ責任の再駆動であり、provider/write 再実行ではない。回収時に accepted input と snapshot/worker の重複本文参照を解放する。
 
 ## 検証と限界
+
+以下は現行 tests の対象範囲を記す。ADR-0006 の backend、resource 上限、外側 post-return receipt／shutdown barrier の実装検証ではなく、F1/F2/F3 の解決を証明しない。下記の過去の修正ラベル（settlement tests の F1/F2 等）と、現在未解決の findings を同一視しない。
 
 `tests/test_pool_delivery_execution_boundary.py` は ADR-0005 の callback payload / public API surface、同期 executor、実 QThreadPool の canonical observation と stop/advance、generation isolation、production dependency を検証する。以下の既存 fault-injection coverage はすべて維持する。private job/map/slot を使う diagnostic probe は public API 契約の証拠とは区別し、外部 callback による private submitted runnable の direct run を support する根拠にはしない。
 
@@ -231,3 +248,5 @@ worker の finished event/signal、runner の物理帰還、invocation／allocat
 ## Optional shutdown composition
 
 `latch_shutdown()` は callback-free に new preparation/provider entry と core admission を閉じる。`shutdown()` が canonical claim と cooperative stop を行う。`observe_shutdown()` は本文を含まない typed aggregate で、preparation uncertainty、allocated/registered worker、action/continuation、invocation/evidence、mailbox、terminal callback acknowledgement、physical cleanup、registry retirement と generation を分ける。読み取り時に advance/acknowledgement を行わない。`pending_worker_count()==0` だけでは settlement としない。具体的な終了順序と async close は [participant 契約](persistence-shutdown.md) に記す。private delivery の configured-executor boundary と core の policy は変更しない。
+
+ADR-0006 の aggregate はさらに未帰還 executor ticket、receipt handoff と observer/pool/runnable cleanup を含める必要がある。現行 aggregate のゼロだけでは新契約の settlement を保証せず、この拡張は未実装である。close-job の thread return は chat delivery の receipt を代替しない。
