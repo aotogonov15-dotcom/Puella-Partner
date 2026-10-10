@@ -753,8 +753,9 @@ def test_all_shutdown_latches_precede_reentrant_claim_callbacks(qapp):
 
 
 @pytest.mark.parametrize("owner_settlement_delayed", [False, True])
+@pytest.mark.parametrize("close_delay", ["none", "wrapper_return", "publication"])
 def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
-        tmp_path, qapp, monkeypatch, owner_settlement_delayed):
+        tmp_path, qapp, monkeypatch, owner_settlement_delayed, close_delay):
     armed = [False]
     uncertain_commit(monkeypatch, armed)
     source = ConversationStore(app_root=tmp_path / "PuellaPartner")
@@ -772,6 +773,32 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
     ticket = core.prepare(conversation_id=CID, character_id="character", user_text="synthetic input",
                           instructions="synthetic persona", request_owner=object(), accepted_at_us=101)
     participant, harness = compose(qapp, core)
+    close_held, release_close = Event(), Event()
+    if close_delay == "wrapper_return":
+        run_close = participant._run_close
+        def held_return(job):
+            run_close(job)
+            if job.store is source:
+                close_held.set()
+                assert release_close.wait(5)
+        monkeypatch.setattr(participant, "_run_close", held_return)
+    elif close_delay == "publication":
+        publish = participant._publish_close_result
+        def held_publication(job):
+            if job.store is source and not release_close.is_set():
+                close_held.set()
+                raise MemoryError("synthetic close result publication delay")
+            publish(job)
+        monkeypatch.setattr(participant, "_publish_close_result", held_publication)
+
+    def close_job_settled(store):
+        job = participant._jobs.get(store)
+        # QThread close and attempt handoff can precede close API completion,
+        # exact Python thread return, result publication, and a successful retry.
+        return (job is not None and job.physically_returned and job.call.succeeded
+                and job.published and job.settled
+                and store.phase is StoragePhase.CLOSED and store.observe().physically_closed)
+
     inspector = None
     try:
         start(participant, harness)
@@ -783,6 +810,8 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
             inspector = ConversationStore(app_root=source._app_root)
             with pytest.raises(ValueError, match="original attempt settlement"):
                 core.request_reconciliation(ticket, PersistenceOperation.INITIAL, inspector)
+            if close_delay != "none":
+                wait_for(participant, harness, close_held.is_set)
             settlement_held[0] = False
         def original_attempt_settled():
             observation = core.inspect(ticket)
@@ -791,6 +820,17 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
                     and all(attempt.complete for attempt in observation.physical_attempts)
                     and core.observe().pending_physical_work == 0)
         wait_for(participant, harness, original_attempt_settled)
+        if close_delay != "none":
+            wait_for(participant, harness, close_held.is_set)
+            job = participant._jobs[source]
+            assert not close_job_settled(source)
+            assert participant.observe().pending_close_jobs == 1 and not harness.app.quit_calls
+            if close_delay == "wrapper_return":
+                assert job.call.physically_returned and not job.physically_returned
+            else:
+                assert job.physically_returned and not job.published
+            release_close.set()
+        wait_for(participant, harness, lambda: original_attempt_settled() and close_job_settled(source))
         original = core.inspect(ticket).initial_receipts[0]
         assert original.attempt_durability is D.UNKNOWN and not harness.app.quit_calls
         if inspector is None:
@@ -801,15 +841,20 @@ def test_real_unknown_inspection_residual_pending_stays_read_only_blocked(
         before = database.read_bytes()
         core.request_reconciliation(ticket, PersistenceOperation.INITIAL, inspector)
         participant.notify_progress()
-        wait_for(participant, harness, lambda: inspector.observe().physically_closed)
+        wait_for(participant, harness, lambda: close_job_settled(inspector))
         participant.drive()
         assert core.inspect(ticket).block is PersistenceBlock.STORAGE_GATE
         assert core.observe().unresolved_logical_tickets == 1 and not harness.app.quit_calls
         assert core.inspect(ticket).initial_receipts == (original,)
         assert not core.inspect(ticket).terminal_receipts and database.read_bytes() == before
     finally:
+        release_close.set()
         settlement_held[0] = False
         core.advance()
+        for job in participant._jobs.values():
+            if job.thread is not None:
+                job.thread.join(5)
+                assert not job.thread.is_alive()
         if inspector is not None:
             inspector.close()
         source.close()
