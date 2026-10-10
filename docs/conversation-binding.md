@@ -31,6 +31,10 @@ create の command/ID/時刻/receipt/retry は既存の明示 create 操作 owne
 
 会話変更だけでは `CharacterSession`、Runtime、LoRA、activation を交換しない。character/activation の変更は既存 coordinator に従い、MainWindow は旧 selection を clear する。履歴 read から provider/TTS/Speech/playback を始めない。
 
+MainWindow の会話切替は、Chat record の回収後も Speech owner が保持する旧 exact interaction を停止対象に含める。callback-capable な metadata read の前に `AssistantSpeechPipeline.fence_interactions()` で旧 Speech と開始途中の begin を失効させる。この段階ではサービス呼出しや signal を行わず、TTS request、再生 item、未再生 output の exact cancellation operation を Speech 内に保持する。binding owner の fence 後に捕捉済み旧 Chat の停止と `drive_cancellations()` を進める。read/停止 callback から開始された新 Chat/Speech を、外側の停止対象に追加しない。
+
+TTS 生成待ち、再生待ち、再生中の旧 Speech は同じ既存 cleanup 経路で停止する。後着の旧 TTS output は再生せず exact discard へ送る。handoff 失敗や遅延生成完了で cancellation が残る間は、metadata load 回収後も50ms Qt progress を継続して同じ責任を再駆動する。cancel の再入は実行中の exact operation を再駆動せず保持する。論理停止や cancellation の解消は、TTS 実完了・再生 source/WAV の物理解放を代替しない。それらは既存 Speech/Playback owner と AppClose barrier に残る。
+
 ## Adapter への明示 handoff
 
 独立 adapter の `prepare_bound(binding, submission, predecessor_resolved=True, ...)` は caller が保存準備を明示した場合の入口である。binding の現在性と同じ preparation store/registry を確認し、既存 `prepare()` に捕捉済み Conversation/fence を渡す。core の initial 保存、original history/snapshot、provider-entry、semantic claim、terminal 保存、retry は再実装しない。
@@ -48,3 +52,5 @@ cancel/clear/shutdown は accepted read Future を cancel/drop せず、stale co
 read job は既存 `ConversationStore.observe()` の queue/active physical work に含まれる。store/adapter を使う composition は従来の `PersistenceShutdownParticipant` と AppClose barrier にも接続する必要がある。binding owner と MainWindow は supplied store の physical close を所有しない。shutdown 後の late read から選択や実行を復活させない。
 
 `tests/test_conversation_binding.py` は同一 CharacterId の会話切替、stale/duplicate completion、store/session/read/target identity、不在/DELETED/破損、request ID 再利用、coordinator 再入、cancel/shutdown、実 SQLite の read/physical close、bound adapter の元保存先への terminal、default legacy sending を検証する。実 OpenAI API、GPU/TTS、upstream write は用いない。R2 delete/recovery policy や実 UI の保存付き送信の完成を証明する slice ではない。
+
+[Speech lifecycle 回帰](../tests/test_conversation_speech_lifecycle.py) は Astra の4再現ケースと Chat 回収前の対照、実 MainWindow constructor の遅延 TTS/再生停止、metadata/TTS/Playback callback 再入、開始途中の失効、連続切替、cleanup failure の再駆動、同一 Session/Runtime の維持、TTS/source の物理責任を待つ AppClose を検証する。

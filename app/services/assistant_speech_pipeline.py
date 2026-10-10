@@ -871,7 +871,8 @@ class AssistantSpeechPipeline(QObject):
         if interaction is None:
             return
         if interaction.cancellation is not None:
-            self._resume_cancellation(interaction)
+            if not interaction.cancellation.in_flight:
+                self._resume_cancellation(interaction)
             return
         if interaction.status is not SpeechInteractionStatus.ACTIVE:
             return
@@ -882,6 +883,43 @@ class AssistantSpeechPipeline(QObject):
             "音声interactionを取り消しました。",
             notify=False,
         )
+
+    def fence_interactions(self, *, reason: str) -> None:
+        """Freeze old exact Speech targets without service calls or signals.
+
+        The caller can fence Conversation/Chat before driving cleanup. Speech
+        keeps the cancellation operations independently of Chat registration;
+        later begins are outside this snapshot, including callback reentry.
+        """
+        self._begin_generation += 1
+        self._latest_eligible_begin_generation = self._begin_generation
+        for interaction in tuple(self._interactions.values()):
+            self._fence_interaction(
+                interaction, SpeechInteractionStatus.CANCELLED, reason,
+                "会話切替のため音声interactionを停止しました。", notify=False,
+            )
+
+    @property
+    def has_pending_cancellations(self) -> bool:
+        return any(
+            interaction.cancellation is not None
+            for interaction in self._interactions.values()
+        )
+
+    @tracks_quiescence
+    def drive_cancellations(self) -> bool:
+        """Retry retained exact cleanup; never cancel a new active interaction."""
+        for interaction in tuple(self._interactions.values()):
+            operation = interaction.cancellation
+            if operation is None or operation.in_flight:
+                continue
+            try:
+                self._resume_cancellation(interaction)
+            except Exception:
+                # A failed handoff leaves the exact operation owned and pending.
+                # Qt progress or shutdown can retry without new TTS execution.
+                continue
+        return not self.has_pending_cancellations
 
     @tracks_quiescence
     def invalidate_activation(
@@ -2193,6 +2231,23 @@ class AssistantSpeechPipeline(QObject):
     ) -> None:
         if interaction.status is not SpeechInteractionStatus.ACTIVE:
             return
+        self._fence_interaction(
+            interaction, status, code, message, chunk_index=chunk_index, notify=notify,
+        )
+        self._resume_cancellation(interaction)
+
+    def _fence_interaction(
+        self,
+        interaction: _Interaction,
+        status: SpeechInteractionStatus,
+        code: str,
+        message: str,
+        *,
+        chunk_index: int | None = None,
+        notify: bool = True,
+    ) -> None:
+        if interaction.status is not SpeechInteractionStatus.ACTIVE:
+            return
         self._cancellation_generation += 1
         for chunk in interaction.chunks:
             if chunk.status is SpeechChunkStatus.GENERATING:
@@ -2241,11 +2296,6 @@ class AssistantSpeechPipeline(QObject):
         )
         if previous_operation is not None:
             operation.output_receipts.update(previous_operation.output_receipts)
-        for _request_id, _reservation_key, accepted_request in ready_outputs:
-            if accepted_request is not None and accepted_request not in operation.output_receipts:
-                receipt = self._output_receipt(accepted_request)
-                if receipt is not None:
-                    operation.output_receipts[accepted_request] = receipt
         interaction.cancellation = operation
 
         # Close every logical gate and freeze every target before crossing a
@@ -2271,8 +2321,6 @@ class AssistantSpeechPipeline(QObject):
                 chunk.status = SpeechChunkStatus.CANCELLED
             self._settle_outstanding(interaction, chunk)
 
-        self._resume_cancellation(interaction)
-
     def _resume_cancellation(self, interaction: _Interaction) -> None:
         """Settle the frozen exact targets, retaining unfinished work on failure."""
 
@@ -2296,6 +2344,13 @@ class AssistantSpeechPipeline(QObject):
                 request_id, reservation_key, accepted_request = (
                     operation.ready_outputs[0]
                 )
+                if (
+                    accepted_request is not None
+                    and accepted_request not in operation.output_receipts
+                ):
+                    receipt = self._output_receipt(accepted_request)
+                    if receipt is not None:
+                        operation.output_receipts[accepted_request] = receipt
                 if (
                     accepted_request is None
                     or accepted_request not in self._cleaned_output_identities

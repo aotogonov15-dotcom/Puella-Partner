@@ -226,14 +226,29 @@ class MainWindow(QMainWindow):
         owner = self._conversation_binding
         if owner is None:
             raise ValueError("Conversation store was not explicitly supplied")
+        records = tuple(self._chat_records.values())
+        speech = self._speech_pipeline
+        if speech is not None:
+            # Pure Speech fence precedes the callback-capable metadata read.
+            # Its owner retains old exact cleanup even after Chat retirement.
+            speech.fence_interactions(reason="conversation_switched")
         try:
             load = owner.open(conversation_id, character_id=character_id)
         finally:
-            # owner fences first, before callback-capable Chat/Speech stopping.
-            for record in tuple(self._chat_records.values()):
-                self._cancel_chat_record(record, reason="conversation_switched")
-            if owner.observe().pending_loads:
-                self._conversation_load_timer.start()
+            # The binding fence precedes callback-capable physical cleanup.
+            # Reentrant new Chat/Speech is outside the captured old targets.
+            try:
+                for record in records:
+                    self._cancel_chat_record(
+                        record, reason="conversation_switched", cancel_speech=False,
+                    )
+            finally:
+                if speech is not None:
+                    speech.drive_cancellations()
+                if owner.observe().pending_loads or (
+                    speech is not None and speech.has_pending_cancellations
+                ):
+                    self._conversation_load_timer.start()
         return load
 
     def accept_conversation_request(self, selection: ConversationSelection, *,
@@ -260,8 +275,14 @@ class MainWindow(QMainWindow):
         owner = self._conversation_binding
         if owner is not None:
             owner.advance()
+            speech = self._speech_pipeline
+            speech_pending = speech is not None and not speech.drive_cancellations()
             observation = owner.observe()
-            if not observation.pending_loads and not observation.live_bindings:
+            if (
+                not observation.pending_loads
+                and not observation.live_bindings
+                and not speech_pending
+            ):
                 self._conversation_load_timer.stop()
         self._refresh_chat_panel_state()
 
@@ -1064,6 +1085,7 @@ class MainWindow(QMainWindow):
         record: _ChatInteractionRecord,
         *,
         reason: str,
+        cancel_speech: bool = True,
     ) -> bool:
         if self._chat_records.get(record.interaction_id) is not record:
             return False
@@ -1090,7 +1112,7 @@ class MainWindow(QMainWindow):
                 self._current_chat_was_cancelled = True
 
         # All MainWindow gates above are closed before this synchronous boundary.
-        if self._speech_pipeline is not None:
+        if cancel_speech and self._speech_pipeline is not None:
             self._speech_pipeline.cancel_interaction(record.interaction_id)
         self._try_reclaim_chat_record(record)
         return accepted
