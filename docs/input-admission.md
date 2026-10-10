@@ -23,7 +23,7 @@
 
 `InputEditorBuffer` は Qt に依存しない独立した editor 契約である。`edit()` が revision を進め、`capture()` が現在値を捕捉する。`acknowledge(receipt)` は exact 受理を owner に確認した後、捕捉した submission object、owner、activation、selection、revision、本文が現在の値に一致する場合だけ clear する。後着 ack、同じ本文への再編集、新会話の捕捉は現 editor を消さない。受理された古い入力の ack は成立しても、現在値の clear は成立しない場合がある。
 
-拒否/draft 後に同じ editor revision を明示的に再送する caller は `capture(..., new_attempt=True)` で新 intent を捕捉する。ACCEPTED の同じ値はこの指定でも同じ intent に合流する。通常の capture と遅延通知から自動再送しない。実 `ChatPanel` との bridge は後続であり、この buffer を追加しても既存 legacy editor の挙動は変更しない。
+拒否/draft 後に同じ editor revision を明示的に再送する caller は `capture(..., new_attempt=True)` で新 intent を捕捉する。元 draft に `resubmission` があれば、その連鎖の最新 canonical intent を先に回収する。未確定または ACCEPTED の同じ値はこの指定でも同じ intent に合流し、ack 喪失を新 request/Turn の生成へ変換しない。通常の capture と遅延通知から自動再送しない。実 `ChatPanel` との bridge は後続であり、この buffer を追加しても既存 legacy editor の挙動は変更しない。
 
 ## 正式受理と状態
 
@@ -32,6 +32,8 @@
 未選択の activation/selection は capture 時に `None` として表現でき、submit は typed NOT_READY receipt を返す。未選択入力を新 Conversation/activation へ自動転用しない。
 
 callback-capable な coordinator observation、registry acceptance、binding の後にも再検証する。正式な receipt/held/draft の公開は binding → registry → core → storage → exact admission の保護内で行い、現在 selection、LIVE、exact activation/request、store/session、fence を維持する。この保護内で provider/UI/SQL write を呼ばない。reject 前に内部 registry request ができていた場合は、その exact candidate だけを停止・release する。release 失敗は局所 observation に残して再駆動する。
+
+有効な送信操作では、保護内で exact predecessor/held の stop cause、fence、未保存本文 handoff 責任を登録してから receipt を公開する。receipt 公開後に caller return を失っても、その停止責任は保持される。adapter への停止配送は保護を出た後に行い、配送障害は `advance()` で同じ責任を再駆動する。
 
 | 先行状態 | 有効な送信操作の結果 |
 |---|---|

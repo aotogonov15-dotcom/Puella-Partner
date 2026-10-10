@@ -647,6 +647,163 @@ def test_resubmit_return_loss_recoverable_on_original_draft_without_double_send(
     assert len(env.store.initial_commands) == 2
 
 
+@pytest.mark.parametrize("completed", [False, True], ids=["held", "retired"])
+@pytest.mark.parametrize("new_attempt", [False, True], ids=["capture", "explicit-retry"])
+@pytest.mark.parametrize("draft_resends", [0, 1], ids=["one-resend", "resend-chain"])
+def test_editor_new_attempt_after_accepted_draft_resubmission_is_same_acceptance(
+        qapp, completed, new_attempt, draft_resends):
+    # Astra probe: no ack reaches the editor after explicit draft acceptance.
+    env = environment(AdmissionStore(hold_initial=True))
+    env.input.acknowledge(send(env, "synthetic predecessor"))
+    env.input.advance()
+    editor = InputEditorBuffer()
+    editor.edit("synthetic draft")
+    original = editor.capture(env.input, env.activation, env.selection)
+    assert env.input.submit(original).disposition is D.DRAFT
+    latest = original
+    for _ in range(draft_resends):
+        assert env.input.resubmit_draft(latest).disposition is D.DRAFT
+        latest = latest.resubmission
+    env.store.release_saves()
+    advance(env)
+    accepted = env.input.resubmit_draft(latest)
+    assert accepted.disposition is D.ACCEPTED
+    if completed:
+        advance(env)
+        env.pool.run()
+        advance(env)
+        assert accepted.accepted.execution.retired
+    assert editor.text == original.submission.user_text
+    retry = editor.capture(env.input, env.activation, env.selection, new_attempt=new_attempt)
+    result = env.input.submit(retry)
+    advance(env)
+    if env.pool.jobs:
+        env.pool.run()
+        advance(env)
+    assert retry is latest.resubmission and retry.submission is original.submission
+    assert result is accepted and env.input.resubmit_draft(latest) is accepted
+    assert len(env.store.initial_commands) == len(env.store.terminal_commands) == 2
+    assert len(env.provider.calls) == 1
+    assert env.input.observe().pending_acknowledgements == 1
+    assert editor.acknowledge(accepted) and editor.text == ""
+    assert env.input.observe().pending_acknowledgements == 0
+
+
+def test_editor_retry_during_draft_resubmission_recovers_pending_intent(qapp, monkeypatch):
+    env = environment(AdmissionStore(hold_initial=True))
+    send(env)
+    env.input.advance()
+    editor = InputEditorBuffer()
+    editor.edit("synthetic draft")
+    original = editor.capture(env.input, env.activation, env.selection)
+    assert env.input.submit(original).disposition is D.DRAFT
+    env.store.release_saves()
+    advance(env)
+    real = env.registry.can_accept
+    retries = []
+    def reenter(activation):
+        pending = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+        retries.append((pending, env.input.submit(pending)))
+        return real(activation)
+    monkeypatch.setattr(env.registry, "can_accept", reenter)
+    accepted = env.input.resubmit_draft(original)
+    pending, in_progress = retries[0]
+    assert pending is original.resubmission
+    assert in_progress.disposition is D.IN_PROGRESS
+    assert env.input.submit(pending) is accepted
+    assert editor.acknowledge(accepted)
+    advance(env)
+    assert len(env.store.initial_commands) == 2
+
+
+@pytest.mark.parametrize("stop_return_loss", [False, True])
+def test_publish_return_loss_still_supersedes_running_predecessor(qapp, monkeypatch, stop_return_loss):
+    # Astra probe: publication succeeds, then its caller return is lost.
+    env = environment(AdmissionStore(hold_terminal=True))
+    first = started(env)
+    real_publish, real_cancel = env.input._publish, env.adapter.cancel
+    def lost(*args, **kwargs):
+        real_publish(*args, **kwargs)
+        raise RuntimeError("synthetic publication return loss")
+    monkeypatch.setattr(env.input, "_publish", lost)
+    if stop_return_loss:
+        def cancel_then_lose(*args, **kwargs):
+            real_cancel(*args, **kwargs)
+            raise RuntimeError("synthetic stop return loss")
+        monkeypatch.setattr(env.adapter, "cancel", cancel_then_lose)
+    receipts = []
+    env.provider.hook = lambda: receipts.append(send(env, "synthetic held"))
+    env.pool.run()
+    accepted = receipts[0]
+    assert accepted.disposition is D.ACCEPTED and env.input.held is accepted.accepted
+    assert env.input.submit(accepted.intent) is accepted
+    assert first.stop_cause is StopCause.SUPERSEDED and first.binding.fence._revoked
+    if stop_return_loss:
+        assert env.input.observe().pending_stops == 1
+    monkeypatch.setattr(env.adapter, "cancel", real_cancel)
+    advance(env)
+    decision = env.core.inspect(first.execution.ticket).semantic
+    assert decision.state is TurnState.CANCELLED and decision.reason_code == "superseded"
+    assert first._stop_delivered and env.input.observe().pending_stops == 0
+    assert accepted.accepted.execution is None and len(env.store.initial_commands) == 1
+    env.provider.hook = None
+    env.store.release_saves()
+    advance(env)
+    assert len(env.store.initial_commands) == 2 and len(env.pool.jobs) == 1
+    env.pool.run()
+    advance(env)
+    assert len(env.provider.calls) == 2
+    assert env.core.inspect(first.execution.ticket).semantic is decision
+
+
+def test_publish_return_loss_replacement_does_not_keep_old_held(qapp, monkeypatch):
+    # Astra probe: C must stop/handoff held B even if C's draft return is lost.
+    env = environment(AdmissionStore(hold_terminal=True))
+    started(env)
+    receipts = []
+    env.provider.hook = lambda: receipts.append(send(env, "synthetic held"))
+    env.pool.run()
+    held = receipts[0].accepted
+    real = env.input._publish
+    def lost(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("synthetic publication return loss")
+    monkeypatch.setattr(env.input, "_publish", lost)
+    draft = send(env, "synthetic replacement")
+    assert draft.disposition is D.DRAFT and env.input.submit(draft.intent) is draft
+    assert env.input.held is None and held.stop_cause is StopCause.SUPERSEDED
+    assert held.phase is P.NOT_MATERIALIZED and held.live_terminal is TurnState.CANCELLED
+    assert held.unsaved is not None and env.input.observe().pending_handoffs == 1
+    env.store.release_saves()
+    advance(env)
+    assert held.execution is None and held.data_receipt is not None and held._released
+    data, = env.input.unsaved_owner.retained()
+    assert data is held.unsaved and data.submission is held.intent.submission
+    assert data.binding is held.binding and data.binding.request is held.request
+    assert env.input.draft is draft.intent and len(env.store.initial_commands) == 1
+    assert not env.pool.jobs and len(env.provider.calls) == 1
+    assert not env.registry._is_authoritative_locked(held.request)
+
+
+def test_draft_publish_return_loss_supersedes_initial_save_wait(qapp, monkeypatch):
+    env = environment(AdmissionStore(hold_initial=True))
+    first = send(env).accepted
+    env.input.advance()
+    real = env.input._publish
+    def lost(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("synthetic draft publication return loss")
+    monkeypatch.setattr(env.input, "_publish", lost)
+    draft = send(env, "synthetic initial wait draft")
+    assert draft.disposition is D.DRAFT and first.stop_cause is StopCause.SUPERSEDED
+    env.store.release_saves()
+    advance(env)
+    decision = env.core.inspect(first.execution.ticket).semantic
+    assert decision.state is TurnState.CANCELLED and decision.reason_code == "superseded"
+    assert len(env.store.initial_commands) == len(env.store.terminal_commands) == 1
+    assert not env.provider.calls and env.input.draft is draft.intent
+
+
 def test_logical_storage_resolution_does_not_wait_for_worker_capacity_or_physical_return(qapp, monkeypatch):
     env = environment()
     first = started(env)

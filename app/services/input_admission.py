@@ -190,6 +190,11 @@ class InputEditorBuffer:
         prior = self._captured
         if (prior is not None and prior._owner is owner and prior.activation is activation
                 and prior.selection is selection):
+            # Explicit draft resends already own this exact editor revision.
+            # Receipt/ack loss must recover their intent, even before submit returns.
+            while prior.resubmission is not None:
+                prior = prior.resubmission
+            self._captured = prior
             if (not new_attempt or prior.receipt is None
                     or prior.receipt.disposition is InputDisposition.ACCEPTED):
                 return prior
@@ -378,13 +383,14 @@ class InputAdmissionOwner:
                 route = InputDisposition.DRAFT if draft_only else self._route(intent)
                 if route is InputDisposition.DRAFT:
                     self._draft = intent
-                    receipt = self._publish(intent, route)
                     if not draft_only:
                         if self._held is not None:
                             self._stop(self._held, StopCause.SUPERSEDED)
                         for record in self._dependencies(intent):
                             self._stop(record, StopCause.SUPERSEDED)
-                    return receipt
+                    # Pure stop/fence/unsaved duties precede receipt visibility.
+                    # Adapter delivery remains outside the admission guard.
+                    return self._publish(intent, route)
             candidate_id = uuid4().hex
             request = self.binding.registry.accept(intent.activation, request_id=candidate_id,
                                                    conversation_selection=intent.selection)
@@ -405,10 +411,9 @@ class InputAdmissionOwner:
                 self._acks.add(intent)
                 self._draft = None
                 committed = True
-                receipt = self._publish(intent, InputDisposition.ACCEPTED, accepted=record)
                 for predecessor in dependencies:
                     self._stop(predecessor, StopCause.SUPERSEDED)
-                return receipt
+                return self._publish(intent, InputDisposition.ACCEPTED, accepted=record)
         except Exception:
             # No formal input acceptance occurred; preserve the editor and other requests.
             if intent.receipt is not None:
