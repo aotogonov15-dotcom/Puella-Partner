@@ -25,7 +25,7 @@ product fence は selection owner と同じ coordination RLock を共有する�
 | `owner.cancel(binding)` / `cancel_load(load)` / `clear()` | 保存先を変更せず、一方向に失効する。未完 read は回収まで保持する。 |
 | `owner.begin_shutdown()` / `observe()` | 新 open/bind を閉鎖し、fence と本文なしの load/binding/generation observation を維持する。 |
 
-binding API の受理は Turn 準備や held request の実装ではない。受理した binding を使わず終了する caller は cancel と exact registry release を行う。adapter へ handoff した request の registry release と物理 retirement は従来どおり adapter が所有する。owner は registry release 後の補助参照を `advance()` で回収する。
+binding API の受理は Turn 準備や held request の実装ではない。独立した [Input admission / held-draft](input-admission.md) が入力の正式受理・保存依存・未保存本文を所有する。受理した binding を使わず終了する caller は cancel と exact registry release を行う。adapter へ handoff した request の registry release と物理 retirement は従来どおり adapter が所有する。owner は registry release 後の補助参照を `advance()` で回収する。
 
 create の command/ID/時刻/receipt/retry は既存の明示 create 操作 owner の責任である。binding owner は create を発行せず、create receipt だけで選択を検証済みとしない。create 完了後も独立した明示 open を要する。UNBOUND/孤立 namespace の read 自体は可能だが、active CharacterId に完全一致する exact request がなければ bind は成立しない。
 

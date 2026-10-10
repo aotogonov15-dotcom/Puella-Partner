@@ -16,6 +16,8 @@ prepare は execution ごとに `UNACCEPTED / IN_PROGRESS / ACCEPTED / UNCERTAIN
 
 prepare の return loss では registration slot または `ticket_for_request()` の exact 登録を回収し、既存 ticket へ typed preparation failure を接続する。`ACCEPTED` は二度 prepare しない。core retirement は request-owner 参照を解放するため、lookup の不在だけを未受理証明にしない。受理の成否を証明できない `UNCERTAIN` は input と未知の責任を保持して新 ticket を禁止し、advance で既存 ticket の回収を続ける。後から lookup が空になっても `UNCERTAIN` を未受理へ変更しない。registration は受理の事実のみを保持し、runtime/write authority を追加しない。
 
+独立した [Input admission owner](input-admission.md) は `prepare_bound(..., handoff=ChatPreparationHandoff(request))` で事前確保したcaller-owned receiptを渡す。adapterはcanonical executionをcore呼出しより前にreceiptへ記録し、caller return lossでも同じinput/execution責任を回収する。proven UNACCEPTEDでstop済みのexecutionは、callerがexact未保存本文を明示recipientへhandoffした後だけ `retire_unprepared(execution, submission)` で回収できる。adapterがno ticket/no worker/UNACCEPTED/stopとexact inputを確認してregistry releaseを所有する。UNCERTAIN/IN_PROGRESSやmaterialized ticketはこの入口では回収しない。default sending wiringは追加しない。
+
 event loop は `advance()` を繰り返し呼ぶ。処理は nonblocking で、`next_retry_at()` は core の monotonic deadline をそのまま返す。storage 結果、callback、retirement、worker 帰還の progress でも advance を継続する。retry timer 発火は advance の再呼出しだけを行い、新 command／budget／backoff を作らない。使用開始後の core の drive と semantic event は adapter 経由に揃える。別 inspection owner を使う必要がある場合の `request_reconciliation()` は既存 core API を使用し、adapter に inspection/write recovery policy を追加しない。
 
 ## 所有権

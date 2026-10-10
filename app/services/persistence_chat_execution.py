@@ -104,6 +104,16 @@ class InvocationPhase(str, Enum):
     RETURNED = "returned"
 
 
+@dataclass(slots=True)
+class ChatPreparationHandoff:
+    """Exact caller-owned registration evidence, including prepare return loss."""
+
+    request: ActivationOwnedChatRequest = field(repr=False)
+    adapter: object | None = field(default=None, repr=False)
+    execution: PersistenceChatExecution | None = field(default=None, repr=False)
+    completed: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ChatExecutionShutdownObservation:
     """Body-free read-only aggregate; no runnable or execution authority."""
@@ -297,8 +307,12 @@ class PersistenceChatExecutionAdapter:
         self, request: ActivationOwnedChatRequest, submission: ChatSubmission,
         conversation: Conversation, *, predecessor_resolved: bool,
         fence: ChatExecutionFence, accepted_at_us: int | None = None,
+        handoff: ChatPreparationHandoff | None = None,
     ) -> PersistenceChatExecution:
         with self._lock:
+            if handoff is not None and (type(handoff) is not ChatPreparationHandoff
+                    or handoff.request is not request or handoff.adapter is not self):
+                raise ValueError("exact preparation handoff required")
             if self._shutdown:
                 raise PersistenceAdmissionClosed("adapter shutdown is latched")
             self._observation_generation += 1
@@ -336,6 +350,8 @@ class PersistenceChatExecutionAdapter:
                     accepted_at_us=accepted_at_us,
                 )
                 self._executions[request] = execution
+            if handoff is not None:
+                handoff.execution = execution
             # Reserve before *any* callback-capable admission observation.
             execution.registration = TurnPreparationRegistration(request)
             execution.preparation_phase = PreparationPhase.IN_PROGRESS
@@ -380,15 +396,48 @@ class PersistenceChatExecutionAdapter:
             return execution
 
     def prepare_bound(self, binding, submission: ChatSubmission, *, predecessor_resolved: bool,
-                      accepted_at_us: int | None = None) -> PersistenceChatExecution:
+                      accepted_at_us: int | None = None,
+                      handoff: ChatPreparationHandoff | None = None) -> PersistenceChatExecution:
         """Explicit opt-in handoff; default application never calls this API."""
         from app.services.conversation_binding import ConversationRequestBinding
-        if (type(binding) is not ConversationRequestBinding
-                or not binding.selection._owner.is_current(binding)):
-            raise PersistenceAdmissionClosed("product Conversation binding is not current")
-        return self.prepare(binding.request, submission, binding.conversation,
-                            predecessor_resolved=predecessor_resolved, fence=binding.fence,
-                            accepted_at_us=accepted_at_us)
+        if handoff is not None:
+            if (type(handoff) is not ChatPreparationHandoff or type(binding) is not ConversationRequestBinding
+                    or handoff.request is not binding.request or handoff.adapter is not None):
+                raise ValueError("fresh exact preparation handoff required")
+            handoff.adapter = self
+        try:
+            if (type(binding) is not ConversationRequestBinding
+                    or not binding.selection._owner.is_current(binding)):
+                raise PersistenceAdmissionClosed("product Conversation binding is not current")
+            return self.prepare(binding.request, submission, binding.conversation,
+                                predecessor_resolved=predecessor_resolved, fence=binding.fence,
+                                accepted_at_us=accepted_at_us, handoff=handoff)
+        finally:
+            if handoff is not None:
+                handoff.completed = True
+
+    def retire_unprepared(self, execution: PersistenceChatExecution, submission: ChatSubmission) -> bool:
+        """Caller has retained the exact unsaved input; release only proven unaccepted work.
+
+        Input admission calls this after its separate data-owner acknowledgement.
+        UNCERTAIN/IN_PROGRESS and all ticket/worker duties stay with this adapter.
+        """
+        with self._lock:
+            self._exact(execution)
+            if execution.retired:
+                return True
+            if (execution.preparation_phase is not PreparationPhase.UNACCEPTED
+                    or execution.ticket is not None or execution.worker is not None
+                    or execution.submission is not submission
+                    or not execution.control.is_stop_requested()):
+                return False
+            self.registry.release(execution.request)
+            if self.registry._is_authoritative_locked(execution.request):
+                return False
+            execution.retired = True
+            execution.submission = None
+            self._observation_generation += 1
+            return True
 
     @staticmethod
     def _registered_ticket(execution):

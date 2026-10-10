@@ -25,7 +25,8 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | persistence orchestration / ticket core | 実装済み。[typed model](../app/models/persistence.py)、[continuous owner](../app/services/turn_persistence.py)、[regressions](../tests/test_turn_persistence.py)。論理責任、semantic winner、original history/snapshot、条件付き non-materialization、typed retry、非変更照合、終了 observation を提供する。UI/provider/AppClose への接続は含まない。 |
 | 独立 Chat execution adapter | 実装済み。[adapter](../app/services/persistence_chat_execution.py)、[呼出し契約](persistence-chat-execution.md)、[fake / 一時 SQLite tests](../tests/test_persistence_chat_execution.py)。accepted exact request、解決済み predecessor、READY / LIVE binding を前提に original snapshot、composed provider-entry、typed semantic event と terminal 保存を接続する。default application では使用しない。 |
 | 製品 Conversation binding | 実装済み。[契約/API](conversation-binding.md)、[owner](../app/services/conversation_binding.py)、[tests](../tests/test_conversation_binding.py)。明示 metadata open、READY/LIVE と exact store/session/Character 検証、受理時 selection token と immutable request/fence binding、切替・stale load・shutdown を提供する。通常送信への保存は有効化しない。 |
-| R1 / 製品 provider・UI integration | 未実装。save-wait、held request/draft、自動 create/open 等の Conversation policy と保存付き送信 wiring は後続。binding primitive は上記の範囲だけを実装し、既存 Phase C/D の Chat／Speech 実行は保存統合の証拠ではない。 |
+| 製品 Input admission / held-draft | 独立実装済み。[契約/API](input-admission.md)、[owner/editor buffer](../app/services/input_admission.py)、[tests](../tests/test_input_admission.py)。exact input受理receipt、初回/terminal保存待ち、最大一件のheldと最新draft、predecessor依存、停止済み未保存本文handoffを提供する。default UI/Speech/AppClose bridgeは未統合。 |
+| R1 / 製品 provider・UI integration | bindingとinput admissionは上記の独立範囲で実装済み。自動create/open等のConversation policy、UI/Speech bridge、保存付き通常送信wiringは後続。default persistence sendingはdisabledで、既存Phase C/DのChat／Speech実行は保存統合の証拠ではない。 |
 | storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信は legacy path を維持し、製品の保存付き送信は未統合。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
@@ -110,6 +111,8 @@ Conversation の永続状態は `LIVE` と `DELETED`。`LOADING`、`DELETE_PENDI
 - 依存待ちは storage command queue の外で保持する。先行 retry/照合を後続の待機 command が塞がない。retry backoff も transaction や worker を占有しない。隠れた無制限 queue、phantom Turn、自動再送は禁止。degraded storage では新 durable preparation を閉じる。
 
 ここで TurnId のない held request の `NOT_MATERIALIZED` は準備結果であり、まだ存在しない Turn ticket を完了させる操作ではない。held request owner が未保存入力の保持・引渡しを担う。durable preparation 開始後の ticket の `NOT_MATERIALIZED` には、後述する全 attempt の commit possibility 解消と明示的な non-materialized-data owner への handoff が必要である。最新 draft への上書きや callback の完了を handoff の証明にしない。
+
+このadmission契約の独立実装と正式受理receipt/editor clear、preparation handoff、局所終了observationは [Input admission / held-draft](input-admission.md) を参照する。クラス/APIは実装選択であり、既存ADRのauthority、first-winner、retry/reconciliation、物理終了条件を変更しない。defaultアプリの保存付き送信やUI/Speech bridgeは有効化しない。
 
 ## Immutable ChatContextSnapshot と recent-pairs-v1
 
