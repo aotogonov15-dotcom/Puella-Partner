@@ -7,6 +7,8 @@ from threading import Event, Thread
 from time import monotonic
 
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
+from shiboken6 import isValid
 
 from app.models.chat_execution import ResponseCompleteness as C
 from app.models.chat_timing import ChatTimingMetrics
@@ -50,6 +52,16 @@ def rig(qapp):
         env.bridge._timer.stop()
         env.speech.shutdown()
         env.panel.close()
+        # Core -> recipient -> panel creates a deliberate owner cycle. close()
+        # only hides QWidget; a later storage QThread can otherwise be the
+        # thread that collects its native UI. Destroy this fixture's Qt objects
+        # on the event-loop thread, without relying on cyclic GC or pumping
+        # unrelated owners' events.
+        for native in (env.bridge, env.speech, env.panel, env.tts, env.queue,
+                       env.runner, env.coordinator):
+            native.deleteLater()
+            QCoreApplication.sendPostedEvents(native, QEvent.Type.DeferredDelete)
+            assert not isValid(native)
 
 
 def progress(env, count=8):
