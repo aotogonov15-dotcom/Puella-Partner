@@ -68,14 +68,22 @@ class ChatPanel(QWidget):
         )
         self._render_history()
 
-    def select_bridge_view(self, selection) -> None:
+    @property
+    def bridge_render_pending(self) -> bool:
+        """Model acceptance and successful native rendering are separate facts."""
+        return self._history_render_pending or self._history_render_active
+
+    def select_bridge_view(self, selection) -> bool:
         """Explicit opt-in view token; publish before callback-capable rendering."""
         if self._bridge_selection is selection:
-            return
-        self._bridge_selection = selection
-        self._bridge_messages.clear()
-        self._messages.clear()
-        self._render_history()
+            if self._history_render_pending:
+                self._render_history()
+        else:
+            self._bridge_selection = selection
+            self._bridge_messages.clear()
+            self._messages.clear()
+            self._render_history()
+        return self._bridge_selection is selection and not self.bridge_render_pending
 
     def apply_bridge_presentation(self, projection: ChatPresentation) -> bool:
         """Exact request-keyed replacement survives render/caller return loss."""
@@ -91,7 +99,9 @@ class ChatPanel(QWidget):
             elif projection.decision is None and projection.preview_version < previous.preview_version:
                 return False
             if previous == projection:
-                return True
+                if self._history_render_pending:
+                    self._render_history()
+                return self._bridge_selection is projection.selection and not self.bridge_render_pending
         else:
             user = _ChatMessage(self._allocate_message_id(), "あなた", projection.user_text)
             message = _ChatMessage(self._allocate_message_id(), projection.request.display_name, "")
@@ -101,7 +111,7 @@ class ChatPanel(QWidget):
         message.outcome = (projection.decision.state.value if projection.decision is not None else None)
         self._bridge_messages[projection.request] = projection, message
         self._render_history()
-        return True
+        return self._bridge_selection is projection.selection and not self.bridge_render_pending
 
     def begin_assistant_message(self, speaker: str) -> int:
         message_id = self._allocate_message_id()
@@ -323,5 +333,10 @@ class ChatPanel(QWidget):
                 )
                 self.history_edit.setPlainText(projection)
                 self.history_edit.moveCursor(QTextCursor.MoveOperation.End)
+        except Exception:
+            # The latest model remains accepted even if the native update or
+            # cursor callback failed. Same projection/selection must retry it.
+            self._history_render_pending = True
+            raise
         finally:
             self._history_render_active = False

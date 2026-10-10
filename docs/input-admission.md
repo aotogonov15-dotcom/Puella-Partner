@@ -46,6 +46,8 @@ callback-capable な coordinator observation、registry acceptance、binding の
 
 依存は元 store object/ID/session、ConversationId、CharacterId と exact predecessor execution/ticket に相関する。同じ Conversation の reopen でも旧保存依存を飛ばさない。後続の preparation は core の logical outcome と block の解消を確認し、exact binding の現在性を再確認してから進む。先行 SUCCEEDED の terminal 保存未解決を context から飛ばさない。保存依存解消は runner/executor の physical return や capacity 解放を意味しない。その責任は既存 owner に残し、worker capacity は既存 runner/executor が判定する。`WAIT_PREDECESSOR_STORAGE` を capacity 待ちの名前として使用しない。
 
+保存依存とlive presentationのsupersession対象は別である。有効な次入力の正式ACCEPTED publicationでは、同じexact selectionに残る旧accepted requestも既存Input guard内で `SUPERSEDED` のstop/fence対象へ含める。保存済みSUCCEEDED、凍結本文、terminal commandは変更しない。これにより旧Speechや未配送finalが保存完了から実行許可を得ない。receiptの公開やcallback再入より前にexact fenceを失効させ、adapterの停止配送とbridge/Speechの物理cleanupはguard外で継続する。無効・拒否入力、同じ受理intentの重複送信はこのsupersessionを行わない。保存順序の依存条件、draft-only更新、未保存本文handoffは従来どおりである。
+
 ## Handoff と停止
 
 adapter の optional `ChatPreparationHandoff` は callback-capable check より前に caller に確保され、adapter は canonical execution を core 呼出しより前に記録する。prepare の return loss でも同じ execution に接続する。`UNACCEPTED` の正の証拠がある場合のみ同じ execution/request/submission/binding/accepted time で再駆動する。`IN_PROGRESS` / `UNCERTAIN`、receipt 不在、空 lookup、一般 exception から新 Turn を作らず、不明な入力責任を保持する。

@@ -29,11 +29,13 @@ class ChatBridgeObservation:
     pending_speech: int
     active_progress: bool
     obligation_generation: int
+    pending_render: bool = False
 
     @property
     def settled(self) -> bool:
         return (self.new_admission_closed and not self.pending_presentations
-                and not self.pending_final_handoffs and not self.pending_speech and not self.active_progress)
+                and not self.pending_final_handoffs and not self.pending_speech and not self.active_progress
+                and not self.pending_render)
 
 
 @dataclass(slots=True)
@@ -154,7 +156,12 @@ class PersistenceChatBridge(QObject):
         self._generation += 1
         try:
             self.admission.advance()
-            self.panel.select_bridge_view(self.binding.selection)
+            # Rendering failures must not delay exact superseded Speech cleanup.
+            self._stop_stale_speech()
+            if self.speech is not None and self.speech.has_pending_cancellations:
+                self.speech.drive_cancellations()
+            if not self.panel.select_bridge_view(self.binding.selection):
+                return  # native render still active/pending; no presentation ack
             for execution in tuple(self._records):
                 if execution.presentation_completed:
                     self._records.pop(execution)  # presentation ack caller return loss
@@ -252,4 +259,5 @@ class PersistenceChatBridge(QObject):
             sum(e.ticket is not None and self.adapter.owner.final_reply_for(e.ticket, self) is not None for e in pending)
             + sum(r.final is not None and not r.final_ack for r in self._records.values()
                   if r.execution not in pending),
-            sum(r.speech_owned for r in self._records.values()), self._driving, self._generation)
+            sum(r.speech_owned for r in self._records.values()), self._driving, self._generation,
+            self.panel.bridge_render_pending)

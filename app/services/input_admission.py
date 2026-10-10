@@ -360,6 +360,13 @@ class InputAdmissionOwner:
                     return InputDisposition.ACCEPTED
         return InputDisposition.DRAFT
 
+    def _supersession_targets(self, intent: InputIntent, dependencies) -> tuple[AcceptedInput, ...]:
+        # Storage dependencies decide preparation order, not live presentation
+        # eligibility. A saved predecessor may still own Speech or an undelivered
+        # final. Revoke its exact fence at formal acceptance, before callbacks.
+        return tuple(record for record in self._records
+                     if record in dependencies or record.binding.selection is intent.selection)
+
     def _publish(self, intent, disposition, reason=None, accepted=None):
         receipt = InputReceipt(intent, disposition, reason, accepted)
         object.__setattr__(intent, "_receipt", receipt)
@@ -422,6 +429,7 @@ class InputAdmissionOwner:
                 if (generation != self._generation or not ready or self._route(intent) is not route):
                     return self._publish(intent, InputDisposition.REJECTED, InputReason.STALE)
                 dependencies = self._dependencies(intent)
+                predecessors = self._supersession_targets(intent, dependencies)
                 record = AcceptedInput(intent, bound,
                     InputPhase.WAIT_PREDECESSOR_STORAGE if dependencies else InputPhase.READY_TO_PREPARE,
                     time_ns() // 1000)
@@ -429,7 +437,7 @@ class InputAdmissionOwner:
                 self._acks.add(intent)
                 self._draft = None
                 committed = True
-                for predecessor in dependencies:
+                for predecessor in predecessors:
                     self._stop(predecessor, StopCause.SUPERSEDED)
                 return self._publish(intent, InputDisposition.ACCEPTED, accepted=record)
         except Exception:

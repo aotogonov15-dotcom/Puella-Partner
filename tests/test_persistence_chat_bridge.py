@@ -53,8 +53,9 @@ def rig(qapp):
         env.speech.shutdown()
         env.panel.close()
         # Core -> recipient -> panel creates a deliberate owner cycle. close()
-        # only hides QWidget; a later storage QThread can otherwise be the
-        # thread that collects its native UI. Destroy this fixture's Qt objects
+        # only hides QWidget; later off-thread GC can destroy its native UI on
+        # that thread. This removes a demonstrated lifetime hazard, without
+        # proving it caused the original native abort. Destroy these Qt objects
         # on the event-loop thread, without relying on cyclic GC or pumping
         # unrelated owners' events.
         for native in (env.bridge, env.speech, env.panel, env.tts, env.queue,
