@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.models.chat_submission import ChatSubmission
+from app.models.chat_presentation import ChatPresentation
 
 
 @dataclass
@@ -24,6 +25,8 @@ class _ChatMessage:
     message_id: int
     speaker: str
     text: str
+    provisional: bool = False
+    outcome: str | None = None
 
 
 class ChatPanel(QWidget):
@@ -49,6 +52,8 @@ class ChatPanel(QWidget):
         self._next_message_id = 1
         self._history_render_active = False
         self._history_render_pending = False
+        self._bridge_selection = None
+        self._bridge_messages = {}
 
         self._build_ui()
         self._connect_signals()
@@ -62,6 +67,41 @@ class ChatPanel(QWidget):
             )
         )
         self._render_history()
+
+    def select_bridge_view(self, selection) -> None:
+        """Explicit opt-in view token; publish before callback-capable rendering."""
+        if self._bridge_selection is selection:
+            return
+        self._bridge_selection = selection
+        self._bridge_messages.clear()
+        self._messages.clear()
+        self._render_history()
+
+    def apply_bridge_presentation(self, projection: ChatPresentation) -> bool:
+        """Exact request-keyed replacement survives render/caller return loss."""
+        if (type(projection) is not ChatPresentation or projection.selection is not self._bridge_selection
+                or projection.request._conversation_selection is not projection.selection):
+            return False
+        prior = self._bridge_messages.get(projection.request)
+        if prior is not None:
+            previous, message = prior
+            if previous.decision is not None:
+                if projection.decision is not previous.decision:
+                    return False  # late stream cannot overwrite terminal UI
+            elif projection.decision is None and projection.preview_version < previous.preview_version:
+                return False
+            if previous == projection:
+                return True
+        else:
+            user = _ChatMessage(self._allocate_message_id(), "あなた", projection.user_text)
+            message = _ChatMessage(self._allocate_message_id(), projection.request.display_name, "")
+            self._messages.extend((user, message))
+        message.text = projection.text
+        message.provisional = projection.decision is None
+        message.outcome = (projection.decision.state.value if projection.decision is not None else None)
+        self._bridge_messages[projection.request] = projection, message
+        self._render_history()
+        return True
 
     def begin_assistant_message(self, speaker: str) -> int:
         message_id = self._allocate_message_id()
@@ -276,7 +316,10 @@ class ChatPanel(QWidget):
             while self._history_render_pending:
                 self._history_render_pending = False
                 projection = "\n".join(
-                    f"{message.speaker}: {message.text}" for message in self._messages
+                    f"{message.speaker}: {message.text}"
+                    + ("（受信中・暫定）" if message.provisional else
+                       "（中断された暫定応答）" if message.outcome is not None and message.outcome != "SUCCEEDED" else "")
+                    for message in self._messages
                 )
                 self.history_edit.setPlainText(projection)
                 self.history_edit.moveCursor(QTextCursor.MoveOperation.End)

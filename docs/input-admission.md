@@ -1,6 +1,6 @@
 # 製品 Input admission / held-draft
 
-`InputAdmissionOwner` は [architecture の R1 admission](architecture.md#保存待ちと-r1-admission) を独立実装する。新しい保存 policy、runtime authority、discard consent は導入しない。`MainWindow`、`ChatPanel`、Speech、default composition へ接続せず、default persistence sending は disabled のままである。
+`InputAdmissionOwner` は [architecture の R1 admission](architecture.md#保存待ちと-r1-admission) を独立実装する。新しい保存 policy、runtime authority、discard consent は導入しない。[独立 UI / Speech bridge](ui-speech-bridge.md) への明示注入は可能だが、default composition へ接続せず、default persistence sending は disabled のままである。
 
 ## Composition と入口
 
@@ -60,6 +60,6 @@ adapter が execution を登録した後の registry release は adapter の責�
 
 input observation は held、draft、未確定 preparation、stop/rejected-candidate cleanup、未受領 ack、未保存 data handoff と recipient の private retention を含む。recipient への移管だけで全体の件数をゼロにしない。discard/consent は未実装なので、未保存本文や draft を保持した終了は安全に blocked になり得る。
 
-将来の composition はこの observation を binding/adapter/core/既存 runtime owner とともに AppClose の最終 barrier へ接続する必要がある。input の `settled` は store/runner/Session/Speech の物理終了を証明せず、既存 `PersistenceShutdownParticipant` の代替ではない。本 slice では default AppClose wiring や UI/Speech adapter bridge を変更しない。
+将来の composition はこの observation を binding/bridge/adapter/core/既存 runtime owner とともに AppClose の最終 barrier へ接続する必要がある。input の `settled` は store/runner/Session/Speech の物理終了を証明せず、既存 `PersistenceShutdownParticipant` の代替ではない。独立bridgeの追加もdefault AppClose wiringや通常送信の有効化を含まない。
 
 `tests/test_input_admission.py` は連続送信、initial/terminal保存待ち、held置換、draft更新と明示再送、入力revision、exact identity、切替/shutdown、再入、受理/prepare/handoff/release return loss、UNKNOWN、capacityとの分離を検証する。一時SQLiteの正常保存と recent-pairs context への成功predecessor反映も検証する。実OpenAI API、GPU/TTS、upstream write は使わない。

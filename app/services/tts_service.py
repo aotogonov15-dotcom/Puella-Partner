@@ -189,8 +189,15 @@ class ActivationOwnedTtsRequestContext:
     operation_id: str
     character_session_id: str | None = None
     voice_authority: ExactVoiceStartAuthority | None = None
+    chat_request: object | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.chat_request is not None:
+            from app.services.activation_owned_chat import ActivationOwnedChatRequest
+            if (type(self.chat_request) is not ActivationOwnedChatRequest
+                    or self.chat_request.activation_id != self.activation_id
+                    or self.chat_request.admission is not self.admission):
+                raise ValueError("TTS exact Chat context mismatch")
         if self.admission.activation_id != self.activation_id:
             raise ValueError("TTS activation context capability mismatch")
         if self.voice_authority is not None and (
@@ -234,6 +241,7 @@ class ActivationOwnedTtsRequestContext:
         *,
         operation_id: str,
         character_session_id: str | None = None,
+        chat_request: object | None = None,
     ) -> ActivationOwnedTtsRequestContext:
         context = cls.capture(
             activation,
@@ -249,24 +257,33 @@ class ActivationOwnedTtsRequestContext:
             context.operation_id,
             context.character_session_id,
             authority,
+            chat_request,
         )
 
     @property
     def is_open(self) -> bool:
-        return self.admission.is_open and (
+        return self.conversation_current() and self.admission.is_open and (
             self.voice_authority is None or self.voice_authority.is_open
-        )
+        ) and self.conversation_current()
 
     def try_commit(self, boundary: str) -> bool:
+        if not self.conversation_current():
+            return False
         if self.voice_authority is not None:
-            return self.voice_authority.try_commit_start(
+            committed = self.voice_authority.try_commit_start(
                 self.activation_id,
                 f"{self.operation_id}:{boundary}",
             )
-        return self.admission.try_commit_start(
-            self.activation_id,
-            f"{self.operation_id}:{boundary}",
-        )
+        else:
+            committed = self.admission.try_commit_start(
+                self.activation_id, f"{self.operation_id}:{boundary}")
+        return committed and self.conversation_current()
+
+    def conversation_current(self) -> bool:
+        """Pure monotonic veto carried to queued TTS start; grants no authority."""
+        # __post_init__ verified the exact immutable request type. This leaf
+        # only reads its existing irreversible fence, without importing or locking.
+        return self.chat_request is None or self.chat_request.conversation_speech_current()
 
 
 class _LegacyStartAuthority:
@@ -2214,6 +2231,7 @@ class TtsService(QObject):
                 not self._accepts_new_requests
                 or request.acceptance_order == 0
                 or request.terminal_kind is not None
+                or (context is not None and not context.conversation_current())
             ):
                 return False
             if context is None:

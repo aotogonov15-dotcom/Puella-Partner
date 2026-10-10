@@ -251,6 +251,8 @@ worker の finished event/signal、runner の物理帰還、invocation／allocat
 
 ## Optional shutdown composition
 
+明示 [UI / Speech bridge](ui-speech-bridge.md) は新規adapterに `attach_result_recipient()` を行い、prepare登録時にcoreのfinal recipientを固定する。coreのcanonical final本文handoff/ackとadapterのpresentation完了ackは独立する。terminal callbackのdecisionだけから本文を取得できるとは仮定しない。`pending_presentations` をsettled/progress observationに含め、Speech logical terminalとUIの適用または旧viewへの配送停止までexact registry requestを保持する。Speechのphysical cleanup、Inputの最終AppClose barrier、保存付き通常送信の有効化は別条件である。
+
 `latch_shutdown()` は callback-free に new preparation/provider entry と core admission を閉じる。`shutdown()` が canonical claim と cooperative stop を行う。`observe_shutdown()` は本文を含まない typed aggregate で、preparation uncertainty、allocated/registered worker、action/continuation、invocation/evidence、mailbox、terminal callback acknowledgement、physical cleanup、registry retirement と generation を分ける。読み取り時に advance/acknowledgement を行わない。`pending_worker_count()==0` だけでは settlement としない。具体的な終了順序と async close は [participant 契約](persistence-shutdown.md) に記す。private delivery の configured-executor boundary と core の policy は変更しない。
 
 ADR-0006 の aggregate は未帰還 executor ticket、receipt handoff、observer/pool/runnable cleanup、矛盾と executor generation を独立 count に含む。runner map の handoff 後も executor の責任を合成し、close-job の thread return は chat delivery の receipt を代替しない。registry release を実際に開始した後の一時失敗は専用 retry count に保持し、自動 progress を続ける。未解決 logical ticket だけの BLOCKED は registry retry としない。

@@ -319,6 +319,7 @@ class ChatWorker(QRunnable):
         snapshot_invocation: Callable[[Callable[[], object]], object] | None = None,
         semantic_event_ready: Callable[[], None] | None = None,
         allocation: ChatWorkerAllocation | None = None,
+        retain_stream_preview: bool = False,
     ) -> None:
         super().__init__()
         if allocation is not None:
@@ -347,6 +348,8 @@ class ChatWorker(QRunnable):
         self._semantic_event_ready = semantic_event_ready
         self._event_lock = RLock()
         self._semantic_events: list[ChatExecutionEvent] = []
+        self._retain_stream_preview = retain_stream_preview
+        self._stream_preview = (0, "")
         self._snapshot_invocation = snapshot_invocation
 
     def dispose_unstarted(self) -> None:
@@ -373,6 +376,16 @@ class ChatWorker(QRunnable):
         with self._event_lock:
             if self._semantic_events and self._semantic_events[0] is event:
                 self._semantic_events.pop(0)
+
+    def stream_preview(self) -> tuple[int, str]:
+        """Latest provisional prefix; never evidence of an accepted final."""
+        with self._event_lock:
+            return self._stream_preview
+
+    def release_stream_preview(self) -> None:
+        if hasattr(self, "_event_lock"):
+            with self._event_lock:
+                self._stream_preview = (0, "")
 
     def _publish_semantic_event(self, event: ChatExecutionEvent) -> None:
         with self._event_lock:
@@ -424,6 +437,10 @@ class ChatWorker(QRunnable):
 
     def _snapshot_delta(self, delta: str) -> None:
         self._raise_if_stopped()
+        if self._retain_stream_preview and type(delta) is str:
+            with self._event_lock:
+                version, text = self._stream_preview
+                self._stream_preview = (version + 1, text + delta)
         # Do not carry the control lock into an external Qt callback that may
         # re-enter the adapter. Speech still needs its own exact start authority.
         self.signals.raw_delta_ready.emit(self.interaction_id, delta)

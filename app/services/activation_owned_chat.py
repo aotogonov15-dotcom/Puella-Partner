@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import nullcontext
 from threading import RLock
 from typing import Callable
 
@@ -60,6 +61,17 @@ class ActivationOwnedChatRequest:
         object.__setattr__(self, "display_name", self.activation.plan.display_name)
         object.__setattr__(self, "instructions", self.activation.plan.instructions)
         object.__setattr__(self, "admission", self.activation.admission)
+
+    def conversation_speech_current(self) -> bool:
+        """A bound Conversation fence can revoke, never grant Speech authority."""
+        binding = self._conversation_binding
+        if binding is None:
+            return self._conversation_selection is None
+        # Pure monotonic veto, also used under downstream Speech/TTS gates.
+        # Do not introduce a reverse gate -> Conversation lock edge here.
+        # The final Speech begin commit holds fence -> registry -> G -> A.
+        return (binding.request is self and binding.selection is self._conversation_selection
+                and not binding.fence._revoked)
 
 
 class ActivationOwnedChatRequestRegistry:
@@ -136,8 +148,11 @@ class ActivationOwnedChatRequestRegistry:
             return False
         if not self._coordinator.can_start_work(request.activation):
             return False
-        with self._lock:
+        binding = request._conversation_binding
+        with (binding.fence._lock if binding is not None else nullcontext()), self._lock:
             if not self._is_authoritative_locked(request):
+                return False
+            if not request.conversation_speech_current():
                 return False
             gate = getattr(self._coordinator, "speech_start_gate", None)
             if gate is None:
@@ -148,13 +163,14 @@ class ActivationOwnedChatRequestRegistry:
                     return bool(
                         open_admission
                         and not request.activation.voice_authority._closed
+                        and request.conversation_speech_current()
                         and commit()
                     )
             with gate.lock:
                 with request.admission._scoped_start_guard(
                     request.activation_id
                 ) as open_admission:
-                    if not open_admission or not gate.allows_start_locked(
+                    if not open_admission or not request.conversation_speech_current() or not gate.allows_start_locked(
                         request.activation, expected_readiness_revision
                     ):
                         return False

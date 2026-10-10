@@ -134,6 +134,7 @@ class ChatExecutionShutdownObservation:
     executor_conflicts: int = 0
     executor_generation: int = 0
     pending_registry_release_retries: int = 0
+    pending_presentations: int = 0
 
     @property
     def settled(self) -> bool:
@@ -144,6 +145,7 @@ class ChatExecutionShutdownObservation:
             self.pending_registry_retirements,
             self.pending_executor_deliveries, self.pending_executor_handoffs,
             self.pending_executor_cleanup, self.executor_conflicts,
+            self.pending_presentations,
         ))
 
     @property
@@ -153,7 +155,7 @@ class ChatExecutionShutdownObservation:
                     or self.pending_callback_acknowledgements or self.pending_cleanup
                     or self.pending_registry_release_retries
                     or self.pending_executor_deliveries or self.pending_executor_handoffs
-                    or self.pending_executor_cleanup or self.executor_conflicts)
+                    or self.pending_executor_cleanup or self.executor_conflicts or self.pending_presentations)
 
 
 @dataclass(eq=False)
@@ -216,6 +218,7 @@ class PersistenceChatExecution:
     pending_action: _ExecutionAction | None = field(default=None, repr=False)
     registration: TurnPreparationRegistration | None = field(default=None, repr=False)
     _snapshot: ChatContextSnapshot | None = field(default=None, repr=False)
+    presentation_completed: bool = True
 
     @property
     def snapshot(self) -> ChatContextSnapshot | None:
@@ -287,6 +290,35 @@ class PersistenceChatExecutionAdapter:
         self._drive_owner = [None]
         self._advance_requested = False
         self._observation_generation = 0
+        self._result_recipient = None
+
+    def attach_result_recipient(self, recipient: object) -> None:
+        """Opt in before preparation; one dedicated continuous presentation owner."""
+        with self._lock:
+            if recipient is None or self._shutdown or self._executions or self._result_recipient is not None:
+                raise ValueError("a fresh dedicated adapter and exact recipient are required")
+            self._result_recipient = recipient
+            self._observation_generation += 1
+
+    def presentation_executions(self, recipient: object) -> tuple[PersistenceChatExecution, ...]:
+        with self._observation_lock:
+            if recipient is None or self._result_recipient is not recipient:
+                raise ValueError("exact presentation recipient required")
+            return tuple(e for e in self._executions.values() if not e.presentation_completed)
+
+    def acknowledge_presentation(self, execution: PersistenceChatExecution, recipient: object) -> None:
+        """UI applied/fenced and Speech logically ended; physical cleanup stays in Speech."""
+        with self._lock:
+            self._exact(execution)
+            if recipient is None or self._result_recipient is not recipient:
+                raise ValueError("exact presentation recipient required")
+            decision = self.owner.inspect(execution.ticket).semantic
+            if decision is None or (decision.state is TurnState.SUCCEEDED
+                    and not self.owner.final_handoff_completed(execution.ticket, recipient)):
+                raise ValueError("terminal and final body acknowledgement required")
+            if not execution.presentation_completed:
+                execution.presentation_completed = True
+                self._observation_generation += 1
 
     @property
     def _driving(self):
@@ -348,6 +380,7 @@ class PersistenceChatExecutionAdapter:
                     request, submission, conversation, fence,
                     ChatWorkerControl(self._gate, request.admission, request.activation_id, request.request_id),
                     accepted_at_us=accepted_at_us,
+                    presentation_completed=self._result_recipient is None,
                 )
                 self._executions[request] = execution
             if handoff is not None:
@@ -366,6 +399,7 @@ class PersistenceChatExecutionAdapter:
                     user_text=submission.user_text, instructions=request.instructions, request_owner=request,
                     accepted_at_us=accepted_at_us,
                     registration=execution.registration,
+                    final_recipient=self._result_recipient,
                 )
             except Exception:
                 # Acceptance facts survive return loss and core retirement.
@@ -435,6 +469,7 @@ class PersistenceChatExecutionAdapter:
             if self.registry._is_authoritative_locked(execution.request):
                 return False
             execution.retired = True
+            execution.presentation_completed = True
             execution.submission = None
             self._observation_generation += 1
             return True
@@ -1192,6 +1227,8 @@ class PersistenceChatExecutionAdapter:
                                snapshot_invocation=lambda call: self._invoke(execution, call),
                                semantic_event_ready=lambda: self._semantic_event_ready(execution),
                                allocation=execution.allocation)
+                if self._result_recipient is not None:
+                    options["retain_stream_preview"] = True
                 action.prepared_call = (invoke, args, options, snapshot)
             invoke, args, options, snapshot = action.prepared_call
             if not action.allocation_start_commit[0]:
@@ -1322,6 +1359,7 @@ class PersistenceChatExecutionAdapter:
                 and (attempt.acceptance is not ProviderEntryAcceptance.ACCEPTED
                      or self.owner.provider_entered(execution.ticket))
                 and execution.notified
+                and execution.presentation_completed
                 and (execution.worker is None or not execution.worker.pending_semantic_events())):
             execution._registry_release_pending = True  # before fallible lock/release/publication
             with self.registry._lock:
@@ -1336,6 +1374,7 @@ class PersistenceChatExecutionAdapter:
                 execution.worker.context_snapshot = None
                 execution.worker.user_text = ""
                 execution.worker.instructions = None
+                execution.worker.release_stream_preview()
 
     def next_retry_at(self) -> float | None:
         return self.owner.next_retry_at()
@@ -1375,4 +1414,5 @@ class PersistenceChatExecutionAdapter:
                 sum(o.conflicts for o in executors),
                 sum(o.generation for o in executors),
                 sum(e._registry_release_pending for e in active),
+                sum(not e.presentation_completed for e in active),
             )

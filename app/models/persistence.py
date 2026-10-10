@@ -1,6 +1,6 @@
 """Volatile Turn lifecycle values, separate from storage and runtime authority."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from app.models.conversation import ConversationId, TurnId, TurnState
@@ -89,6 +89,21 @@ class TerminalDecision:
     terminal_at_us: int
     assistant_utf8_bytes: int | None
     context_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FinalReplyReceipt:
+    """Body-free identity of one canonical accepted final handoff."""
+
+    ticket: TurnTicket
+    decision: TerminalDecision
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class AcceptedFinalReply:
+    receipt: FinalReplyReceipt
+    request_owner: object = field(repr=False)
+    text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

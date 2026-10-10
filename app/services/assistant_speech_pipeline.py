@@ -498,6 +498,12 @@ class AssistantSpeechPipeline(QObject):
         historical = self._interaction_history.get(interaction_id)
         return historical[0].status if historical is not None else None
 
+    def owns_interaction(self, interaction_id: str, request: ActivationOwnedChatRequest) -> bool:
+        """Recover an exact successful begin after its caller return was lost."""
+        interaction = self._interactions.get(interaction_id)
+        return (interaction is not None and interaction.ownership is not None
+                and interaction.ownership.chat_request is request)
+
     def interaction_metrics(
         self, interaction_id: str
     ) -> SpeechInteractionMetrics | None:
@@ -899,6 +905,14 @@ class AssistantSpeechPipeline(QObject):
                 "会話切替のため音声interactionを停止しました。", notify=False,
             )
 
+    def fence_chat_interaction(self, request: ActivationOwnedChatRequest, *, reason: str) -> None:
+        """Pure exact fence before callback-capable Input stop delivery."""
+        interaction = self._interactions.get(request.request_id)
+        if interaction is None or interaction.ownership is None or interaction.ownership.chat_request is not request:
+            return
+        self._fence_interaction(interaction, SpeechInteractionStatus.CANCELLED, reason,
+                                "音声interactionを停止しました。", notify=False)
+
     @property
     def has_pending_cancellations(self) -> bool:
         return any(
@@ -1038,6 +1052,7 @@ class AssistantSpeechPipeline(QObject):
             and ownership.activation is ownership.chat_request.activation
             and ownership.activation.has_authority
             and ownership.activation.voice_authority.is_open
+            and ownership.chat_request.conversation_speech_current()
         )
 
     def _interaction_has_activation_authority(
@@ -1315,6 +1330,7 @@ class AssistantSpeechPipeline(QObject):
                 context = ActivationOwnedTtsRequestContext.capture_speech(
                     interaction.ownership.activation,
                     operation_id=request_id,
+                    chat_request=interaction.ownership.chat_request,
                     character_session_id=(
                         provenance.character_session_id if provenance is not None else None
                     ),

@@ -27,7 +27,7 @@ from app.models.conversation_terminal import (
     TerminalEvidence, TerminalInterpretation, TerminalReceipt, TerminalResult, TerminalTurnCommand,
 )
 from app.models.persistence import (
-    LogicalOutcome, Materialization, PersistenceBlock, PersistenceObservation,
+    AcceptedFinalReply, FinalReplyReceipt, LogicalOutcome, Materialization, PersistenceBlock, PersistenceObservation,
     PersistenceOperation, PersistenceProgress, PreparationFailure, ProviderFailure,
     StopCause, TerminalDecision, TicketObservation, TurnTicket, UnsavedDataReceipt, UnsavedTurnData,
 )
@@ -194,6 +194,10 @@ class _Ticket:
     retired: bool = False
     ingesting: _Write | _Reconciliation | None = None
     evidence_mismatch: bool = False
+    final_recipient: object | None = field(default=None, repr=False)
+    final_reply: AcceptedFinalReply | None = field(default=None, repr=False)
+    final_receipt: FinalReplyReceipt | None = None
+    final_acknowledged: bool = False
 
 
 def _set_block(record: _Ticket, block: PersistenceBlock | None) -> None:
@@ -233,7 +237,8 @@ class TurnPersistenceOwner:
     def prepare(self, *, conversation_id: ConversationId, character_id: str,
                 user_text: str, instructions: str, request_owner: object,
                 accepted_at_us: int | None = None,
-                registration: TurnPreparationRegistration | None = None) -> TurnTicket:
+                registration: TurnPreparationRegistration | None = None,
+                final_recipient: object | None = None) -> TurnTicket:
         with self._lock:
             if registration is not None:
                 if (type(registration) is not TurnPreparationRegistration
@@ -248,7 +253,7 @@ class TurnPersistenceOwner:
                 return self._prepare(
                     conversation_id=conversation_id, character_id=character_id,
                     user_text=user_text, instructions=instructions, request_owner=request_owner,
-                    accepted_at_us=accepted_at_us, registration=registration,
+                    accepted_at_us=accepted_at_us, registration=registration, final_recipient=final_recipient,
                 )
             finally:
                 if registration is not None:
@@ -256,7 +261,8 @@ class TurnPersistenceOwner:
 
     def _prepare(self, *, conversation_id: ConversationId, character_id: str,
                  user_text: str, instructions: str, request_owner: object,
-                 accepted_at_us: int | None, registration: TurnPreparationRegistration | None) -> TurnTicket:
+                 accepted_at_us: int | None, registration: TurnPreparationRegistration | None,
+                 final_recipient: object | None = None) -> TurnTicket:
         with self._lock:
             gate = self._store.observe()
             if self._closed or not gate.write_admission_open or gate.store_id is None:
@@ -280,7 +286,7 @@ class TurnPersistenceOwner:
             if (gate.store_id, turn_id) in self._turns or ticket.ticket_id in self._tickets:
                 raise ValueError("volatile identity collision")
             data = UnsavedTurnData(ticket, command, instructions)
-            record = _Ticket(ticket, data, request_owner, self._store)
+            record = _Ticket(ticket, data, request_owner, self._store, final_recipient=final_recipient)
             # Complete registration and the physical reservation before any
             # adapter call. A reentrant stop sees this continuous owner.
             self._turns.add((gate.store_id, turn_id))
@@ -434,6 +440,10 @@ class TurnPersistenceOwner:
             raise ValueError("result requires original snapshot")
         decision = TerminalDecision(state, reason, command.terminal_op_id, command.terminal_at_us,
                                     command.assistant_utf8_bytes, command.context_sha256)
+        # Allocate the retained handoff before the authoritative claim leaf.
+        # No callback or allocation separates command, body and winner publication.
+        final = (AcceptedFinalReply(FinalReplyReceipt(record.ticket, decision), record.request_owner, assistant)
+                 if state is TurnState.SUCCEEDED and record.final_recipient is not None else None)
         if record.semantic is not None:
             return record.semantic
         if state is TurnState.SUCCEEDED and not self._check_ticket_evidence(record):
@@ -451,11 +461,47 @@ class TurnPersistenceOwner:
         # Freeze the entire command before exposing any decision. Subsequent
         # late snapshots and events cannot add a digest or change the winner.
         record.terminal_command = command
+        record.final_reply = final
+        record.final_receipt = final.receipt if final is not None else None
         record.semantic = decision
         record.snapshot = None
         _advance_generation_locked(self)
         self._refresh_progress(record)
         return decision
+
+    def final_reply_for(self, ticket: TurnTicket, recipient: object) -> AcceptedFinalReply | None:
+        """Read retained accepted text; terminal notifications are only hints."""
+        with self._lock:
+            record = self._record(ticket)
+            if recipient is None or record.final_recipient is not recipient:
+                raise ValueError("exact final recipient required")
+            return record.final_reply
+
+    def acknowledge_final_reply(self, ticket: TurnTicket, recipient: object,
+                                final: AcceptedFinalReply) -> None:
+        with self._lock:
+            record = self._record(ticket)
+            if (recipient is None or record.final_recipient is not recipient
+                    or type(final) is not AcceptedFinalReply or final.receipt is not record.final_receipt
+                    or (not record.final_acknowledged and final is not record.final_reply)):
+                raise ValueError("exact retained final handoff required")
+            if not record.final_acknowledged:
+                record.final_acknowledged = True
+                record.final_reply = None
+                _advance_generation_locked(self)
+
+    def final_reply_acknowledged(self, ticket: TurnTicket, recipient: object,
+                                 receipt: FinalReplyReceipt) -> bool:
+        with self._lock:
+            record = self._record(ticket)
+            return (record.final_recipient is recipient and recipient is not None
+                    and record.final_receipt is receipt and record.final_acknowledged)
+
+    def final_handoff_completed(self, ticket: TurnTicket, recipient: object) -> bool:
+        with self._lock:
+            record = self._record(ticket)
+            return (recipient is not None and record.final_recipient is recipient
+                    and record.final_receipt is not None and record.final_acknowledged)
 
     def commit_provider_entry(self, ticket: TurnTicket, request_owner: object,
                               snapshot: ChatContextSnapshot, runtime_commit, *, commit_accepted=None) -> bool:
@@ -1365,6 +1411,7 @@ class TurnPersistenceOwner:
 
     def _finish(self, record: _Ticket) -> None:
         if (record.outcome is LogicalOutcome.UNRESOLVED or record.handoff_active or record.raw_history is not None
+                or record.final_reply is not None
                 or (record.entry_commit_accepted is not None and not record.entered)
                 or record.block is PersistenceBlock.EVIDENCE_MISMATCH
                 or any(not run.complete for op in (record.initial, record.terminal) for run in op.writes)
@@ -1463,6 +1510,7 @@ class TurnPersistenceOwner:
                 sum(s.pending_handoffs for s in stores) + sum(record.handoff_active for record in active)
                 + sum(record.entry_commit_accepted is not None and not record.entered for record in active)
                 + sum(record.raw_history is not None for record in active)
+                + sum(record.final_reply is not None for record in active)
                 + sum(run.result is not None and not run.ingested for op in operations for run in op.writes)
                 + sum(not r.ingested and (r.result is not None or r.submission_owner.pending_result is not None)
                       for op in operations for r in op.reconciliations)
