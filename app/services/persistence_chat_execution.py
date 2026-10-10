@@ -55,13 +55,22 @@ class _CoordinationLock:
 class ChatExecutionFence:
     """呼出し側が Conversation/selection/delete binding を一方向に失効させる。"""
 
-    def __init__(self) -> None:
-        self._lock = RLock()
+    def __init__(self, *, coordination_lock=None) -> None:
+        # A product selection owner shares its pure coordination lock with
+        # every captured fence. Entry callbacks can then reenter selection
+        # without an owner-lock/fence-lock inversion across threads.
+        self._lock = coordination_lock if coordination_lock is not None else RLock()
         self._revoked = False
+        self._stop_cause: StopCause | None = None
+        self._shutdown = False
 
-    def revoke(self) -> None:
+    def revoke(self, *, cause: StopCause | None = None, shutdown: bool = False) -> None:
+        if cause is not None and type(cause) is not StopCause:
+            raise TypeError("fence stop cause must be typed")
         with self._lock:
             self._revoked = True
+            self._stop_cause = self._stop_cause or cause
+            self._shutdown = self._shutdown or shutdown
 
 
 class PreparationPhase(str, Enum):
@@ -300,6 +309,19 @@ class PersistenceChatExecutionAdapter:
                     or conversation.state is not ConversationState.LIVE
                     or conversation.character_id != request.character_id):
                 raise ValueError("accepted request/input/LIVE binding is required")
+            binding = request._conversation_binding
+            if request._conversation_selection is not None and binding is None:
+                raise ValueError("product request requires its verified binding")
+            if binding is not None:
+                # Product bindings cannot be bypassed via the standalone API.
+                # Use captured objects, never the current selected Conversation.
+                if (binding.request is not request or binding.conversation is not conversation
+                        or binding.fence is not fence or binding.registry is not self.registry
+                        or binding.store is not self.owner.preparation_store):
+                    raise ValueError("exact product Conversation binding mismatch")
+                with binding.fence._lock:
+                    if not binding.selection._owner._current_locked(binding):
+                        raise PersistenceAdmissionClosed("product Conversation binding is no longer current")
             execution = self._executions.get(request)
             if execution is not None:
                 if execution.preparation_phase is not PreparationPhase.UNACCEPTED:
@@ -357,6 +379,17 @@ class PersistenceChatExecutionAdapter:
             self._known_stop(execution)
             return execution
 
+    def prepare_bound(self, binding, submission: ChatSubmission, *, predecessor_resolved: bool,
+                      accepted_at_us: int | None = None) -> PersistenceChatExecution:
+        """Explicit opt-in handoff; default application never calls this API."""
+        from app.services.conversation_binding import ConversationRequestBinding
+        if (type(binding) is not ConversationRequestBinding
+                or not binding.selection._owner.is_current(binding)):
+            raise PersistenceAdmissionClosed("product Conversation binding is not current")
+        return self.prepare(binding.request, submission, binding.conversation,
+                            predecessor_resolved=predecessor_resolved, fence=binding.fence,
+                            accepted_at_us=accepted_at_us)
+
     @staticmethod
     def _registered_ticket(execution):
         registration = execution.registration
@@ -399,19 +432,19 @@ class PersistenceChatExecutionAdapter:
             return self._shutdown or execution.stop_cause is not None
         if self.owner.inspect(ticket).semantic is not None:
             return True
-        if self._shutdown:
+        if self._shutdown or execution.fence._shutdown:
             self.owner.shutdown()
             return True
-        cause = execution.stop_cause
+        cause = execution.stop_cause or execution.fence._stop_cause
         if cause is None and execution.preparation_failure is not None:
             return False  # preserve the known typed failure during claim redrive
         if cause is None and not self._authority_valid(execution):
             cause = StopCause.ACTIVATION_REVOKED
         # Authority observation may itself latch a typed stop or shutdown.
-        if self._shutdown:
+        if self._shutdown or execution.fence._shutdown:
             self.owner.shutdown()
             return True
-        cause = execution.stop_cause or cause
+        cause = execution.stop_cause or execution.fence._stop_cause or cause
         if cause is not None:
             execution.stop_cause = cause
             execution.control.request_stop()

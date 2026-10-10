@@ -26,7 +26,8 @@ from uuid import uuid4
 
 from PySide6.QtCore import QStandardPaths, QThread
 
-from app.models.conversation import ConversationId, PersistedTurn, Turn, TurnId, TurnState
+from app.models.conversation import Conversation, ConversationId, ConversationState, PersistedTurn, Turn, TurnId, TurnState
+from app.models.conversation_binding import ConversationRead
 from app.models.conversation_create import (
     AttemptDurability, AttemptState, CreateConversationCommand, CreateEvidence,
     CreateInterpretation, CreateReason, CreateReceipt, InvalidCreateCommand,
@@ -658,6 +659,31 @@ def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
         values = _history_rows(connection, conversation_id, min(before_turn_seq, row[8]))
         connection.commit()
         return values
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def _read_conversation(connection: sqlite3.Connection, conversation_id: ConversationId,
+                       store_id: str, owner_session_id: str, read_id: str) -> ConversationRead:
+    connection.execute("BEGIN")
+    try:
+        meta = connection.execute("SELECT singleton, format_tag, store_id, schema_version FROM store_meta").fetchall()
+        if meta != [(1, schema.FORMAT_TAG, store_id, 1)]:
+            raise schema.StoreVerificationError("store identity changed")
+        row = connection.execute(
+            f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+            (conversation_id.value,)).fetchone()
+        conversation = None
+        revision = None
+        if row is not None:
+            state = schema._validate_conversation(connection, row)
+            conversation = Conversation(ConversationId(row[0]), row[1], ConversationState(state))
+            revision = row[6]
+        result = ConversationRead(store_id, owner_session_id, read_id, conversation_id,
+                                  conversation, revision)
+        connection.commit()
+        return result
     except BaseException:
         connection.rollback()
         raise
@@ -1384,6 +1410,25 @@ def _inspect_terminal(connection: sqlite3.Connection, command: TerminalTurnComma
 
 
 @dataclass(frozen=True, slots=True)
+class ConversationReadSubmission:
+    store_id: str
+    owner_session_id: str
+    read_id: str
+    conversation_id: ConversationId
+    future: Future[ConversationRead] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _ConversationReadJob:
+    submission: ConversationReadSubmission
+    closed_error: StorageClosedError
+
+    @property
+    def future(self):
+        return self.submission.future
+
+
+@dataclass(frozen=True, slots=True)
 class _HistoryJob:
     conversation_id: ConversationId
     before_turn_seq: int
@@ -1486,7 +1531,7 @@ def _create_fallback(job: _CreateJob, durability: AttemptDurability,
     return receipt
 
 
-_StorageJob = (_HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+_StorageJob = (_ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
                | _TerminalJob | _InspectTerminalJob)
 
 
@@ -1665,7 +1710,25 @@ class _StorageThread(QThread):
                 command = self.commands.get()
                 if command is None:
                     break
-                if isinstance(command, _HistoryJob):
+                if isinstance(command, _ConversationReadJob):
+                    if not command.future.set_running_or_notify_cancel():
+                        self._release_active_job()
+                        continue
+                    try:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        submission = command.submission
+                        owner._hook("before_conversation_read")
+                        result = _read_conversation(connection, submission.conversation_id,
+                                                    store_id, owner._owner_session_id, submission.read_id)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        command.future.set_result(result)
+                    except BaseException as exc:
+                        command.future.set_exception(exc)
+                        owner._fail_closed()
+                        self._release_active_job()
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _HistoryJob):
                     if not command.future.set_running_or_notify_cancel():
                         self._release_active_job()
                         continue
@@ -1918,7 +1981,7 @@ class _StorageThread(QThread):
         return incident
 
     def _fail_unexecuted(self, owner: ConversationStore, job: _StorageJob) -> None:
-        if isinstance(job, _HistoryJob):
+        if isinstance(job, (_ConversationReadJob, _HistoryJob)):
             if not job.future.done():
                 job.future.set_exception(job.closed_error)
         elif isinstance(job, _CreateJob):
@@ -3193,6 +3256,35 @@ class ConversationStore:
                 raise RuntimeError("storage already started")
             self._inspection_source = prior_receipt.expected_store_id
         return self.start()
+
+    @contextmanager
+    def conversation_binding_guard(self, store_id: str, owner_session_id: str):
+        """Serialize a local binding commit with one-shot store admission close.
+
+        The caller performs only pure identity checks/local publication inside.
+        This guard grants no SQL, provider or runtime authority.
+        """
+        with self._lock:
+            yield (self._execution_admission_open_locked(store_id)
+                   and self._owner_session_id == owner_session_id)
+
+    def read_conversation(self, conversation_id: ConversationId) -> ConversationReadSubmission:
+        """Explicit metadata read; absent and DELETED are distinct observations.
+
+        No create, resume, history-to-context handoff or runtime action occurs.
+        The accepted job is included in the existing storage physical barrier.
+        """
+        if type(conversation_id) is not ConversationId:
+            raise TypeError("conversation_id must be ConversationId")
+        with self._lock:
+            self._advance_obligation_generation_locked()
+            if self._phase is not StoragePhase.READY or self._thread is None:
+                raise StorageClosedError("storage is not ready for Conversation reads")
+            submission = ConversationReadSubmission(
+                self._store_id, self._owner_session_id, uuid4().hex, conversation_id, Future())
+            self._thread.commands.put(_ConversationReadJob(
+                submission, StorageClosedError("storage admission closed")))
+            return submission
 
     def read_context_history(self, conversation_id: ConversationId,
                              *, before_turn_seq: int) -> Future[tuple[PersistedTurn, ...]]:

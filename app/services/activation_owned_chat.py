@@ -49,6 +49,8 @@ class ActivationOwnedChatRequest:
     _owning_registry: ActivationOwnedChatRequestRegistry | None = field(
         init=False, default=None, repr=False
     )
+    _conversation_binding: object | None = field(init=False, default=None, repr=False)
+    _conversation_selection: object | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -78,16 +80,22 @@ class ActivationOwnedChatRequestRegistry:
         activation: ActivationAttempt,
         *,
         request_id: str,
+        conversation_selection: object | None = None,
     ) -> ActivationOwnedChatRequest | None:
         """Capture immutable activation ownership at request acceptance time."""
 
-        with self._lock:
-            if not self.can_accept(activation):
+        # Callback-capable coordinator observation precedes the pure R/A
+        # commit. Product selection/fence owners acquire R after their lock.
+        if not self.can_accept(activation):
+            return None
+        with self._lock, activation.admission._scoped_start_guard(activation.activation_id) as admitted:
+            if not admitted:
                 return None
             if request_id in self._requests:
                 raise ValueError("chat request_id is already live")
             request = ActivationOwnedChatRequest(request_id, activation)
             object.__setattr__(request, "_owning_registry", self)
+            object.__setattr__(request, "_conversation_selection", conversation_selection)
             self._requests[request_id] = request
             return request
 

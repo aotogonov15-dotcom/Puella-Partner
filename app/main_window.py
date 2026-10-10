@@ -17,6 +17,11 @@ from app.models.character_activation import ActivationId
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.character_profile import CharacterProfile
 from app.models.chat_submission import ChatSubmission
+from app.models.conversation import ConversationId
+from app.services.conversation_binding import (
+    ConversationBindingOwner, ConversationLoad, ConversationRequestBinding, ConversationSelection,
+)
+from app.services.conversation_store import ConversationStore
 from app.services.activation_owned_chat import (
     ActivationOwnedChatSubmission,
     ActivationOwnedChatRequest,
@@ -101,6 +106,8 @@ class MainWindow(QMainWindow):
         activation_coordinator: CharacterActivationCoordinator | None = None,
         chat_activation: ActivationAttempt | None = None,
         parent: QWidget | None = None,
+        *,
+        conversation_store: ConversationStore | None = None,
     ) -> None:
         super().__init__(parent)
 
@@ -119,6 +126,10 @@ class MainWindow(QMainWindow):
         )
         self._chat_request_registry = ActivationOwnedChatRequestRegistry(
             self._activation_coordinator
+        )
+        self._conversation_binding = (
+            ConversationBindingOwner(conversation_store, self._chat_request_registry)
+            if conversation_store is not None else None
         )
         self._chat_service = chat_service or OpenAIChatService()
         self._tts_service = tts_service
@@ -179,6 +190,13 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._conversation_load_timer = QTimer(self)
+        self._conversation_load_timer.setInterval(50)
+        self._conversation_load_timer.timeout.connect(self._advance_conversation_binding)
+        if self._conversation_binding is not None:
+            self._activation_coordinator.register_shutdown_admission_closer(
+                self._conversation_binding.begin_shutdown
+            )
         # The product coordinator latches shutdown before running closers.
         # Close TTS first: the Chat provider closer can synchronously reenter
         # legacy TTS submission, whose requests have no activation context.
@@ -197,6 +215,55 @@ class MainWindow(QMainWindow):
 
     def send_current_message(self) -> None:
         self.chat_panel.submit_current_message()
+
+    @property
+    def conversation_binding(self) -> ConversationBindingOwner | None:
+        return self._conversation_binding
+
+    @tracks_quiescence
+    def open_conversation(self, conversation_id: ConversationId, *, character_id: str) -> ConversationLoad:
+        """Explicit product primitive; selection never creates runtime authority."""
+        owner = self._conversation_binding
+        if owner is None:
+            raise ValueError("Conversation store was not explicitly supplied")
+        try:
+            load = owner.open(conversation_id, character_id=character_id)
+        finally:
+            # owner fences first, before callback-capable Chat/Speech stopping.
+            for record in tuple(self._chat_records.values()):
+                self._cancel_chat_record(record, reason="conversation_switched")
+            if owner.observe().pending_loads:
+                self._conversation_load_timer.start()
+        return load
+
+    def accept_conversation_request(self, selection: ConversationSelection, *,
+                                    request_id: str) -> ConversationRequestBinding:
+        """Accept and bind only; does not dispatch, save or hand off final text."""
+        owner, activation = self._conversation_binding, self._chat_activation
+        if owner is None or not self.accepts_new_interactions or activation is None:
+            raise ValueError("product Chat admission is closed")
+        request = self._chat_request_registry.accept(
+            activation, request_id=request_id, conversation_selection=selection)
+        if request is None:
+            raise ValueError("activation is no longer authoritative")
+        try:
+            binding = owner.bind(request, selection)
+            self._conversation_load_timer.start()
+            return binding
+        except Exception:
+            self._chat_request_registry.release(request)
+            raise
+
+    @Slot()
+    @tracks_quiescence
+    def _advance_conversation_binding(self) -> None:
+        owner = self._conversation_binding
+        if owner is not None:
+            owner.advance()
+            observation = owner.observe()
+            if not observation.pending_loads and not observation.live_bindings:
+                self._conversation_load_timer.stop()
+        self._refresh_chat_panel_state()
 
     @staticmethod
     def _resolve_initial_chat_activation(
@@ -255,6 +322,8 @@ class MainWindow(QMainWindow):
         if self._chat_activation is activation:
             return True
         self._chat_activation = activation
+        if self._conversation_binding is not None:
+            self._conversation_binding.clear()
         self._cancel_unauthorized_chat_requests()
         self._refresh_chat_panel_state()
         return (
@@ -435,6 +504,8 @@ class MainWindow(QMainWindow):
     @property
     def chat_quiescent(self) -> bool:
         return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and (self._conversation_binding is None
+                     or not self._conversation_binding.observe().pending_loads)
                 and self._chat_executor_settled())
 
     @property
@@ -478,6 +549,8 @@ class MainWindow(QMainWindow):
 
         if self._activation_coordinator.current is not self._chat_activation:
             self._chat_activation = None
+            if self._conversation_binding is not None:
+                self._conversation_binding.clear()
         if self._speech_pipeline is not None:
             try:
                 self._speech_pipeline.invalidate_unauthorized_speech()

@@ -6,6 +6,8 @@
 
 ## 呼出し契約
 
+[製品 Conversation binding](conversation-binding.md) を使う caller は `prepare_bound()` へ immutable binding を渡せる。受理時の exact selection token、検証済み READY/LIVE、request/activation、store/session、Conversation/fence を固定し、raw `prepare()` 経由での保存先・fence・store 差替えも拒否する。default 通常送信からは呼ばない。
+
 呼出し側は `ActivationOwnedChatRequestRegistry` で受理済みの exact request、受理時の不変 `ChatSubmission`、READY store に対応する LIVE `Conversation`、捕捉した binding の `ChatExecutionFence` を渡す。`predecessor_resolved=True` は呼出し側ですでに先行 Turn の persistence dependency が解決済みであるという明示的な前提であり、adapter 内部に WAIT_PREDECESSOR_STORAGE、held request、draft、会話自動作成を実装しない。前提違反、失効 request、非 LIVE binding、非 READY store は preparation を拒否する。
 
 `prepare()` は execution record を登録してから core の durable preparation を開始する。core は storage submission より先に ticket と immutable command を登録する。initial COMMIT の validated evidence と original snapshot が得られるまで worker allocation／dispatch／provider／raw delta は開始しない。

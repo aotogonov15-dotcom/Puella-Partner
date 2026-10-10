@@ -225,6 +225,11 @@ class TurnPersistenceOwner:
         self._monotonic = monotonic_clock
         self._utc = utc_clock
 
+    @property
+    def preparation_store(self) -> ConversationStore:
+        """Exact store for new preparation, distinct from inspection owners."""
+        return self._store
+
     def prepare(self, *, conversation_id: ConversationId, character_id: str,
                 user_text: str, instructions: str, request_owner: object,
                 accepted_at_us: int | None = None,

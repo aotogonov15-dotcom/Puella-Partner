@@ -115,6 +115,8 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 
 [ADR-0006](docs/decisions/0006-executor-owned-physical-return.md) の executor-owned exact post-return receipt と single-delivery 専有 Qt backend、上限、runner/adapter/AppClose 接続を実装しました。F1/F2/F3 の修正と fault-injection 検証は [実装契約](docs/executor-post-return.md) を参照してください。feature branch は独立審査待ちで、default persistence sending は disabled のままです。
 
+[製品 Conversation binding](docs/conversation-binding.md) は optional store の明示 open と、検証済み保存先を accepted exact request に固定する API です。通常送信への保存、自動 create/open、held/draft、final 本文 handoff は有効化しません。検証は `tests/test_conversation_binding.py` を使います。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_turn_persistence.py
 .\.venv\Scripts\python.exe -m pytest tests\test_persistence_chat_execution.py
