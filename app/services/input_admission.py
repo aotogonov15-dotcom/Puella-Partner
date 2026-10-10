@@ -192,13 +192,12 @@ class InputEditorBuffer:
                 and prior.selection is selection):
             # Explicit draft resends already own this exact editor revision.
             # Receipt/ack loss must recover their intent, even before submit returns.
-            while prior.resubmission is not None:
-                prior = prior.resubmission
+            prior = owner._canonical_intent(prior)
             self._captured = prior
             if (not new_attempt or prior.receipt is None
                     or prior.receipt.disposition is InputDisposition.ACCEPTED):
                 return prior
-            self._captured = owner.capture(prior.submission, activation, selection)
+            self._captured = owner._capture_retry(prior)
             return self._captured
         submission = ChatSubmission(self._next_submission_id, self.text, self.revision)
         self._next_submission_id += 1
@@ -268,6 +267,25 @@ class InputAdmissionOwner:
                 or (selection is not None and type(selection) is not ConversationSelection)):
             raise TypeError("typed input, exact activation and selection required")
         return InputIntent(submission, activation, selection, self)
+
+    @staticmethod
+    def _canonical_intent(intent: InputIntent) -> InputIntent:
+        while intent.resubmission is not None:
+            intent = intent.resubmission
+        return intent
+
+    def _capture_retry(self, intent: InputIntent) -> InputIntent:
+        """Both explicit resend paths reserve the same retry before any callbacks."""
+        self._thread()
+        if type(intent) is not InputIntent or intent._owner is not self:
+            raise ValueError("exact owned input intent required")
+        latest = self._canonical_intent(intent)
+        if (latest is not intent or latest.receipt is None
+                or latest.receipt.disposition is InputDisposition.ACCEPTED):
+            return latest
+        fresh = self.capture(intent.submission, intent.activation, intent.selection)
+        object.__setattr__(intent, "_resubmission", fresh)
+        return fresh
 
     @staticmethod
     def _validate(intent: InputIntent) -> InputReason | None:
@@ -438,15 +456,14 @@ class InputAdmissionOwner:
     def resubmit_draft(self, intent: InputIntent) -> InputReceipt:
         """Explicit user send; never called by storage completion/advance."""
         self._thread()
-        if type(intent) is not InputIntent or intent._owner is not self:
+        if (type(intent) is not InputIntent or intent._owner is not self
+                or intent.receipt is None or intent.receipt.disposition is not InputDisposition.DRAFT):
             raise ValueError("exact owned draft required")
         if intent.resubmission is not None:
-            return self.submit(intent.resubmission)
+            return self.submit(self._canonical_intent(intent))
         if self._draft is not intent:
             raise ValueError("only the exact latest draft can be resubmitted")
-        fresh = self.capture(intent.submission, intent.activation, intent.selection)
-        object.__setattr__(intent, "_resubmission", fresh)  # recovery before callback-capable submit
-        return self.submit(fresh)
+        return self.submit(self._capture_retry(intent))
 
     def acknowledge(self, receipt: InputReceipt) -> bool:
         self._thread()

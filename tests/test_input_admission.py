@@ -120,6 +120,18 @@ def started(env):
     return first.accepted
 
 
+def draft_editor(env):
+    env.input.acknowledge(send(env, "synthetic predecessor"))
+    env.input.advance()
+    editor = InputEditorBuffer()
+    editor.edit("synthetic draft")
+    original = editor.capture(env.input, env.activation, env.selection)
+    assert env.input.submit(original).disposition is D.DRAFT
+    env.store.release_saves()
+    advance(env)
+    return editor, original
+
+
 def test_formal_ack_only_clears_exact_current_editor_value(qapp):
     env = environment()
     editor = InputEditorBuffer()
@@ -682,6 +694,7 @@ def test_editor_new_attempt_after_accepted_draft_resubmission_is_same_acceptance
         advance(env)
     assert retry is latest.resubmission and retry.submission is original.submission
     assert result is accepted and env.input.resubmit_draft(latest) is accepted
+    assert env.input.resubmit_draft(original) is accepted
     assert len(env.store.initial_commands) == len(env.store.terminal_commands) == 2
     assert len(env.provider.calls) == 1
     assert env.input.observe().pending_acknowledgements == 1
@@ -714,6 +727,169 @@ def test_editor_retry_during_draft_resubmission_recovers_pending_intent(qapp, mo
     assert editor.acknowledge(accepted)
     advance(env)
     assert len(env.store.initial_commands) == 2
+
+
+@pytest.mark.parametrize("point", ["can_accept", "accept", "bind", "publish"])
+@pytest.mark.parametrize("lost_return", [False, True])
+def test_editor_retry_and_reentrant_draft_resend_share_canonical_acceptance(
+        qapp, monkeypatch, point, lost_return):
+    # Astra re-review: the editor captures first, then the old draft reenters.
+    env = environment(AdmissionStore(hold_initial=True))
+    editor, original = draft_editor(env)
+    retry = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+    nested = []
+    target = env.registry if point in ("can_accept", "accept") else (
+        env.binding if point == "bind" else env.input)
+    name = "_publish" if point == "publish" else point
+    real = getattr(target, name)
+    def reenter(*args, **kwargs):
+        if not nested:
+            nested.append(env.input.resubmit_draft(original))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(target, name, reenter)
+    if lost_return:
+        publish = env.input._publish
+        def publish_then_lose(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise RuntimeError("synthetic publication return loss")
+        monkeypatch.setattr(env.input, "_publish", publish_then_lose)
+    accepted = env.input.submit(retry)
+    assert accepted.disposition is D.ACCEPTED
+    assert nested[0].disposition is D.IN_PROGRESS and nested[0].intent is retry
+    advance(env)
+    env.pool.run()
+    advance(env)
+    recovered = env.input.resubmit_draft(original)
+    advance(env)
+    if env.pool.jobs:
+        env.pool.run()
+        advance(env)
+    assert recovered is accepted and recovered.intent is retry is original.resubmission
+    assert editor.capture(env.input, env.activation, env.selection, new_attempt=True) is retry
+    assert env.input.submit(retry) is accepted
+    assert len(env.store.initial_commands) == len(env.store.terminal_commands) == 2
+    assert len(env.provider.calls) == 1 and env.input.observe().pending_acknowledgements == 1
+    assert editor.acknowledge(accepted) and not editor.text
+
+
+@pytest.mark.parametrize("new_attempt", [False, True])
+@pytest.mark.parametrize("lost_return", [False, True])
+def test_pre_captured_editor_retry_recovers_later_accepted_draft_without_injection(
+        qapp, monkeypatch, new_attempt, lost_return):
+    # Astra re-review: an unsent editor retry must become the draft resend itself.
+    env = environment(AdmissionStore(hold_initial=True))
+    editor, original = draft_editor(env)
+    pending = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+    assert pending.receipt is None
+    if lost_return:
+        real = env.input.submit
+        def submit_then_lose(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("synthetic draft resend return loss")
+        with monkeypatch.context() as fault:
+            fault.setattr(env.input, "submit", submit_then_lose)
+            with pytest.raises(RuntimeError):
+                env.input.resubmit_draft(original)
+        accepted = pending.receipt
+    else:
+        accepted = env.input.resubmit_draft(original)
+    assert accepted.disposition is D.ACCEPTED
+    advance(env)
+    env.pool.run()
+    advance(env)
+    recovered_intent = editor.capture(env.input, env.activation, env.selection, new_attempt=new_attempt)
+    recovered = env.input.submit(recovered_intent)
+    advance(env)
+    if env.pool.jobs:
+        env.pool.run()
+        advance(env)
+    assert recovered_intent is pending is accepted.intent is original.resubmission
+    assert recovered is accepted and env.input.resubmit_draft(original) is accepted
+    assert len(env.store.initial_commands) == len(env.store.terminal_commands) == 2
+    assert len(env.provider.calls) == 1 and env.input.observe().pending_acknowledgements == 1
+    assert editor.acknowledge(accepted) and not editor.text
+
+
+@pytest.mark.parametrize("first_path", ["editor", "draft"])
+def test_shared_retry_capture_return_loss_recovers_through_the_other_path(qapp, monkeypatch, first_path):
+    env = environment(AdmissionStore(hold_initial=True))
+    editor, original = draft_editor(env)
+    real = env.input._capture_retry
+    def capture_then_lose(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("synthetic retry capture return loss")
+    with monkeypatch.context() as fault:
+        fault.setattr(env.input, "_capture_retry", capture_then_lose)
+        with pytest.raises(RuntimeError):
+            if first_path == "editor":
+                editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+            else:
+                env.input.resubmit_draft(original)
+    pending = original.resubmission
+    assert pending is not None and pending.receipt is None
+    if first_path == "editor":
+        accepted = env.input.resubmit_draft(original)
+    else:
+        retry = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+        assert retry is pending
+        accepted = env.input.submit(retry)
+    assert accepted.intent is pending and env.input.resubmit_draft(original) is accepted
+    advance(env)
+    env.pool.run()
+    advance(env)
+    assert len(env.store.initial_commands) == 2 and len(env.provider.calls) == 1
+    assert editor.acknowledge(accepted)
+
+
+@pytest.mark.parametrize("change", ["new-text", "same-text-new-revision", "other-editor", "selection", "activation"])
+def test_shared_draft_retry_does_not_merge_legitimate_new_input(qapp, change):
+    env = environment(AdmissionStore(hold_initial=True))
+    editor, original = draft_editor(env)
+    retry = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+    accepted = env.input.resubmit_draft(original)
+    assert accepted.intent is retry
+    advance(env)
+    env.pool.run()
+    advance(env)
+    assert accepted.accepted.execution.retired
+    if change == "other-editor":
+        editor = InputEditorBuffer()
+        editor.edit(original.submission.user_text)
+    elif change == "selection":
+        select(env)
+    elif change == "activation":
+        env.activation = env.coordinator.reactivate(env.activation.plan).attempt
+    else:
+        editor.edit("synthetic new text" if change == "new-text" else original.submission.user_text)
+    fresh = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+    assert fresh is not retry and fresh.submission is not original.submission
+    if change == "other-editor":
+        assert fresh.submission == original.submission  # equal numbers/text are separate editor input
+    new_receipt = env.input.submit(fresh)
+    assert new_receipt.disposition is D.ACCEPTED and new_receipt.accepted.request is not accepted.accepted.request
+    assert not editor.acknowledge(accepted) and editor.text == fresh.submission.user_text
+    assert env.input.resubmit_draft(original) is accepted
+    advance(env)
+    env.pool.run()
+    advance(env)
+    assert len(env.store.initial_commands) == 3 and len(env.provider.calls) == 2
+    assert editor.acknowledge(new_receipt) and not editor.text
+
+
+def test_rejected_editor_retry_is_linked_without_becoming_a_draft(qapp):
+    env = environment()
+    editor = InputEditorBuffer()
+    editor.edit("synthetic rejected input")
+    env.store.phase = StoragePhase.INSPECTION
+    original = editor.capture(env.input, env.activation, env.selection)
+    assert env.input.submit(original).disposition is D.REJECTED
+    retry = editor.capture(env.input, env.activation, env.selection, new_attempt=True)
+    assert original.resubmission is retry
+    with pytest.raises(ValueError, match="exact owned draft"):
+        env.input.resubmit_draft(original)
+    env.store.phase = StoragePhase.READY
+    accepted = env.input.submit(retry)
+    assert accepted.disposition is D.ACCEPTED and editor.acknowledge(accepted)
 
 
 @pytest.mark.parametrize("stop_return_loss", [False, True])

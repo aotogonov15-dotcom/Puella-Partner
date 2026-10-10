@@ -14,7 +14,7 @@
 | `submit(intent)` | 一回の intent の正式受理、未受理 draft、拒否を canonical `InputReceipt` に記録。同じ intent の重複は同じ receipt。再入中の `IN_PROGRESS` は未確定の観測であり clear の許可ではない。 |
 | `intent.receipt` | submit の caller return / notification loss 後も受理事実を再取得できる。 |
 | `submit(intent, draft_only=True)` | 同じ exact selection/activation の既存最新 draft を編集。依存が解消していても request へ昇格しない。 |
-| `resubmit_draft(intent)` | 最新 draft への明示的な送信操作。新 intent を `intent.resubmission` に先に保持し、return loss と重複呼出しを同じ結果へ合流させる。保存完了や ack から呼ばない。 |
+| `resubmit_draft(intent)` | 最新 draft への明示的な送信操作。editor の明示再試行と共通の `intent.resubmission` を送信前に保持し、再入・return loss・重複呼出しを同じ canonical intent/receipt へ合流させる。既存の再試行連鎖は末端の結果を回収する。保存完了や ack から呼ばない。 |
 | `acknowledge(receipt)` | 自身の exact canonical ACCEPTED receipt だけを冪等に受領。draft/rejection/複製 receipt は受理証拠にしない。 |
 | `cancel(accepted)` | exact request/fence の停止。preparation 後は adapter/core の責任を維持。 |
 | `selection_changed(cause)` | 明示 open / character switch の前に旧 selection と exact request を fence。draft は元 selection/activation に固定したまま保持。 |
@@ -23,7 +23,7 @@
 
 `InputEditorBuffer` は Qt に依存しない独立した editor 契約である。`edit()` が revision を進め、`capture()` が現在値を捕捉する。`acknowledge(receipt)` は exact 受理を owner に確認した後、捕捉した submission object、owner、activation、selection、revision、本文が現在の値に一致する場合だけ clear する。後着 ack、同じ本文への再編集、新会話の捕捉は現 editor を消さない。受理された古い入力の ack は成立しても、現在値の clear は成立しない場合がある。
 
-拒否/draft 後に同じ editor revision を明示的に再送する caller は `capture(..., new_attempt=True)` で新 intent を捕捉する。元 draft に `resubmission` があれば、その連鎖の最新 canonical intent を先に回収する。未確定または ACCEPTED の同じ値はこの指定でも同じ intent に合流し、ack 喪失を新 request/Turn の生成へ変換しない。通常の capture と遅延通知から自動再送しない。実 `ChatPanel` との bridge は後続であり、この buffer を追加しても既存 legacy editor の挙動は変更しない。
+拒否/draft 後に同じ editor revision を明示的に再送する caller は `capture(..., new_attempt=True)` で再試行 intent を捕捉する。editor と `resubmit_draft()` は共通の捕捉処理で元 intent の `resubmission` に再試行を保持する。editor が先に捕捉してまだ submit していない場合も、draft 再送はその exact intent に合流する。どちらの経路も既存連鎖の末端を先に回収し、未確定または ACCEPTED の同じ値は同じ intent に合流する。ack 喪失を新 request/Turn の生成へ変換しない。新しい editor revision、別 submission object、activation/selection/owner は別入力として扱い、本文や数値 ID/revision の一致だけで合流させない。通常の capture と遅延通知から自動再送しない。実 `ChatPanel` との bridge は後続であり、この buffer を追加しても既存 legacy editor の挙動は変更しない。
 
 ## 正式受理と状態
 
