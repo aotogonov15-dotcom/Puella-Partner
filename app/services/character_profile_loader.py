@@ -41,6 +41,12 @@ class CharacterProfileLoader:
     def load(cls, path: Path | str = DEFAULT_CHARACTER_PROFILE_PATH) -> CharacterProfile:
         profile_path = Path(path)
         data = cls._read_json(profile_path)
+        return cls.from_data(data, profile_path)
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any], path: Path | str) -> CharacterProfile:
+        """Validate/build the same snapshot used for namespace discovery."""
+        profile_path = Path(path)
         cls._validate(data, profile_path)
         return CharacterProfile(
             character_id=data["character_id"],

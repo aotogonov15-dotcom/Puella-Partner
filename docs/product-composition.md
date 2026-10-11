@@ -4,6 +4,10 @@ ADR-0001〜0006、Binding/Input/Execution/Bridge/AppClose契約を変更せず�
 ChatPanelから保存対応ownerを使う明示opt-in compositionを提供する。
 default `python -m app.main` はlegacy送信のままで、保存付き送信はdisabled。
 
+上位の[永続起動製品経路](persistent-startup.md)は明示`--persistent` /
+`compose_persistent_application`でStorage start、mainの明示作成・再開、4起動先設定を提供する。
+以下のcaller-started低水準factoryの契約とdefault非保存は維持する。
+
 ## 選択と所有権
 
 `app.main.compose_application(app, profile, persistence_store=store)` をQt GUI threadで呼ぶ。
@@ -125,6 +129,7 @@ driver自体の破棄後の再駆動、native破棄/GC後のexact callback custo
 Python owner喪失も観測した。後者は隔離probeで再現・回帰化したが、過去のnative abortと
 同じ根因である証拠はなく、過去事象の根因は未確定のままである。
 
-default有効化にはstore配置/startup方針、会話選択/create UX、未保存本文とUNKNOWN/inspectionの
+明示永続起動ではstore配置/startup方針とmain選択/create UXを接続済み。
+default有効化には未保存本文とUNKNOWN/inspectionの
 承認済みconsent/recovery/終了方針がなお必要。今回のopt-inはこれらを決定しない。
 実OpenAI/GPU/TTS/audio smoke、process death後の復元、永久障害時のbounded exitは検証・保証しない。

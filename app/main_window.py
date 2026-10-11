@@ -232,6 +232,18 @@ class MainWindow(QMainWindow):
         return self._conversation_binding
 
     @tracks_quiescence
+    def clear_conversation(self) -> None:
+        """Leave a product view without discarding editor or accepted custody."""
+        if self._conversation_binding is None:
+            return
+        # Revoke the exact old binding before callback-capable Input/Speech
+        # cleanup. A reentrant newer navigation must not be cleared afterward.
+        self._conversation_binding.clear()
+        if self.persistence_product is not None:
+            self.persistence_product.bridge.selection_changed()
+        self._refresh_chat_panel_state()
+
+    @tracks_quiescence
     def open_conversation(self, conversation_id: ConversationId, *, character_id: str) -> ConversationLoad:
         """Explicit product primitive; selection never creates runtime authority."""
         owner = self._conversation_binding
@@ -545,7 +557,9 @@ class MainWindow(QMainWindow):
     @property
     def chat_quiescent(self) -> bool:
         composition = getattr(self, "product_composition", None)
+        startup = getattr(self, "persistent_startup", None)
         return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and (startup is None or not self._is_closing or startup.settled)
                 and (composition is None or composition.callback_frames == 0)
                 and (self.persistence_product is None or not self._is_closing
                      or self.persistence_product.editor.settled)
@@ -1283,7 +1297,9 @@ class MainWindow(QMainWindow):
             and current.logical_terminal is None
         )
         self.chat_panel.set_submitting(response_active)
-        self.chat_panel.set_accepting_messages(self.accepts_new_interactions)
+        startup = getattr(self, "persistent_startup", None)
+        self.chat_panel.set_accepting_messages(self.accepts_new_interactions
+                                               and (startup is None or startup.sending_ready))
 
     def _begin_speech_interaction(self, record: _ChatInteractionRecord) -> bool:
         interaction_id = record.interaction_id

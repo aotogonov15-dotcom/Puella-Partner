@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from app.models.conversation import Conversation, ConversationId
+from app.models.conversation import Conversation, ConversationId, PersistedTurn
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,3 +13,11 @@ class ConversationRead:
     conversation_id: ConversationId
     conversation: Conversation | None
     revision: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationHistoryRead:
+    """Display-only page; never the original transaction's provider history."""
+    metadata: ConversationRead
+    turns: tuple[PersistedTurn, ...]
+    has_older: bool

@@ -92,6 +92,16 @@ uv run pytest
 
 ## 開発
 
+永続起動・メインチャット作成/再開・4種類の起動先設定は[永続起動製品経路](docs/persistent-startup.md)で利用できます。
+
+```powershell
+.\.venv\Scripts\python.exe -m app.main --persistent
+```
+
+WindowsユーザーのLocal data領域を既存Storage契約で検証し、ホームまたは設定した起動先を開きます。
+初回メインチャットは明示作成が必要です。「画面→起動先」でアプリ全体の設定を保存します。
+通常の引数なし起動は従来のlegacy送信で、default保存付き送信はdisabledのままです。
+
 実MainWindow/ChatPanelの保存対応は[明示opt-in composition](docs/product-composition.md)で利用できます。
 `app.main.compose_application(app, profile, persistence_store=store)` に専用storeとそのclose責任を渡し、
 CharacterとLIVE Conversationを明示選択して送信します。factoryはstore start/create/open/resumeを行いません。

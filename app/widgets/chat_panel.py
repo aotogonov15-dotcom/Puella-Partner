@@ -33,6 +33,7 @@ class ChatPanel(QWidget):
     """A reusable chat panel that emits submitted user messages."""
 
     message_submitted = Signal(object, object)
+    older_history_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -54,6 +55,10 @@ class ChatPanel(QWidget):
         self._history_render_pending = False
         self._bridge_selection = None
         self._bridge_messages = {}
+        self._saved_pages = set()
+        self.older_history_button = QPushButton("以前の履歴を読み込む", self)
+        self.older_history_button.hide()
+        self.older_history_button.clicked.connect(self.older_history_requested)
         self._persistence_submit: Callable[[], None] | None = None
 
         self._build_ui()
@@ -82,8 +87,31 @@ class ChatPanel(QWidget):
         else:
             self._bridge_selection = selection
             self._bridge_messages.clear()
+            self._saved_pages.clear()
+            self.older_history_button.hide()
             self._messages.clear()
             self._render_history()
+        return self._bridge_selection is selection and not self.bridge_render_pending
+
+    def apply_saved_history(self, selection, page, display_name) -> bool:
+        """Idempotent display projection. No request, provider or Speech event."""
+        if self._bridge_selection is not selection:
+            self.select_bridge_view(selection)
+        if self._bridge_selection is not selection:
+            return False
+        key = (selection, page.metadata.read_id)
+        if key not in self._saved_pages:
+            messages = []
+            for persisted in page.turns:
+                messages.append(_ChatMessage(self._allocate_message_id(), "あなた", persisted.user_text))
+                if persisted.assistant_text is not None:
+                    messages.append(_ChatMessage(self._allocate_message_id(), display_name, persisted.assistant_text))
+                else:
+                    messages.append(_ChatMessage(self._allocate_message_id(), "状態", persisted.turn.state.value))
+            self._messages[:0] = messages
+            self._saved_pages.add(key)  # model acceptance precedes native render
+        self.older_history_button.setVisible(page.has_older)
+        self._render_history()
         return self._bridge_selection is selection and not self.bridge_render_pending
 
     def apply_bridge_presentation(self, projection: ChatPresentation) -> bool:
@@ -307,6 +335,7 @@ class ChatPanel(QWidget):
         input_layout.addWidget(self.message_input)
         input_layout.addWidget(self.send_button)
 
+        chat_layout.addWidget(self.older_history_button)
         chat_layout.addWidget(self.history_edit)
         chat_layout.addWidget(input_row)
 

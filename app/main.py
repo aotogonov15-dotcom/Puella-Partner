@@ -18,6 +18,7 @@ from app.services.character_activation_orchestrator import (
 )
 from app.services.character_profile_loader import (
     CharacterProfileError,
+    CharacterProfileLoader,
     DEFAULT_CHARACTER_PROFILE_PATH,
     load_character_profile,
 )
@@ -69,6 +70,7 @@ def compose_application(
     chat_service: OpenAIChatService | None = None,
     tts_service: TtsService | None = None,
     audio_player: AudioPlayer | None = None,
+    character_catalogue=None,
 ) -> tuple[
     MainWindow,
     AppCloseCoordinator,
@@ -78,6 +80,7 @@ def compose_application(
     """Build the UNBOUND product graph without starting character work."""
     if QThread.currentThread() != app.thread():
         raise ValueError("application composition requires the Qt GUI owner thread")
+    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
     if persistence_store is not None:
         persistence_store.require_qt_owner_thread()
     tts_service = tts_service if tts_service is not None else TtsService(parent=app)
@@ -123,6 +126,7 @@ def compose_application(
     _install_character_selection(
         window, character_profile, session_manager, activation_orchestrator,
         close_coordinator,
+        catalogue=catalogue,
     )
     if composition is not None:
         composition.bind(close_coordinator, session_manager, activation_orchestrator)
@@ -134,27 +138,84 @@ def compose_application(
 _compose_application = compose_application
 
 
+def compose_persistent_application(app, character_profile, *, persistence_store=None,
+                                   settings_path=None, **owners):
+    """Explicit persistent startup; the default composition remains legacy."""
+    store = persistence_store if persistence_store is not None else ConversationStore()
+    from app.services.conversation_store import StoragePhase
+    if store.phase is not StoragePhase.NOT_STARTED:
+        raise ValueError("persistent startup requires an unstarted dedicated store")
+    if QThread.currentThread() != app.thread():
+        raise ValueError("persistent startup requires the Qt GUI owner thread")
+    for owner in (owners.get("tts_service"), owners.get("audio_player")):
+        if owner is not None and owner.thread() != app.thread():
+            raise ValueError("runtime owners must belong to the Qt GUI thread")
+    catalogue = _character_catalogue(character_profile)
+    # start() allocates the native owner on GUI, and returns without waiting for
+    # filesystem/SQLite work. Existing composition requires this exact owner.
+    starting = store.start()
+    graph = compose_application(app, character_profile, persistence_store=store,
+                                character_catalogue=catalogue, **owners)
+    window, close, sessions, orchestrator = graph
+    from app.services.persistent_startup import PersistentStartup
+    startup = PersistentStartup(window, close, sessions, orchestrator,
+                                window.character_profiles, settings_path=settings_path,
+                                starting=starting)
+    # Show the native window before initiating asynchronous Storage/Settings work.
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(0, startup, startup.start)
+    return graph
+
+
+def _character_catalogue(startup_profile):
+    """Canonical exact namespace check, including schema-invalid profiles."""
+    profiles = [startup_profile]
+    counts = {startup_profile.character_id: 1}
+    errors = []
+    for path in sorted(DEFAULT_CHARACTER_PROFILE_PATH.parent.glob("*.json")):
+        if path == DEFAULT_CHARACTER_PROFILE_PATH:
+            continue
+        try:
+            raw = CharacterProfileLoader._read_json(path)
+        except CharacterProfileError:
+            errors.append("読み込めないキャラクター設定があります。")
+            continue
+        identity = raw.get("character_id")
+        if type(identity) is str and identity:
+            counts[identity] = counts.get(identity, 0) + 1
+        try:
+            profiles.append(CharacterProfileLoader.from_data(raw, path))
+        except CharacterProfileError:
+            errors.append("無効なキャラクター設定があります。")
+    ambiguous = {identity for identity, count in counts.items() if count > 1}
+    if ambiguous:
+        errors.append("重複したCharacterIdの全設定を無効にしました。修正後に再起動してください。")
+    return tuple(profile for profile in profiles if profile.character_id not in ambiguous), tuple(errors)
+
+
 def _install_character_selection(
     window: MainWindow,
     startup_profile: CharacterProfile,
     session_manager: CharacterSessionManager,
     orchestrator: CharacterActivationOrchestrator,
     close_coordinator: AppCloseCoordinator,
+    *, catalogue=None,
 ) -> None:
     """Offer explicit selections; the menu itself owns no activation state."""
     menu = QMenu("キャラクター", window)
     window.menuBar().addMenu(menu)
-    profiles = [startup_profile]
-    for path in sorted(DEFAULT_CHARACTER_PROFILE_PATH.parent.glob("*.json")):
-        if path == DEFAULT_CHARACTER_PROFILE_PATH:
-            continue
-        try:
-            profiles.append(load_character_profile(path))
-        except CharacterProfileError:
-            continue
+    profiles, errors = catalogue if catalogue is not None else _character_catalogue(startup_profile)
+    window.character_profiles = tuple(profiles)
+    window.character_profile_errors = errors
+    for error in errors:
+        menu.addAction(error).setEnabled(False)
 
     def select(profile: CharacterProfile, *, text_only: bool) -> None:
         if close_coordinator.is_closing:
+            return
+        startup = getattr(window, "persistent_startup", None)
+        if startup is not None:
+            startup.select_character(profile, text_only=text_only)
             return
         selected = (
             replace(profile, voice=None, voice_profile_id=None, character_lora=None)
@@ -185,7 +246,8 @@ def _install_character_selection(
 
 
 def main() -> int:
-    app = QApplication(sys.argv)
+    persistent = "--persistent" in sys.argv
+    app = QApplication([value for value in sys.argv if value != "--persistent"])
     try:
         character_profile = load_character_profile()
     except CharacterProfileError as exc:
@@ -196,7 +258,8 @@ def main() -> int:
         )
         return 1
 
-    window, _close, _sessions, _orchestrator = _compose_application(
+    factory = compose_persistent_application if persistent else _compose_application
+    window, _close, _sessions, _orchestrator = factory(
         app, character_profile
     )
     window.show()

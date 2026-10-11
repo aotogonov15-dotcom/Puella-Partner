@@ -1,0 +1,176 @@
+"""アプリ全体の設定。QSettingsの単一レコードを専用Python threadで扱う。
+
+本文・runtime authority・create replay payloadは保存しない。Windows productionは
+HKCUの固定application identity、テストだけ明示INI pathを使う。
+"""
+
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from enum import Enum
+import json
+from pathlib import Path
+from queue import Queue
+from threading import Thread
+
+from PySide6.QtCore import QSettings
+
+from app.models.conversation import ConversationId
+
+
+class StartupDestination(str, Enum):
+    HOME = "home"
+    LAST_CHARACTER_MAIN = "last_character_main"
+    LAST_CONVERSATION = "last_conversation"
+    CHARACTER_SELECTION = "character_selection"
+
+
+@dataclass(frozen=True)
+class ConversationRef:
+    store_id: str
+    character_id: str
+    conversation_id: ConversationId
+
+    def __post_init__(self):
+        ConversationId(self.store_id)
+        if type(self.character_id) is not str or not self.character_id:
+            raise ValueError("invalid character identity")
+        if type(self.conversation_id) is not ConversationId:
+            raise ValueError("invalid conversation identity")
+
+
+@dataclass(frozen=True)
+class UserSettings:
+    destination: StartupDestination = StartupDestination.HOME
+    last_character_id: str | None = None
+    last_conversation: ConversationRef | None = None
+    mains: tuple[ConversationRef, ...] = ()
+
+    def main_for(self, store_id, character_id):
+        return next((ref for ref in self.mains
+                     if ref.store_id == store_id and ref.character_id == character_id), None)
+
+
+def _ref_data(ref):
+    return dict(store_id=ref.store_id, character_id=ref.character_id,
+                conversation_id=ref.conversation_id.value)
+
+
+def encode(settings):
+    return json.dumps(dict(format="puella-user-settings", version=1,
+                           destination=settings.destination.value,
+                           last_character_id=settings.last_character_id,
+                           last_conversation=(_ref_data(settings.last_conversation)
+                                              if settings.last_conversation else None),
+                           mains=[_ref_data(ref) for ref in settings.mains]), ensure_ascii=True)
+
+
+def decode(raw):
+    def pairs(items):
+        values = dict(items)
+        if len(values) != len(items):
+            raise ValueError("duplicate setting keys")
+        return values
+
+    data = json.loads(raw, object_pairs_hook=pairs)
+    if (type(data) is not dict or set(data) != {"format", "version", "destination",
+            "last_character_id", "last_conversation", "mains"}
+            or data["format"] != "puella-user-settings"
+            or type(data["version"]) is not int or data["version"] != 1):
+        raise ValueError("unknown settings format")
+    character = data["last_character_id"]
+    if character is not None and (type(character) is not str or not character):
+        raise ValueError("invalid last character")
+
+    def ref(value):
+        if type(value) is not dict or set(value) != {"store_id", "character_id", "conversation_id"}:
+            raise ValueError("invalid conversation reference")
+        return ConversationRef(value["store_id"], value["character_id"],
+                               ConversationId(value["conversation_id"]))
+
+    if type(data["mains"]) is not list:
+        raise ValueError("invalid main registry")
+    mains = tuple(ref(value) for value in data["mains"])
+    if len({(value.store_id, value.character_id) for value in mains}) != len(mains):
+        raise ValueError("duplicate main identity")
+    return UserSettings(StartupDestination(data["destination"]), character,
+                        ref(data["last_conversation"]) if data["last_conversation"] is not None else None,
+                        mains)
+
+
+class SettingsWorker:
+    """Qt objectはworker内で構築・破棄。GUIはFutureとthread帰還を別々に観測する。"""
+    KEY = "product/settings-v1"
+
+    def __init__(self, *, ini_path: Path | None = None):
+        self.ini_path = ini_path
+        self._queue = Queue()
+        self._closed = False
+        self._thread = Thread(target=self._run, name="PuellaUserSettings", daemon=False)
+        self._thread.start()
+
+    def submit(self, operation, *args):
+        if self._closed:
+            raise RuntimeError("settings admission closed")
+        future = Future()
+        self._queue.put((operation, args, future))
+        return future
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+
+    @property
+    def physically_closed(self):
+        return self._closed and not self._thread.is_alive()
+
+    def _run(self):
+        # A separate instance for each operation also resets QSettings' sticky
+        # status after a read-only retry. No QObject crosses the worker boundary.
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            operation, args, future = job
+            try:
+                value = self._execute(operation, args)
+            except Exception:
+                # Raw OS/Qt exception text can contain private paths/values.
+                future.set_exception(RuntimeError("user settings unavailable or invalid"))
+            else:
+                future.set_result(value)
+
+    def _execute(self, operation, args):
+        native = (QSettings(str(self.ini_path), QSettings.Format.IniFormat)
+                  if self.ini_path is not None else
+                  QSettings(QSettings.Format.NativeFormat, QSettings.Scope.UserScope,
+                            "PuellaPartner", "PuellaPartner"))
+        native.setFallbacksEnabled(False)
+        native.sync()
+        if native.status() != QSettings.Status.NoError:
+            raise RuntimeError("settings read failed")
+        snapshot = decode(native.value(self.KEY)) if native.contains(self.KEY) else UserSettings()
+        if operation == "load":
+            return snapshot
+        if operation == "reserve_main":
+            ref, = args
+            existing = snapshot.main_for(ref.store_id, ref.character_id)
+            if existing is not None and existing != ref:
+                raise ValueError("main already designated")
+            updated = replace(snapshot, mains=snapshot.mains + (ref,)) if existing is None else snapshot
+        elif operation == "remember":
+            ref, = args
+            updated = replace(snapshot, last_character_id=ref.character_id, last_conversation=ref)
+        elif operation == "destination":
+            destination, = args
+            if type(destination) is not StartupDestination:
+                raise ValueError("typed destination required")
+            updated = replace(snapshot, destination=destination)
+        else:
+            raise ValueError("unsupported settings operation")
+        payload = encode(updated)
+        native.setValue(self.KEY, payload)
+        native.sync()
+        if native.status() != QSettings.Status.NoError or native.value(self.KEY) != payload:
+            raise RuntimeError("settings publication unavailable")
+        return updated

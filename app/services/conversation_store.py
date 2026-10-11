@@ -28,7 +28,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths, QThread
 from shiboken6 import isValid
 
 from app.models.conversation import Conversation, ConversationId, ConversationState, PersistedTurn, Turn, TurnId, TurnState
-from app.models.conversation_binding import ConversationRead
+from app.models.conversation_binding import ConversationRead, ConversationHistoryRead
 from app.models.conversation_create import (
     AttemptDurability, AttemptState, CreateConversationCommand, CreateEvidence,
     CreateInterpretation, CreateReason, CreateReceipt, InvalidCreateCommand,
@@ -693,6 +693,49 @@ def _read_conversation(connection: sqlite3.Connection, conversation_id: Conversa
 _TURN_COLUMNS = ("turn_id, conversation_id, turn_seq, status, user_text, user_utf8_bytes, "
                  "assistant_text, assistant_utf8_bytes, accepted_at_us, terminal_at_us, "
                  "terminal_op_id, reason_code, context_policy_version, persona_sha256, context_sha256")
+
+
+def _product_read(connection, job, store_id, owner_session_id):
+    """Read one display snapshot on the storage thread; bounded history pages."""
+    connection.execute("BEGIN")
+    try:
+        meta = connection.execute("SELECT singleton, format_tag, store_id, schema_version FROM store_meta").fetchall()
+        if meta != [(1, schema.FORMAT_TAG, store_id, 1)]:
+            raise schema.StoreVerificationError("store identity changed")
+        where = "character_id=?"
+        parameters = (job.character_id,)
+        if job.conversation_id is not None:
+            where += " AND conversation_id=?"
+            parameters += (job.conversation_id.value,)
+        rows = connection.execute(f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations "
+            f"WHERE {where} ORDER BY conversation_id", parameters).fetchall()
+        catalogue = tuple(Conversation(ConversationId(row[0]), row[1],
+            ConversationState(schema._validate_conversation(connection, row))) for row in rows)
+        if job.conversation_id is None:
+            result = catalogue
+        else:
+            parent = next((row for row in rows if row[0] == job.conversation_id.value), None)
+            if parent is None or parent[3] != "LIVE":
+                raise schema.StoreVerificationError("history parent is absent or invalid")
+            bodies = connection.execute(f"SELECT {_TURN_COLUMNS} FROM turns WHERE conversation_id=? "
+                "AND turn_seq < ? ORDER BY turn_seq DESC LIMIT 101",
+                (job.conversation_id.value, job.before_turn_seq)).fetchall()
+            turns = []
+            for body in reversed(bodies[:100]):
+                schema.validate_turn(body)
+                schema._require(body[1] == job.conversation_id.value and body[2] < parent[8],
+                                "history parent/sequence")
+                turns.append(PersistedTurn(Turn(TurnId(body[0]), job.conversation_id, body[2],
+                                               TurnState(body[3])), body[4], body[6]))
+            metadata = ConversationRead(store_id, owner_session_id, job.read_id, job.conversation_id,
+                                        Conversation(job.conversation_id, job.character_id,
+                                                     ConversationState.LIVE), parent[6])
+            result = ConversationHistoryRead(metadata, tuple(turns), len(bodies) > 100)
+        connection.commit()
+        return result
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def _history_rows(connection: sqlite3.Connection, conversation_id: ConversationId,
@@ -1438,6 +1481,16 @@ class _HistoryJob:
 
 
 @dataclass(frozen=True, slots=True)
+class _ProductReadJob:
+    character_id: str
+    conversation_id: ConversationId | None
+    before_turn_seq: int
+    read_id: str
+    future: Future
+    closed_error: StorageClosedError
+
+
+@dataclass(frozen=True, slots=True)
 class _CreateJob:
     command: CreateConversationCommand
     attempt_id: str
@@ -1532,7 +1585,7 @@ def _create_fallback(job: _CreateJob, durability: AttemptDurability,
     return receipt
 
 
-_StorageJob = (_ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+_StorageJob = (_ProductReadJob | _ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
                | _TerminalJob | _InspectTerminalJob)
 
 
@@ -1605,6 +1658,8 @@ class _StorageThread(QThread):
         exclusive: _ExclusiveOwner | None = None
         try:
             target = _resolve_target(owner._app_root or _production_app_root())
+            with owner._lock:
+                owner._storage_location = target.database
             exclusive = _ExclusiveOwner(target)
             exclusive.acquire()
             anchor_identity = _identity(target.anchor)
@@ -1721,6 +1776,22 @@ class _StorageThread(QThread):
                         owner._hook("before_conversation_read")
                         result = _read_conversation(connection, submission.conversation_id,
                                                     store_id, owner._owner_session_id, submission.read_id)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        command.future.set_result(result)
+                    except BaseException as exc:
+                        command.future.set_exception(exc)
+                        owner._fail_closed()
+                        self._release_active_job()
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _ProductReadJob):
+                    if not command.future.set_running_or_notify_cancel():
+                        self._release_active_job()
+                        continue
+                    try:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        owner._hook("before_product_read")
+                        result = _product_read(connection, command, store_id, owner._owner_session_id)
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                         command.future.set_result(result)
                     except BaseException as exc:
@@ -1982,7 +2053,7 @@ class _StorageThread(QThread):
         return incident
 
     def _fail_unexecuted(self, owner: ConversationStore, job: _StorageJob) -> None:
-        if isinstance(job, (_ConversationReadJob, _HistoryJob)):
+        if isinstance(job, (_ProductReadJob, _ConversationReadJob, _HistoryJob)):
             if not job.future.done():
                 job.future.set_exception(job.closed_error)
         elif isinstance(job, _CreateJob):
@@ -2180,6 +2251,7 @@ class ConversationStore:
                  unrelated_app_data: Callable[[Path], bool] | None = None,
                  _test_hook: Callable[[str], None] | None = None) -> None:
         self._app_root = app_root
+        self._storage_location: Path | None = None
         self._unrelated = unrelated_app_data or (lambda path: False)
         self._hook = _test_hook or (lambda event: None)
         self._lock = Lock()
@@ -2214,6 +2286,12 @@ class ConversationStore:
         self._unknown_terminal_commands: dict[str, TerminalTurnCommand | None] = {}
         self._write_admissions: dict[str, _WriteAdmission] = {}
         self._inspection_source: str | None = None
+
+    @property
+    def storage_location(self) -> Path | None:
+        """Resolved diagnostic destination; filesystem discovery stays on QThread."""
+        with self._lock:
+            return self._storage_location
 
     @property
     def phase(self) -> StoragePhase:
@@ -3302,6 +3380,30 @@ class ConversationStore:
             self._thread.commands.put(_HistoryJob(
                 conversation_id, before_turn_seq, future,
                 StorageClosedError("storage admission closed")))
+            return future
+
+    def read_product_conversations(self, character_id: str) -> Future[tuple[Conversation, ...]]:
+        """Body-free catalogue, including tombstones. No role inference."""
+        return self._submit_product_read(character_id, None, 2**63 - 1)
+
+    def read_product_history(self, conversation_id: ConversationId, *, character_id: str,
+                             before_turn_seq: int = 2**63 - 1) -> Future[ConversationHistoryRead]:
+        if type(conversation_id) is not ConversationId:
+            raise TypeError("exact ConversationId required")
+        return self._submit_product_read(character_id, conversation_id, before_turn_seq)
+
+    def _submit_product_read(self, character_id, conversation_id, before_turn_seq):
+        if type(character_id) is not str or not character_id:
+            raise ValueError("CharacterId required")
+        if type(before_turn_seq) is not int or not 1 <= before_turn_seq <= 2**63 - 1:
+            raise ValueError("invalid history bound")
+        with self._lock:
+            self._advance_obligation_generation_locked()
+            if self._phase is not StoragePhase.READY or self._thread is None:
+                raise StorageClosedError("storage is not ready for product reads")
+            future = Future()
+            self._thread.commands.put(_ProductReadJob(character_id, conversation_id, before_turn_seq,
+                uuid4().hex, future, StorageClosedError("storage admission closed")))
             return future
 
     def create_conversation(self, command: CreateConversationCommand) -> CreateSubmission:

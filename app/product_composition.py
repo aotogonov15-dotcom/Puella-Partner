@@ -55,7 +55,13 @@ class ProductComposition(QObject):
         if window.chat_activation is not activation or self.close.is_closing:
             return
         try:
-            window.open_conversation(ConversationId(value), character_id=activation.plan.character_id)
+            startup = getattr(window, "persistent_startup", None)
+            if startup is not None:
+                from app.services.user_settings import ConversationRef
+                startup.open_saved(ConversationRef(startup.store.store_id,
+                    activation.plan.character_id, ConversationId(value)))
+            else:
+                window.open_conversation(ConversationId(value), character_id=activation.plan.character_id)
         except (TypeError, ValueError):
             window.statusBar().showMessage("会話を選択できません。入力は保持されています。")
 
@@ -101,6 +107,9 @@ class ProductComposition(QObject):
             if not still_ready():
                 return False
             if not self._detached:
+                startup = getattr(self.window, "persistent_startup", None)
+                if startup is not None:
+                    startup.detach()
                 self.persistence.detach()
                 self._selection_action.triggered.disconnect(self._select_conversation)
                 self._detached = True

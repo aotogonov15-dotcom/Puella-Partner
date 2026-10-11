@@ -1,0 +1,100 @@
+# 永続起動・メインチャット・起動先設定
+
+## 現行mainの棚卸し
+
+基点は `2010e4007d18e1ecdabbcd5dce1ec3fde3d6b4db`。ADR-0001〜0006とarchitectureを維持する。
+
+- `main.py` / `MainWindow`はUNBOUND起動と明示Character選択、`ChatPanel`は履歴・editorを既に提供していた。home/selection画面、製品のStorage start、main作成/reopen、前回履歴表示は未接続だった。
+- `ConversationStore`はOS提供のWindows user Local data rootから固定application `PuellaPartner`を解決する。専用QThread、exclusive owner、bootstrap intent、read-only検証→作成禁止の既存DB reopen、v1 schema/domain/migration checksum、READY gate、C1B create、metadata open、最近12成功pairのcontext read、物理closeは実装済みだった。
+- CharacterIdは`config/characters/*.json`の`character_id`、会話ownerはDBの`character_id`。表示名/ファイル名やActivationIdを保存namespaceへ代用しない。
+- app全体のUserSettings保存実装は無かった。既存JSONはCharacter/Voice設定であり、今回の個人用起動設定と重複しない。
+- `compose_application(..., persistence_store=store)`はcaller-started専用storeのclose責任を引き取る明示opt-in。Binding/Input/immutable snapshot/Execution/Bridge/Speech/AppClose/Qt物理回収を既に接続していた。
+- schema/migration/recoveryの新規policyは不要。残存PENDING、不明schema、欠落primary、ownership/intent不一致等は既存契約どおり非READYとなる。C1AXの詳細分類は未実装で、`StartResult.detail`を解析してauthorityに使わない。
+
+## 起動と所有権
+
+通常の `python -m app.main` はlegacy送信を維持する。新製品経路は明示的に起動する。
+
+```powershell
+.\.venv\Scripts\python.exe -m app.main --persistent
+```
+
+`compose_persistent_application(app, profile, ...)` はGUI threadで専用の未start storeを用意し、
+nonblocking `start()`でnative QThread ownerを確立してから既存compositionへ渡す。
+Storageのfilesystem/SQLite workとSettings読込は別threadで進む。GUIは短いprogress観測だけを行う。
+`PersistentStartup`はwindowのQObject childで、exact navigation、create command/receipt、
+設定job、履歴read/表示を所有する。入力・Turn・provider・音声のauthorityは従来ownerに残る。
+
+保存先は既存Qt OS rootの`PuellaPartner/conversations/conversations.sqlite3`。
+user名・drive・checkoutへのfallbackは無い。解決されたpathは読取専用`storage_location`としてUIに表示する。
+不明/非READYなら送信・create・openは閉じ、分類と安全な終了/再起動による再試行を案内する。
+one-shot storeのin-process再start、repair、DB再生成、migrationは追加しない。
+
+Settingsは`SettingsWorker`の専用Python thread内で構築/利用/破棄するQSettingsを唯一の保存方式とする。
+Windows productionは固定`PuellaPartner/PuellaPartner`のNativeFormat/UserScope（HKCU）。
+fallbackは無効。テストだけ明示INI pathを注入する。単一`product/settings-v1`レコードをstrict JSONで保存し、
+format/version/重複key/identity/QSettings statusを検証する。本文、persona、credential、runtime token、
+createの再送payloadを保存しない。不正設定をdefaultで上書きせず、設定write確認前にcreateしない。
+
+shutdown admission closerは設定受付も閉じる。queued設定jobとcreate receiptは回収を続ける。
+`chat_quiescent`はStartupのcallback frame、未回収job、Settings threadの実帰還を含む。
+Storageのphysical closeは既存participant、全native ownerのGUI thread破棄は既存ProductCompositionに任せる。
+最終barrierの後にstartup timerをdetachする。late callbackは新規選択・create・送信を再開しない。
+
+## メイン作成と再開
+
+UserSettingsの`mains`はexact `(store_id, CharacterId) → ConversationId`対応表。
+会話schemaへroleを追加せず、同じCharacterに別Conversationを持てる構造を維持する。
+通常Character選択はこのメインだけをopenする。対応情報が無くDBにもそのCharacterの会話が無ければ、
+「メインチャット未作成」と明示作成buttonを表示する。初回Storage bootstrapは会話を作成しない。
+
+create操作は一度だけuuid4 ID/時刻を捕捉し、ID対応をSettingsへ予約・確認してからC1Bへ送る。
+二重clickは同じ操作へ合流する。navigationが変わっても受けた明示createのcommand/receiptを保持し、
+historical completionは回収する。現在の表示はexact navigationだけに反映する。
+確認済みCOMMIT/LIVE receiptの後も、既存Bindingの**別open**を行い、store/session/Character/LIVEを検証する。
+create receiptからruntime authorityやselectionを作らない。return lossは保持receiptを回収し再submitしない。
+
+予約後の失敗/途中終了で対応先が不存在の場合は、そのIDを保持したエラーになる。
+UNKNOWNを自動write retryしない。次回の独立した検証で既存LIVEを確認できればreopenできる。
+main対応情報を失い既存会話だけが残った場合も、任意の会話のmain昇格や追加main作成をしない。
+予約解除・main付替え・未確定createの解消は将来の明示policyが必要で、今回の再試行はread/reopenに限る。
+
+「別のConversationを開く…」は明示IDによる別経路で、main対応表を書き換えない。
+window title/statusでmain/subとexact IDを区別する。履歴はStorage上の検証済み100 Turnページを表示し、
+「以前の履歴を読み込む」で以前のページを読める。成功以外の保存済みTurnは状態も表示する。
+表示historyはprovider snapshotとは別で、再開後の新規送信も従来のoriginal initial transactionとrecent-pairs-v1を使う。
+履歴表示からLLM/Speech/TTSを始めない。
+
+## 起動先とloading
+
+| app全体の設定 | 動作 |
+|---|---|
+| ホーム画面 | default。Character未選択でホームを表示 |
+| 前回キャラクターのメインチャット | 有効な前回Characterの対応mainだけを再開 |
+| 前回開いたConversation | 保存したexact store/Character/Conversationを再開。subも対象 |
+| キャラクター選択画面 | 未選択で選択画面を表示 |
+
+「画面→起動先」から保存する。成功したopenでlast Character/Conversationを記録する。
+前回情報が無ければ選択画面、有効Characterにmain未作成なら明示作成案内へ進む。
+不明Character、wrong store/owner、ABSENT/DELETED/stale/failureは送信不可のエラー/選択へ戻す。
+別Conversationへfallbackしない。startupの自動Character準備はテキストのみとし、音声は明示選択で準備する。
+
+「起動準備中」「キャラクター準備中」「Conversation読込中」「メインチャット作成中」は
+実際のFuture/activation/load/render/settings進捗を表す。時間待ちやsplash演出は無い。
+READY、正しいactivation/binding、履歴表示とSettings確認の成立前は実editor送信も不可。
+履歴render/return lossは同じselection/pageを保持して明示再試行できる。
+未保存editorのraw本文/revision、draft/held、accepted保存先、旧Speech/Playback cleanupは既存契約を維持する。
+
+## 検証・未実装範囲
+
+`test_persistent_startup.py`は実Qt MainWindow、fake provider、temporary SQLite/INIで
+4起動先、main/sub、二重create、stale navigation、callback再入、初回保存待ち/draft、
+corrupt/unknown-schema/missing-primary証拠保持、設定不正、main対応欠損、create非commit/UNKNOWN/return loss、
+履歴render再試行、105 Turn表示と12 pair context、AppClose/GUI owner-thread destructionを検証する。
+`test_persistent_startup_exec.py`は隔離した実`app.exec()`の別processで作成・送信・終了・再起動・
+同じmainの履歴再開・contextを使った続きの送信、startup中のcloseとlate actionを検証する。
+probe watchdogはテスト隔離だけに使い、製品にtimeout終了/discard policyを導入しない。
+
+default保存付き送信、長期記憶、記憶昇格、サバイバル/クリエイティブ、過去からのbranch、
+subの新規作成/一覧UI、main付替え、R2/R3/B1/R5、実API/GPU/TTS評価は今回の範囲外。
+元native abortの根因は未確定のまま。今回の正常終了・隔離回帰の通過は、その根因確定を意味しない。

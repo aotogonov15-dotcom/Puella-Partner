@@ -81,6 +81,9 @@ class PersistenceEditor(QObject):
         self._thread()
         if self._closed:
             return
+        startup = getattr(self.window, "persistent_startup", None)
+        if startup is not None and not startup.sending_ready:
+            return  # loading/error gate retains raw editor and its revision
         if self._active:
             return  # outer action retains its exact intent; new text remains in editor
         self._active = True

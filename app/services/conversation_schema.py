@@ -233,25 +233,30 @@ def _verify_domain(connection: sqlite3.Connection) -> None:
     for row in connection.execute(f"SELECT {_CONVERSATION_COLUMNS} FROM conversations"):
         _validate_conversation(connection, row)
     for row in connection.execute("SELECT turn_id, conversation_id, turn_seq, status, user_text, user_utf8_bytes, assistant_text, assistant_utf8_bytes, accepted_at_us, terminal_at_us, terminal_op_id, reason_code, context_policy_version, persona_sha256, context_sha256 FROM turns"):
-        tid, cid, seq, state, user, user_bytes, assistant, assistant_bytes, accepted, terminal, op, reason, policy, persona, context = row
-        _require(bool(re.fullmatch(_HEX32, tid)) and bool(re.fullmatch(_HEX32, cid)), "turn identity")
-        _require(type(seq) is int and seq >= 1 and type(user) is str and bool(user)
-                 and len(user.encode("utf-8")) == user_bytes, "turn user/seq")
-        _require(bool(re.fullmatch(_HEX64, persona)) and (context is None or bool(re.fullmatch(_HEX64, context))), "turn digest")
-        _require(policy == "recent-pairs-v1", "context policy")
-        if state == "SUCCEEDED":
-            _require(type(assistant) is str and bool(assistant)
-                     and len(assistant.encode("utf-8")) == assistant_bytes and reason is None,
-                     "successful turn body")
-        else:
-            _require(assistant is None and assistant_bytes is None, "non-success assistant")
-        _require((state in ("PENDING", "SUCCEEDED") and reason is None)
-                 or (state in REASON_CODES and reason in REASON_CODES[state]), "turn reason")
-        _require(type(accepted) is int and accepted >= 0, "turn accepted time")
-        _require((state == "PENDING" and terminal is None and op is None and reason is None)
-                 or (state != "PENDING" and type(terminal) is int and terminal >= accepted
-                     and bool(re.fullmatch(_HEX32, op or "")) and (reason is None if state == "SUCCEEDED" else reason is not None)),
-                 "turn terminal")
+        validate_turn(row)
+
+
+def validate_turn(row: tuple[object, ...]) -> None:
+    """Canonical domain validation shared by startup and product history reads."""
+    tid, cid, seq, state, user, user_bytes, assistant, assistant_bytes, accepted, terminal, op, reason, policy, persona, context = row
+    _require(bool(re.fullmatch(_HEX32, tid)) and bool(re.fullmatch(_HEX32, cid)), "turn identity")
+    _require(type(seq) is int and seq >= 1 and type(user) is str and bool(user)
+             and len(user.encode("utf-8")) == user_bytes, "turn user/seq")
+    _require(bool(re.fullmatch(_HEX64, persona)) and (context is None or bool(re.fullmatch(_HEX64, context))), "turn digest")
+    _require(policy == "recent-pairs-v1", "context policy")
+    if state == "SUCCEEDED":
+        _require(type(assistant) is str and bool(assistant)
+                 and len(assistant.encode("utf-8")) == assistant_bytes and reason is None,
+                 "successful turn body")
+    else:
+        _require(assistant is None and assistant_bytes is None, "non-success assistant")
+    _require((state in ("PENDING", "SUCCEEDED") and reason is None)
+             or (state in REASON_CODES and reason in REASON_CODES[state]), "turn reason")
+    _require(type(accepted) is int and accepted >= 0, "turn accepted time")
+    _require((state == "PENDING" and terminal is None and op is None and reason is None)
+             or (state != "PENDING" and type(terminal) is int and terminal >= accepted
+                 and bool(re.fullmatch(_HEX32, op or "")) and (reason is None if state == "SUCCEEDED" else reason is not None)),
+             "turn terminal")
 
 
 def _validate_conversation(connection: sqlite3.Connection, row: tuple[object, ...]) -> str:
