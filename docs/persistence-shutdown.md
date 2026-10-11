@@ -3,7 +3,8 @@
 `PersistenceShutdownParticipant` は、注入した composition の保存責任を既存
 `AppCloseCoordinator` の runtime barrier に合成する。default `main.py` と
 `MainWindow` の通常送信は legacy path のまま。Conversation 自動作成・選択、
-history UI、held request/draft、Speech body handoff、schema、R2/R3/B1/R5 は追加しない。
+通常editorの送信wiring、history UI、schema、R2/R3/B1/R5 は追加しない。
+明示登録したInput admission / held-draftと独立UI/Speech bridgeの終了責任は合成する。
 ADR-0001〜0005 の authority、first-winner、retry、physical ownership、executor
 boundary を維持し、帰還証明は [ADR-0006](decisions/0006-executor-owned-physical-return.md)
 の承認済み契約で拡張する。executor receipt backend と barrier 接続、resource 上限、
@@ -12,16 +13,28 @@ feature branch は独立審査待ちで、default persistence sending は disabl
 
 ## Exact ownership と使用 API
 
-`PersistenceShutdownRegistration(owner, adapter=None)` を participant の作成時、
+`PersistenceShutdownRegistration(owner, adapter=None, admission=None, bridge=None)` を participant の作成時、
 または shutdown 前の `register()` に渡す。同じ owner/adapter の重複登録は冪等。
 同じ owner に異なる driver、または別 owner の adapter を結び付けると拒否する。
 shutdown 後は登録を変更できない。`AppCloseCoordinator(..., persistence=participant)`
 が終了判定を合成する。participant 不在なら既存の終了 path を維持する。
 
+Inputを含むcompositionは同じexact adapterの `admission` を登録する。bridgeがある場合は
+同じexact admissionの `bridge` も登録する。driverはbridge → admission → adapter → coreの
+最も外側一つだけであり、内側ownerを二重にadvanceしない。bindingはadmissionから観測する。
+adapterは専用Input ownerの関連を一度だけ記録する。登録から既存Input/bridgeを省く構成と
+Inputの二重接続は拒否する。shutdown latchとobservationでもexact関連を照合し、登録後の
+bridge後付け等の不一致を安全終了へ変換しない。全compositionを揃えてから登録する。
+bridgeのSpeech ownerはAppCloseに注入したexact pipelineと一致する必要があり、constructorと
+後続registerの両方で検証する。全runtime ownerの生成・強参照保持・owner-thread破棄は
+composition rootの責任である。別Speech ownerをlocal bridgeのlogical terminalで代替しない。
+
 | Owner | 責任 |
 |---|---|
 | AppCloseCoordinator | global admission、runtime 全 owner の barrier、最終 quit authority |
 | Participant | exact registration、Qt progress scheduling、観測の合成、exact close-job、body-free blocker 通知 |
+| Input admission / Binding | accepted exact request、held/draft、supersede停止配送、未保存本文handoff、受理ack、元selection/loadの回収 |
+| Bridge | canonical finalの受領/ack、native render、presentation完了、exact Speech停止配送。Speechの物理所有権は既存pipelineに残る |
 | TurnPersistenceOwner | semantic winner、initial/terminal、retry/非変更照合、history/receipt/unsaved body |
 | Adapter | worker、invocation、action/continuation、mailbox、callback acknowledgement、registry retirement |
 | Configured executor（ADR-0006） | exact ticket の acceptance/未帰還、retained receipt/handoff、observer/pool/runnable cleanup、resource 上限 |
@@ -37,6 +50,8 @@ maps、runner-private runnable を公開しない。persistent ID と observatio
 AppClose の global latch が成立した後、callback-capable admission closer より前に
 participant の `latch_shutdown()` を呼ぶ。全登録 owner/adapter の callback-free
 latch を揃えてから `begin_shutdown()` が canonical shutdown を実行する。
+Input/bridgeのcallback-free latchもこの段階に含む。一つのlatchが失敗しても他の登録の
+admissionを閉じる。失敗・途中までのshutdownは完了と扱わず、同じownerで再駆動する。
 未 claim は core の `INTERRUPTED / app_shutdown`、既決 winner はそのまま。
 adapter は preparation/provider-entry を閉じ、worker に cooperative stop を要求する。
 initial wait 後の late COMMIT も同じ frozen terminal の保存へ接続し、provider を再開しない。
@@ -44,6 +59,9 @@ initial wait 後の late COMMIT も同じ frozen terminal の保存へ接続し�
 `drive()` は Qt thread で nonblocking な `adapter.advance()` を主要 drive とする。
 adapter 不在の場合だけ `owner.advance()` を呼ぶ。participant は terminal、retry
 classification/budget、UNKNOWN 解決、inspection write recovery を再実装しない。
+Input登録時は `admission.advance()`、bridge登録時は `bridge.advance()` が内側の既存driveを
+呼ぶ。shutdownではbridgeの通常50ms timerを停止し、participantのsingle-shot progressへ
+駆動を移す。timer停止やbridgeのlogical settledはQt objectの破棄許可ではない。
 core の `next_retry_at()` に合わせて single-shot QTimer を wake し、write retry は
 core の既存 predicate と 100ms/500ms budget が判断する。
 
@@ -53,6 +71,32 @@ coalesce し、通知だけで責任を解消しない。進捗がない mechani
 recipient retention だけでは timer を回さない。外部で既存 core API による非変更
 照合などを追加した場合は `notify_progress()` で再駆動する。publication failure は
 同じ責任を保持し、通知の再配送を行う。
+Inputのheld、preparation/frame、停止配送、handoff、binding load、bridge callback/render等の
+機械的待ちも再観測する。draft・Input ack・recipient retentionだけならtimerを停止する。
+明示ackや外部ownerの状態更新後はcallerが `notify_progress()` を呼ぶ。ackを自動生成せず、
+draftを送信・保存・破棄してtimerや終了条件を解消しない。
+
+## Inputの最終barrier
+
+`PersistenceShutdownObservation.inputs / bindings / bridges` は本文を含まないtyped aggregate。
+これらのsettledもpreclose drainと最終quitの条件に含む。Inputはheld/draft、未確定preparation、
+submit/advance/callback frame、停止・rejected candidate cleanup、未受領ack、未保存data handoffと
+recipientのprivate retentionを合成する。bindingは未回収loadとlive binding、bridgeは未完final/
+presentation/Speech/renderとactive progressを報告する。取得失敗・不正なrecipient件数をゼロに
+変換しない。blockerは固定code `input.admission / held / draft / preparation / stop / handoff /
+retention / ack / binding / bridge` と既存persistence codeであり、本文やraw exceptionを含まない。
+
+停止済みheldはpreparation `NOT_MATERIALIZED` と元binding/request/submissionを持つ
+`UnsavedInputData` へ接続する。typed exact receiptとrecipientのowns確認後にregistryをreleaseする。
+accept/releaseのreturn lossも同じdataで回収する。移管後のretentionは全体barrierに残る。
+既決terminalとcoreのretry/terminal/UNKNOWN/executor receipt契約は変更しない。
+
+Input/Binding/Bridge/recipient generationも共通区間のdouble collectとAppCloseのqueued/provisional
+quit再確認に含む。late obligationやgeneration変化でquitを延期し、元責任を保持する。
+閉鎖後の拒否入力、冪等shutdown、空のbridge progressは新義務のない判定を失効させない。
+未保存draft等の正常終了時のdiscard/追加保存/recovery policyは未承認・未実装である。
+このsliceは保持したままBLOCKEDになる既存契約だけを使う。正常なsafe exitを保証するpolicyを
+導入する場合は別の承認を要する。
 
 ## Adapter の body-free aggregate
 
@@ -146,7 +190,7 @@ original/continuation chat delivery の executor receipt とは別である。cl
 
 ## Final quit と BLOCKED
 
-participant は core/adapter/store を double collect し、安定した共通区間が得られない
+participant は core/adapter/store/Input/Binding/Bridge を double collect し、安定した共通区間が得られない
 場合は fail closed とする。core は関連 recipient の retention/generation も合成する。
 未保存データが `NonMaterializedDataOwner` に受領済みでも、その保持責任は残る。
 timeout、close、cancelled Future は同意や本文破棄ではない。
@@ -177,6 +221,12 @@ late COMMIT、first-winner、NOT_MATERIALIZED retention、UNKNOWN/矛盾/inspect
 finished/return 分離、callback acknowledgement、preparation/dispatch uncertainty、
 close/publication/return loss、serial lock、Qt event loop、retry deadline、generation、
 quit callback 再入、既存 runtime barrier、default 非統合を検証する。
+
+`tests/test_input_app_close.py` はdraft/heldだけの終了、predecessor/late initial保存待ち、
+未保存本文handoff、supersede/ack/prepare/notification/callback return loss、受理不明、
+late generation/provisional quit、binding load、BLOCKEDのtimer停止/backoff、exact compositionと
+Qt owner-thread、実専有QThreadPoolのdelivery tail/observer callback、Speechのlogical cancelと
+physical return、一時SQLiteの非同期closeを検証する。
 
 実 API/GPU/TTS、製品の保存付き送信、restart recovery はこの検証に含まない。
 永久的な受理不明・物理 failure・未保存データ保持・UNKNOWN は BLOCKED のままになり得る。

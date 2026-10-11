@@ -11,7 +11,7 @@ from math import ceil
 from threading import Thread
 from time import monotonic
 
-from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 from app.models.persistence import PersistenceObservation
 from app.models.storage_progress import StorageObservation
@@ -20,6 +20,9 @@ from app.services.persistence_chat_execution import (
     ChatExecutionShutdownObservation, PersistenceChatExecutionAdapter,
 )
 from app.services.turn_persistence import TurnPersistenceOwner
+from app.services.input_admission import InputAdmissionOwner, InputAdmissionObservation
+from app.services.conversation_binding import ConversationBindingObservation
+from app.services.persistence_chat_bridge import PersistenceChatBridge, ChatBridgeObservation
 from app.workers.chat_action_lifecycle import ExternalCall, call_external
 
 
@@ -27,6 +30,12 @@ from app.workers.chat_action_lifecycle import ExternalCall, call_external
 class PersistenceShutdownRegistration:
     owner: TurnPersistenceOwner = field(repr=False)
     adapter: PersistenceChatExecutionAdapter | None = field(default=None, repr=False)
+    admission: InputAdmissionOwner | None = field(default=None, repr=False)
+    bridge: PersistenceChatBridge | None = field(default=None, repr=False)
+
+    @property
+    def driver(self):
+        return self.bridge or self.admission or self.adapter or self.owner
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,12 +49,18 @@ class PersistenceShutdownObservation:
     pending_notifications: int
     failures: tuple[str, ...]
     obligation_generation: tuple[int, ...]
+    inputs: tuple[InputAdmissionObservation, ...] = ()
+    bindings: tuple[ConversationBindingObservation, ...] = ()
+    bridges: tuple[ChatBridgeObservation, ...] = ()
 
     @property
     def drained(self) -> bool:
         return (self.shutdown_started and not self.failures
                 and all(o.drained for o in self.owners)
                 and all(a.settled for a in self.adapters)
+                and all(i.settled for i in self.inputs)
+                and all(b.settled for b in self.bindings)
+                and all(b.settled for b in self.bridges)
                 and all(not (s.pending_physical_work or s.pending_handoffs
                              or s.pending_private_retention) for s in self.stores))
 
@@ -72,6 +87,19 @@ class PersistenceShutdownObservation:
                 values.append("persistence." + name)
         if any(not a.settled for a in self.adapters):
             values.append("persistence.execution")
+        for name, field_name in (
+            ("admission", "new_admission_closed"), ("held", "held_requests"),
+            ("draft", "unaccepted_drafts"), ("preparation", "pending_preparations"),
+            ("stop", "pending_stops"), ("handoff", "pending_handoffs"),
+            ("retention", "pending_private_retention"), ("ack", "pending_acknowledgements"),
+        ):
+            if any((not getattr(i, field_name) if name == "admission" else getattr(i, field_name))
+                   for i in self.inputs):
+                values.append("input." + name)
+        if any(not b.settled for b in self.bindings):
+            values.append("input.binding")
+        if any(not b.settled for b in self.bridges):
+            values.append("input.bridge")
         if (any(not o.storage_physically_closed for o in self.owners)
                 or any(not s.physically_closed or s.pending_physical_work
                        or s.pending_handoffs or s.pending_private_retention for s in self.stores)
@@ -119,6 +147,8 @@ class PersistenceShutdownParticipant(QObject):
     def __init__(self, registrations=(), *, parent=None, monotonic_clock=monotonic):
         super().__init__(parent)
         self._registrations: list[PersistenceShutdownRegistration] = []
+        self._runtime_bound = False
+        self._runtime_pipeline = None
         self._jobs: dict[ConversationStore, _CloseJob] = {}
         self._closing = False
         self._driving = False
@@ -138,14 +168,43 @@ class PersistenceShutdownParticipant(QObject):
         for registration in registrations:
             self.register(registration)
 
+    def _thread(self) -> None:
+        if QThread.currentThread() != self.thread():
+            raise RuntimeError("shutdown participant must run on its owning Qt thread")
+
+    def validate_runtime(self, pipeline) -> None:
+        self._thread()
+        if self._runtime_bound and self._runtime_pipeline is not pipeline:
+            raise ValueError("AppClose runtime barrier is already fixed")
+        for registration in self._registrations:
+            if (registration.bridge is not None and registration.bridge.speech is not None
+                    and registration.bridge.speech is not pipeline):
+                raise ValueError("bridge Speech owner must participate in the exact AppClose runtime barrier")
+        self._runtime_pipeline = pipeline
+        self._runtime_bound = True
+
     def register(self, registration: PersistenceShutdownRegistration) -> None:
+        self._thread()
         if self._closing or type(registration) is not PersistenceShutdownRegistration:
             raise ValueError("exact registration must precede shutdown")
         if registration.adapter is not None and registration.adapter.owner is not registration.owner:
             raise ValueError("adapter must belong to the exact persistence owner")
+        self._validate_composition(registration)
+        if registration.admission is not None:
+            if registration.admission.adapter is not registration.adapter:
+                raise ValueError("input admission must belong to the exact registered adapter")
+            registration.admission.observe()  # enforce the input event-loop owner
+        if registration.bridge is not None:
+            if registration.admission is None or registration.bridge.admission is not registration.admission:
+                raise ValueError("bridge must belong to the exact registered input admission")
+            registration.bridge.observe()
+            if (self._runtime_bound and registration.bridge.speech is not None
+                    and registration.bridge.speech is not self._runtime_pipeline):
+                raise ValueError("bridge Speech owner must participate in the exact AppClose runtime barrier")
         for prior in self._registrations:
             if prior.owner is registration.owner:
-                if prior.adapter is registration.adapter:
+                if (prior.adapter is registration.adapter and prior.admission is registration.admission
+                        and prior.bridge is registration.bridge):
                     return
                 raise ValueError("persistence owner already has a progress driver")
         self._registrations.append(registration)
@@ -153,18 +212,33 @@ class PersistenceShutdownParticipant(QObject):
         if registration.adapter is not None:
             registration.adapter.runner.execution_completed.connect(self.notify_progress)
 
+    @staticmethod
+    def _validate_composition(registration) -> None:
+        if (registration.adapter is not None and not registration.adapter.shutdown_composition_matches(
+                registration.admission, registration.bridge)):
+            raise ValueError("registered input/bridge must match the exact adapter composition")
+
     def latch_shutdown(self) -> None:
+        self._thread()
         if self._latches_complete:
             return
-        self._closing = True  # before any potentially reentrant owner method
-        self._generation += 1
+        if not self._closing:
+            self._closing = True  # before any potentially reentrant owner method
+            self._generation += 1
         self._latches_complete = False
+        failed = False
         for registration in self._registrations:
-            driver = registration.adapter or registration.owner
-            driver.latch_shutdown()
+            try:
+                registration.driver.latch_shutdown()
+                self._validate_composition(registration)
+            except Exception:
+                failed = True  # still latch every other registration before callbacks
+        if failed:
+            raise RuntimeError("shutdown admission closure incomplete")
         self._latches_complete = True
 
     def begin_shutdown(self) -> None:
+        self._thread()
         if self._initializing_shutdown:
             return
         self._initializing_shutdown = True
@@ -173,7 +247,12 @@ class PersistenceShutdownParticipant(QObject):
                 self.latch_shutdown()
             if not self._shutdown_complete:
                 for registration in self._registrations:
-                    (registration.adapter or registration.owner).shutdown()
+                    if registration.bridge is not None:
+                        registration.bridge.use_shutdown_progress()
+                    if registration.admission is not None:
+                        registration.driver.begin_shutdown()
+                    else:
+                        registration.driver.shutdown()
                 self._shutdown_complete = True
         finally:
             self._initializing_shutdown = False
@@ -190,17 +269,26 @@ class PersistenceShutdownParticipant(QObject):
                 self._timer.start(0)
 
     def _collect(self):
+        for registration in self._registrations:
+            self._validate_composition(registration)
         owners = tuple(r.owner.observe() for r in self._registrations)
         adapters = tuple(r.adapter.observe_shutdown() for r in self._registrations if r.adapter is not None)
         stores = tuple(dict.fromkeys(s for r in self._registrations for s in r.owner.storage_owners()))
         observations = tuple(s.observe() for s in stores)
+        inputs = tuple(r.admission.observe() for r in self._registrations if r.admission is not None)
+        bindings = tuple(r.admission.binding.observe() for r in self._registrations if r.admission is not None)
+        bridges = tuple(r.bridge.observe() for r in self._registrations if r.bridge is not None)
         if (any(type(o) is not PersistenceObservation for o in owners)
                 or any(type(a) is not ChatExecutionShutdownObservation for a in adapters)
-                or any(type(s) is not StorageObservation for s in observations)):
+                or any(type(s) is not StorageObservation for s in observations)
+                or any(type(i) is not InputAdmissionObservation for i in inputs)
+                or any(type(b) is not ConversationBindingObservation for b in bindings)
+                or any(type(b) is not ChatBridgeObservation for b in bridges)):
             raise RuntimeError("persistence observation unavailable")
-        return owners, adapters, stores, observations
+        return owners, adapters, stores, observations, inputs, bindings, bridges
 
     def observe(self) -> PersistenceShutdownObservation:
+        self._thread()
         # Same common stable interval as core. No drive, receipt collection,
         # notification, close, or private runnable access in this path.
         for _ in range(3):
@@ -209,17 +297,21 @@ class PersistenceShutdownParticipant(QObject):
                 break
         else:
             raise RuntimeError("persistence observation unavailable")
-        owners, adapters, _stores, observations = first
+        owners, adapters, _stores, observations, inputs, bindings, bridges = first
         jobs = tuple(self._jobs.values())
         generations = (self._generation, *(o.obligation_generation for o in owners),
                        *(a.obligation_generation for a in adapters),
-                       *(a.executor_generation for a in adapters), *(s.generation for s in observations))
+                       *(a.executor_generation for a in adapters), *(s.generation for s in observations),
+                       *(i.obligation_generation for i in inputs),
+                       *(b.obligation_generation for b in bindings),
+                       *(b.obligation_generation for b in bridges))
         return PersistenceShutdownObservation(
             self._closing and self._latches_complete and self._shutdown_complete,
             owners, adapters, observations,
             sum(not j.settled for j in jobs),
             sum(j.physically_returned and not j.call.succeeded for j in jobs),
             int(self._notification_pending), tuple(sorted(self._errors)), generations,
+            inputs, bindings, bridges,
         )
 
     @staticmethod
@@ -289,6 +381,7 @@ class PersistenceShutdownParticipant(QObject):
 
     @Slot()
     def drive(self) -> None:
+        self._thread()
         if not self._closing or self._driving or self._initializing_shutdown:
             return
         self._timer.stop()
@@ -303,7 +396,7 @@ class PersistenceShutdownParticipant(QObject):
             progress_failed = False
             for registration in self._registrations:
                 try:
-                    (registration.adapter or registration.owner).advance()
+                    registration.driver.advance()
                 except Exception:
                     progress_failed = True
             if progress_failed:
@@ -327,7 +420,7 @@ class PersistenceShutdownParticipant(QObject):
                 self._errors.discard("close_publication")
             try:
                 observation = self.observe()
-                owners, adapters, stores, _facts = self._collect()
+                owners, adapters, stores, _facts, _inputs, _bindings, _bridges = self._collect()
                 normal_drain = (observation.drained and all(o.drained for o in owners)
                                 and all(a.settled for a in adapters))
                 for store in stores:
@@ -371,6 +464,9 @@ class PersistenceShutdownParticipant(QObject):
                          tuple(replace(s, generation=0) for s in observation.stores),
                          tuple(replace(a, obligation_generation=0, executor_generation=0)
                              for a in observation.adapters),
+                         tuple(replace(i, obligation_generation=0) for i in observation.inputs),
+                         tuple(replace(b, obligation_generation=0) for b in observation.bindings),
+                         tuple(replace(b, obligation_generation=0) for b in observation.bridges),
                          observation.pending_close_jobs,
                          observation.failed_close_jobs, observation.pending_notifications, observation.failures)
             if signature != self._last_observation:
@@ -381,7 +477,10 @@ class PersistenceShutdownParticipant(QObject):
             mechanical = (bool(self._errors) or bool(observation.pending_notifications)
                           or bool(observation.pending_close_jobs)
                           or any(o.pending_physical_work for o in observation.owners)
-                          or any(a.progress_pending for a in observation.adapters))
+                          or any(a.progress_pending for a in observation.adapters)
+                          or any(i.progress_pending for i in observation.inputs)
+                          or any(b.pending_loads for b in observation.bindings)
+                          or any(not b.settled for b in observation.bridges))
             if observation.settled or (not mechanical and deadline is None):
                 return  # idle logical BLOCKED/retention alone does not spin
             delay = self._delay_ms

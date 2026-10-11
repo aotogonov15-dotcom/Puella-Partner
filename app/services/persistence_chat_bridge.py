@@ -112,13 +112,31 @@ class PersistenceChatBridge(QObject):
         self.panel.select_bridge_view(self.binding.selection)
         self._stop_stale_speech()
 
-    def begin_shutdown(self) -> None:
+    def latch_shutdown(self) -> None:
         self._thread()
-        self._closed = True
-        self._generation += 1
+        if not self._closed:
+            self._closed = True
+            self._generation += 1
+        self.admission.latch_shutdown()
+
+    def use_shutdown_progress(self) -> None:
+        """Transfer timer driving to the registered shutdown participant."""
+        self._thread()
+        self._timer.stop()
+
+    def begin_shutdown(self) -> None:
+        self.latch_shutdown()
         self._fence_all_speech("app_shutdown")
         self.admission.begin_shutdown()
         self._stop_stale_speech()
+
+    def _progress_signature(self):
+        return (tuple(self.adapter.presentation_executions(self)),
+                tuple((execution, record.final, record.final_receipt, record.final_ack,
+                       record.ui_done, record.speech_attempted, record.speech_owned,
+                       record.speech_sent, record.speech_failed)
+                      for execution, record in self._records.items()),
+                self.panel.bridge_render_pending)
 
     def _current_view(self, execution):
         bound = execution.request._conversation_binding
@@ -152,8 +170,8 @@ class PersistenceChatBridge(QObject):
         self._thread()
         if self._driving:
             return
+        before = self._progress_signature()
         self._driving = True
-        self._generation += 1
         try:
             self.admission.advance()
             # Rendering failures must not delay exact superseded Speech cleanup.
@@ -175,7 +193,8 @@ class PersistenceChatBridge(QObject):
                 self.speech.drive_cancellations()
         finally:
             self._driving = False
-            self._generation += 1
+            if before != self._progress_signature():
+                self._generation += 1
 
     def _advance_record(self, record):
         execution = record.execution

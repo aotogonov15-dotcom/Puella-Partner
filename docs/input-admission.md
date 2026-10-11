@@ -18,7 +18,7 @@
 | `acknowledge(receipt)` | 自身の exact canonical ACCEPTED receipt だけを冪等に受領。draft/rejection/複製 receipt は受理証拠にしない。 |
 | `cancel(accepted)` | exact request/fence の停止。preparation 後は adapter/core の責任を維持。 |
 | `selection_changed(cause)` | 明示 open / character switch の前に旧 selection と exact request を fence。draft は元 selection/activation に固定したまま保持。 |
-| `begin_shutdown()` / `advance()` | 新 admission と adapter/runner の admission を先に閉じ、既存 stop・保存・回収・handoff を継続。store の physical close や quit は行わない。 |
+| `latch_shutdown()` / `begin_shutdown()` / `advance()` | callback-free latchで新 Input/Binding/adapter/runner admissionを先に閉じ、既存 stop・保存・回収・handoff を継続。途中のshutdownを同じownerで再駆動する。store の physical close や quit は行わない。 |
 | `observe()` | 本文なしの件数・generation。ack/advance/close 等を実行しない。 |
 
 `InputEditorBuffer` は Qt に依存しない独立した editor 契約である。`edit()` が revision を進め、`capture()` が現在値を捕捉する。`acknowledge(receipt)` は exact 受理を owner に確認した後、捕捉した submission object、owner、activation、selection、revision、本文が現在の値に一致する場合だけ clear する。後着 ack、同じ本文への再編集、新会話の捕捉は現 editor を消さない。受理された古い入力の ack は成立しても、現在値の clear は成立しない場合がある。
@@ -58,10 +58,12 @@ adapter が execution を登録した後の registry release は adapter の責�
 
 切替/shutdown は held を preparation せず、古い draft を新 selection へ転用しない。後着 storage/provider completion は adapter/core に捕捉した元保存先だけへ適用する。保存失敗を legacy sending へ切り替えない。
 
-## 終了境界と未統合部分
+## 終了境界とoptional AppClose統合
 
 input observation は held、draft、未確定 preparation、stop/rejected-candidate cleanup、未受領 ack、未保存 data handoff と recipient の private retention を含む。recipient への移管だけで全体の件数をゼロにしない。discard/consent は未実装なので、未保存本文や draft を保持した終了は安全に blocked になり得る。
 
-将来の composition はこの observation を binding/bridge/adapter/core/既存 runtime owner とともに AppClose の最終 barrier へ接続する必要がある。input の `settled` は store/runner/Session/Speech の物理終了を証明せず、既存 `PersistenceShutdownParticipant` の代替ではない。独立bridgeの追加もdefault AppClose wiringや通常送信の有効化を含まない。
+明示compositionは [PersistenceShutdownRegistration](persistence-shutdown.md) に同じexact adapterの `admission` と、存在する場合は同じadmissionの `bridge` を渡す。participantはbinding/bridge/adapter/core/storage/既存runtime ownerの最終barrierへInput observationを合成する。input の `settled` は store/runner/Session/Speech の物理終了を証明せず、既存 `PersistenceShutdownParticipant` の代替ではない。default AppClose wiringや通常送信は有効化しない。
+
+`progress_pending` はheld、preparation/frame、停止、handoffを示す。draft、未受領ack、recipient retentionだけではprogress timerを回さない。明示ackや外部状態の更新後はparticipantの `notify_progress()` で再確認を要求する。閉鎖後の拒否入力と冪等shutdownは新義務を作らず、quit callbackの再入で終了判定を永久失効させない。受理不明や機械的失敗には最大1sの再観測を使い、未保存責任を解消したと推定しない。未保存本文やdraftを正常終了で破棄・追加保存するpolicyは未承認なので、保持したままBLOCKEDになる。
 
 `tests/test_input_admission.py` は連続送信、initial/terminal保存待ち、held置換、draft更新と明示再送、入力revision、exact identity、切替/shutdown、再入、受理/prepare/handoff/release return loss、UNKNOWN、capacityとの分離を検証する。一時SQLiteの正常保存と recent-pairs context への成功predecessor反映も検証する。実OpenAI API、GPU/TTS、upstream write は使わない。

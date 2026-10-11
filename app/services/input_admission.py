@@ -166,6 +166,13 @@ class InputAdmissionObservation:
             self.pending_acknowledgements,
         ))
 
+    @property
+    def progress_pending(self) -> bool:
+        # Ack, latest draft and recipient retention require an explicit owner
+        # action/policy. Poll only recoverable mechanical duties.
+        return bool(self.held_requests or self.pending_preparations
+                    or self.pending_stops or self.pending_handoffs)
+
 
 class InputEditorBuffer:
     """Independent editor contract; no Qt/UI bridge or implicit text transform."""
@@ -239,6 +246,7 @@ class InputAdmissionOwner:
         self._operating = False
         self._driving = False
         self._shutdown_delivered = False
+        self._shutdown_fenced = False
         self._generation = 0
         self._held: AcceptedInput | None = None
         self._draft: InputIntent | None = None
@@ -246,6 +254,7 @@ class InputAdmissionOwner:
         self._unsaved: list[AcceptedInput] = []
         self._acks: set[InputIntent] = set()
         self._candidate_retirements: list = []
+        adapter.attach_input_admission(self)
 
     def _thread(self):
         if get_ident() != self._thread_id:
@@ -370,7 +379,8 @@ class InputAdmissionOwner:
     def _publish(self, intent, disposition, reason=None, accepted=None):
         receipt = InputReceipt(intent, disposition, reason, accepted)
         object.__setattr__(intent, "_receipt", receipt)
-        self._generation += 1
+        if disposition in (InputDisposition.ACCEPTED, InputDisposition.DRAFT):
+            self._generation += 1
         return receipt
 
     def submit(self, intent: InputIntent, *, draft_only: bool = False) -> InputReceipt:
@@ -458,6 +468,7 @@ class InputAdmissionOwner:
                 if bound is not None:
                     bound.fence.revoke(cause=StopCause.ACTIVATION_REVOKED)
                 self._candidate_retirements.append(candidate)
+                self._generation += 1
             self._operating = False
             self._drive_stops()
 
@@ -527,18 +538,25 @@ class InputAdmissionOwner:
         self._generation += 1
         self._drive_stops()
 
-    def begin_shutdown(self):
+    def latch_shutdown(self):
+        """Callback-free admission closure; existing duties remain owned."""
         self._thread()
-        if self._closed:
-            return
-        self._closed = True
-        self._generation += 1
+        if not self._closed:
+            self._closed = True
+            self._generation += 1
         self.binding.begin_shutdown()
         self.adapter.latch_shutdown()
+
+    def begin_shutdown(self):
+        self.latch_shutdown()
+        if self._shutdown_fenced:
+            return
         if self._held is not None:
             self._stop(self._held, StopCause.USER_CANCELLED, shutdown=True)
         for record in tuple(self._records):
             self._stop(record, StopCause.USER_CANCELLED, shutdown=True)
+        self._shutdown_fenced = True
+        self._generation += 1
 
     def _drive_stops(self):
         if self._operating or self._driving:
@@ -631,6 +649,8 @@ class InputAdmissionOwner:
             return
         self._driving = True
         try:
+            if self._closed and not self._shutdown_fenced:
+                self.begin_shutdown()
             if self._closed and not self._shutdown_delivered:
                 self.adapter.shutdown()
                 self._shutdown_delivered = True
@@ -673,12 +693,15 @@ class InputAdmissionOwner:
         """Body-free, read-only local obligations. No global safe-exit claim."""
         self._thread()
         retained, recipient_generation = self.unsaved_owner.observe()
+        if any(type(value) is not int or value < 0 for value in (retained, recipient_generation)):
+            raise RuntimeError("input retention observation unavailable")
         return InputAdmissionObservation(
             self._closed, int(self._held is not None), int(self._draft is not None),
             int(self._operating) + int(self._driving) + sum(r.execution is None or r.execution.preparation_phase in
                 (PreparationPhase.UNACCEPTED, PreparationPhase.IN_PROGRESS, PreparationPhase.UNCERTAIN)
                 for r in self._records),
-            int(self._closed and not self._shutdown_delivered) + len(self._candidate_retirements)
+            int(self._closed and (not self._shutdown_fenced or not self._shutdown_delivered))
+            + len(self._candidate_retirements)
             + sum(r.stop_cause is not None and not r._stop_delivered
                                                  for r in self._records),
             len(self._unsaved), retained + len(self._unsaved) + int(self._draft is not None)

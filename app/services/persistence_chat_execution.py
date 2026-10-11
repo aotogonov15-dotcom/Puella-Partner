@@ -291,6 +291,22 @@ class PersistenceChatExecutionAdapter:
         self._advance_requested = False
         self._observation_generation = 0
         self._result_recipient = None
+        self._input_admission = None
+
+    def attach_input_admission(self, admission: object) -> None:
+        """Record the dedicated input progress owner, without execution authority."""
+        with self._observation_lock:
+            if (admission is None or self._shutdown or self._input_admission is not None
+                    or any(not execution.retired for execution in self._executions.values())):
+                raise ValueError("a fresh dedicated adapter and exact input admission are required")
+            self._input_admission = admission
+            self._observation_generation += 1
+
+    def shutdown_composition_matches(self, admission: object | None, recipient: object | None) -> bool:
+        """Read-only exact composition check; no body, drive or authority handoff."""
+        with self._observation_lock:
+            return (self._input_admission is admission
+                    and (admission is None or self._result_recipient is recipient))
 
     def attach_result_recipient(self, recipient: object) -> None:
         """Opt in before preparation; one dedicated continuous presentation owner."""

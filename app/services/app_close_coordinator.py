@@ -105,6 +105,8 @@ class AppCloseCoordinator(QObject):
         self._audio_player = audio_player
         self._tts_service = tts_service
         self._persistence = persistence
+        if persistence is not None:
+            persistence.validate_runtime(pipeline)
         self._persistence_progress_in_progress = False
         self._last_persistence_observation = None
         self._queued_persistence_generation = None

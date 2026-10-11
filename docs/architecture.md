@@ -25,9 +25,9 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | persistence orchestration / ticket core | 実装済み。[typed model](../app/models/persistence.py)、[continuous owner](../app/services/turn_persistence.py)、[regressions](../tests/test_turn_persistence.py)。論理責任、semantic winner、original history/snapshot、条件付き non-materialization、typed retry、非変更照合、終了 observation を提供する。UI/provider/AppClose への接続は含まない。 |
 | 独立 Chat execution adapter | 実装済み。[adapter](../app/services/persistence_chat_execution.py)、[呼出し契約](persistence-chat-execution.md)、[fake / 一時 SQLite tests](../tests/test_persistence_chat_execution.py)。accepted exact request、解決済み predecessor、READY / LIVE binding を前提に original snapshot、composed provider-entry、typed semantic event と terminal 保存を接続する。default application では使用しない。 |
 | 製品 Conversation binding | 実装済み。[契約/API](conversation-binding.md)、[owner](../app/services/conversation_binding.py)、[tests](../tests/test_conversation_binding.py)。明示 metadata open、READY/LIVE と exact store/session/Character 検証、受理時 selection token と immutable request/fence binding、切替・stale load・shutdown を提供する。通常送信への保存は有効化しない。 |
-| 製品 Input admission / held-draft | 独立実装済み。[契約/API](input-admission.md)、[owner/editor buffer](../app/services/input_admission.py)、[tests](../tests/test_input_admission.py)。exact input受理receipt、初回/terminal保存待ち、最大一件のheldと最新draft、predecessor依存、停止済み未保存本文handoffを提供する。独立UI/Speech bridgeへの明示注入は可能。default通常送信と最終AppClose barrierは未統合。 |
+| 製品 Input admission / held-draft | 独立実装済み。[契約/API](input-admission.md)、[owner/editor buffer](../app/services/input_admission.py)、[tests](../tests/test_input_admission.py)。exact input受理receipt、初回/terminal保存待ち、最大一件のheldと最新draft、predecessor依存、停止済み未保存本文handoffを提供する。独立UI/Speech bridgeとoptional AppCloseへの明示注入が可能。[最終barrier回帰](../tests/test_input_app_close.py)。default通常送信は未統合。 |
 | 独立 UI / Speech bridge | 実装済み。[契約/API](ui-speech-bridge.md)、[bridge](../app/services/persistence_chat_bridge.py)、[tests](../tests/test_persistence_chat_bridge.py)。canonical final本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止/再入/通知・return loss回収。default通常送信には接続しない。 |
-| R1 / 製品 provider・UI integration | binding、input admission、UI/Speech bridgeは上記の独立範囲で実装済み。自動create/open等のConversation policy、Input最終AppClose barrier、editor/保存付き通常送信wiringは後続。default persistence sendingはdisabledで、既存Phase C/DのChat／Speech実行は保存統合の証拠ではない。 |
+| R1 / 製品 provider・UI integration | binding、input admission、UI/Speech bridge、optional Input AppClose barrierは上記の独立範囲で実装済み。自動create/open等のConversation policy、editor/保存付き通常送信wiringは後続。default persistence sendingはdisabledで、既存Phase C/DのChat／Speech実行は保存統合の証拠ではない。 |
 | storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信は legacy path を維持し、製品の保存付き送信は未統合。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
@@ -671,6 +671,14 @@ shutdown latch は新 submission/会話操作/通常 read-write admission を閉
 storage-settled には全 ticket の定義済み論理結果、未開始/実行中 command と全 attempt/receipt の回収、transaction/commit/rollback 終了、全 connection の owner による安全な close、marker/evidence I/O の完了、storage QThread の物理終了、新しい義務が生まれないことが必要。`finished` signal、queue 空、timeout、consent、marker のいずれも単独では足りない。
 
 storage-settled はアプリ全体の barrier の一つにすぎない。`AppCloseCoordinator` は quit 直前に Chat、Speech、Playback、CharacterSession、Runtime、worker、WAV/source release の全 owner を再確認する。[ADR-0006](decisions/0006-executor-owned-physical-return.md) の executor 未帰還 ticket、receipt handoff、observer/pool/runnable cleanup と generation も接続済みである。close-job の thread 帰還と chat delivery の executor receipt は互いを代替しない。論理 ticket 結果を未解決の物理所有権の代わりに使わない。
+
+optional registrationのInput/Binding/Bridge observationとgenerationも同じbarrierへ合成する。
+shutdown開始時にcallback-free latchを揃え、accepted held、draft、未保存本文recipient、未受領ack、
+停止配送/preparation/callback/render/loadの責任を保持する。移管やlogical cancelからsafe exitを
+推定しない。draft/ack/retentionだけではtimerを回さず、実行可能な必須回収は再駆動する。
+late obligationとprovisional quit callback後の更新を再確認する。未承認の正常終了時のdiscard/
+追加保存/recovery policyを導入せず、未保存責任が残ればBLOCKEDを維持する。
+具体APIと検証は [persistence shutdown](persistence-shutdown.md#inputの最終barrier) を参照する。
 
 ### Ticket core が公開する typed observation
 

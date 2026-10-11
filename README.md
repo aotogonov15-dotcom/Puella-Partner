@@ -117,9 +117,9 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 
 [製品 Conversation binding](docs/conversation-binding.md) は optional store の明示 open と、検証済み保存先を accepted exact request に固定する API です。通常送信への保存、自動 create/open、held/draft、final 本文 handoff は有効化しません。検証は `tests/test_conversation_binding.py` を使います。
 
-[Input admission / held-draft](docs/input-admission.md) は独立した入力ownerとeditor bufferです。正式受理receiptとrevisionによるclear、initial/terminal保存待ち、最大一件のheldと最新draft、停止済み未保存本文handoffを提供します。検証は `tests/test_input_admission.py` を使います。Windowsで既存pytest cacheのACLに制約がある場合は `-p no:cacheprovider` と、その実行専用の新規 `--basetemp` を指定し、既存cacheのACLを変更しません。
+[Input admission / held-draft](docs/input-admission.md) は独立した入力ownerとeditor bufferです。正式受理receiptとrevisionによるclear、initial/terminal保存待ち、最大一件のheldと最新draft、停止済み未保存本文handoffを提供します。optionalな [AppClose登録](docs/persistence-shutdown.md) の `admission / bridge` へexact ownerを渡すと、Input/Binding/Bridgeの責任とgenerationを既存storage/runtimeの最終barrierへ合成します。draft/未保存本文/ackが残れば保持したままBLOCKEDになり、未承認の破棄・追加保存・自動送信は行いません。検証は `tests/test_input_admission.py` と `tests/test_input_app_close.py` を使います。Windowsで既存pytest cacheのACLに制約がある場合は `-p no:cacheprovider` と、その実行専用の新規 `--basetemp` を指定し、既存cacheのACLを変更しません。
 
-[UI / Speech bridge](docs/ui-speech-bridge.md) は明示composition用の独立実装です。正式受理されたfinal本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止・再入・通知/return lossの回収を提供します。default保存付き通常送信はdisabled、通常送信はlegacy pathを維持します。Input admissionの最終AppClose barrier、実editor/通常送信wiring、未承認のdiscard/recovery policyは後続の前提です。検証は `tests/test_persistence_chat_bridge.py` と `tests/test_persistence_chat_bridge_review.py` を使います。Qtのowner-thread cleanup責任と元native abortの検証限界はbridge文書を参照してください。
+[UI / Speech bridge](docs/ui-speech-bridge.md) は明示composition用の独立実装です。正式受理されたfinal本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止・再入・通知/return lossの回収を提供します。default保存付き通常送信はdisabled、通常送信はlegacy pathを維持します。Input admissionの最終AppClose barrierはoptional登録に対応し、実editor/通常送信wiringと未承認のdiscard/recovery policyは後続です。検証は `tests/test_persistence_chat_bridge.py` と `tests/test_persistence_chat_bridge_review.py` を使います。Qtのowner-thread cleanup責任と元native abortの検証限界はbridge文書を参照してください。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_turn_persistence.py

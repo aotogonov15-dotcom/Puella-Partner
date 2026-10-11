@@ -10,6 +10,12 @@ Speechを利用するcompositionは `AssistantSpeechPipeline` と `voice_for_req
 
 mutationとobservationはconstructorのevent-loop threadに限る。`advance()` はcanonical admission/adapter/coreを進めて保持済み本文を回収する。再入したadvanceは外側driverに合流する。既定の50ms Qt timerが通知喪失後にもprogressを続ける。独立テストでは `automatic_progress=False` として明示駆動できる。timer callbackの機械的例外は責任を保持し、次回に再駆動する。本文やraw exceptionをログに出さない。
 
+optional [AppClose participant](persistence-shutdown.md)へexact admission/bridgeを明示登録できる。
+`latch_shutdown()` はcallback前にInput/Binding/adapter/core/runnerのadmissionを閉じる。
+participantが `use_shutdown_progress()` で通常timerを停止し、callback/render/受領とSpeech停止の
+進捗をsingle-shot backoffへ移す。空のprogressと冪等shutdownはgenerationを進めない。
+bridgeのSpeechはAppCloseのexact pipelineと一致させ、そのphysical barrierも別に待つ。
+
 `cancel(accepted)` はInput admissionのexact stopを使う。`selection_changed(cause)` はopen / character switch **前**に呼び、Input/Bindingの旧selection/request fenceとexact Speech cleanupを進める。callback-capableなInput停止配送より前に、対象の旧Speechを `fence_chat_interaction()` でpure fenceし、物理cleanupは後から再駆動する。その後callerが既存binding APIで新Conversationを明示openする。同一Conversationのreopenも別selectionである。`begin_shutdown()` はInput/adapter/runner/coreの新admissionを閉じ、既存保存・handoff・Speech cleanupを継続する。bridgeの破棄やtimer停止は責任解消ではない。
 
 ## 本文と責任の受け渡し
@@ -48,9 +54,10 @@ cancel/switch/shutdownがfinal claimより先なら後着finalは既決winnerを
 
 `ChatBridgeObservation` は本文なしのlocal presentation/final/Speech duty、`pending_render` とgenerationを返す。読取はadvance/ack/closeしない。未完消去描画もlocal settledを禁止する。adapterの `pending_presentations` は既存shutdown observationのsettled/progress predicateへ含める。bridge/core完了はSpeech/TTS/source/WAVのphysical completionを証明しない。bridgeはstore close、window close、quitのauthorityを持たず、既存AppCloseの最終predicate/generation再確認を代替しない。
 
-保存付き通常送信の有効化には別途次が必要である。
+Inputの最終AppClose barrierはoptional participantへ統合済みで、binding/bridge/adapter/core/
+executor、既存runtime owner、storage physical closeと最新generationをquit直前に再確認する。
+検証は `tests/test_input_app_close.py` を参照する。保存付き通常送信の有効化には別途次が必要である。
 
-- Input admissionのheld/draft、未受領receipt、未保存本文recipientを含む**最終AppClose barrier**。binding/bridge/adapter/core/executor、Speech/TTS/Playback/Session/Runtime/WAV、storage physical closeと最新generationをquit直前に一体で再確認する。
 - 実editorとcanonical Input receipt/revisionによるclear、明示Conversation open/create policy、通常送信のopt-in wiringと製品integration検証。現legacy panel送信をbridge送信へ転用しない。
 - 未保存input/draft、UNKNOWN、inspection-only/PENDINGのblocked状態を扱う承認済みdiscard/consent/recovery policy。timeout/cancel/closeは破棄同意にならず、本sliceは新policyやrecovery mutationを追加しない。
 
@@ -70,4 +77,4 @@ opt-in製品compositionは次の責任を持つ。
 - `begin_shutdown()` 後もprogressとownerを維持する。Input/final/UI render、core/storage、executor receipt/observer/pool/runnable、Speech/TTS/Playback/source/WAV、Session/Runtime、callback frameと各physical returnを最新predicateで確認する。bridgeのlocal settledやSpeechのlogical CANCELLEDだけではQt ownerを破棄しない。
 - 各責任が解消された後、対象Qt object自身のowner threadで `deleteLater()` とそのthreadのevent loopによるDeferredDeleteを完了させる。event loop終了前にdestructionを確認し、storage/thread専用resourceは各既存ownerが回収する。fixtureの強制DeferredDelete処理を未完physical dutyがある製品経路へ流用しない。
 
-default appはbridgeを生成しない。実Qt executor＋synthetic providerの検証はevent-loop renderingとexecutor drainの範囲であり、実GPU/TTS/audio backend、全製品ownerのAppClose統合、元native abortの完全再現は未検証である。
+default appはbridgeを生成しない。実Qt executor＋synthetic providerの検証はevent-loop rendering、executor drainとoptional Input AppCloseの範囲であり、実GPU/TTS/audio backend、default製品composition、元native abortの完全再現は未検証である。
