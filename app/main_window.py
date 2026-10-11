@@ -232,16 +232,17 @@ class MainWindow(QMainWindow):
         return self._conversation_binding
 
     @tracks_quiescence
-    def clear_conversation(self) -> None:
+    def clear_conversation(self):
         """Leave a product view without discarding editor or accepted custody."""
         if self._conversation_binding is None:
             return
         # Revoke the exact old binding before callback-capable Input/Speech
         # cleanup. A reentrant newer navigation must not be cleared afterward.
-        self._conversation_binding.clear()
+        cleared = self._conversation_binding.clear()
         if self.persistence_product is not None:
-            self.persistence_product.bridge.selection_changed()
+            cleared = self.persistence_product.bridge.selection_changed()
         self._refresh_chat_panel_state()
+        return cleared
 
     @tracks_quiescence
     def open_conversation(self, conversation_id: ConversationId, *, character_id: str) -> ConversationLoad:

@@ -35,7 +35,26 @@ legacy 送信、schema、migration、ADR-0001〜0006、Storage/AppClose authorit
 | UNKNOWN/観測不能 | 保存結果を確認できないことを明示。確認・コピーを利用可能にし、write retryを提供しない。観測不能を「未保存なし」に正規化しない |
 | terminal COMMIT確認済み | 本文の表示ackやmemory retentionの物理回収待ちと区別し、未保存警告を解除できる。実終了は引き続き全ownerのbarrierを待つ |
 
-確認画面のコピーは表示中の合成テキストをclipboardへ送る明示ユーザー操作である。元の会話を示し、
+確認画面は本文を個別に選ぶ。説明・元の会話は本文の外に表示し、コピーはOwnerから取得した
+`BodySnapshot(identity, label, text)` の `text` 全体だけを使う。QTextEditから逆取得せず、NBSP、
+CRLF、Unicode段落/行区切り、連続改行、タブ、Unicode文字をアプリ側で正規化しない。
+表示更新はcanonical snapshotを比較し、本文不変時はsetPlainTextを呼ばない。identity/revisionだけが
+変わった場合も表示snapshotを更新して選択範囲を維持する。描画中のcopy再入は拒否し、clipboard
+callback中の編集・再copyは最初に選んだexact snapshotを置換しない。
+
+clipboardには通常のtextと `application/x-puella-body-utf8` を同時に渡す。原文UTF-8 MIMEは
+Windows backendの実clipboardを別processから取得してbyte完全一致を確認した。標準text/Windows
+`CF_UNICODETEXT`はQt/OSの改行変換が入り、CRLFや混在改行の完全一致を保証しない。コピー後の
+画面にも貼り付け先による改行変換を明示する。原文一致が必要な受信側はUTF-8 MIMEを取得する。
+この環境では、別processのQt textは原文のCRLF→LF、native textはLF→CRLFと一致し、他の文字は保持された。
+貼り付け先アプリの正規化・外部のclipboard置換まで保証しない。
+[QMimeDataの複数format/raw data契約](https://doc.qt.io/qt-6/qmimedata.html)に従う。
+
+検証環境のPySide6/Qt 6.11.1ではPython-created QMimeDataのclipboard移管が終了時にnative crashを起こした。
+製品は本文を一度も保持しない空のQt widgetからnative MIME containerだけを生成し、その空データを
+除去してOwner snapshotを設定する。表示widgetやfactoryの本文をコピー元には使わない。全formatを
+設定してから一度だけ公開し、Qt nativeの所有権に渡す。offscreen/Windowsの隔離process終了まで検証する。
+
 別Character/Conversationの送信欄へ自動転用しない。表示中のinspection copyはcanonical ownerが
 保存完了しても閲覧できるが、保存・破棄・安全終了の証拠にはならない。閉鎖後にreplace/clearされた
 editor本文も既存ownerから確認できる。暫定streamはcanonical保存済み応答へ昇格しない。
@@ -61,6 +80,23 @@ startupエラー・再起動方針は維持する。Settings worker未帰還時�
 primitiveによる明示切替は従来どおり旧requestをfenceし、旧保存先と未保存本文のcustodyを維持する。
 自動startupの既に受理されたcreate/open完了は新たなuser navigationとは区別する。
 
+製品navigationはread-only checkpointを作り、許可判定の同期signal帰還後とmodal帰還後に
+editor revision、exact Activation/Conversation selection、Binding/Input/Core observation、Storage phase、
+current navigationを再検証する。Bindingのread-only load/selection generationも読み、自分のclear
+以外の切替を検出する。Binding clearはcallback前のimmutable `BindingNavigationState` を返し、
+Input/Bridge/MainWindowがその値をそのまま伝える。二段fenceの更新回数を推測せず、このOwner値と
+最新状態を比較する。`NavigationCheckpoint` はGUI切替の失効判定だけに使い、保存・実行・終了の
+authorityにはならない。編集後clearしたABA revisionも古い許可を失効させる。
+reentrant navigationは外側のintentを失効させ、再帰notificationや遅延navigationを作らない。
+HOME、Character選択、Conversation選択、caller-started opt-inメニューに共通適用する。
+
+Binding clear/画面描画/activation plan解決もcallback境界として扱う。本文や条件が変われば中止し、
+元のeditorを隠さない。clear済みの場合は元のexact Conversationだけを新しいread/bindingで開き直す。
+callbackが既に新しいload/selectionを設置した場合はそのexact read dutyを採用し、元のtargetで
+上書きしない。revoked selectionを復活させず、accepted requestやdraftを新selectionへ付け替えない。元のActivationが
+有効な間は通常の履歴read/handoff後に同じ会話を継続できる。authorityが失効した場合はeditorを
+再表示して送信を閉じたまま保持する。shutdown後の再開は行わない。
+
 UX操作frameもwindowのChat終了barrierへ含める。AppCloseの保存/物理帰還predicateやgenerationを
 UXで置き換えない。全責任解消後、既存finalizerがGUI threadでUX/dialog/timerをwindowの子として
 回収する。native破棄callbackによるlate本文も従来のeditor retentionとbarrierで保持する。
@@ -77,6 +113,10 @@ shutdown開始後の会話再開も提供しない。したがってSafe close U
 `app.exec()`、MainWindow、temporary SQLite、fake providerで検証する。未送信close/継続・copy、
 正常終了、assistant表示済みterminal待ち/FAILED/UNKNOWN、initial UNKNOWN、typed retry/上限、
 二重close、閉鎖後のlate入力/clear、held/draft/handoff、画面切替、観測喪失、idle BLOCKEDを含む。
+`test_navigation_copy_review.py` / `navigation_copy_review_probe.py` は同期signal、実modal loop、
+revision ABA、Binding identity変更、callback中のaccepted inputと元保存先、clear/描画後の取消、
+再帰navigation、close競合、canonical draft/FAILED assistant、選択範囲、描画/clipboard再入を検証する。
+`clipboard_read_probe.py` は別processのWindows clipboardのUTF-8/標準text/native textの一致範囲を検証する。
 既存product/startup/storage-settings/executor/Bridge/Input/AppClose/legacy回帰と最終exact HEAD
 全件pytestも実施する。実OpenAI API/GPU/TTS/upstream writeは行わない。既知のWinError 5、
 4件の待機不安定性、過去native abortの根因は別follow-upであり、本sliceで解消したとは主張しない。

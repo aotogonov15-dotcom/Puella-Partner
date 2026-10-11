@@ -102,15 +102,16 @@ class PersistenceChatBridge(QObject):
         self.admission.cancel(accepted)
         self._cancel_speech(accepted.request)
 
-    def selection_changed(self, cause: StopCause = StopCause.CONVERSATION_SWITCHED) -> None:
+    def selection_changed(self, cause: StopCause = StopCause.CONVERSATION_SWITCHED):
         self._thread()
         if type(cause) is not StopCause:
             raise TypeError("typed selection stop required")
         # Pure Speech fence precedes Input's callback-capable stop delivery.
         self._fence_all_speech(cause.value)
-        self.admission.selection_changed(cause)
+        cleared = self.admission.selection_changed(cause)
         self.panel.select_bridge_view(self.binding.selection)
         self._stop_stale_speech()
+        return cleared
 
     def latch_shutdown(self) -> None:
         self._thread()

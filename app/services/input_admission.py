@@ -560,13 +560,14 @@ class InputAdmissionOwner:
         self._thread()
         if type(cause) is not StopCause:
             raise TypeError("typed selection stop required")
-        self.binding.clear(cause)
+        cleared = self.binding.clear(cause)
         if self._held is not None:
             self._stop(self._held, cause)
         for record in tuple(self._records):
             self._stop(record, cause)
         self._generation += 1
         self._drive_stops()
+        return cleared  # inert pre-callback Binding state, not execution permission
 
     def latch_shutdown(self):
         """Callback-free admission closure; existing duties remain owned."""

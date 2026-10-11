@@ -80,6 +80,11 @@ class PersistenceEditor(QObject):
         values.extend(self._late_shutdown_values)
         return tuple(dict.fromkeys(values))
 
+    @property
+    def current_revision(self):
+        self._thread()
+        return self._revision
+
     def latch_shutdown(self):
         self._thread()
         if not self._closed:

@@ -3,8 +3,8 @@
 from dataclasses import dataclass, field
 from functools import wraps
 
-from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel,
+from PySide6.QtCore import QObject, QSignalBlocker, QTimer
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QLabel,
                               QPushButton, QTextEdit, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
@@ -12,8 +12,30 @@ from app.services.conversation_store import StoragePhase
 
 
 @dataclass(frozen=True)
+class BodySnapshot:
+    identity: tuple = field(repr=False)
+    label: str
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NavigationCheckpoint:
+    serial: int
+    editor_revision: int
+    activation: object = field(repr=False)
+    coordinator_activation: object = field(repr=False)
+    selection: object = field(repr=False)
+    binding_observation: object
+    input_observation: object
+    persistence_observation: object
+    storage_phase: StoragePhase
+    navigation: object = field(repr=False)
+    binding_identity: object
+
+
+@dataclass(frozen=True)
 class ProtectionSnapshot:
-    bodies: tuple[str, ...] = field(repr=False)
+    bodies: tuple[BodySnapshot, ...] = field(repr=False)
     unknown: bool = False
     failed: bool = False
     retry_pending: bool = False
@@ -46,9 +68,13 @@ def _action(method):
             return method(self, *args, **kwargs)
         finally:
             self.callback_frames -= 1
-            if isValid(self.window) and (method.__name__ != "refresh"
+            if isValid(self.window) and not self._notifying and (method.__name__ != "refresh"
                                          or self._last_projection != prior_projection):
-                self.window.chat_quiescence_changed.emit()
+                self._notifying = True
+                try:
+                    self.window.chat_quiescence_changed.emit()
+                finally:
+                    self._notifying = False
     return run
 
 
@@ -72,6 +98,18 @@ class UnsavedDataUX(QObject):
         self._storage_was_ready = product.store.phase is StoragePhase.READY
         self._incident_started = False
         self._last_projection = None
+        self._notifying = False
+        self._navigation_serial = 0
+        self._checking_navigation = False
+        self._rendering_body = False
+        self._dialog_bodies = ()
+        self._displayed_body = None
+        self._copying = False
+        # Empty Qt-native MIME factory only: it never holds user text and is
+        # unrelated to the visible body widget. Avoid PySide's Python-shell
+        # QMimeData teardown crash while publishing all formats atomically.
+        self._mime_factory = QTextEdit(self.window)
+        self._mime_factory.hide()
         self.strip = QWidget(self.window)
         row = QHBoxLayout(self.strip)
         row.setContentsMargins(0, 0, 0, 0)
@@ -101,20 +139,23 @@ class UnsavedDataUX(QObject):
             for revision, text in p.editor.retained_values():
                 # An accepted receipt may leave the same raw value in the
                 # widget after clear return loss. Do not label it unaccepted.
-                bodies.append(f"入力欄の本文（編集 {revision if revision is not None else '終了開始時'}）\n{text}")
+                bodies.append(BodySnapshot(("editor", revision),
+                    f"入力欄の本文（編集 {revision if revision is not None else '終了開始時'}）", text))
             for intent in p.admission.protected_inputs():
                 selection = intent.selection
                 target = (f"{selection.conversation.character_id} / {selection.conversation.conversation_id.value}"
                           if selection is not None else "会話未選択")
                 accepted = intent.receipt is not None and intent.receipt.accepted is not None
                 kind = "受理済み・保存前の入力" if accepted else "未受理の下書き"
-                bodies.append(f"{kind}（元の会話: {target}）\n{intent.submission.user_text}")
+                bodies.append(BodySnapshot(("input", intent), f"{kind}（元の会話: {target}）",
+                                           intent.submission.user_text))
             for body in p.core.retained_bodies():
                 target = f"{body.ticket.character_id} / {body.ticket.conversation_id.value}"
-                value = f"保存待ちの会話（元の会話: {target}）\nあなた:\n{body.user_text}"
+                bodies.append(BodySnapshot(("user", body.ticket),
+                    f"あなたの入力（保存待ち・元の会話: {target}）", body.user_text))
                 if body.assistant_text is not None:
-                    value += f"\n返信（表示と保存完了は別です）:\n{body.assistant_text}"
-                bodies.append(value)
+                    bodies.append(BodySnapshot(("assistant", body.ticket),
+                        f"返信（保存待ち・元の会話: {target}）", body.assistant_text))
                 unknown |= body.result_unknown
                 failed |= body.save_failed
                 retry |= body.retry_pending
@@ -193,6 +234,62 @@ class UnsavedDataUX(QObject):
             return False
         return True
 
+    def _navigation_state(self):
+        p = self.product
+        startup = getattr(self.window, "persistent_startup", None)
+        return NavigationCheckpoint(self._navigation_serial, p.editor.current_revision,
+                self.window.chat_activation, self.window.activation_coordinator.current,
+                p.binding.selection, p.binding.observe(), p.admission.observe(), p.core.observe(),
+                p.store.phase, getattr(startup, "_navigation", None), p.binding.navigation_identity)
+
+    def navigation_checkpoint(self):
+        """A read-only checkpoint, revalidated AFTER synchronous notification.
+
+        Reentrant attempts invalidate the outer intent without recursively
+        opening dialogs or queuing an eventual navigation.
+        """
+        self._navigation_serial += 1
+        if self._checking_navigation:
+            return None
+        self._checking_navigation = True
+        try:
+            state = self._navigation_state()
+            if self.allow_navigation() and self.navigation_current(state):
+                return state
+        except Exception:
+            self._show_dialog("navigation")
+        finally:
+            self._checking_navigation = False
+        return None
+
+    def navigation_current(self, state, *, after_clear=False, activation=None):
+        if state is None or self.close is not None and self.close.is_closing:
+            return False
+        snapshot = self.snapshot()
+        try:
+            current = self._navigation_state()
+            # Binding/Input generations legitimately change during our clear.
+            # Its callbacks still cannot change editor, activation or intent,
+            # create new blockers, or install a different binding.
+            if after_clear:
+                expected_activation = ((current.activation is activation and current.coordinator_activation is activation)
+                    if activation is not None else (current.activation is state.activation
+                                                    and current.coordinator_activation is state.coordinator_activation))
+                own_clear = state.binding_identity is not None and current.binding_identity == state.binding_identity
+                unchanged = (current.serial == state.serial and current.editor_revision == state.editor_revision
+                             and current.storage_phase is state.storage_phase
+                             and expected_activation and current.selection is None and own_clear)
+            else:
+                unchanged = current == state
+        except Exception:
+            unchanged = False
+        if snapshot.needs_attention:
+            self._show_dialog("navigation")
+            return False
+        if not unchanged:
+            self.window.statusBar().showMessage("操作中に入力または会話が変わりました。切替を中止しました。")
+        return unchanged
+
     @_action
     def inspect(self):
         self._show_dialog("inspect")
@@ -205,13 +302,18 @@ class UnsavedDataUX(QObject):
             layout = QVBoxLayout(self.dialog)
             self.detail = QLabel(self.dialog)
             self.detail.setWordWrap(True)
+            self.body_choice = QComboBox(self.dialog)
             self.body_view = QTextEdit(self.dialog)
             self.body_view.setReadOnly(True)
+            self.copy_status = QLabel(self.dialog)
+            self.copy_status.setWordWrap(True)
             layout.addWidget(self.detail)
+            layout.addWidget(self.body_choice)
             layout.addWidget(self.body_view)
+            layout.addWidget(self.copy_status)
             row = QHBoxLayout()
             close_row = QHBoxLayout()
-            self.copy_button = QPushButton("表示中の本文をコピー", self.dialog)
+            self.copy_button = QPushButton("選択中の本文をそのままコピー", self.dialog)
             self.save_retry_button = QPushButton("保存の再試行を続ける", self.dialog)
             self.begin_close_button = QPushButton("保存・終了処理を進める", self.dialog)
             self.continue_button = QPushButton("このまま会話を続ける", self.dialog)
@@ -225,6 +327,7 @@ class UnsavedDataUX(QObject):
             layout.addLayout(row)
             layout.addLayout(close_row)
             self.copy_button.clicked.connect(self.copy_displayed)
+            self.body_choice.currentIndexChanged.connect(self._select_body)
             self.save_retry_button.clicked.connect(self.retry)
             self.begin_close_button.clicked.connect(self.begin_close)
             self.continue_button.clicked.connect(self.dialog.reject)
@@ -247,21 +350,71 @@ class UnsavedDataUX(QObject):
             detail += "\n未保存内容の問題が解消するまで終了できません。コピーしても保存・破棄の完了にはなりません。"
             detail += "\nこのアプリを強制終了した場合や再起動後の本文復旧は保証されません。"
         self.detail.setText(detail)
-        text = "\n\n".join(snapshot.bodies)
-        # Keep an explicit inspection copy stable while its canonical owner
-        # completes/retire; this UI copy is never a persistence/exit obligation.
-        if text and text != self.body_view.toPlainText():
-            self.body_view.setPlainText(text)
-        self.copy_button.setEnabled(bool(self.body_view.toPlainText()))
+        if not self._rendering_body and snapshot.bodies:
+            previous = self._displayed_body
+            index = next((i for i, body in enumerate(snapshot.bodies)
+                          if previous is not None and body.identity == previous.identity), 0)
+            if snapshot.bodies != self._dialog_bodies:
+                with QSignalBlocker(self.body_choice):
+                    self._dialog_bodies = snapshot.bodies
+                    self.body_choice.clear()
+                    self.body_choice.addItems([body.label for body in snapshot.bodies])
+                    self.body_choice.setCurrentIndex(index)
+            if self._displayed_body != snapshot.bodies[index]:
+                self._select_body(index)
+        # Empty owner projection preserves the explicit inspection snapshot,
+        # never granting disposition/exit authority to this UI copy.
+        self.body_choice.setVisible(len(self._dialog_bodies) > 1)
+        self.copy_button.setEnabled(self._displayed_body is not None and not self._rendering_body)
         self.save_retry_button.setVisible(snapshot.retry_pending)
         self.begin_close_button.setVisible(self._dialog_mode == "close" and not closing)
         self.continue_button.setText("確認を閉じる" if closing or self._dialog_mode == "inspect"
                                      else "このまま会話を続ける")
 
     @_action
+    def _select_body(self, index):
+        if self._rendering_body or not 0 <= index < len(self._dialog_bodies):
+            return
+        body = self._dialog_bodies[index]
+        if self._displayed_body == body:
+            return  # Qt plain-text normalization is never our change detector
+        self._rendering_body = True
+        self.copy_button.setEnabled(False)
+        try:
+            if self._displayed_body is None or self._displayed_body.text != body.text:
+                self.body_view.setPlainText(body.text)
+            self._displayed_body = body  # only after the rendering callback returns
+            self.copy_status.clear()
+        finally:
+            self._rendering_body = False
+            self.copy_button.setEnabled(self._displayed_body is not None)
+
+    @_action
     def copy_displayed(self):
-        # User explicitly copies the visible private text; no logging/export.
-        QApplication.clipboard().setText(self.body_view.toPlainText())
+        if self._rendering_body or self._copying or self._displayed_body is None:
+            return
+        # Freeze the exact displayed owner snapshot before clipboard callbacks.
+        body = self._displayed_body
+        self._copying = True
+        try:
+            exact = body.text.encode("utf-8")
+            mime = self._mime_factory.createMimeDataFromSelection()
+            mime.formats()  # materialize the factory's empty fragment, then remove it
+            mime.clear()
+            mime.setText(body.text)
+            mime.setData("application/x-puella-body-utf8", exact)
+            clipboard = QApplication.clipboard()
+            clipboard.setMimeData(mime)
+            received = clipboard.mimeData()
+            if (received is None or bytes(received.data("application/x-puella-body-utf8")) != exact):
+                self.copy_status.setText("原文のコピーを確認できません。もう一度操作してください。")
+                return
+            self.copy_status.setText(f"{body.label}をコピーしました。貼り付け先によって改行が変わる場合があります。")
+        except Exception:
+            # Raw editor text may be invalid UTF-8; never print its exception.
+            self.copy_status.setText("本文をコピーできませんでした。本文は保持しています。")
+        finally:
+            self._copying = False
 
     @_action
     def retry(self):

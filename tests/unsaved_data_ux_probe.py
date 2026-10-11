@@ -132,8 +132,11 @@ def run(mode, directory):
 
     def assert_copy(*texts):
         ux.inspect()
-        ux.copy_button.click()
-        copied = app.clipboard().text()
+        copied = []
+        for index in range(ux.body_choice.count()):
+            ux.body_choice.setCurrentIndex(index)
+            ux.copy_button.click()
+            copied.append(app.clipboard().text())
         assert all(text in copied for text in texts)
         assert not root.qt_disposed and isValid(window)
         out["body_retained"] = True

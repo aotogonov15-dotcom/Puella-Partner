@@ -94,6 +94,14 @@ class ConversationBindingObservation:
         return self.new_admission_closed and not self.pending_loads and not self.live_bindings
 
 
+@dataclass(frozen=True, slots=True)
+class BindingNavigationState:
+    generation: int
+    load: ConversationLoad | None = field(repr=False)
+    selection: ConversationSelection | None = field(repr=False)
+    shutdown: bool
+
+
 class ConversationBindingOwner:
     def __init__(self, store: ConversationStore, registry: ActivationOwnedChatRequestRegistry) -> None:
         self._store, self._registry = store, registry
@@ -113,6 +121,12 @@ class ConversationBindingOwner:
     @property
     def registry(self) -> ActivationOwnedChatRequestRegistry:
         return self._registry
+
+    @property
+    def navigation_identity(self) -> BindingNavigationState:
+        """Read-only current load/selection generation; never execution authority."""
+        with self._lock:
+            return BindingNavigationState(self._generation, self._load, self._selection, self._shutdown)
 
     @property
     def selection(self) -> ConversationSelection | None:
@@ -289,10 +303,11 @@ class ConversationBindingOwner:
                 object.__setattr__(load, "_state", ConversationLoadState.CANCELLED)
             # Never cancel/drop an accepted storage Future or infer its return.
 
-    def clear(self, cause: StopCause = StopCause.CHARACTER_SWITCHED) -> None:
+    def clear(self, cause: StopCause = StopCause.CHARACTER_SWITCHED) -> BindingNavigationState:
         with self._lock:
             self._invalidate_locked(cause)
             self._load = None
+            return self.navigation_identity  # own invalidation, before caller callbacks
 
     def begin_shutdown(self) -> None:
         with self._lock:

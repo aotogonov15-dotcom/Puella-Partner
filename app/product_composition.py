@@ -22,6 +22,7 @@ class ProductComposition(QObject):
         self._targets = ()
         self._deletion_started = []
         self.callback_frames = 0
+        self._selecting_conversation = False
 
     def bind(self, close, sessions, orchestrator):
         self.close, self.sessions, self.orchestrator = close, sessions, orchestrator
@@ -36,11 +37,15 @@ class ProductComposition(QObject):
         self._selection_action = action
 
     def _select_conversation(self):
+        if self._selecting_conversation:
+            return
+        self._selecting_conversation = True
         self.callback_frames += 1
         try:
             self._select_conversation_in_frame()
         finally:
             self.callback_frames -= 1
+            self._selecting_conversation = False
             if isValid(self.window):
                 self.window.chat_quiescence_changed.emit()
 
@@ -49,13 +54,16 @@ class ProductComposition(QObject):
         activation = window.chat_activation
         if self.close.is_closing or activation is None:
             return
-        if not self.persistence.ux.allow_navigation():
+        checkpoint = self.persistence.ux.navigation_checkpoint()
+        if checkpoint is None:
             return
         value, accepted = QInputDialog.getText(window, "保存する会話", "Conversation ID")
         if not accepted:
             return
         # Modal callbacks may have changed Character authority while open.
         if window.chat_activation is not activation or self.close.is_closing:
+            return
+        if not self.persistence.ux.navigation_current(checkpoint):
             return
         try:
             startup = getattr(window, "persistent_startup", None)

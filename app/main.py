@@ -217,7 +217,9 @@ def _install_character_selection(
         if startup is not None:
             startup.select_character(profile, text_only=text_only)
             return
-        if window.persistence_product is not None and not window.persistence_product.ux.allow_navigation():
+        ux = window.persistence_product.ux if window.persistence_product is not None else None
+        checkpoint = ux.navigation_checkpoint() if ux is not None else None
+        if ux is not None and checkpoint is None:
             return
         selected = (
             replace(profile, voice=None, voice_profile_id=None, character_lora=None)
@@ -228,6 +230,8 @@ def _install_character_selection(
             plan = session_manager.resolve_activation(selected)
         except CharacterSessionInitializationError as exc:
             window.statusBar().showMessage(str(exc))
+            return
+        if ux is not None and not ux.navigation_current(checkpoint):
             return
         # A deliberate repeat selection is a new activation, including a
         # voice/text choice for the same character ID.
