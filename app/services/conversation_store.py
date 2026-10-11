@@ -19,7 +19,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import sqlite3
-from threading import Event, Lock
+from threading import Event, Lock, Thread, current_thread
 from time import time_ns
 from typing import Callable, TypeVar
 from uuid import uuid4
@@ -1932,6 +1932,12 @@ class _StorageThread(QThread):
                 owner._start_future.set_result(StartResult(classification, False, type(exc).__name__))
         finally:
             command = None  # only _active_job owns an escaped execution frame
+            with owner._lock:
+                # Seal registration before any resource can be released. A
+                # worker registered earlier remains strongly owned even when
+                # its registration/completion caller loses its return.
+                owner._owner_release_sealed = True
+                owner._advance_obligation_generation_locked()
             # A failed physical close retains the connection, this QThread and
             # the exclusive owner. A later close() explicitly re-drives the
             # settlement on this same thread.
@@ -1952,6 +1958,10 @@ class _StorageThread(QThread):
                                 connection.rollback()
                             connection.close()
                             connection = None
+                        # SQLite settlement must precede external worker wait.
+                        # The acquiring QThread keeps the native mutex until
+                        # Settings' thread (including Future callbacks) returns.
+                        owner._settle_owner_release_workers(self._settlement_retry)
                         if exclusive is not None:
                             exclusive.release()
                             exclusive = None
@@ -2266,6 +2276,8 @@ class ConversationStore:
         self._obligation_generation = 0
         self._obligation_generation_pending = False
         self._thread_returned = False
+        self._owner_release_workers: dict[Thread, Callable[[], None]] = {}
+        self._owner_release_sealed = False
         self._qt_dispose_started = False
         self._turn_tracking: dict[str, _TurnTracking] = {}
         # Auxiliary body-free memory. The preallocated attempt/tracking slots
@@ -2307,6 +2319,42 @@ class ConversationStore:
     @property
     def owner_session_id(self) -> str:
         return self._owner_session_id
+
+    def register_owner_release_worker(self, thread: Thread, close: Callable[[], None]) -> bool:
+        """Register before accepting a write; close is thread-safe/nonblocking.
+
+        This is physical custody, not write authority. The exact READY/session
+        guard still governs writes. No callback or I/O runs under the Store lock.
+        A false result permits only an unowned read-only Settings worker.
+        """
+        if type(thread) is not Thread or not callable(close):
+            raise TypeError("exact worker thread and admission closer required")
+        with self._lock:
+            if thread in self._owner_release_workers:
+                if self._owner_release_workers[thread] != close:
+                    raise ValueError("worker admission closer changed")
+                return True
+            if self._owner_release_sealed or self._phase is not StoragePhase.READY:
+                return False
+            if not Thread.is_alive(thread):
+                raise ValueError("owner-release worker must already be running")
+            self._owner_release_workers[thread] = close
+            self._advance_obligation_generation_locked()
+            return True
+
+    def _settle_owner_release_workers(self, progress: Event) -> None:
+        # Registration is already sealed; retain the canonical registry through
+        # physical return, even if closing admission raises or loses its return.
+        with self._lock:
+            workers = tuple(self._owner_release_workers.items())
+        for thread, close in workers:
+            close()
+        while any(Thread.is_alive(thread) for thread, close in workers):
+            # Observe from outside the worker's run frame. A completed Future,
+            # callback or worker finally cannot certify Thread return. This
+            # bounded worker-only wait progresses without GUI notification.
+            progress.wait(0.05)
+            progress.clear()
 
     def observe(self) -> StorageObservation:
         """Read-only barrier facts; never collect, retry, close or admit work."""
@@ -3848,6 +3896,8 @@ class ConversationStore:
         if self._thread is not None and QThread.currentThread() == self._thread:
             raise RuntimeError("close must be called outside the storage thread")
         with self._lock:
+            if current_thread() in self._owner_release_workers:
+                raise RuntimeError("close cannot wait for its own owner-release worker")
             self._advance_obligation_generation_locked()
             if self._phase not in (StoragePhase.NOT_STARTED, StoragePhase.CLOSED):
                 self._phase = StoragePhase.CLOSING

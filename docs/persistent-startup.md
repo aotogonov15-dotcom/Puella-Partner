@@ -56,6 +56,20 @@ shutdown admission closerは設定受付も閉じる。lock待機はworkerのEve
 `chat_quiescent`はStartupのcallback frame、未回収job、Settings threadの実帰還を含む。
 既存PersistenceShutdownParticipantのoptional storage close guardにworker実帰還を登録し、
 通常/mandatory closeの双方で設定workerが帰還するまでStore所有権の物理解放を開始しない。
+さらに、最初の設定writeをqueueへ公開する前に、exact Settings `Thread`とthread-safeな受付closerを
+`ConversationStore.register_owner_release_worker`へ登録する。登録とStorage障害/closeはStore lockで
+順序付ける。登録済みworkerはStoreが強参照で保持し、受付登録やqueue publicationのreturn lossでも
+GUI側のjob/Futureから独立して責任を保持する。初期loadだけのworkerはStoreのwrite責任に属さず、
+Storage起動失敗instanceでも設定の読込を続けられる。登録はwrite authorityを与えない。
+
+実読取障害などでStorage QThreadが自律終了する経路も、登録をsealし、必須SQLite rollback/closeを
+先に実行する。その後、Store lock外で登録workerの受付を閉じ、同じQThreadが`Thread.is_alive()`で
+run frame外から実帰還を観測する。未帰還中はnative排他ownerを保持し、競合StoreはREADYにならない。
+50msのEvent待機はStorage QThreadだけに置き、GUIやSQLite transactionを待機に使わない。
+worker停止は受付latch/Eventとqueueの期限付き待機で進み、停止sentinelのpublication成功に依存しない。
+Future完了、publication、callback開始は帰還証拠にしない。登録済みworker自身からの同期Store closeは
+自己帰還待ちになるため、admissionを変える前に拒否する。通常のAppCloseは従来の非GUI close jobで進む。
+排他ownerの解放はSQLiteを回収した元のStorage QThread、native QThreadの破棄はGUI owner threadで行う。
 専用Storeのclose責任はcompositionへ移譲され、外部callerが並行して直接closeする経路は提供しない。
 Storageのphysical closeは既存participant、全native ownerのGUI thread破棄は既存ProductCompositionに任せる。
 最終barrierの後にstartup timerをdetachする。late callbackは新規選択・create・送信を再開しない。
@@ -126,6 +140,14 @@ write拒否、受理後のowner失効、別instanceでの保存確認失敗、lo
 publication後のworker実帰還待ちも検証する。音声probeは隔離processの実Session/TtsServiceと
 fake JSONL workerでLoRAを準備し、TTS受理callback内のmain→sub切替、旧Speech callback、
 subの音声送信、同じActivationのmain再開、全native ownerのGUI thread回収を検証する。
+
+`test_storage_settings_lifetime.py`と隔離`storage_settings_lifetime_probe.py`は、実SQLite connectionの
+読取transaction内で不存在tableへのSELECTを実行し、実`OperationalError`からの自律終了を検証する。
+phaseをfakeで変更しない。publication前、publication後、Future callback未帰還、callbackの同期close再入、
+受付close/queue publicationのreturn lossで、SQLite回収済み・Settings未帰還の間の別process Store拒否、
+GUI/AppClose進行、元QThreadのmutex解放、GUI threadでのnative破棄を確認する。帰還後の別processは
+READYとなり、さらに製品を再起動して同じmainの履歴/contextを再開する。登録return lossとworker start
+return lossも検証する。既存の待機不安定testのassertionや固定sleepは変更しない。
 
 default保存付き送信、長期記憶、記憶昇格、サバイバル/クリエイティブ、過去からのbranch、
 subの新規作成/一覧UI、main付替え、R2/R3/B1/R5、実API/GPU/TTS評価は今回の範囲外。

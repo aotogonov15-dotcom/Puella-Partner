@@ -26,6 +26,11 @@ guardはGUI thread上のpure/nonblockingな観測であり、通常/mandatory ph
 SettingsWorkerはshutdownで受付・未書込みlock待機を閉じ、開始済み処理の結果と実thread帰還を
 回収する。Future完了は帰還証明の代用にしない。guardはlogical ticketを成功扱い・破棄・
 recoveryするpolicyを持たず、非登録compositionのclose開始条件は従来どおり。
+このguardだけではStorage QThreadの自律障害終了を制御できない。永続起動の設定write workerは
+queue公開前にexact Thread/受付closerをStore自身へ登録し、Storeの全finalization経路で
+SQLite必須回収→設定受付close/実帰還観測→元QThreadで排他解放の順序を守る。
+SettingsのFuture完了/通知喪失やGUI jobのreturn lossによってこのStore-owned責任を失わない。
+詳細と実SQLite障害probeは[永続起動契約](persistent-startup.md#起動と所有権)を参照する。
 
 Inputを含むcompositionは同じexact adapterの `admission` を登録する。bridgeがある場合は
 同じexact admissionの `bridge` も登録する。driverはbridge → admission → adapter → coreの

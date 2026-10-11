@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import json
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
 from PySide6.QtCore import QLockFile, QSettings, QStandardPaths
@@ -110,7 +110,11 @@ class SettingsWorker:
         self._stop = Event()
         self._waiting = Event()
         self._thread = Thread(target=self._run, name="PuellaUserSettings", daemon=False)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self.close()
+            raise
 
     def submit(self, operation, *args):
         with self._admission:
@@ -122,16 +126,28 @@ class SettingsWorker:
                     raise RuntimeError("settings writes require the dedicated Storage owner")
                 authority = (self.store.store_id, self.store.owner_session_id)
                 self._require_owner(authority)
+                # Register before queue publication, atomically against Store
+                # failure/close. Initial read-only startup stays independent of
+                # Storage admission; failed instances can still read settings.
+                try:
+                    registered = self.store.register_owner_release_worker(self._thread, self.close)
+                except BaseException:
+                    # Registration may have succeeded before return loss. Keep
+                    # the Store-owned duty, close this worker's admission, and
+                    # allow its physical return without requiring the caller.
+                    self._closed = True
+                    self._stop.set()
+                    raise
+                if not registered:
+                    raise RuntimeError("settings Storage ownership is no longer current")
             future = Future()
             self._queue.put((operation, args, authority, future))
             return future
 
     def close(self):
         with self._admission:
-            if not self._closed:
-                self._closed = True
-                self._stop.set()
-                self._queue.put(None)
+            self._closed = True
+            self._stop.set()
 
     @property
     def waiting_for_lock(self):
@@ -152,9 +168,12 @@ class SettingsWorker:
         # A separate instance for each operation also resets QSettings' sticky
         # status after a read-only retry. No QObject crosses the worker boundary.
         while True:
-            job = self._queue.get()
-            if job is None:
-                return
+            try:
+                job = self._queue.get(timeout=0.05)
+            except Empty:
+                if self._closed:
+                    return
+                continue
             operation, args, authority, future = job
             try:
                 value = self._execute(operation, args, authority)
