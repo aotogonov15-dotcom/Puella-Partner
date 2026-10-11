@@ -151,6 +151,7 @@ class PersistenceShutdownParticipant(QObject):
         self._runtime_bound = False
         self._runtime_pipeline = None
         self._jobs: dict[ConversationStore, _CloseJob] = {}
+        self._storage_close_guards = {}
         self._closing = False
         self._driving = False
         self._latches_complete = False
@@ -220,6 +221,24 @@ class PersistenceShutdownParticipant(QObject):
         if (registration.adapter is not None and not registration.adapter.shutdown_composition_matches(
                 registration.admission, registration.bridge)):
             raise ValueError("registered input/bridge must match the exact adapter composition")
+
+    def register_storage_close_guard(self, store, guard) -> None:
+        """Pure, nonblocking product duty checked before physical Store close.
+
+        An external metadata worker must return before its dedicated Storage
+        owner can release ownership. This adds no logical settlement policy.
+        """
+        self._thread()
+        if self._closing or store in self._storage_close_guards or not callable(guard):
+            raise ValueError("storage close guard cannot be registered")
+        if not any(store in r.owner.storage_owners() for r in self._registrations):
+            raise ValueError("storage close guard requires an owned Store")
+        self._storage_close_guards[store] = guard
+        self._generation += 1
+
+    def _storage_close_ready(self, store):
+        guard = self._storage_close_guards.get(store)
+        return guard is None or guard()
 
     def latch_shutdown(self) -> None:
         self._thread()
@@ -373,6 +392,7 @@ class PersistenceShutdownParticipant(QObject):
                 stores = registration.owner.storage_owners()
                 for store in stores:
                     if (store not in self._jobs
+                            and self._storage_close_ready(store)
                             and store.phase in (StoragePhase.FAILED, StoragePhase.INSPECTION, StoragePhase.CLOSING)
                             and not store.observe().write_admission_open):
                         job = _CloseJob(store)
@@ -429,6 +449,8 @@ class PersistenceShutdownParticipant(QObject):
                 for store in stores:
                     if store in self._jobs:
                         continue
+                    if not self._storage_close_ready(store):
+                        continue
                     # Incident/inspection already closes write admission.
                     # This is mandatory physical cleanup, never logical success.
                     mandatory = store.phase in (StoragePhase.FAILED, StoragePhase.INSPECTION, StoragePhase.CLOSING)
@@ -459,6 +481,11 @@ class PersistenceShutdownParticipant(QObject):
     def _schedule_progress(self) -> None:
         try:
             observation = self.observe()
+            guard_states = tuple((store, self._storage_close_ready(store))
+                                 for store in self._storage_close_guards)
+            guard_pending = any(not ready or (store not in self._jobs and (
+                observation.drained or store.phase in (StoragePhase.FAILED, StoragePhase.INSPECTION, StoragePhase.CLOSING)))
+                for store, ready in guard_states)
             deadline = min((d for r in self._registrations
                             if (d := (r.adapter or r.owner).next_retry_at()) is not None), default=None)
             # Generation is checked by the barrier, but repeated progress
@@ -471,13 +498,14 @@ class PersistenceShutdownParticipant(QObject):
                          tuple(replace(b, obligation_generation=0) for b in observation.bindings),
                          tuple(replace(b, obligation_generation=0) for b in observation.bridges),
                          observation.pending_close_jobs,
-                         observation.failed_close_jobs, observation.pending_notifications, observation.failures)
+                         observation.failed_close_jobs, observation.pending_notifications, observation.failures,
+                         guard_states)
             if signature != self._last_observation:
                 self._delay_ms = 50
                 self._last_observation = signature
             else:
                 self._delay_ms = min(1000, self._delay_ms * 2)
-            mechanical = (bool(self._errors) or bool(observation.pending_notifications)
+            mechanical = (guard_pending or bool(self._errors) or bool(observation.pending_notifications)
                           or bool(observation.pending_close_jobs)
                           or any(o.pending_physical_work for o in observation.owners)
                           or any(a.progress_pending for a in observation.adapters)

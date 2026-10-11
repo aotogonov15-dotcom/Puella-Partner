@@ -8,7 +8,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings
+from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QObject, QSettings, QTimer
 from shiboken6 import isValid
 
 from app.main import compose_persistent_application
@@ -204,11 +204,16 @@ def test_invalid_last_conversation_never_falls_back_or_creates(startup_product, 
         ref = ConversationRef("b" * 32, "test", main)
     elif shape == "unknown_character":
         ref = ConversationRef(env.store.store_id, "unknown", main)
-    env.s.settings_worker.submit("remember", ref).result(5)
     env.s.set_destination(StartupDestination.LAST_CONVERSATION)
     wait_for(lambda: not env.s._jobs)
     env.close.request_close()
     wait_for(lambda: bool(env.quit_calls))
+    # Seed an invalid persisted reference externally. Product writes now reject
+    # a reference to another Store; startup must still handle such input safely.
+    native = QSettings(str(env.directory / "settings.ini"), QSettings.Format.IniFormat)
+    native.setValue(SettingsWorker.KEY, encode(replace(env.s.settings,
+        last_character_id=ref.character_id, last_conversation=ref)))
+    native.sync()
     resumed = startup_product(directory=env.directory)
     wait_for(lambda: resumed.s.page == "error")
     assert resumed.p.binding.selection is None and not resumed.s.sending_ready
@@ -248,6 +253,294 @@ def test_settings_unknown_format_is_preserved_and_failed_storage_is_closed(qapp,
         wait_for(lambda: worker.physically_closed)
     native.sync()
     assert native.value(SettingsWorker.KEY) == payload
+
+
+def test_failed_storage_instance_cannot_overwrite_settings_of_live_owner(startup_product):
+    live = startup_product()
+    main = create_main(live)
+    failed = startup_product(directory=live.directory)
+    assert not failed.s._start_result.ready and failed.store.phase is StoragePhase.FAILED
+    failed.s.advance()
+    assert all(not action.isEnabled() for action in failed.s._destination_actions.values())
+    before = (live.directory / "settings.ini").read_bytes()
+    failed.s.set_destination(StartupDestination.CHARACTER_SELECTION)
+    assert not failed.s._jobs
+    with pytest.raises(RuntimeError, match="ownership"):
+        failed.s.settings_worker.submit("destination", StartupDestination.CHARACTER_SELECTION)
+    with pytest.raises(RuntimeError, match="ownership"):
+        failed.s.settings_worker.submit("reserve_main", ConversationRef(live.store.store_id, "test", main))
+    assert (live.directory / "settings.ini").read_bytes() == before
+    failed.close.request_close()
+    wait_for(lambda: bool(failed.quit_calls))
+    assert live.store.phase is StoragePhase.READY
+    assert live.s.settings.main_for(live.store.store_id, "test").conversation_id == main
+
+
+def test_settings_worker_without_storage_owner_is_read_only(tmp_path):
+    worker = SettingsWorker(ini_path=tmp_path / "settings.ini")
+    try:
+        assert worker.submit("load").result(5) == UserSettings()
+        with pytest.raises(RuntimeError, match="Storage owner"):
+            worker.submit("destination", StartupDestination.LAST_CONVERSATION)
+        assert not (tmp_path / "settings.ini").exists()
+    finally:
+        worker.close()
+        wait_for(lambda: worker.physically_closed)
+
+
+def test_settings_queued_authority_is_rechecked_after_lock_wait(qapp, tmp_path):
+    store = ConversationStore(app_root=tmp_path / "PuellaPartner")
+    assert store.start().result(5).ready
+    worker = SettingsWorker(ini_path=tmp_path / "settings.ini", store=store)
+    lock = QLockFile(worker._lock_path())
+    lock.setStaleLockTime(0)
+    assert lock.tryLock(0)
+    try:
+        future = worker.submit("destination", StartupDestination.LAST_CONVERSATION)
+        wait_for(lambda: worker.waiting_for_lock)
+        # This standalone fixture owns both lifetimes. Revoke its Store before
+        # the queued write can enter; a captured READY fact cannot authorize it.
+        store.close()
+        lock.unlock()
+        with pytest.raises(RuntimeError):
+            future.result(5)
+        assert not (tmp_path / "settings.ini").exists()
+    finally:
+        lock.unlock()
+        worker.close()
+        wait_for(lambda: worker.physically_closed)
+        store.close()
+        assert store.dispose_qt_resources()
+
+
+def test_settings_independent_confirmation_failure_does_not_start_main_create(startup_product, monkeypatch):
+    env = startup_product()
+    env.s.select_character(env.s.profiles["test"])
+    wait_for(lambda: env.s.page == "create_main")
+    original = env.s.settings_worker._native
+    instances = []
+    class Unconfirmed(QSettings):
+        def value(self, key, *args):
+            return "synthetic unavailable confirmation" if key == SettingsWorker.KEY else super().value(key, *args)
+    def native():
+        instances.append(True)
+        if len(instances) == 2:
+            value = Unconfirmed(str(env.directory / "settings.ini"), QSettings.Format.IniFormat)
+            value.setFallbacksEnabled(False)
+            return value
+        return original()
+    monkeypatch.setattr(env.s.settings_worker, "_native", native)
+    env.s.create_main()
+    wait_for(lambda: env.s.page == "error" and not env.s._jobs)
+    assert len(instances) == 2 and not env.s.sending_ready
+    assert rows(env, "SELECT count(*) FROM conversations") == [(0,)]
+    saved = original()
+    saved.sync()
+    # The reserved identity can have been written, so a failure cannot authorize
+    # automatic create, replacement, or another settings write attempt.
+    assert decode(saved.value(SettingsWorker.KEY)).main_for(env.store.store_id, "test") is not None
+
+
+def test_same_character_switch_cleanup_reentry_keeps_newest_exact_selection(startup_product, monkeypatch):
+    env = startup_product()
+    main = create_main(env)
+    activation = env.window.chat_activation
+    sub = ConversationId("f" * 32)
+    env.store.create_conversation(CreateConversationCommand(env.store.store_id, sub, "test", 1)).future.result(5)
+    cleanup = env.p.bridge.selection_changed
+    reentered = []
+    def switch_again(*args, **kwargs):
+        result = cleanup(*args, **kwargs)
+        if not reentered:
+            reentered.append(True)
+            env.s.open_saved(ConversationRef(env.store.store_id, "test", main))
+        return result
+    monkeypatch.setattr(env.p.bridge, "selection_changed", switch_again)
+    env.s.open_saved(ConversationRef(env.store.store_id, "test", sub))
+    wait_for(lambda: env.s.sending_ready)
+    assert env.window.chat_activation is activation
+    assert env.s._navigation.activation is activation
+    assert env.p.binding.selection.conversation.conversation_id == main
+
+
+def test_same_character_switch_fences_late_provider_result_and_keeps_accepted_target(startup_product, monkeypatch):
+    entered, release = Event(), Event()
+    provider = Provider()
+    def late_result(snapshot, *, on_delta, is_cancelled):
+        provider.calls.append(snapshot)
+        entered.set()
+        assert release.wait(15)
+        on_delta("synthetic stale delta after switch")
+        return provider.result  # deliberately ignores the cooperative cancellation
+    provider.stream_snapshot_with_metrics = late_result
+    env = startup_product(provider=provider)
+    main = create_main(env)
+    activation = env.window.chat_activation
+    sub = ConversationId("f" * 32)
+    env.store.create_conversation(CreateConversationCommand(env.store.store_id, sub, "test", 1)).future.result(5)
+    submitted = []
+    submit = env.p.admission.submit
+    def capture(intent, *args, **kwargs):
+        submitted.append(intent)
+        return submit(intent, *args, **kwargs)
+    monkeypatch.setattr(env.p.admission, "submit", capture)
+    try:
+        env.window.message_input.setText("synthetic accepted main input")
+        env.window.send_current_message()
+        assert len(submitted) == 1
+        intent = submitted[0]  # exact admission evidence survives editor acknowledgement
+        wait_for(entered.is_set)
+        env.s.open_saved(ConversationRef(env.store.store_id, "test", sub))
+        wait_for(lambda: env.s.sending_ready)
+        selection = env.p.binding.selection
+        assert env.window.chat_activation is activation and intent.activation is activation
+        assert intent.selection is not selection and selection.conversation.conversation_id == sub
+        release.set()
+        wait_for(lambda: intent.receipt.accepted.execution.retired)
+        assert rows(env, "SELECT conversation_id, status FROM turns") == [(main.value, "CANCELLED")]
+        assert "synthetic stale delta after switch" not in env.window.history_edit.toPlainText()
+        assert provider.result.reply not in env.window.history_edit.toPlainText()
+        assert env.p.binding.selection is selection and env.window.chat_activation is activation
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("mismatch", ["character", "store"])
+def test_explicit_navigation_ref_mismatch_does_not_reenter_preparation(startup_product, monkeypatch, mismatch):
+    env = startup_product()
+    main = create_main(env)
+    activation, selection = env.window.chat_activation, env.p.binding.selection
+    ref = ConversationRef("a" * 32 if mismatch == "store" else env.store.store_id,
+                          "other" if mismatch == "character" else "test", main)
+    prepared = []
+    monkeypatch.setattr(env.orchestrator, "reactivate", lambda plan: prepared.append(plan))
+    env.s.select_character(env.s.profiles["test"], ref=ref)
+    assert env.s.page == "error" and not prepared
+    assert env.window.chat_activation is activation and env.p.binding.selection is selection
+
+
+def test_main_reservation_lock_wait_has_gui_progress_and_shutdown_no_create(startup_product):
+    env = startup_product()
+    env.s.select_character(env.s.profiles["test"])
+    wait_for(lambda: env.s.page == "create_main")
+    before = (env.directory / "settings.ini").read_bytes() if (env.directory / "settings.ini").exists() else None
+    lock = QLockFile(env.s.settings_worker._lock_path())
+    lock.setStaleLockTime(0)
+    assert lock.tryLock(0)
+    try:
+        env.s.create_main()
+        wait_for(lambda: env.s.settings_worker.waiting_for_lock)
+        gui = []
+        QTimer.singleShot(0, env.window, lambda: gui.append(True))
+        wait_for(lambda: bool(gui))
+        assert not env.s.sending_ready and rows(env, "SELECT count(*) FROM conversations") == [(0,)]
+        env.close.request_close()
+        wait_for(lambda: bool(env.quit_calls))
+        assert env.s.settings_worker.physically_closed and env.store.observe().physically_closed
+        after = (env.directory / "settings.ini").read_bytes() if (env.directory / "settings.ini").exists() else None
+        assert after == before
+    finally:
+        lock.unlock()
+
+
+@pytest.mark.parametrize("incident", [False, True])
+def test_storage_ownership_and_qt_are_retained_until_settings_worker_returns(startup_product, monkeypatch, incident):
+    env = startup_product()
+    entered, release = Event(), Event()
+    original = env.s.settings_worker._update
+    def hold_return(operation, args, authority):
+        result = original(operation, args, authority)
+        if operation == "destination":
+            entered.set()
+            assert release.wait(15)
+        return result
+    monkeypatch.setattr(env.s.settings_worker, "_update", hold_return)
+    try:
+        env.s.set_destination(StartupDestination.CHARACTER_SELECTION)
+        wait_for(entered.is_set)
+        job = env.s._jobs[0]
+        if incident:
+            # Fault-inject the existing mandatory-close classification while
+            # an already-started metadata publication still owns its return.
+            with env.store._lock:
+                env.store._phase = StoragePhase.FAILED
+        env.close.request_close()
+        gui = []
+        QTimer.singleShot(0, env.window, lambda: gui.append(True))
+        wait_for(lambda: bool(gui))
+        assert not env.s.settings_worker.physically_closed and not job.future.done()
+        assert env.store.phase is (StoragePhase.FAILED if incident else StoragePhase.READY)
+        assert not env.store.observe().physically_closed
+        env.p.shutdown.drive()
+        assert env.p.shutdown._timer.isActive()  # physical guard has autonomous progress
+        assert isValid(env.window) and not env.quit_calls
+        release.set()
+        wait_for(lambda: bool(env.quit_calls))
+        assert job.future.result().destination is StartupDestination.CHARACTER_SELECTION
+        assert env.s.settled and env.store.observe().physically_closed and not isValid(env.window)
+    finally:
+        release.set()
+
+
+def test_completed_settings_future_is_not_worker_physical_return(startup_product, monkeypatch):
+    env = startup_product()
+    before_future, publish, callback, returned = Event(), Event(), Event(), Event()
+    original = env.s.settings_worker._update
+    def controlled_publication(operation, args, authority):
+        result = original(operation, args, authority)
+        before_future.set()
+        assert publish.wait(15)
+        return result
+    def hold_callback(future):
+        callback.set()
+        assert returned.wait(15)
+    monkeypatch.setattr(env.s.settings_worker, "_update", controlled_publication)
+    try:
+        env.s.set_destination(StartupDestination.CHARACTER_SELECTION)
+        wait_for(before_future.is_set)
+        future = env.s._jobs[0].future
+        future.add_done_callback(hold_callback)
+        publish.set()
+        wait_for(callback.is_set)
+        assert future.done()
+        env.s.advance()
+        assert not env.s._jobs
+        env.close.request_close()
+        gui = []
+        QTimer.singleShot(0, env.window, lambda: gui.append(True))
+        wait_for(lambda: bool(gui))
+        assert not env.s.settings_worker.physically_closed
+        assert env.store.phase is StoragePhase.READY and isValid(env.window) and not env.quit_calls
+        returned.set()
+        wait_for(lambda: bool(env.quit_calls))
+        assert env.s.settled and env.store.observe().physically_closed
+    finally:
+        publish.set()
+        returned.set()
+
+
+@pytest.mark.parametrize("change", ["invalid_activation", "different_character"])
+def test_saved_conversation_requires_new_preparation_when_current_activation_cannot_reuse(startup_product, monkeypatch, change):
+    env = startup_product()
+    main = create_main(env)
+    old = env.window.chat_activation
+    character = "test"
+    target = main
+    if change == "invalid_activation":
+        old._invalidate_authority()
+    else:
+        character = "other"
+        env.s.profiles[character] = replace(env.s.profiles["test"], character_id=character)
+        target = ConversationId("e" * 32)
+        env.store.create_conversation(CreateConversationCommand(env.store.store_id, target, character, 1)).future.result(5)
+    calls = []
+    prepare = env.orchestrator.reactivate
+    monkeypatch.setattr(env.orchestrator, "reactivate", lambda plan: (calls.append(plan), prepare(plan))[1])
+    env.s.open_saved(ConversationRef(env.store.store_id, character, target))
+    wait_for(lambda: env.s.sending_ready)
+    assert len(calls) == 1 and env.window.chat_activation is not old
+    assert env.window.chat_activation.plan.character_id == character
+    assert env.p.binding.selection.conversation.conversation_id == target
 
 
 def test_user_settings_strict_identity_and_duplicate_validation():

@@ -19,6 +19,14 @@ feature branch は独立審査待ちで、default persistence sending は disabl
 shutdown 後は登録を変更できない。`AppCloseCoordinator(..., persistence=participant)`
 が終了判定を合成する。participant 不在なら既存の終了 path を維持する。
 
+永続起動compositionはshutdown前に`register_storage_close_guard(store, guard)`で、
+登録済みownerに属するexact Storeのmetadata worker帰還条件を一度だけ追加できる。
+guardはGUI thread上のpure/nonblockingな観測であり、通常/mandatory physical closeの開始前に
+双方で検証する。false/例外ならStoreを保持し、既存shutdown進捗で再観測する。
+SettingsWorkerはshutdownで受付・未書込みlock待機を閉じ、開始済み処理の結果と実thread帰還を
+回収する。Future完了は帰還証明の代用にしない。guardはlogical ticketを成功扱い・破棄・
+recoveryするpolicyを持たず、非登録compositionのclose開始条件は従来どおり。
+
 Inputを含むcompositionは同じexact adapterの `admission` を登録する。bridgeがある場合は
 同じexact admissionの `bridge` も登録する。driverはbridge → admission → adapter → coreの
 最も外側一つだけであり、内側ownerを二重にadvanceしない。bindingはadmissionから観測する。

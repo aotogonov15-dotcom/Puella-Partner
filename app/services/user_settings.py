@@ -10,9 +10,9 @@ from enum import Enum
 import json
 from pathlib import Path
 from queue import Queue
-from threading import Thread
+from threading import Event, Lock, Thread
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QLockFile, QSettings, QStandardPaths
 
 from app.models.conversation import ConversationId
 
@@ -101,24 +101,48 @@ class SettingsWorker:
     """Qt objectはworker内で構築・破棄。GUIはFutureとthread帰還を別々に観測する。"""
     KEY = "product/settings-v1"
 
-    def __init__(self, *, ini_path: Path | None = None):
+    def __init__(self, *, ini_path: Path | None = None, store=None):
         self.ini_path = ini_path
+        self.store = store
         self._queue = Queue()
         self._closed = False
+        self._admission = Lock()
+        self._stop = Event()
+        self._waiting = Event()
         self._thread = Thread(target=self._run, name="PuellaUserSettings", daemon=False)
         self._thread.start()
 
     def submit(self, operation, *args):
-        if self._closed:
-            raise RuntimeError("settings admission closed")
-        future = Future()
-        self._queue.put((operation, args, future))
-        return future
+        with self._admission:
+            if self._closed:
+                raise RuntimeError("settings admission closed")
+            authority = None
+            if operation != "load":
+                if self.store is None:
+                    raise RuntimeError("settings writes require the dedicated Storage owner")
+                authority = (self.store.store_id, self.store.owner_session_id)
+                self._require_owner(authority)
+            future = Future()
+            self._queue.put((operation, args, authority, future))
+            return future
 
     def close(self):
-        if not self._closed:
-            self._closed = True
-            self._queue.put(None)
+        with self._admission:
+            if not self._closed:
+                self._closed = True
+                self._stop.set()
+                self._queue.put(None)
+
+    @property
+    def waiting_for_lock(self):
+        return self._waiting.is_set()
+
+    def _require_owner(self, authority):
+        if self.store is None or authority is None:
+            raise RuntimeError("settings write authority unavailable")
+        with self.store.conversation_binding_guard(*authority) as allowed:
+            if not allowed:
+                raise RuntimeError("settings Storage ownership is no longer current")
 
     @property
     def physically_closed(self):
@@ -131,21 +155,65 @@ class SettingsWorker:
             job = self._queue.get()
             if job is None:
                 return
-            operation, args, future = job
+            operation, args, authority, future = job
             try:
-                value = self._execute(operation, args)
+                value = self._execute(operation, args, authority)
             except Exception:
                 # Raw OS/Qt exception text can contain private paths/values.
                 future.set_exception(RuntimeError("user settings unavailable or invalid"))
             else:
                 future.set_result(value)
 
-    def _execute(self, operation, args):
+    def _native(self):
         native = (QSettings(str(self.ini_path), QSettings.Format.IniFormat)
                   if self.ini_path is not None else
                   QSettings(QSettings.Format.NativeFormat, QSettings.Scope.UserScope,
                             "PuellaPartner", "PuellaPartner"))
         native.setFallbacksEnabled(False)
+        return native
+
+    def _lock_path(self):
+        if self.ini_path is not None:
+            return str(self.ini_path.resolve()) + ".product-settings.lock"
+        # A per-user OS location, outside the Store's bootstrap namespace.
+        location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
+        root = Path(location)
+        if not location or not root.is_absolute() or not root.is_dir():
+            raise RuntimeError("settings lock location unavailable")
+        return str(root / "PuellaPartner.product-settings-v1.lock")
+
+    def _execute(self, operation, args, authority):
+        lock = QLockFile(self._lock_path())
+        lock.setStaleLockTime(0)  # never expire an alive process by elapsed time
+        acquired = False
+        try:
+            while not self._stop.is_set():
+                if operation != "load":
+                    self._require_owner(authority)
+                if lock.tryLock(0):
+                    acquired = True
+                    break
+                if lock.error() != QLockFile.LockError.LockFailedError:
+                    raise RuntimeError("settings exclusion unavailable")
+                self._waiting.set()
+                self._stop.wait(0.05)  # worker only; shutdown interrupts the wait
+            self._waiting.clear()
+            # Pure entry claim against close(). No OS/Qt I/O holds this lock.
+            # Once entered, this exact job retains custody through worker return.
+            with self._admission:
+                if not acquired or self._closed:
+                    raise RuntimeError("settings operation stopped before publication")
+                if operation != "load":
+                    self._require_owner(authority)
+            return self._update(operation, args, authority)
+        finally:
+            self._waiting.clear()
+            if acquired:
+                lock.unlock()
+
+    def _update(self, operation, args, authority):
+        # Re-read AFTER exclusion, including other processes' main reservations.
+        native = self._native()
         native.sync()
         if native.status() != QSettings.Status.NoError:
             raise RuntimeError("settings read failed")
@@ -154,12 +222,16 @@ class SettingsWorker:
             return snapshot
         if operation == "reserve_main":
             ref, = args
+            if type(ref) is not ConversationRef or ref.store_id != authority[0]:
+                raise ValueError("main must belong to the exact Storage owner")
             existing = snapshot.main_for(ref.store_id, ref.character_id)
             if existing is not None and existing != ref:
                 raise ValueError("main already designated")
             updated = replace(snapshot, mains=snapshot.mains + (ref,)) if existing is None else snapshot
         elif operation == "remember":
             ref, = args
+            if type(ref) is not ConversationRef or ref.store_id != authority[0]:
+                raise ValueError("last Conversation must belong to the exact Storage owner")
             updated = replace(snapshot, last_character_id=ref.character_id, last_conversation=ref)
         elif operation == "destination":
             destination, = args
@@ -169,8 +241,14 @@ class SettingsWorker:
         else:
             raise ValueError("unsupported settings operation")
         payload = encode(updated)
+        self._require_owner(authority)
         native.setValue(self.KEY, payload)
         native.sync()
-        if native.status() != QSettings.Status.NoError or native.value(self.KEY) != payload:
+        if native.status() != QSettings.Status.NoError:
+            raise RuntimeError("settings publication unavailable")
+        # Independently sync/read back under the same process exclusion.
+        confirmed = self._native()
+        confirmed.sync()
+        if confirmed.status() != QSettings.Status.NoError or confirmed.value(self.KEY) != payload:
             raise RuntimeError("settings publication unavailable")
         return updated

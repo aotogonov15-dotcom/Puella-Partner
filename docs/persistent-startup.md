@@ -36,8 +36,27 @@ fallbackは無効。テストだけ明示INI pathを注入する。単一`produc
 format/version/重複key/identity/QSettings statusを検証する。本文、persona、credential、runtime token、
 createの再送payloadを保存しない。不正設定をdefaultで上書きせず、設定write確認前にcreateしない。
 
-shutdown admission closerは設定受付も閉じる。queued設定jobとcreate receiptは回収を続ける。
+単一レコードのread–modify–writeは`QLockFile`のプロセス間排他内で行う。取得後に新しい
+QSettings instanceで`sync()`/strict decodeし、目的のfieldだけを更新し、保存後に別instanceで
+`sync()`/完全一致確認する。取得前のsnapshotでmain対応表を置換しない。productionのlockは
+OS提供user data root直下の固定settings用file、テストINIはcanonical pathのsidecarを使う。
+生存processのlockを経過時間で失効させない。lock自体の死んだowner判定はQLockFileに任せ、
+DB、設定レコード、main予約のrepair/recoveryは行わない。
+
+設定writeには専用Storeのexact `(store_id, owner_session_id)`を受理時に捕捉する。
+READYとownerを受理時、lock待機中、取得後、publication直前に既存Binding guardで検証する。
+Storage起動失敗/inspection/非READYのinstanceはloadだけが可能で、起動先menuとworker双方が
+writeを拒否する。reserve/rememberの参照も同じStoreへ限定する。異なる専用Storeを持つ
+process同士でapp設定を共有しても、他Storeのmain対応を保持する。
+
+shutdown admission closerは設定受付も閉じる。lock待機はworkerのEventで中断可能で、GUIを
+停止しない。lock取得後の更新entryとcloseを同じ受付lockで順序付ける。entry前に停止したjobは
+未成功のFutureとして回収し、createを開始しない。
+開始済み設定処理の結果とthread実帰還、create receiptは回収を続ける。
 `chat_quiescent`はStartupのcallback frame、未回収job、Settings threadの実帰還を含む。
+既存PersistenceShutdownParticipantのoptional storage close guardにworker実帰還を登録し、
+通常/mandatory closeの双方で設定workerが帰還するまでStore所有権の物理解放を開始しない。
+専用Storeのclose責任はcompositionへ移譲され、外部callerが並行して直接closeする経路は提供しない。
 Storageのphysical closeは既存participant、全native ownerのGUI thread破棄は既存ProductCompositionに任せる。
 最終barrierの後にstartup timerをdetachする。late callbackは新規選択・create・送信を再開しない。
 
@@ -60,6 +79,12 @@ main対応情報を失い既存会話だけが残った場合も、任意の会�
 予約解除・main付替え・未確定createの解消は将来の明示policyが必要で、今回の再試行はread/reopenに限る。
 
 「別のConversationを開く…」は明示IDによる別経路で、main対応表を書き換えない。
+同一Characterの有効なcurrent Activationへ別Conversationをopenする場合、exact Activation、
+Session、Runtime、LoRA、音声設定を再利用する。既存Binding clear/openで旧Chat/Speechの
+selection authorityだけを失効させ、cleanup callback後にもcurrent navigation/Activationを
+再確認する。読込の明示retryも同じ条件なら再利用する。Characterが違う、またはActivationが
+無効なら既存resolve/reactivate契約で準備する。音声/テキストの明示Character選択は従来どおり
+そのmodeを準備し、Conversation切替を音声mode変更の代用にしない。
 window title/statusでmain/subとexact IDを区別する。履歴はStorage上の検証済み100 Turnページを表示し、
 「以前の履歴を読み込む」で以前のページを読める。成功以外の保存済みTurnは状態も表示する。
 表示historyはprovider snapshotとは別で、再開後の新規送信も従来のoriginal initial transactionとrecent-pairs-v1を使う。
@@ -94,6 +119,13 @@ corrupt/unknown-schema/missing-primary証拠保持、設定不正、main対応�
 `test_persistent_startup_exec.py`は隔離した実`app.exec()`の別processで作成・送信・終了・再起動・
 同じmainの履歴再開・contextを使った続きの送信、startup中のcloseとlate actionを検証する。
 probe watchdogはテスト隔離だけに使い、製品にtimeout終了/discard policyを導入しない。
+
+Astra P1/P2回帰は別processの設定snapshot読取を同期gateで保持し、別Store所有processが
+lock待機すること、両mainの対応表・再起動・履歴/context再開を検証する。Storage起動失敗側の
+write拒否、受理後のowner失効、別instanceでの保存確認失敗、lock待機中GUI/AppClose、設定
+publication後のworker実帰還待ちも検証する。音声probeは隔離processの実Session/TtsServiceと
+fake JSONL workerでLoRAを準備し、TTS受理callback内のmain→sub切替、旧Speech callback、
+subの音声送信、同じActivationのmain再開、全native ownerのGUI thread回収を検証する。
 
 default保存付き送信、長期記憶、記憶昇格、サバイバル/クリエイティブ、過去からのbranch、
 subの新規作成/一覧UI、main付替え、R2/R3/B1/R5、実API/GPU/TTS評価は今回の範囲外。

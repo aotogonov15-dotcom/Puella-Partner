@@ -78,7 +78,9 @@ class PersistentStartup(QObject):
         self.sessions, self.orchestrator = sessions, orchestrator
         self.store = window.conversation_binding.store
         self.profiles = {profile.character_id: profile for profile in profiles}
-        self.settings_worker = SettingsWorker(ini_path=settings_path)
+        self.settings_worker = SettingsWorker(ini_path=settings_path, store=self.store)
+        window.persistence_product.shutdown.register_storage_close_guard(
+            self.store, lambda: self.settings_worker.physically_closed)
         self.settings = None
         self._thread_id = get_ident()
         self._start = starting
@@ -226,7 +228,8 @@ class PersistentStartup(QObject):
 
     @_action
     def set_destination(self, value):
-        if not self._closing and self.settings is not None and not self._jobs:
+        if (not self._closing and self.settings is not None and not self._jobs
+                and self.store.phase is StoragePhase.READY):
             self._settings_job("destination", None, value)
 
     @_action
@@ -237,6 +240,14 @@ class PersistentStartup(QObject):
         if (self.settings is None or self.store.phase is not StoragePhase.READY
                 or self.profiles.get(profile.character_id) is not profile):
             self._fail("Storageまたは設定が利用できません。終了して再起動で再試行してください。")
+            return
+        if ref is not None and (type(ref) is not ConversationRef or ref.store_id != self.store.store_id
+                                or ref.character_id != profile.character_id):
+            self._fail("Conversationの参照と選択したキャラクターまたはStorageが一致しません。")
+            return
+        reusable = self._reusable_activation(profile.character_id)
+        if ref is not None and reusable is not None and reusable.plan.is_text_only == text_only:
+            self._navigate_conversation(profile, ref, reusable)
             return
         nav = _Navigation(profile, text_only, ref or self.settings.main_for(self.store.store_id, profile.character_id))
         self._navigation = nav  # publish before cleanup and activation callbacks
@@ -263,11 +274,39 @@ class PersistentStartup(QObject):
     @_action
     def open_saved(self, ref):
         """Explicit secondary route. Never designates an existing row as main."""
+        if self._closing:
+            return
         profile = self.profiles.get(ref.character_id)
+        activation = self._reusable_activation(ref.character_id)
         if profile is None or ref.store_id != self.store.store_id:
             self._fail("保存されたConversationのキャラクターまたはStorageが一致しません。")
+        elif self.store.phase is not StoragePhase.READY or self.settings is None:
+            self._fail("Storageまたは設定が利用できません。終了して再起動で再試行してください。")
+        elif activation is not None:
+            self._navigate_conversation(profile, ref, activation)
         else:
             self.select_character(profile, ref=ref)
+
+    def _navigate_conversation(self, profile, ref, activation):
+        nav = _Navigation(profile, activation.plan.is_text_only, ref, activation)
+        self._navigation = nav
+        self._suspend()  # existing Binding fences old Chat/Speech, not Activation
+        if not self._current(nav):
+            return
+        if self._reusable_activation(ref.character_id) is not activation:
+            self.select_character(profile, text_only=nav.text_only, ref=ref)
+        else:
+            self._open(nav)
+
+    def _reusable_activation(self, character_id):
+        activation = self.window.chat_activation
+        if (not self._closing and activation is not None
+                and self.window.activation_coordinator.current is activation
+                and activation.plan.character_id == character_id
+                and activation.has_authority and activation.admits_new_work
+                and self.window.accepts_new_interactions):
+            return activation
+        return None
 
     def _read_job(self, kind, nav, read):
         job = _Job(kind, nav)
@@ -457,6 +496,8 @@ class PersistentStartup(QObject):
                     self._fail("Conversationの検証または表示に失敗しました。", retry=self.retry)
             if self._closing:
                 return
+            if self.settings_worker.waiting_for_lock:
+                self.window.statusBar().showMessage("設定の排他待機中です。画面操作と安全な終了は利用できます。")
             if (not self._routed and self._start_result is not None and self._start_result.ready
                     and self.settings is not None):
                 self._routed = True
@@ -505,7 +546,8 @@ class PersistentStartup(QObject):
             self._driving = False
             if isValid(self.window):
                 for value, action in self._destination_actions.items():
-                    action.setEnabled(not self._closing and self.settings is not None and not self._jobs)
+                    action.setEnabled(not self._closing and self.settings is not None and not self._jobs
+                                      and self.store.phase is StoragePhase.READY)
                     action.setChecked(self.settings is not None and self.settings.destination is value)
                 self.window._refresh_chat_panel_state()
                 self.window.chat_quiescence_changed.emit()
