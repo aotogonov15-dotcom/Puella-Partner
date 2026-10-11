@@ -65,4 +65,3 @@ def test_input_recovery_projection_covers_handoff_before_and_after_return_loss(q
     advance(env)
     assert env.input.protected_inputs() == (accepted.intent,)  # exact-intent dedup of both custodians
     assert env.input.unsaved_owner.retained()[0].accepted is accepted
-
