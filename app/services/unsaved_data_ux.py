@@ -40,12 +40,14 @@ class ProtectionSnapshot:
 def _action(method):
     @wraps(method)
     def run(self, *args, **kwargs):
+        prior_projection = self._last_projection
         self.callback_frames += 1
         try:
             return method(self, *args, **kwargs)
         finally:
             self.callback_frames -= 1
-            if isValid(self.window):
+            if isValid(self.window) and (method.__name__ != "refresh"
+                                         or self._last_projection != prior_projection):
                 self.window.chat_quiescence_changed.emit()
     return run
 
@@ -69,6 +71,7 @@ class UnsavedDataUX(QObject):
         self._detached = False
         self._storage_was_ready = product.store.phase is StoragePhase.READY
         self._incident_started = False
+        self._last_projection = None
         self.strip = QWidget(self.window)
         row = QHBoxLayout(self.strip)
         row.setContentsMargins(0, 0, 0, 0)
@@ -144,6 +147,10 @@ class UnsavedDataUX(QObject):
                 self._request_cleanup()
                 self._incident_started = self.close.is_closing
             closing = self.close is not None and self.close.is_closing
+            # Read-only display polling is not persistence progress. Stable
+            # BLOCKED must keep the existing owner's retry/backoff scheduling.
+            self._last_projection = (len(snapshot.bodies), snapshot.unknown, snapshot.failed,
+                                     snapshot.retry_pending, snapshot.unavailable, snapshot.outstanding, closing)
             message = snapshot.message
             if closing:
                 message = ("終了処理中です。未保存の内容があるため、終了できません。"

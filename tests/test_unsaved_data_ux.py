@@ -12,7 +12,7 @@ import pytest
     "draft_close", "normal", "pending_terminal", "failed_terminal",
     "unknown_initial", "unknown_terminal", "retry_initial", "retry_terminal",
     "retry_exhausted", "late_close", "held_draft", "navigation",
-    "observation_failure",
+    "observation_failure", "idle_close",
 ])
 def test_unsaved_product_operations_in_real_event_loop(tmp_path, mode):
     result = subprocess.run([

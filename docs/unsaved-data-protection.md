@@ -19,6 +19,7 @@ legacy 送信、schema、migration、ADR-0001〜0006、Storage/AppClose authorit
 
 `UnsavedDataUX` はQt GUI threadの表示ownerである。書込みcommand、保存ticket、discard authorityを
 持たない。100msのread-only表示更新とユーザー操作を既存compositionへ接続する。
+表示状態が変わらないpollでは保存ownerへのprogress通知を出さず、idle BLOCKEDのbackoffを維持する。
 
 `InputAdmissionOwner.protected_inputs()` はexact intentを読み取り、held/停止済みhandoff/recipientを
 同一intentで重複排除する。ticket取得済みrequestはCoreから表示し、prepared受理と未受理draftを
@@ -75,7 +76,7 @@ shutdown開始後の会話再開も提供しない。したがってSafe close U
 `tests/test_unsaved_data_ux.py` / `unsaved_data_ux_probe.py` は全製品操作を隔離subprocessの実
 `app.exec()`、MainWindow、temporary SQLite、fake providerで検証する。未送信close/継続・copy、
 正常終了、assistant表示済みterminal待ち/FAILED/UNKNOWN、initial UNKNOWN、typed retry/上限、
-二重close、閉鎖後のlate入力/clear、held/draft/handoff、画面切替、観測喪失を含む。
+二重close、閉鎖後のlate入力/clear、held/draft/handoff、画面切替、観測喪失、idle BLOCKEDを含む。
 既存product/startup/storage-settings/executor/Bridge/Input/AppClose/legacy回帰と最終exact HEAD
 全件pytestも実施する。実OpenAI API/GPU/TTS/upstream writeは行わない。既知のWinError 5、
 4件の待機不安定性、過去native abortの根因は別follow-upであり、本sliceで解消したとは主張しない。

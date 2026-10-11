@@ -117,6 +117,8 @@ def run(mode, directory):
     stage, intent, saved_count = "starting", None, None
     failed = []
     done_tick = None
+    idle_notifications = []
+    idle_start = None
 
     def send(text):
         window.message_input.setText(text)
@@ -148,7 +150,7 @@ def run(mode, directory):
             player.shutdown()
 
     def tick():
-        nonlocal stage, intent, saved_count
+        nonlocal stage, intent, saved_count, idle_start
         out["gui_ticks"] += 1
         try:
             if stage == "starting":
@@ -161,7 +163,7 @@ def run(mode, directory):
                     return
                 if p.binding.selection is None:
                     return
-                if mode in ("draft_close", "observation_failure"):
+                if mode in ("draft_close", "observation_failure", "idle_close"):
                     window.message_input.setText("synthetic unsent raw body")
                     if mode == "observation_failure":
                         p.core.observe = lambda: (_ for _ in ()).throw(RuntimeError("synthetic observation loss"))
@@ -176,6 +178,11 @@ def run(mode, directory):
                         assert "保存結果を確認できません" in ux.detail.text()
                     ux.copy_button.click()
                     assert "synthetic unsent raw body" in app.clipboard().text()
+                    if mode == "idle_close":
+                        ux.begin_close_button.click()
+                        out["body_retained"] = True
+                        stage = "idle_close_wait"
+                        return
                     ux.continue_button.click()
                     assert not ux.dialog.isVisible() and close.state is AppCloseState.RUNNING
                     assert window.message_input.isEnabled()
@@ -340,6 +347,18 @@ def run(mode, directory):
                 ux.retry()
                 assert counts["initial"] == 3 and not provider.calls
                 checked()
+                return
+            if stage == "idle_close_wait":
+                if not store.observe().physically_closed:
+                    return
+                if idle_start is None:
+                    ux.refresh()
+                    idle_start = out["gui_ticks"]
+                    window.chat_quiescence_changed.connect(lambda: idle_notifications.append(True))
+                elif out["gui_ticks"] - idle_start >= 100:
+                    assert len(idle_notifications) < 3  # stable display polling is not owner progress
+                    assert not root.qt_disposed and isValid(window) and close.is_closing
+                    checked()
                 return
             if stage == "unknown_wait":
                 if not store.observe().physically_closed:
