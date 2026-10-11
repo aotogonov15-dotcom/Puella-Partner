@@ -439,6 +439,49 @@ def test_storage_native_disposal_requires_physical_close_and_qt_owner_thread(pro
     assert env.store.dispose_qt_resources()  # exact wrapper return-loss recovery
 
 
+def test_product_factory_rejects_unstarted_and_foreign_storage_owner(qapp, tmp_path, monkeypatch):
+    import app.main as entry
+
+    # No partial Qt product graph or default runtime owner may be allocated.
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid storage owner entered product allocation")
+
+    monkeypatch.setattr(entry, "TtsService", forbidden)
+    unstarted = ConversationStore(app_root=tmp_path / "unstarted" / "PuellaPartner")
+    with pytest.raises(RuntimeError, match="owner is unavailable"):
+        entry.compose_application(qapp, make_profile(voice_enabled=False), persistence_store=unstarted)
+    unstarted.close()
+
+    parent = tmp_path / "foreign"
+    parent.mkdir()
+    foreign = ConversationStore(app_root=parent / "PuellaPartner")
+    started, finish = Event(), Event()
+    errors = []
+
+    def owner():
+        try:
+            assert foreign.start().result(5).ready
+            started.set()
+            assert finish.wait(6)
+            foreign.close()
+            assert foreign.dispose_qt_resources()
+        except BaseException as exc:
+            errors.append(exc)
+            started.set()
+
+    thread = Thread(target=owner)
+    thread.start()
+    try:
+        assert started.wait(6) and not errors
+        with pytest.raises(RuntimeError, match="owner thread"):
+            entry.compose_application(qapp, make_profile(voice_enabled=False), persistence_store=foreign)
+    finally:
+        finish.set()
+        thread.join(6)
+    assert not thread.is_alive() and not errors
+    assert foreign.observe().physically_closed and not isValid(foreign._thread)
+
+
 def test_draft_resend_return_loss_with_new_editor_revision_recovers_old_ack(product, monkeypatch):
     entered, release = Event(), Event()
 

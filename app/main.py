@@ -78,6 +78,8 @@ def compose_application(
     """Build the UNBOUND product graph without starting character work."""
     if QThread.currentThread() != app.thread():
         raise ValueError("application composition requires the Qt GUI owner thread")
+    if persistence_store is not None:
+        persistence_store.require_qt_owner_thread()
     tts_service = tts_service if tts_service is not None else TtsService(parent=app)
     audio_player = audio_player if audio_player is not None else AudioPlayer(parent=app)
     if tts_service.thread() != app.thread() or audio_player.thread() != app.thread():

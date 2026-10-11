@@ -3710,6 +3710,15 @@ class ConversationStore:
                                    CreateReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
         return future
 
+    def require_qt_owner_thread(self) -> None:
+        """Composition/Qt cleanupのcallerがstart済みnative owner threadか検証する。"""
+        with self._lock:
+            thread = self._thread
+        if thread is None or not isValid(thread):
+            raise RuntimeError("storage Qt lifetime owner is unavailable")
+        if QThread.currentThread() != thread.thread():
+            raise RuntimeError("storage Qt cleanup requires its owner thread")
+
     def dispose_qt_resources(self) -> bool:
         """Physical close後、QThread wrapperをそのQt owner threadで明示回収する。
 
@@ -3727,8 +3736,7 @@ class ConversationStore:
             if not self._qt_dispose_started:
                 raise RuntimeError("storage Qt lifetime evidence unavailable")
             return True
-        if QThread.currentThread() != thread.thread():
-            raise RuntimeError("storage Qt cleanup requires its owner thread")
+        self.require_qt_owner_thread()
         self._qt_dispose_started = True
         thread.deleteLater()
         QCoreApplication.sendPostedEvents(thread, QEvent.Type.DeferredDelete)

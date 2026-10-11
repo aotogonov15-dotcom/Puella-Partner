@@ -9,6 +9,7 @@ default `python -m app.main` はlegacy送信のままで、保存付き送信は
 `app.main.compose_application(app, profile, persistence_store=store)` をQt GUI threadで呼ぶ。
 storeは同じGUI owner threadでcallerが明示的に用意・startした専用のConversationStoreであり、このgraphへ終了時の
 physical close責任も渡す。factoryはstore start、Conversation create/open/resumeを行わない。
+start前、native owner喪失、別threadでstartしたstoreはgraph生成前の入口検査で拒否する。
 非READY storeは送信拒否となる。共用store、他の未登録ticketを持つownerの後付けは対象外。
 provider/TTS/AudioPlayerも検証用に明示注入できる。通常起動はこの引数を渡さない。
 
