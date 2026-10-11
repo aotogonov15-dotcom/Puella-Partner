@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from math import ceil
-from threading import Thread
+from threading import Thread, get_ident
 from time import monotonic
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from app.models.persistence import PersistenceObservation
 from app.models.storage_progress import StorageObservation
@@ -146,6 +146,7 @@ class PersistenceShutdownParticipant(QObject):
 
     def __init__(self, registrations=(), *, parent=None, monotonic_clock=monotonic):
         super().__init__(parent)
+        self._thread_id = get_ident()
         self._registrations: list[PersistenceShutdownRegistration] = []
         self._runtime_bound = False
         self._runtime_pipeline = None
@@ -169,7 +170,9 @@ class PersistenceShutdownParticipant(QObject):
             self.register(registration)
 
     def _thread(self) -> None:
-        if QThread.currentThread() != self.thread():
+        # Match Input/Bridge's construction-thread contract without adopting a
+        # foreign Python thread into Qt just to reject its observation call.
+        if get_ident() != self._thread_id:
             raise RuntimeError("shutdown participant must run on its owning Qt thread")
 
     def validate_runtime(self, pipeline) -> None:
