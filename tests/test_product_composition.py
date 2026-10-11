@@ -83,14 +83,16 @@ def product(qapp, tmp_path, monkeypatch):
             env.p.bridge.use_shutdown_progress()
             env.p.editor._timer.stop()
         env.store.close()
-        if isValid(env.root):
+        if isValid(env.close):
             qapp.aboutToQuit.disconnect(env.close.on_about_to_quit)
-            qapp.aboutToQuit.disconnect(env.root._dispose_control_owners)
         for native in (env.window, env.orchestrator, env.sessions, env.tts, env.player,
                        env.window.activation_coordinator, env.close, env.root):
             if isValid(native):
                 native.deleteLater()
                 QCoreApplication.sendPostedEvents(native, QEvent.Type.DeferredDelete)
+        # This fixture's forced BLOCKED teardown ends its synthetic driver;
+        # production keeps that driver while unsaved custody still vetoes quit.
+        env.close._state = AppCloseState.QUIT_REQUESTED
 
 
 def select(env, cid=CID):
@@ -136,8 +138,7 @@ def test_real_editor_selection_storage_final_and_owner_thread_cleanup(product, q
     assert all(not isValid(n) for n in natives) and set(destroyed) == {get_ident()}
     assert len(destroyed) == len(natives)
     assert env.close.state is AppCloseState.QUIT_REQUESTED
-    # Complete the control-owner aboutToQuit tail while the event loop lives.
-    env.root._dispose_control_owners()
+    # Control owners are proven destroyed BEFORE QApplication.quit is invoked.
     assert all(not isValid(n) for n in (env.tts, env.player, env.sessions, env.orchestrator, env.close, env.root))
 
 
@@ -152,6 +153,50 @@ def test_invalid_oversize_and_unbound_preserve_editor(product, text):
     assert intent.receipt.disposition is InputDisposition.REJECTED
     assert env.window.message_input.text() == text
     assert rows(env) == [] and env.provider.calls == []
+
+
+def test_unselected_rejection_explicit_resend_captures_live_selection_without_edit(product):
+    env = product()
+    first = send(env, "synthetic unselected retry")
+    assert first.receipt.disposition is InputDisposition.REJECTED and first.selection is None
+    revision = env.window.chat_panel.input_revision
+    select(env)
+    selection = env.p.binding.selection
+    env.window.send_current_message()
+    retry = env.p.editor._intent or env.p.admission.held.intent
+    assert retry.receipt.disposition is InputDisposition.ACCEPTED
+    assert retry.selection is selection and retry.activation is env.window.chat_activation
+    assert retry.submission.input_revision == revision
+    assert retry.submission.user_text == first.submission.user_text
+    wait_for(lambda: retry.receipt.accepted.execution is not None and retry.receipt.accepted.execution.retired)
+    assert len(env.provider.calls) == 1 and len(rows(env)) == 1
+
+
+def test_accepted_input_with_failed_clear_still_coalesces_explicit_resend(product, monkeypatch):
+    env = product()
+    select(env)
+    clear = env.window.message_input.clear
+    monkeypatch.setattr(env.window.message_input, "clear", lambda: (_ for _ in ()).throw(RuntimeError("synthetic clear failure")))
+    first = send(env, "synthetic duplicate accepted send")
+    env.window.send_current_message()
+    assert env.p.editor._intent is first and env.window.message_input.text() == first.submission.user_text
+    wait_for(lambda: first.receipt.accepted.execution is not None and first.receipt.accepted.execution.retired)
+    assert len(env.provider.calls) == 1 and len(rows(env)) == 1
+    monkeypatch.setattr(env.window.message_input, "clear", clear)
+    env.p.editor.recover_acknowledgements()
+    assert env.window.message_input.text() == ""
+
+
+def test_tts_qt_disposal_requires_physical_close_and_exact_own_evidence(qapp, tmp_path):
+    tts = TtsService(output_dir=tmp_path / "wav", parent=qapp)
+    with pytest.raises(RuntimeError, match="physical ownership remains"):
+        tts.dispose_qt_resources()
+    assert isValid(tts) and not tts._qt_dispose_started
+    tts.shutdown()
+    assert tts.is_quiescent() and tts.dispose_qt_resources()
+    assert not isValid(tts) and tts.is_quiescent() and tts.dispose_qt_resources()
+    tts._post_acceptance_notifications.append(lambda: None)
+    assert not tts.is_quiescent()  # destruction never hides fresh Python duties
 
 
 @pytest.mark.parametrize("surface", ["submit", "ack", "clear", "final_ack", "render", "presentation_ack"])

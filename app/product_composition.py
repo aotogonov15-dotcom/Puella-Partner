@@ -20,6 +20,7 @@ class ProductComposition(QObject):
         self._detached = False
         self.qt_disposed = False
         self._targets = ()
+        self._deletion_started = []
         self.callback_frames = 0
 
     def bind(self, close, sessions, orchestrator):
@@ -29,7 +30,6 @@ class ProductComposition(QObject):
         self._targets = (window,)
         self._control_targets = (orchestrator, sessions, self.tts, self.player,
                                  window.activation_coordinator, close)
-        self.app.aboutToQuit.connect(self._dispose_control_owners)
         action = window.menuBar().addAction("保存する会話を選択…")
         action.triggered.connect(self._select_conversation)
         self._selection_action = action
@@ -61,12 +61,33 @@ class ProductComposition(QObject):
 
     @staticmethod
     def _delete(native):
+        dispose = getattr(native, "dispose_qt_resources", None)
+        if callable(dispose):
+            return dispose()
         if isValid(native):
             native.deleteLater()
             # Dispatch ONLY this object's DeferredDelete, after physical duties
             # settled. Do not pump unrelated callbacks or force worker teardown.
             QCoreApplication.sendPostedEvents(native, QEvent.Type.DeferredDelete)
         return not isValid(native)
+
+    def _dispose_native(self, native, still_ready):
+        started = any(owned is native for owned in self._deletion_started)
+        if not isValid(native):
+            if not started:
+                raise RuntimeError("Qt lifetime evidence unavailable")
+            return still_ready()
+        if not still_ready():
+            return False
+        if not started:
+            self._deletion_started.append(native)  # exact duty before fallible call/return
+        try:
+            self._delete(native)
+        except Exception:
+            pass  # exact native validity, never caller outcome, proves disposal
+        if isValid(native):
+            raise RuntimeError("Qt owner disposal remains")
+        return still_ready()
 
     def finalize_qt(self, still_ready):
         if get_ident() != self._thread_id:
@@ -89,27 +110,15 @@ class ProductComposition(QObject):
                 if not still_ready():
                     return False
             for native in self._targets:
-                if not still_ready():
+                if not self._dispose_native(native, still_ready):
                     return False
-                if not self._delete(native):
-                    return False
-                # Pure Python owner observations survive native destruction;
-                # destruction callbacks must not bypass the final barrier.
-                if not still_ready():
+            # aboutToQuit cannot revoke Qt's event-loop exit. All control duties
+            # therefore belong to this retryable pre-quit frame, including the
+            # native driver/root. Their retained Python records survive return loss.
+            for native in (*self._control_targets, self):
+                if not self._dispose_native(native, still_ready):
                     return False
             self.qt_disposed = True
             return True
         finally:
             self._disposing = False
-
-    def _dispose_control_owners(self):
-        # aboutToQuit runs while the owner event loop still exists. Runtime
-        # objects were already verified destroyed before quit was authorized.
-        if not self.qt_disposed:
-            return
-        self.app.aboutToQuit.disconnect(self.close.on_about_to_quit)
-        self.app.aboutToQuit.disconnect(self._dispose_control_owners)
-        self.close._finalize_qt = None
-        for native in self._control_targets:
-            self._delete(native)
-        self._delete(self)

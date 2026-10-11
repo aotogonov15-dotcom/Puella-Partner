@@ -113,8 +113,8 @@ class AppCloseCoordinator(QObject):
         self._final_window_closed = False
         self._app_quit_invoked = False
         self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
-        # QObject context cancels queued callbacks when this lifetime owner is
-        # destroyed. A bare Python singleShot can outlive its native receiver.
+        # Default drives use this QObject context. Opt-in product disposal runs
+        # on the app context, outside the native control receiver being deleted.
         self._schedule_soon_callback = schedule_soon or self._qt_schedule_soon
         self._schedule_later_callback = schedule_later or self._qt_schedule_later
 
@@ -190,10 +190,24 @@ class AppCloseCoordinator(QObject):
         window.close_requested.connect(self.request_close)
 
     def _qt_schedule_soon(self, callback: Callable[[], None]) -> None:
-        QTimer.singleShot(0, self, callback)
+        self._qt_schedule(0, callback)
 
     def _qt_schedule_later(self, delay_ms: int, callback: Callable[[], None]) -> None:
-        QTimer.singleShot(delay_ms, self, callback)
+        self._qt_schedule(delay_ms, callback)
+
+    def _qt_schedule(self, delay_ms: int, callback: Callable[[], None]) -> None:
+        # Product finalization disposes this native receiver, including on a
+        # successful first drive. Its dispatch context must survive that frame
+        # and any caller return loss; the Python custody stays in the product root.
+        if self._finalize_qt is None:
+            QTimer.singleShot(delay_ms, self, callback)
+            return
+        # PySide's QObject-bound callable path does not retain its Python owner.
+        # A plain Python trampoline keeps the exact method/owner alive and calls
+        # its Python observations safely after native control disposal.
+        def dispatch(owned_callback=callback):
+            owned_callback()
+        QTimer.singleShot(delay_ms, self._app, dispatch)
 
     @property
     def state(self) -> AppCloseState:
@@ -648,7 +662,11 @@ class AppCloseCoordinator(QObject):
             return
         self._activation_cleanup_in_progress = True
         try:
-            orchestrator.drive_shutdown_cleanup()
+            if isinstance(orchestrator, QObject) and not isValid(orchestrator):
+                if not orchestrator.shutdown_cleanup_complete:
+                    raise RuntimeError("disposed activation owner has outstanding ownership")
+            else:
+                orchestrator.drive_shutdown_cleanup()
         except Exception as exc:
             self._shutdown_errors["activation_cleanup"] = (
                 str(exc) or type(exc).__name__
@@ -972,7 +990,8 @@ class AppCloseCoordinator(QObject):
                 f"{target.value}"
             )
         self._state = target
-        self.state_changed.emit(target)
+        if isValid(self):
+            self.state_changed.emit(target)
         self._render_status()
 
     def _set_blocking_owners(self, owners: tuple[str, ...]) -> None:
@@ -980,7 +999,8 @@ class AppCloseCoordinator(QObject):
         if normalized == self._blocking_owners:
             return
         self._blocking_owners = normalized
-        self.blocking_owners_changed.emit(normalized)
+        if isValid(self):
+            self.blocking_owners_changed.emit(normalized)
         self._render_status()
 
     def _render_status(self) -> None:

@@ -46,6 +46,10 @@ clearはcanonical ACCEPTED receiptをInput ownerにackした後、captured submi
 ack中の会話切替や新入力は現在値を消さない。native clearのreturn lossは実revisionとcanonical receiptで
 再観測する。invalid/oversize/UNBOUND/非READY/rejected/draftはclearしない。
 
+未選択のREJECTEDにはaccepted保存先がないため、LIVE会話選択後の明示sendは、未編集の
+同revision/本文を現在のactivation/selectionで新たに捕捉する。通知/progressでは再送しない。
+ACCEPTEDは同じcanonical intentに合流し、held/draftとその再送は元保存先に固定したままである。
+
 ackのreturn lossは `admission.acknowledged(exact_receipt)` の正のcustody factから回収する。
 draft再送は元intentを先に保持し、再入でeditor revisionが変わっても `resubmission` のcanonical
 receiptを回収する。新revisionをclearせず、受理ackの責任も取り残さない。
@@ -82,11 +86,23 @@ Qt owner threadでQThread wrapperを回収する。当該objectのDeferredDelete
 native destructionを確認する。物理未完ownerの
 強制破棄や一般event pumpingには使わない。前後に最新barrierを再確認し、return lossは同じwrapperの
 validityから回収する。late blockerならquitしない。描画ownerを破棄した後のbarrierは保持したPython
-owner observationで読む。TTSのQProcess等のnative観測対象はこの再確認中まだ保持する。
+owner observationで読む。
 
-quit直前の最終再確認後、`aboutToQuit` のowner-thread tailで既に物理終了したTTS/AudioPlayer/
-SessionManager/Orchestrator/activation/AppClose/rootもDeferredDeleteし、event loop終了前に破棄を
-確認する。AppCloseのQt singleShotはQObject context付きで、native ownerより長くcallbackが残らない。
+control ownerのTTS/AudioPlayer/SessionManager/Orchestrator/activation/AppClose/rootも、
+quit前の同じ再試行可能なframeで回収する。`aboutToQuit` はevent-loop終了を撤回できないため、
+破棄driverには使わない。各exact nativeの破棄責任をfallible call前に保持し、False/例外では
+validityを再観測する。nativeが残れば既存AppCloseの遅延retryを使い、return loss後でも自身が
+破棄を開始した同じwrapperのnative不在を証明するまでquitしない。helperのTrueも破棄証拠にしない。
+全対象のnative破棄と最新barrierが確認できた場合だけ `qt_disposed` を確定し、QApplication.quitへ進む。
+
+TTSの `dispose_qt_resources()` は既存physical prerequisiteとWAV registry closeを先に確認する。
+owner threadとexact QProcess/worker timerを保持し、同じnativeの破棄後もPythonの未完request/
+callback/output責任を再観測する。未検証のnative喪失を物理終了として扱わない。
+AppClose/root自体のnative破棄後にcaller returnが失われても、Pythonのfinalizer・責任recordを
+維持する。default singleShotは自身のQObject contextを使い、このopt-in driverは最初から
+まだ生きたQApplication contextで進める。QObject bound callableはPython ownerを保持しないため、
+exact callbackを強参照するplain Python trampolineを使う。破棄対象control receiver自身のQt dispatchに依存せず、
+caller return loss後もevent loop上で再駆動できる。同期再入は既存quit guardとrootのframe guardに合流する。
 既存責任によるBLOCKEDではfinalizerへ進まず、native UIと本文を保持する。editorの閉鎖済み
 読取monitorはnative破棄callbackまで維持し、その後Qtが自動disconnectする。破棄callbackで
 late本文が発生した場合は本文をPython ownerへ保持しquitを撤回する。既に破棄したviewの
@@ -99,6 +115,15 @@ provider、temporary SQLite、fake TTSで、明示選択からraw入力保存/fi
 worker/snapshot不在、held/draftと明示再送、切替の元保存先、ack/revision再入、通知/return loss、
 描画失敗、Qt destruction thread、physical closeとAppClose最終barrier、BLOCKED保持を検証する。
 既存Binding/Input/Persistence/Bridge/Speech/AppClose回帰とexact HEAD全件pytestも実施する。
+
+`tests/test_product_composition_exec.py` は実 `app.exec()` の隔離subprocessで全control ownerの
+False、破棄前後の例外/return loss、誤ったTrue、同期再入と終了callback中のnested delivery、
+driver自体の破棄後の再駆動、native破棄/GC後のexact callback custody、
+未選択拒否からの未編集再送、late本文BLOCKEDを検証する。probeのwatchdog/exitはテストの
+隔離・観測専用で、製品のbounded exit/discard policyではない。P1はこのprobeで再現した終了契約違反
+である。今回の検証ではdiagnostic callback実行時のnative access violationと、bound callbackの
+Python owner喪失も観測した。後者は隔離probeで再現・回帰化したが、過去のnative abortと
+同じ根因である証拠はなく、過去事象の根因は未確定のままである。
 
 default有効化にはstore配置/startup方針、会話選択/create UX、未保存本文とUNKNOWN/inspectionの
 承認済みconsent/recovery/終了方針がなお必要。今回のopt-inはこれらを決定しない。

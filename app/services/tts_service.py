@@ -14,12 +14,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from threading import RLock
+from threading import RLock, get_ident
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QProcess, QThread, QTimer, Signal
+from shiboken6 import isValid
 
 from app.models.character_activation import (
     ActivationId,
@@ -1033,6 +1034,9 @@ class TtsService(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._qt_dispose_started = False
+        self._qt_dispose_thread = None
+        self._qt_disposal_resources = ()
 
         configured_root = tts_root or os.getenv("IRODORI_TTS_ROOT") or DEFAULT_TTS_ROOT
         self._tts_root = Path(configured_root).expanduser().resolve(strict=False)
@@ -1423,6 +1427,27 @@ class TtsService(QObject):
         """Whether shutdown completed for every TtsService-owned responsibility."""
 
         return self._shutdown_finished_emitted and self._shutdown_prerequisites_met()
+
+    def dispose_qt_resources(self) -> bool:
+        """既存physical barrier後だけ、同じQt owner threadでnative寿命を回収する。"""
+        if not isValid(self):
+            if not self._qt_dispose_started or self._qt_dispose_thread != get_ident():
+                raise RuntimeError("TTS Qt lifetime evidence unavailable")
+            return True
+        if QThread.currentThread() != self.thread():
+            raise RuntimeError("TTS Qt cleanup requires its owner thread")
+        if not self.is_quiescent() or not self.owned_wav_registry_closed:
+            raise RuntimeError("TTS physical ownership remains")
+        if not self._qt_dispose_started:
+            worker = self._current_worker
+            self._qt_disposal_resources = (self._process,) + (() if worker is None else (
+                worker.start_timer, worker.request_timer, worker.shutdown_timer, worker.forced_stop_timer,
+            ))
+        self._qt_dispose_thread = get_ident()
+        self._qt_dispose_started = True
+        self.deleteLater()
+        QCoreApplication.sendPostedEvents(self, QEvent.Type.DeferredDelete)
+        return not isValid(self)
 
     @property
     def has_owned_wav_registry(self) -> bool:
@@ -7247,7 +7272,8 @@ class TtsService(QObject):
 
         if (
             not self._closing
-            or self._process.state() != QProcess.ProcessState.NotRunning
+            or (not self._qt_resource_destroyed(self._process)
+                and self._process.state() != QProcess.ProcessState.NotRunning)
             or self._protocol_processing_depth != 0
             or self._lifecycle_notification_depth != 0
             or self._active is not None
@@ -7278,7 +7304,7 @@ class TtsService(QObject):
             and worker.lifecycle is _WorkerLifecycle.RETIRED
             and worker.authoritatively_finalized
             and not any(
-                timer is not None and timer.isActive()
+                timer is not None and not self._qt_resource_destroyed(timer) and timer.isActive()
                 for timer in (
                     worker.start_timer,
                     worker.request_timer,
@@ -7287,6 +7313,12 @@ class TtsService(QObject):
                 )
             )
         )
+
+    def _qt_resource_destroyed(self, native) -> bool:
+        # Own explicit disposal began only after physical completion. Missing
+        # Qt objects without that positive custody never prove quiescence.
+        return (self._qt_dispose_started and any(owned is native for owned in self._qt_disposal_resources)
+                and isinstance(native, QObject) and not isValid(native))
 
     def _record_preload_failure(self, failure: TtsPreloadFailure) -> None:
         self._last_preload_failure = failure

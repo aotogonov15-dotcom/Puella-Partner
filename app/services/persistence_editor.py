@@ -103,7 +103,12 @@ class PersistenceEditor(QObject):
                             intent = intent.resubmission
                     return
                 if intent.receipt is not None and intent.receipt.disposition is InputDisposition.REJECTED:
-                    intent = self.admission.capture(intent.submission, intent.activation, intent.selection)
+                    if intent.selection is None and self.admission.draft is None:
+                        # No accepted target exists for an unselected rejection.
+                        # Only this explicit new send captures the now-live target.
+                        intent = self._capture(self.window.chat_activation, self.admission.binding.selection)
+                    else:
+                        intent = self.admission.capture(intent.submission, intent.activation, intent.selection)
             self._intent = intent  # ownership precedes fallible submit/caller return
             if intent not in self._pending:
                 self._pending.append(intent)
