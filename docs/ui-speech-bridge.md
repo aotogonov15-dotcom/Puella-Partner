@@ -2,6 +2,10 @@
 
 `PersistenceChatBridge` は明示 composition 用の独立実装である。default `MainWindow` / `app.main` の通常送信は legacy path を維持し、**default persistence sending は disabled**。ADR-0001〜0006 のauthority、semantic first-winner、保存、physical return、AppClose契約を変更しない。
 
+実MainWindow/ChatPanel、実editor、既存Speech/AppCloseとQt lifetimeへのopt-in接続は
+[製品composition](product-composition.md)で実装済み。以降のdefault非統合の記述は維持し、
+製品接続・検証範囲と有効化前提は同契約を参照する。
+
 ## Composition / API
 
 明示open済みの `ConversationBindingOwner`、同じregistry/storeの新規専用 `PersistenceChatExecutionAdapter` と `InputAdmissionOwner`、`ChatPanel` を用意し、preparation前に `PersistenceChatBridge(admission, panel, ...)` を作る。constructorはadapterの唯一のresult recipientを登録する。既存executionへの後付け・recipient交換を拒否する。bridgeはstoreのstart/create/open、activationの選択、入力受理、editor clear、discardを行わず、panelのlegacy send signalに接続しない。
@@ -58,7 +62,7 @@ Inputの最終AppClose barrierはoptional participantへ統合済みで、bindin
 executor、既存runtime owner、storage physical closeと最新generationをquit直前に再確認する。
 検証は `tests/test_input_app_close.py` を参照する。保存付き通常送信の有効化には別途次が必要である。
 
-- 実editorとcanonical Input receipt/revisionによるclear、明示Conversation open/create policy、通常送信のopt-in wiringと製品integration検証。現legacy panel送信をbridge送信へ転用しない。
+- 実editorとcanonical Input receipt/revision、明示Conversation open、opt-in wiringと製品integrationは実装済み。default有効化にはstore配置/startupとConversation create UXの判断が必要。legacy panelのsend signalは転用しない。
 - 未保存input/draft、UNKNOWN、inspection-only/PENDINGのblocked状態を扱う承認済みdiscard/consent/recovery policy。timeout/cancel/closeは破棄同意にならず、本sliceは新policyやrecovery mutationを追加しない。
 
 ## 検証
@@ -77,4 +81,4 @@ opt-in製品compositionは次の責任を持つ。
 - `begin_shutdown()` 後もprogressとownerを維持する。Input/final/UI render、core/storage、executor receipt/observer/pool/runnable、Speech/TTS/Playback/source/WAV、Session/Runtime、callback frameと各physical returnを最新predicateで確認する。bridgeのlocal settledやSpeechのlogical CANCELLEDだけではQt ownerを破棄しない。
 - 各責任が解消された後、対象Qt object自身のowner threadで `deleteLater()` とそのthreadのevent loopによるDeferredDeleteを完了させる。event loop終了前にdestructionを確認し、storage/thread専用resourceは各既存ownerが回収する。fixtureの強制DeferredDelete処理を未完physical dutyがある製品経路へ流用しない。
 
-default appはbridgeを生成しない。実Qt executor＋synthetic providerの検証はevent-loop rendering、executor drainとoptional Input AppCloseの範囲であり、実GPU/TTS/audio backend、default製品composition、元native abortの完全再現は未検証である。
+default appはbridgeを生成しない。実Qt executor＋synthetic providerの検証はevent-loop rendering、executor drainとoptional Input AppCloseの範囲であり、実GPU/TTS/audio backend、default有効化、元native abortの完全再現は未検証である。opt-in製品compositionの検証は製品接続契約を参照する。

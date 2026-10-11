@@ -12,6 +12,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
+from shiboken6 import isValid
 
 from app.models.character_activation import ActivationId
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
@@ -108,8 +109,12 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
         *,
         conversation_store: ConversationStore | None = None,
+        persistence_sending: bool = False,
     ) -> None:
+        if persistence_sending and conversation_store is None:
+            raise ValueError("opt-in persistence requires an explicitly supplied store")
         super().__init__(parent)
+        self.persistence_product = None
 
         self.setWindowTitle("Puella Partner")
         self.resize(1100, 720)
@@ -190,6 +195,12 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        if persistence_sending:
+            from app.services.product_persistence import ProductPersistence
+            self.persistence_product = ProductPersistence(self)
+            self._activation_coordinator.register_shutdown_admission_closer(
+                self.persistence_product.latch_shutdown
+            )
         self._conversation_load_timer = QTimer(self)
         self._conversation_load_timer.setInterval(50)
         self._conversation_load_timer.timeout.connect(self._advance_conversation_binding)
@@ -227,8 +238,10 @@ class MainWindow(QMainWindow):
         if owner is None:
             raise ValueError("Conversation store was not explicitly supplied")
         records = tuple(self._chat_records.values())
+        if self.persistence_product is not None:
+            self.persistence_product.bridge.selection_changed()
         speech = self._speech_pipeline
-        if speech is not None:
+        if speech is not None and self.persistence_product is None:
             # Pure Speech fence precedes the callback-capable metadata read.
             # Its owner retains old exact cleanup even after Chat retirement.
             speech.fence_interactions(reason="conversation_switched")
@@ -342,6 +355,9 @@ class MainWindow(QMainWindow):
             return False
         if self._chat_activation is activation:
             return True
+        if self.persistence_product is not None:
+            from app.models.persistence import StopCause
+            self.persistence_product.bridge.selection_changed(StopCause.CHARACTER_SWITCHED)
         self._chat_activation = activation
         if self._conversation_binding is not None:
             self._conversation_binding.clear()
@@ -390,6 +406,8 @@ class MainWindow(QMainWindow):
     def close_admission(self) -> None:
         """Commit product shutdown before closing callback-capable admission."""
 
+        if self.persistence_product is not None:
+            self.persistence_product.latch_shutdown()
         self._activation_coordinator.begin_shutdown()
         self._provider_entry_gate.close()
         for record in tuple(self._chat_records.values()):
@@ -444,6 +462,8 @@ class MainWindow(QMainWindow):
         blocking_owners: tuple[str, ...],
     ) -> None:
         """Expose minimal, non-interactive shutdown progress in the status bar."""
+        if not isValid(self):
+            return  # finalizer recovery still observes the retained Python owners
 
         if state == "blocked" and blocking_owners:
             owners = ", ".join(blocking_owners)
@@ -524,7 +544,11 @@ class MainWindow(QMainWindow):
 
     @property
     def chat_quiescent(self) -> bool:
+        composition = getattr(self, "product_composition", None)
         return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and (composition is None or composition.callback_frames == 0)
+                and (self.persistence_product is None or not self._is_closing
+                     or self.persistence_product.editor.settled)
                 and (self._conversation_binding is None
                      or not self._conversation_binding.observe().pending_loads)
                 and self._chat_executor_settled())
@@ -569,6 +593,9 @@ class MainWindow(QMainWindow):
         """Retire requests immediately when their C-C1 authority is lost."""
 
         if self._activation_coordinator.current is not self._chat_activation:
+            if self.persistence_product is not None and not self._activation_coordinator.shutdown_started:
+                from app.models.persistence import StopCause
+                self.persistence_product.bridge.selection_changed(StopCause.CHARACTER_SWITCHED)
             self._chat_activation = None
             if self._conversation_binding is not None:
                 self._conversation_binding.clear()

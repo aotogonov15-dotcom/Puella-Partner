@@ -92,6 +92,13 @@ uv run pytest
 
 ## 開発
 
+実MainWindow/ChatPanelの保存対応は[明示opt-in composition](docs/product-composition.md)で利用できます。
+`app.main.compose_application(app, profile, persistence_store=store)` に専用storeとそのclose責任を渡し、
+CharacterとLIVE Conversationを明示選択して送信します。factoryはstore start/create/open/resumeを行いません。
+canonical receipt/revisionでeditorをclearし、既存BridgeとAppCloseに接続します。未保存editor/draft/heldは
+保持したままBLOCKEDになるため、default起動のlegacy送信・default persistence disabledは維持します。
+検証は `tests/test_product_composition.py` を使います。以下の独立sliceの記述はdefaultへの自動統合を意味しません。
+
 環境の準備には `uv sync` を使用します。Windows では repository 内の Python を直接指定して起動できます。
 
 ```powershell
@@ -111,7 +118,7 @@ uv run pytest
 
 `uv` が使える環境では `uv run pytest` も便宜的に利用できます。
 
-Turn persistence の volatile owner core は `app/services/turn_persistence.py` にあります。C1C の storage primitive の上で initial から terminal、retry、非変更照合、history/snapshot handoff と物理 retirement を追跡します。独立した保存対応 Chat execution adapter は `app/services/persistence_chat_execution.py` にあります。optional な [persistence shutdown participant](docs/persistence-shutdown.md) を `AppCloseCoordinator` に注入すると、保存責任と非同期 storage close を終了 barrier に含めます。default application の通常送信は legacy path のままで、owner/adapter/participant は自動生成しません。製品 UI への保存統合は後続です。API と境界は [architecture の owner core 節](docs/architecture.md#owner-core-の実装-api)、adapter の呼出し契約は [execution adapter](docs/persistence-chat-execution.md) を参照してください。fake と一時 SQLite store による検証に実 OpenAI API、GPU、TTS は不要です。
+Turn persistence の volatile owner core は `app/services/turn_persistence.py` にあります。C1C の storage primitive の上で initial から terminal、retry、非変更照合、history/snapshot handoff と物理 retirement を追跡します。独立した保存対応 Chat execution adapter は `app/services/persistence_chat_execution.py` にあります。optional な [persistence shutdown participant](docs/persistence-shutdown.md) を `AppCloseCoordinator` に注入すると、保存責任と非同期 storage close を終了 barrier に含めます。default application の通常送信は legacy path のままで、owner/adapter/participant は自動生成しません。実製品UIへの接続は明示opt-in compositionで実装済みです。API と境界は [architecture の owner core 節](docs/architecture.md#owner-core-の実装-api)、adapter の呼出し契約は [execution adapter](docs/persistence-chat-execution.md) を参照してください。fake と一時 SQLite store による検証に実 OpenAI API、GPU、TTS は不要です。
 
 [ADR-0006](docs/decisions/0006-executor-owned-physical-return.md) の executor-owned exact post-return receipt と single-delivery 専有 Qt backend、上限、runner/adapter/AppClose 接続を実装しました。F1/F2/F3 の修正と fault-injection 検証は [実装契約](docs/executor-post-return.md) を参照してください。feature branch は独立審査待ちで、default persistence sending は disabled のままです。
 
@@ -119,7 +126,7 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 
 [Input admission / held-draft](docs/input-admission.md) は独立した入力ownerとeditor bufferです。正式受理receiptとrevisionによるclear、initial/terminal保存待ち、最大一件のheldと最新draft、停止済み未保存本文handoffを提供します。optionalな [AppClose登録](docs/persistence-shutdown.md) の `admission / bridge` へexact ownerを渡すと、Input/Binding/Bridgeの責任とgenerationを既存storage/runtimeの最終barrierへ合成します。draft/未保存本文/ackが残れば保持したままBLOCKEDになり、未承認の破棄・追加保存・自動送信は行いません。検証は `tests/test_input_admission.py` と `tests/test_input_app_close.py` を使います。Windowsで既存pytest cacheのACLに制約がある場合は `-p no:cacheprovider` と、その実行専用の新規 `--basetemp` を指定し、既存cacheのACLを変更しません。
 
-[UI / Speech bridge](docs/ui-speech-bridge.md) は明示composition用の独立実装です。正式受理されたfinal本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止・再入・通知/return lossの回収を提供します。default保存付き通常送信はdisabled、通常送信はlegacy pathを維持します。Input admissionの最終AppClose barrierはoptional登録に対応し、実editor/通常送信wiringと未承認のdiscard/recovery policyは後続です。検証は `tests/test_persistence_chat_bridge.py` と `tests/test_persistence_chat_bridge_review.py` を使います。Qtのowner-thread cleanup責任と元native abortの検証限界はbridge文書を参照してください。
+[UI / Speech bridge](docs/ui-speech-bridge.md) は明示composition用の独立実装です。正式受理されたfinal本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止・再入・通知/return lossの回収を提供します。default保存付き通常送信はdisabled、通常送信はlegacy pathを維持します。Input admissionの最終AppClose barrierはoptional登録に対応し、実editorのopt-in wiringは実装済みで、default有効化と未承認のdiscard/recovery policyは対象外です。検証は `tests/test_persistence_chat_bridge.py` と `tests/test_persistence_chat_bridge_review.py` を使います。Qtのowner-thread cleanup責任と元native abortの検証限界はbridge文書を参照してください。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_turn_persistence.py

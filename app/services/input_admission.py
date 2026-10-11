@@ -496,6 +496,15 @@ class InputAdmissionOwner:
             self._generation += 1
         return True
 
+    def acknowledged(self, receipt: InputReceipt) -> bool:
+        """Canonical custody fact after acknowledgement caller return loss."""
+        self._thread()
+        if type(receipt) is not InputReceipt:
+            return False
+        intent = receipt.intent
+        return (intent._owner is self and intent.receipt is receipt
+                and receipt.disposition is InputDisposition.ACCEPTED and intent._acknowledged)
+
     def _stop(self, record: AcceptedInput, cause: StopCause, *, shutdown=False):
         if record.stop_cause is None and not record.interrupted:
             record.stop_cause = None if shutdown else cause

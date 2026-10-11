@@ -27,8 +27,8 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | 製品 Conversation binding | 実装済み。[契約/API](conversation-binding.md)、[owner](../app/services/conversation_binding.py)、[tests](../tests/test_conversation_binding.py)。明示 metadata open、READY/LIVE と exact store/session/Character 検証、受理時 selection token と immutable request/fence binding、切替・stale load・shutdown を提供する。通常送信への保存は有効化しない。 |
 | 製品 Input admission / held-draft | 独立実装済み。[契約/API](input-admission.md)、[owner/editor buffer](../app/services/input_admission.py)、[tests](../tests/test_input_admission.py)。exact input受理receipt、初回/terminal保存待ち、最大一件のheldと最新draft、predecessor依存、停止済み未保存本文handoffを提供する。独立UI/Speech bridgeとoptional AppCloseへの明示注入が可能。[最終barrier回帰](../tests/test_input_app_close.py)。default通常送信は未統合。 |
 | 独立 UI / Speech bridge | 実装済み。[契約/API](ui-speech-bridge.md)、[bridge](../app/services/persistence_chat_bridge.py)、[tests](../tests/test_persistence_chat_bridge.py)。canonical final本文の保持/ack、exact selection/requestの暫定stream表示、final-only Product Speech、停止/再入/通知・return loss回収。default通常送信には接続しない。 |
-| R1 / 製品 provider・UI integration | binding、input admission、UI/Speech bridge、optional Input AppClose barrierは上記の独立範囲で実装済み。自動create/open等のConversation policy、editor/保存付き通常送信wiringは後続。default persistence sendingはdisabledで、既存Phase C/DのChat／Speech実行は保存統合の証拠ではない。 |
-| storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信は legacy path を維持し、製品の保存付き送信は未統合。 |
+| R1 / 製品 provider・UI integration | 実MainWindow/ChatPanelの明示opt-in composition/editor wiringを実装済み。[製品接続契約](product-composition.md)、[統合回帰](../tests/test_product_composition.py)。専用store、明示Conversation open、canonical Input receipt/revision、既存Bridge/Speech/AppClose、Qt owner-thread lifetimeを接続する。default persistence sendingはdisabled。自動create/resume、discard/recovery/終了policyは未導入。 |
+| storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信はlegacy pathを維持し、明示opt-in製品compositionではeditor/Qt lifetimeを含む最終barrierへ接続済み。 |
 | R2 / R3 | delete と依存 ticket 不要化／discard consent は未実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | B1 / R5 | marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
 | C1AX | `StartResult` の詳細な typed failure classification／startup・inspection stage は独立した未実装 slice。B1/R5 の具体分岐前に必須だが ticket core の前提ではない。 |
@@ -36,7 +36,7 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 
 storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。C1C receipt には [typed failure facts と physical observation](../app/models/storage_progress.py) を追加した。`SQLITE_PROVEN_NONCOMMIT` という reason だけでは BUSY/LOCKED を証明せず、取得できた numeric SQLite code を別に用いる。C1B の failure surface および C1AX の startup 分類は変更していない。
 
-ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring は後続 slice とし、optional storage-integrated AppClose はその契約を利用する独立 participant とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
+ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring は明示opt-in製品compositionで接続し、optional storage-integrated AppClose はその契約を利用する独立 participant とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
 
 ## Phase C/D の実行基盤
 
@@ -449,7 +449,7 @@ Future adapter の境界は標準 `concurrent.futures.Future` の publication pr
 
 ## 会話操作と切替
 
-[製品 Conversation binding](conversation-binding.md) は既存の明示 open／切替契約を実装する optional primitive である。保存先は検証済み metadata read と受理時の exact selection token から固定し、Conversation 変更・stale load・遅延 callback で置換しない。`MainWindow` の通常送信は legacy path のままで、UI 操作方針や保存付き送信を追加しない。
+[製品 Conversation binding](conversation-binding.md) は既存の明示 open／切替契約を実装する optional primitive である。保存先は検証済み metadata read と受理時の exact selection token から固定し、Conversation 変更・stale load・遅延 callback で置換しない。default `MainWindow` の通常送信はlegacy pathを維持する。明示opt-inのeditor/保存送信は[製品composition](product-composition.md)に従う。
 
 create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。
 
@@ -711,6 +711,6 @@ R3/B1 が未実装の段階では、retry 不可・枯渇、解消できない U
 
 class/module の配置、正確な UI 文言、OS 固有の durable publication 手段、個々の race-test 関数名、内部 helper 名は、別途承認されなければ実装選択である。全 race matrix を逐語転載しないが、上記の順序・結果・数値・状態・物理境界を満たすテストで検証する。
 
-C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiring は後続である。storage-integrated AppClose は optional participant として実装し、default 通常送信への保存統合とは区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
+C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiringは明示opt-in製品compositionで接続済みである。storage-integrated AppClose は optional participant として実装し、default 通常送信への保存統合とは区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
 
 ticket の具象 API/class 配置、non-materialized-data owner の UI/service への配置、typed failure/observation の具象型と通知手段は実装時に定める。inspection-only からの same-session terminalization／limited write recovery は採用せず、導入するなら別 ADR が必要である。これらの未決事項を、既存の正の一意 seq、provider-entry 前の PENDING COMMIT、terminal の一回限りの意味、v1 reason domain、immutable snapshot、物理所有権の緩和に使わない。

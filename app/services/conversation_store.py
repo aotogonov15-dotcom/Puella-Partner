@@ -24,7 +24,8 @@ from time import time_ns
 from typing import Callable, TypeVar
 from uuid import uuid4
 
-from PySide6.QtCore import QStandardPaths, QThread
+from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths, QThread
+from shiboken6 import isValid
 
 from app.models.conversation import Conversation, ConversationId, ConversationState, PersistedTurn, Turn, TurnId, TurnState
 from app.models.conversation_binding import ConversationRead
@@ -2193,6 +2194,7 @@ class ConversationStore:
         self._obligation_generation = 0
         self._obligation_generation_pending = False
         self._thread_returned = False
+        self._qt_dispose_started = False
         self._turn_tracking: dict[str, _TurnTracking] = {}
         # Auxiliary body-free memory. The preallocated attempt/tracking slots
         # below are authoritative even when growing this set fails.
@@ -3707,6 +3709,30 @@ class ConversationStore:
                                    CreateInterpretation.UNRESOLVED, ObservedState.NOT_OBSERVED,
                                    CreateReason.RECOVERY_BLOCKED, WriteStage.PRECHECK))
         return future
+
+    def dispose_qt_resources(self) -> bool:
+        """Physical close後、QThread wrapperをそのQt owner threadで明示回収する。
+
+        Connection/SQL/thread returnの証明はclose/observeが所有する。この操作は
+        それらを代替せず、同じwrapperのDeferredDeleteとreturn lossだけを回収する。
+        """
+        observation = self.observe()
+        if (not observation.physically_closed or observation.pending_physical_work
+                or observation.pending_handoffs or observation.pending_private_retention):
+            raise RuntimeError("storage physical ownership remains")
+        thread = self._thread
+        if thread is None:
+            return True
+        if not isValid(thread):
+            if not self._qt_dispose_started:
+                raise RuntimeError("storage Qt lifetime evidence unavailable")
+            return True
+        if QThread.currentThread() != thread.thread():
+            raise RuntimeError("storage Qt cleanup requires its owner thread")
+        self._qt_dispose_started = True
+        thread.deleteLater()
+        QCoreApplication.sendPostedEvents(thread, QEvent.Type.DeferredDelete)
+        return not isValid(thread)
 
     def close(self) -> None:
         if self._thread is not None and QThread.currentThread() == self._thread:

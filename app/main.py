@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from dataclasses import replace
 
+from PySide6.QtCore import QThread
+
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 
 from app.main_window import MainWindow
@@ -24,6 +26,8 @@ from app.services.character_session_manager import (
     CharacterSessionManager,
 )
 from app.services.tts_service import TtsService
+from app.services.conversation_store import ConversationStore
+from app.services.openai_chat_service import OpenAIChatService
 
 
 def _configure_shutdown(
@@ -31,10 +35,18 @@ def _configure_shutdown(
     window: MainWindow,
     tts_service: TtsService,
     audio_player: AudioPlayer,
+    *,
+    composition=None,
 ) -> AppCloseCoordinator:
     """Compose asynchronous shutdown while the Qt event loop is still alive."""
 
     app.setQuitOnLastWindowClosed(False)
+    shutdown_options = {}
+    product = getattr(window, "persistence_product", None)
+    if product is not None:
+        shutdown_options["persistence"] = product.shutdown
+    if composition is not None:
+        shutdown_options["finalize_qt"] = composition.finalize_qt
     coordinator = AppCloseCoordinator(
         app,
         window,
@@ -42,15 +54,21 @@ def _configure_shutdown(
         playback_queue=window.audio_playback_queue,
         audio_player=audio_player,
         tts_service=tts_service,
+        **shutdown_options,
         parent=app,
     )
     app.aboutToQuit.connect(coordinator.on_about_to_quit)
     return coordinator
 
 
-def _compose_application(
+def compose_application(
     app: QApplication,
     character_profile: CharacterProfile,
+    *,
+    persistence_store: ConversationStore | None = None,
+    chat_service: OpenAIChatService | None = None,
+    tts_service: TtsService | None = None,
+    audio_player: AudioPlayer | None = None,
 ) -> tuple[
     MainWindow,
     AppCloseCoordinator,
@@ -58,19 +76,35 @@ def _compose_application(
     CharacterActivationOrchestrator,
 ]:
     """Build the UNBOUND product graph without starting character work."""
-    tts_service = TtsService(parent=app)
-    audio_player = AudioPlayer(parent=app)
+    if QThread.currentThread() != app.thread():
+        raise ValueError("application composition requires the Qt GUI owner thread")
+    tts_service = tts_service if tts_service is not None else TtsService(parent=app)
+    audio_player = audio_player if audio_player is not None else AudioPlayer(parent=app)
+    if tts_service.thread() != app.thread() or audio_player.thread() != app.thread():
+        raise ValueError("runtime owners must belong to the Qt GUI thread")
 
+    window_options = {}
+    if chat_service is not None:
+        window_options["chat_service"] = chat_service
     window = MainWindow(
         character_profile=character_profile,
         tts_service=tts_service,
         audio_player=audio_player,
+        **window_options,
+        conversation_store=persistence_store,
+        persistence_sending=persistence_store is not None,
     )
+    composition = None
+    if persistence_store is not None:
+        from app.product_composition import ProductComposition
+        composition = ProductComposition(app, window, tts_service, audio_player)
+        window.product_composition = composition
     close_coordinator = _configure_shutdown(
         app,
         window,
         tts_service,
         audio_player,
+        composition=composition,
     )
     session_manager = CharacterSessionManager(tts_service, parent=app)
     activation_orchestrator = CharacterActivationOrchestrator(
@@ -88,7 +122,14 @@ def _compose_application(
         window, character_profile, session_manager, activation_orchestrator,
         close_coordinator,
     )
+    if composition is not None:
+        composition.bind(close_coordinator, session_manager, activation_orchestrator)
     return window, close_coordinator, session_manager, activation_orchestrator
+
+
+# Preserve the existing startup/testing entry point; explicit integrations use
+# the public factory and deliberately supply their storage lifetime owner.
+_compose_application = compose_application
 
 
 def _install_character_selection(

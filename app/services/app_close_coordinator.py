@@ -8,6 +8,7 @@ import logging
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from app.main_window import MainWindow
 from app.services.assistant_speech_pipeline import AssistantSpeechPipeline
@@ -68,14 +69,6 @@ _ALLOWED_TRANSITIONS: dict[AppCloseState, frozenset[AppCloseState]] = {
 }
 
 
-def _qt_schedule_soon(callback: Callable[[], None]) -> None:
-    QTimer.singleShot(0, callback)
-
-
-def _qt_schedule_later(delay_ms: int, callback: Callable[[], None]) -> None:
-    QTimer.singleShot(delay_ms, callback)
-
-
 class AppCloseCoordinator(QObject):
     """Compose owner shutdown surfaces into one safe, exactly-once quit."""
 
@@ -92,6 +85,7 @@ class AppCloseCoordinator(QObject):
         audio_player: AudioPlayer,
         tts_service: TtsService,
         persistence: PersistenceShutdownParticipant | None = None,
+        finalize_qt: Callable[[Callable[[], bool]], bool] | None = None,
         blocked_diagnostic_ms: int = DEFAULT_BLOCKED_DIAGNOSTIC_MS,
         schedule_soon: _ScheduleSoon | None = None,
         schedule_later: _ScheduleLater | None = None,
@@ -105,6 +99,9 @@ class AppCloseCoordinator(QObject):
         self._audio_player = audio_player
         self._tts_service = tts_service
         self._persistence = persistence
+        if finalize_qt is not None and persistence is None:
+            raise ValueError("Qt finalization requires the persistence final barrier")
+        self._finalize_qt = finalize_qt
         if persistence is not None:
             persistence.validate_runtime(pipeline)
         self._persistence_progress_in_progress = False
@@ -116,8 +113,10 @@ class AppCloseCoordinator(QObject):
         self._final_window_closed = False
         self._app_quit_invoked = False
         self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
-        self._schedule_soon_callback = schedule_soon or _qt_schedule_soon
-        self._schedule_later_callback = schedule_later or _qt_schedule_later
+        # QObject context cancels queued callbacks when this lifetime owner is
+        # destroyed. A bare Python singleShot can outlive its native receiver.
+        self._schedule_soon_callback = schedule_soon or self._qt_schedule_soon
+        self._schedule_later_callback = schedule_later or self._qt_schedule_later
 
         self._state = AppCloseState.RUNNING
         self._activation_orchestrator: CharacterActivationOrchestrator | None = None
@@ -189,6 +188,12 @@ class AppCloseCoordinator(QObject):
 
         self._connect_completion_notifications()
         window.close_requested.connect(self.request_close)
+
+    def _qt_schedule_soon(self, callback: Callable[[], None]) -> None:
+        QTimer.singleShot(0, self, callback)
+
+    def _qt_schedule_later(self, delay_ms: int, callback: Callable[[], None]) -> None:
+        QTimer.singleShot(delay_ms, self, callback)
 
     @property
     def state(self) -> AppCloseState:
@@ -769,7 +774,13 @@ class AppCloseCoordinator(QObject):
             return
         self._persistence_progress_in_progress = True
         try:
-            self._persistence.drive()
+            # Final Qt disposal may already have destroyed its timers after
+            # all duties settled. Reobserve rather than invoke an idle native
+            # driver during finalizer caller-return-loss recovery.
+            if isValid(self._persistence):
+                self._persistence.drive()
+            elif not self._persistence.observe().settled:
+                raise RuntimeError("disposed persistence driver has outstanding ownership")
         except Exception:
             self._shutdown_errors["persistence_progress"] = "persistence progress failed"
             self._step_owners["persistence_progress"] = "persistence"
@@ -906,6 +917,13 @@ class AppCloseCoordinator(QObject):
             if not self._persistence_quit_still_ready():
                 self._defer_persistence_quit()
                 return
+            if self._finalize_qt is not None:
+                if not self._finalize_qt(self._persistence_quit_still_ready):
+                    self._defer_persistence_quit()
+                    return
+                if not self._persistence_quit_still_ready():
+                    self._defer_persistence_quit()
+                    return
             self._diagnostic_scheduled = self._retry_scheduled = False
             self._provisional_close_failed = False
             if self._about_to_quit_observed or self._app_quit_invoked:

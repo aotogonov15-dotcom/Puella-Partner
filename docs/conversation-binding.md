@@ -43,7 +43,7 @@ product binding を持つ request に raw `prepare()` を使っても、別 Conv
 
 会話切替/cancel の fence は既存 adapter の provider-entry lock と順序付ける。stop が先なら entry 不可、entry が先なら協調停止と従来の物理回収を行う。typed cause は `conversation_switched` / `character_switched` / `user_cancelled`、binding shutdown は `app_shutdown` へ接続する。既決 semantic winner は変えない。後着 storage/provider completion は捕捉済み元 Conversation にだけ適用し、現在選択から保存先を再取得しない。
 
-`MainWindow` の通常送信から `prepare_bound()` は呼ばない。optional store を注入しても通常送信への persistence wiring は有効化しない。UI/editor の accepted input と保存付き送信の接続、predecessor admission、final 本文 handoff は後続 slice である。
+default `MainWindow` の通常送信から `prepare_bound()` は呼ばない。optional storeだけの注入でも保存送信は有効化しない。[製品opt-in composition](product-composition.md)では、別途明示した構成だけにInput/editor/Bridge/AppCloseを接続する。predecessor、final handoff、保存責任は既存ownerに残す。
 
 ## Shutdown と検証範囲
 

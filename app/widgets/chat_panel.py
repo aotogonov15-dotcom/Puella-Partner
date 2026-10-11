@@ -54,6 +54,7 @@ class ChatPanel(QWidget):
         self._history_render_pending = False
         self._bridge_selection = None
         self._bridge_messages = {}
+        self._persistence_submit: Callable[[], None] | None = None
 
         self._build_ui()
         self._connect_signals()
@@ -156,6 +157,10 @@ class ChatPanel(QWidget):
         if not self._accepts_messages:
             return
 
+        if self._persistence_submit is not None:
+            self._persistence_submit()
+            return
+
         input_text = self.message_input.text()
         input_revision = self._input_revision
         message = input_text.strip()
@@ -191,6 +196,16 @@ class ChatPanel(QWidget):
         """Set the synchronous pre-render submission ownership capture."""
 
         self._submission_owner_capture = capture
+
+    @property
+    def input_revision(self) -> int:
+        return self._input_revision
+
+    def install_persistence_editor(self, submit: Callable[[], None]) -> None:
+        """Choose one explicit composition for this panel's entire lifetime."""
+        if self._persistence_submit is not None:
+            raise ValueError("persistence editor is already installed")
+        self._persistence_submit = submit
 
     def set_submitting(self, is_submitting: bool) -> None:
         """Present response activity without using it as a submit gate."""
