@@ -166,7 +166,7 @@ def test_all_startup_destinations_roundtrip(startup_product, destination):
     assert resumed.s.settings.main_for(resumed.store.store_id, "test").conversation_id == main
 
 
-def test_double_create_stale_navigation_and_input_preservation(startup_product):
+def test_double_create_navigation_warning_and_input_preservation(startup_product):
     entered, release = Event(), Event()
     def hook(event):
         if event == "before_create_commit":
@@ -182,14 +182,13 @@ def test_double_create_stale_navigation_and_input_preservation(startup_product):
     env.window.send_current_message()
     wait_for(lambda: entered.is_set())
     env.s.home()
+    assert env.p.ux.dialog.isVisible() and env.s.page != "home"
+    env.p.ux.continue_button.click()
     release.set()
-    wait_for(lambda: not env.s._jobs)
-    assert env.s.page == "home" and env.p.binding.selection is None
+    wait_for(lambda: env.s.sending_ready and not env.s._jobs)
     assert env.window.message_input.text() == "synthetic retained editor"
     assert env.window.chat_panel.input_revision == revision and not env.provider.calls
     assert rows(env, "SELECT count(*) FROM conversations") == [(1,)]
-    env.s.select_character(env.s.profiles["test"])
-    wait_for(lambda: env.s.sending_ready)
     assert env.window.message_input.text() == "synthetic retained editor"
 
 
@@ -391,6 +390,12 @@ def test_same_character_switch_fences_late_provider_result_and_keeps_accepted_ta
         intent = submitted[0]  # exact admission evidence survives editor acknowledgement
         wait_for(entered.is_set)
         env.s.open_saved(ConversationRef(env.store.store_id, "test", sub))
+        assert env.p.binding.selection is intent.selection and env.p.ux.dialog.isVisible()
+        env.p.ux.continue_button.click()
+        # The product preflight refuses this unresolved switch. Exercise the
+        # existing lower-level fence separately; it still pins accepted data.
+        env.s._navigate_conversation(env.s.profiles["test"],
+            ConversationRef(env.store.store_id, "test", sub), activation)
         wait_for(lambda: env.s.sending_ready)
         selection = env.p.binding.selection
         assert env.window.chat_activation is activation and intent.activation is activation
@@ -604,24 +609,25 @@ def test_initial_commit_wait_retains_draft_and_prevents_provider(startup_product
     assert env.p.admission.draft.submission.user_text == "synthetic latest draft"
 
 
-def test_history_render_reentry_does_not_reopen_old_selection_or_clear_input(startup_product, monkeypatch):
+def test_history_render_reentry_warns_on_navigation_and_keeps_new_input(startup_product, monkeypatch):
     env = startup_product()
     main = create_main(env)
     env.s.home()
-    env.window.message_input.setText("synthetic newer editor")
     original = env.window.chat_panel.apply_saved_history
     fired = []
     def render(selection, page, display):
         result = original(selection, page, display)
         if not fired:
             fired.append(True)
+            env.window.message_input.setText("synthetic newer editor")
             env.s.character_selection()
         return result
     monkeypatch.setattr(env.window.chat_panel, "apply_saved_history", render)
     env.s.select_character(env.s.profiles["test"])
     wait_for(lambda: bool(fired) and not env.s._jobs)
-    assert env.s.page == "characters" and env.p.binding.selection is None
-    assert not env.s.sending_ready and not env.provider.calls
+    assert env.p.ux.dialog.isVisible()
+    assert env.p.binding.selection.conversation.conversation_id == main
+    assert env.s.sending_ready and not env.provider.calls
     assert env.window.message_input.text() == "synthetic newer editor"
     assert env.s.settings.main_for(env.store.store_id, "test").conversation_id == main
 
@@ -713,8 +719,11 @@ def test_history_render_return_loss_has_explicit_retry_and_no_duplicate(startup_
     env.window.message_input.setText("synthetic saved history")
     env.window.send_current_message()
     wait_for(lambda: rows(env) and rows(env)[0][1] == "SUCCEEDED"
-             and not env.p.adapter.observe_shutdown().progress_pending)
+             and not env.p.adapter.observe_shutdown().progress_pending
+             and not env.p.ux.snapshot().needs_attention)
+    assert not env.p.ux.snapshot().needs_attention, (env.p.ux.snapshot(), env.p.admission.observe(), env.p.core.observe())
     env.s.home()
+    assert env.s.page == "home"
     original = env.window.chat_panel.apply_saved_history
     failed = []
     def lost(selection, page, display):

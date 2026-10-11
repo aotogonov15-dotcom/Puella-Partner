@@ -158,3 +158,15 @@ class UnsavedTurnData:
 class UnsavedDataReceipt:
     owner_session_id: str
     ticket: TurnTicket
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedTurnBody:
+    """Private recovery projection; no write, discard or execution authority."""
+
+    ticket: TurnTicket
+    user_text: str = field(repr=False)
+    assistant_text: str | None = field(repr=False)
+    result_unknown: bool
+    save_failed: bool
+    retry_pending: bool

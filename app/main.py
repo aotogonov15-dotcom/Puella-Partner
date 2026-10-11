@@ -217,6 +217,8 @@ def _install_character_selection(
         if startup is not None:
             startup.select_character(profile, text_only=text_only)
             return
+        if window.persistence_product is not None and not window.persistence_product.ux.allow_navigation():
+            return
         selected = (
             replace(profile, voice=None, voice_profile_id=None, character_lora=None)
             if text_only

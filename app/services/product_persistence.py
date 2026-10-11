@@ -34,6 +34,8 @@ class ProductPersistence(QObject):
             PersistenceShutdownRegistration(self.core, self.adapter, self.admission, self.bridge)
         ], parent=self)
         self._detached = False
+        from app.services.unsaved_data_ux import UnsavedDataUX
+        self.ux = UnsavedDataUX(self)
 
     @staticmethod
     def voice_for_request(request):
@@ -55,6 +57,7 @@ class ProductPersistence(QObject):
         if not self.shutdown.observe().settled or not self.editor.settled:
             raise RuntimeError("product ownership remains")
         self.editor.detach()
+        self.ux.detach()
         self.window.chat_panel.set_submission_owner_capture(None)
         try:
             self.window.chat_panel.message_submitted.disconnect(self.window._on_owned_message_submitted)

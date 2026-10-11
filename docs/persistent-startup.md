@@ -1,5 +1,8 @@
 # 永続起動・メインチャット・起動先設定
 
+後続のB1/R3 [未保存本文保護](unsaved-data-protection.md)で、製品navigationとuser closeの
+preflight、本文確認・コピーを追加した。起動設定、create/readの責任と物理終了契約は維持する。
+
 ## 現行mainの棚卸し
 
 基点は `2010e4007d18e1ecdabbcd5dce1ec3fde3d6b4db`。ADR-0001〜0006とarchitectureを維持する。

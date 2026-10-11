@@ -268,6 +268,27 @@ class InputAdmissionOwner:
     def draft(self) -> InputIntent | None:
         return self._draft
 
+    def protected_inputs(self) -> tuple[InputIntent, ...]:
+        """Read exact draft/accepted custody, including handoff return loss.
+
+        Prepared requests are projected by the core instead. No resubmission,
+        acknowledgement or recipient transfer is performed here.
+        """
+        self._thread()
+        intents = []
+        if self._draft is not None:
+            intents.append(self._draft)
+        records = (*self._records, *self._unsaved, *((self._held,) if self._held is not None else ()))
+        for record in records:
+            execution = record.execution
+            if execution is not None and execution.retired:
+                continue
+            if execution is None or (execution.ticket is None
+                                     and self.adapter.owner.ticket_for_request(record.request) is None):
+                intents.append(record.intent)
+        intents.extend(data.accepted.intent for data in self.unsaved_owner.retained())
+        return tuple(dict.fromkeys(intents))
+
     def capture(self, submission: ChatSubmission, activation: ActivationAttempt | None,
                 selection: ConversationSelection | None) -> InputIntent:
         self._thread()

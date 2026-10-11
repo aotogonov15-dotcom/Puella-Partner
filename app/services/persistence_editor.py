@@ -71,6 +71,15 @@ class PersistenceEditor(QObject):
                 and not self._late_shutdown_values
                 and not self._pending and not self._active and not self._acking)
 
+    def retained_values(self):
+        """Recovery-only reads. Closed revisions remain owned after native clear."""
+        self._thread()
+        values = [(self._revision, self._text)] if self._text else []
+        if self._shutdown_text:
+            values.append((None, self._shutdown_text))
+        values.extend(self._late_shutdown_values)
+        return tuple(dict.fromkeys(values))
+
     def latch_shutdown(self):
         self._thread()
         if not self._closed:

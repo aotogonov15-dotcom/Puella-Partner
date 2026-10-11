@@ -102,6 +102,12 @@ WindowsユーザーのLocal data領域を既存Storage契約で検証し、ホ�
 初回メインチャットは明示作成が必要です。「画面→起動先」でアプリ全体の設定を保存します。
 通常の引数なし起動は従来のlegacy送信で、default保存付き送信はdisabledのままです。
 
+明示永続経路では[未保存本文の保護と安全な終了UX](docs/unsaved-data-protection.md)を利用できます。
+未保存内容があるclose・画面切替では警告し、本文を確認・コピーできます。終了開始前は
+「このまま会話を続ける」で入力を保ちます。保存retryは既存の安全条件内だけで行い、UNKNOWNを
+無条件に再送しません。終了開始後の再開、不可逆discard、強制終了・再起動後の未保存本文復旧は
+提供していません。保存責任が解消しない場合は本文を保持して終了を待ちます。
+
 実MainWindow/ChatPanelの保存対応は[明示opt-in composition](docs/product-composition.md)で利用できます。
 `app.main.compose_application(app, profile, persistence_store=store)` に専用storeとそのclose責任を渡し、
 CharacterとLIVE Conversationを明示選択して送信します。factoryはstore start/create/open/resumeを行いません。

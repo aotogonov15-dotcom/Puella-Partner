@@ -478,6 +478,9 @@ class MainWindow(QMainWindow):
             return  # finalizer recovery still observes the retained Python owners
 
         if state == "blocked" and blocking_owners:
+            if self.persistence_product is not None:
+                self.statusBar().showMessage("保存または処理の終了を待っています。未保存の内容を確認できます。")
+                return
             owners = ", ".join(blocking_owners)
             self.statusBar().showMessage(
                 f"終了処理がまだ完了していません: {owners}"
@@ -495,7 +498,14 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
-        self.close_requested.emit()
+        self.request_safe_close()
+
+    def request_safe_close(self):
+        """User close preflight; direct coordinator calls retain their authority."""
+        if self.persistence_product is not None and self.persistence_product.ux.close is not None:
+            self.persistence_product.ux.request_close()
+        else:
+            self.close_requested.emit()
 
     @tracks_quiescence
     def request_chat_stop(self) -> bool:
@@ -562,7 +572,8 @@ class MainWindow(QMainWindow):
                 and (startup is None or not self._is_closing or startup.settled)
                 and (composition is None or composition.callback_frames == 0)
                 and (self.persistence_product is None or not self._is_closing
-                     or self.persistence_product.editor.settled)
+                     or (self.persistence_product.editor.settled
+                         and not self.persistence_product.ux.callback_frames))
                 and (self._conversation_binding is None
                      or not self._conversation_binding.observe().pending_loads)
                 and self._chat_executor_settled())

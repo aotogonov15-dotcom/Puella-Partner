@@ -177,6 +177,8 @@ class PersistentStartup(QObject):
     def home(self):
         if self._closing:
             return
+        if not self.window.persistence_product.ux.allow_navigation():
+            return
         self._navigation = None
         self._suspend()
         if self._navigation is not None or self._closing:
@@ -188,6 +190,8 @@ class PersistentStartup(QObject):
     @_action
     def character_selection(self):
         if self._closing:
+            return
+        if not self.window.persistence_product.ux.allow_navigation():
             return
         self._navigation = None
         self._suspend()
@@ -213,7 +217,7 @@ class PersistentStartup(QObject):
         actions = [("キャラクター選択に戻る", self.character_selection)]
         if retry is not None:
             actions.insert(0, ("再試行", retry))
-        actions.append(("安全に終了", self.close.request_close))
+        actions.append(("安全に終了", self.window.request_safe_close))
         self._present("開けませんでした", message + "\n入力は保持されています。", actions)
 
     def _settings_job(self, kind, nav=None, *args):
@@ -236,6 +240,8 @@ class PersistentStartup(QObject):
     def select_character(self, profile, *, text_only=True, ref=None):
         self._thread()
         if self._closing:
+            return
+        if not self.window.persistence_product.ux.allow_navigation():
             return
         if (self.settings is None or self.store.phase is not StoragePhase.READY
                 or self.profiles.get(profile.character_id) is not profile):
@@ -275,6 +281,8 @@ class PersistentStartup(QObject):
     def open_saved(self, ref):
         """Explicit secondary route. Never designates an existing row as main."""
         if self._closing:
+            return
+        if not self.window.persistence_product.ux.allow_navigation():
             return
         profile = self.profiles.get(ref.character_id)
         activation = self._reusable_activation(ref.character_id)

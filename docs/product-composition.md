@@ -4,6 +4,9 @@ ADR-0001〜0006、Binding/Input/Execution/Bridge/AppClose契約を変更せず�
 ChatPanelから保存対応ownerを使う明示opt-in compositionを提供する。
 default `python -m app.main` はlegacy送信のままで、保存付き送信はdisabled。
 
+B1/R3の[未保存本文保護・部分的なsafe close UX](unsaved-data-protection.md)を追加した。
+以下のowner/editor/Qt寿命契約を維持し、未実装discard/recoveryは同文書の境界に従う。
+
 上位の[永続起動製品経路](persistent-startup.md)は明示`--persistent` /
 `compose_persistent_application`でStorage start、mainの明示作成・再開、4起動先設定を提供する。
 以下のcaller-started低水準factoryの契約とdefault非保存は維持する。

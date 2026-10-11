@@ -25,6 +25,7 @@ class ProductComposition(QObject):
 
     def bind(self, close, sessions, orchestrator):
         self.close, self.sessions, self.orchestrator = close, sessions, orchestrator
+        self.persistence.ux.bind_close(close)
         # Strong references survive close(), cyclic GC and lost notifications.
         window = self.window
         self._targets = (window,)
@@ -47,6 +48,8 @@ class ProductComposition(QObject):
         window = self.window
         activation = window.chat_activation
         if self.close.is_closing or activation is None:
+            return
+        if not self.persistence.ux.allow_navigation():
             return
         value, accepted = QInputDialog.getText(window, "保存する会話", "Conversation ID")
         if not accepted:

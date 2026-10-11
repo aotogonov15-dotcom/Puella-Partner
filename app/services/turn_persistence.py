@@ -29,7 +29,7 @@ from app.models.conversation_terminal import (
 from app.models.persistence import (
     AcceptedFinalReply, FinalReplyReceipt, LogicalOutcome, Materialization, PersistenceBlock, PersistenceObservation,
     PersistenceOperation, PersistenceProgress, PreparationFailure, ProviderFailure,
-    StopCause, TerminalDecision, TicketObservation, TurnTicket, UnsavedDataReceipt, UnsavedTurnData,
+    StopCause, TerminalDecision, TicketObservation, TurnTicket, UnsavedDataReceipt, UnsavedTurnData, RetainedTurnBody,
 )
 from app.models.storage_progress import StorageEvidenceMismatch as _EvidenceMismatch, TurnAttemptObservation, WriteFailureCategory
 from app.models.turn_evidence import (
@@ -120,6 +120,10 @@ class NonMaterializedDataOwner:
     def retained(self, ticket: TurnTicket) -> UnsavedTurnData:
         with self._lock:
             return self._data[ticket][0]
+
+    def retained_data(self) -> tuple[UnsavedTurnData, ...]:
+        with self._lock:
+            return tuple(data for data, _receipt in self._data.values())
 
     def observe(self) -> tuple[int, int]:
         with self._lock:
@@ -367,6 +371,32 @@ class TurnPersistenceOwner:
     def terminal_payload(self, ticket: TurnTicket) -> TerminalTurnCommand | None:
         with self._lock:
             return self._record(ticket).terminal_command
+
+    def retained_bodies(self) -> tuple[RetainedTurnBody, ...]:
+        """Read current unsaved canonical bodies without advancing/acknowledging.
+
+        Presentation acknowledgement never substitutes for terminal COMMIT.
+        Recipient retention remains visible after NOT_MATERIALIZED retirement.
+        """
+        with self._lock:
+            bodies = {}
+            for record in self._tickets.values():
+                if record.data is None or (record.outcome is LogicalOutcome.TERMINAL_COMMITTED
+                                           and record.block is not PersistenceBlock.EVIDENCE_MISMATCH):
+                    continue
+                operations = (record.initial, record.terminal)
+                bodies[record.ticket] = RetainedTurnBody(
+                    record.ticket, record.data.initial_command.user_text,
+                    record.terminal_command.assistant_text if record.terminal_command is not None else None,
+                    any(op.reconciliation_required for op in operations),
+                    record.block is not None,
+                    any(op.retry_at is not None for op in operations),
+                )
+            for recipient in self._data_owners:
+                for data in recipient.retained_data():
+                    bodies.setdefault(data.ticket, RetainedTurnBody(
+                        data.ticket, data.initial_command.user_text, None, False, True, False))
+            return tuple(bodies.values())
 
     def snapshot_for(self, ticket: TurnTicket, request_owner: object) -> ChatContextSnapshot | None:
         """Data bound to the accepted exact request; this is no entry permit."""

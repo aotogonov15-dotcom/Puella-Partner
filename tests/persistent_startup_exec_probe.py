@@ -112,6 +112,13 @@ def run(mode, directory, settings_path=None, gate=False):
             old_speech_id = window.speech_pipeline.current_interaction_id
             assert old_speech_id is not None and window.speech_available
             startup.open_saved(ConversationRef(store.store_id, "test", sub_id))
+            assert window.persistence_product.ux.dialog.isVisible()
+            window.persistence_product.ux.continue_button.click()
+            # B1 product preflight now refuses this save-pending navigation.
+            # Retain the independent callback/fence physical-cleanup probe at
+            # the lower-level navigation boundary, using the exact activation.
+            startup._navigate_conversation(startup.profiles["test"],
+                ConversationRef(store.store_id, "test", sub_id), window.chat_activation)
             assert voice_identity() == voice_before
             assert window.chat_activation is voice_before[0]
             window.speech_pipeline.feed_delta(old_speech_id, "stale synthetic speech callback")
