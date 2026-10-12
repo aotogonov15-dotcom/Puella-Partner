@@ -47,6 +47,11 @@ default `MainWindow` の通常送信から `prepare_bound()` は呼ばない。o
 
 ## Shutdown と検証範囲
 
+Navigationからの`open/clear`は任意の`expected: BindingNavigationState`を受け付け、Owner lock内で
+実generation/load/selection/shutdownとの一致を検証する。MainWindowのopenはcleanup帰還のexact
+clear identityを期待値に使い、cleanup callbackで設置された最新Bindingを上書きしない。
+このsnapshotは不活性な更新前提であり、request/selection authorityや本文所有権を増やさない。
+
 cancel/clear/shutdown は accepted read Future を cancel/drop せず、stale completion を回収する。MainWindow の Chat quiescence はその pending load を含む。binding observation の settled は metadata の回収と失効だけの証拠であり、storage QThread の実帰還、Chat executor receipt、ticket 解消の代替ではない。
 
 read job は既存 `ConversationStore.observe()` の queue/active physical work に含まれる。store/adapter を使う composition は従来の `PersistenceShutdownParticipant` と AppClose barrier にも接続する必要がある。binding owner と MainWindow は supplied store の physical close を所有しない。shutdown 後の late read から選択や実行を復活させない。

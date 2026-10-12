@@ -238,28 +238,32 @@ class MainWindow(QMainWindow):
             return
         # Revoke the exact old binding before callback-capable Input/Speech
         # cleanup. A reentrant newer navigation must not be cleared afterward.
-        cleared = self._conversation_binding.clear()
+        expected = self._conversation_binding.navigation_identity
         if self.persistence_product is not None:
-            cleared = self.persistence_product.bridge.selection_changed()
+            cleared = self.persistence_product.bridge.selection_changed(expected=expected)
+        else:
+            cleared = self._conversation_binding.clear(expected=expected)
         self._refresh_chat_panel_state()
         return cleared
 
     @tracks_quiescence
-    def open_conversation(self, conversation_id: ConversationId, *, character_id: str) -> ConversationLoad:
+    def open_conversation(self, conversation_id: ConversationId, *, character_id: str,
+                          expected=None) -> ConversationLoad:
         """Explicit product primitive; selection never creates runtime authority."""
         owner = self._conversation_binding
         if owner is None:
             raise ValueError("Conversation store was not explicitly supplied")
+        expected = expected or owner.navigation_identity
         records = tuple(self._chat_records.values())
         if self.persistence_product is not None:
-            self.persistence_product.bridge.selection_changed()
+            expected = self.persistence_product.bridge.selection_changed(expected=expected)
         speech = self._speech_pipeline
         if speech is not None and self.persistence_product is None:
             # Pure Speech fence precedes the callback-capable metadata read.
             # Its owner retains old exact cleanup even after Chat retirement.
             speech.fence_interactions(reason="conversation_switched")
         try:
-            load = owner.open(conversation_id, character_id=character_id)
+            load = owner.open(conversation_id, character_id=character_id, expected=expected)
         finally:
             # The binding fence precedes callback-capable physical cleanup.
             # Reentrant new Chat/Speech is outside the captured old targets.

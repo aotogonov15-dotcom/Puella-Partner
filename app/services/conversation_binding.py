@@ -138,6 +138,11 @@ class ConversationBindingOwner:
                         return None
             return selection
 
+    def _navigation_matches_locked(self, expected):
+        return (type(expected) is BindingNavigationState and type(expected.generation) is int
+                and expected.generation == self._generation and expected.load is self._load
+                and expected.selection is self._selection and expected.shutdown is self._shutdown)
+
     def _invalidate_locked(self, cause: StopCause = StopCause.CONVERSATION_SWITCHED) -> None:
         if type(cause) is not StopCause:
             raise TypeError("selection stop cause must be typed")
@@ -150,11 +155,14 @@ class ConversationBindingOwner:
             binding.fence.revoke(cause=cause, shutdown=self._shutdown)
         self._active.clear()
 
-    def open(self, conversation_id: ConversationId, *, character_id: str) -> ConversationLoad:
+    def open(self, conversation_id: ConversationId, *, character_id: str,
+             expected: BindingNavigationState | None = None) -> ConversationLoad:
         """Explicit open only; create receipts are never a selection shortcut."""
         if type(conversation_id) is not ConversationId or not isinstance(character_id, str) or not character_id:
             raise ValueError("exact ConversationId and nonempty CharacterId required")
         with self._lock:
+            if expected is not None and not self._navigation_matches_locked(expected):
+                raise ValueError("Conversation binding changed before open commit")
             if self._shutdown:
                 raise ValueError("Conversation binding admission is closed")
             self._invalidate_locked()
@@ -303,8 +311,11 @@ class ConversationBindingOwner:
                 object.__setattr__(load, "_state", ConversationLoadState.CANCELLED)
             # Never cancel/drop an accepted storage Future or infer its return.
 
-    def clear(self, cause: StopCause = StopCause.CHARACTER_SWITCHED) -> BindingNavigationState:
+    def clear(self, cause: StopCause = StopCause.CHARACTER_SWITCHED, *,
+              expected: BindingNavigationState | None = None) -> BindingNavigationState:
         with self._lock:
+            if expected is not None and not self._navigation_matches_locked(expected):
+                raise ValueError("Conversation binding changed before clear commit")
             self._invalidate_locked(cause)
             self._load = None
             return self.navigation_identity  # own invalidation, before caller callbacks

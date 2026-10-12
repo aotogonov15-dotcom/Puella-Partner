@@ -132,10 +132,47 @@ authority失効時の明示復帰は「画面 → 保持した入力の会話を
 未保存editorを表示中のmain未作成状態では、「画面 → メインチャットを作成」も同じ明示
 create操作に合流する。本文の自動送信、accepted保存先変更、UNKNOWN write retryは行わない。
 詳細は[未保存本文保護の状態遷移](unsaved-data-protection.md#終了切替再入)を参照する。
-履歴render/return lossは同じselection/pageを保持して明示再試行できる。
+履歴render失敗は同じselection/pageを保持して明示再試行できる。
 未保存editorのraw本文/revision、draft/held、accepted保存先、旧Speech/Playback cleanupは既存契約を維持する。
 
+### Navigationのcommit・副作用・表示確認
+
+Navigation intentは世代付きで公開し、段階（Character準備、metadata open、history、render、
+Settings確認、ready、read失敗、明示復帰）と実際のjobを別に保持する。最後の確認済み復帰先は
+不活性なstore/Character/Conversation参照であり、selectionや実行authorityではない。
+共通の復旧はOwnerの最新状態から`_NavigationPlan`を決定し、その観測が有効な場合だけ副作用を実行する。
+表示・read開始から戻ったらNavigation世代と実Bindingを再観測する。同期callbackが変更した
+最新Bindingや後続intentを古い処理で上書きしない。1 frameの復旧は最大4 stepとし、継続的に
+状態を変更するcallbackでも再帰loopを作らず、既存progress timerで次の観測を行う。
+
+Bindingの`open/clear(expected=...)`はOwner lock内で期待状態を照合する。MainWindowは
+Input/Speech cleanupが返したclear identityを次のopenに渡す。cleanup中に設置された新しい
+Bindingがあれば旧openは拒否し、その最新loadをStartupが採用する。selectionを二重clearしない。
+accepted InputやTurnの保存先・停止・回収責任は既存Ownerに残る。
+新規Navigationの本文preflightと、受付済みCharacter/createの継続は分ける。Characterの引継ぎが
+成立した段階では実Bindingが空の場合だけ、準備処理自身の失効後の状態を次のopenの前提として捕捉する。
+
+`_ViewConfirmation`はNavigation世代、exact Binding/selection/Activation/history、表示revisionを
+結び付ける。履歴modelの受理とnative render、Settings確認、chat画面が揃って初めて送信可能になる。
+副作用実行中、stackの表示変更中、Bindingと表示確認の不一致時はbuttonとeditor送信入口を閉じる。
+editorはcaptureの前後で同じ表示確認を検証する。単なる本文保持やchat画面の可視性はREADY証拠ではない。
+
+表示用readは呼出し前に`ProductReadSubmission`（store/session/read ID、対象、Future）を確保し、
+Startup jobに保持する。queue appendが受付境界で、`accepted`を公開してからreturnする。
+受付後のreturn lossでは同じFutureを回収し、再submitしない。queue publicationのreturn lossも
+同じ受付済みjobをwakeする。受付前の確定失敗は待機を終え、Storage READYなら明示復帰から
+新しいsubmissionでretryできる。受付済みの同一submissionの再呼出しはそのFutureへ合流する。
+stale結果も回収するが、最新履歴・表示確認・送信許可・Settings記録には反映しない。
+Future完了はstorageの物理帰還を証明せず、既存AppClose barrierが実job・Settings帰還・native cleanupを待つ。
+shutdown後は新規Navigation/read/reactivationを許可せず、受付済みreadの回収だけを継続する。
+
 ## 検証・未実装範囲
+
+`test_navigation_state_consistency.py`の隔離実MainWindow/Qt event loop回帰は、最終signal、modal
+accept/cancel、cleanup、復旧表示のBinding差替え、A→B→A、history受付前失敗・受付後return loss・
+queue return loss、結果到着前後の失効、明示retry中の再入、未完readとのAppClose競合を検証する。
+継続可能なケースはfake provider呼出し回数、exact ConversationへのSUCCEEDED保存件数、Settingsの
+最新参照まで確認する。保持本文のあるcloseケースの強制teardownはテスト隔離専用で、安全終了保証ではない。
 
 `test_persistent_startup.py`は実Qt MainWindow、fake provider、temporary SQLite/INIで
 4起動先、main/sub、二重create、stale navigation、callback再入、初回保存待ち/draft、

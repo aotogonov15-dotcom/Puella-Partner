@@ -17,6 +17,12 @@ import pytest
     "create_draft",
     "preexisting_rebind", "preexisting_clear",
     "nested_home",
+    "recovery_rebind", "view_aba", "recovery_home", "recovery_characters",
+    "cleanup_rebind", "open_cleanup_rebind",
+    "read_return_loss", "read_raise", "read_future_fail", "read_queue_loss",
+    "read_stale_before", "read_stale_after", "read_retry_rebind", "read_close",
+    "read_join", "send_capture_view",
+    "read_retry_action_rebind",
 ])
 def test_cancelled_navigation_remains_sendable_and_saves_exact_target(tmp_path, mode):
     result = subprocess.run([
@@ -26,5 +32,5 @@ def test_cancelled_navigation_remains_sendable_and_saves_exact_target(tmp_path, 
     assert result.returncode == 0, (mode, result.returncode, result.stdout, result.stderr)
     facts = json.loads(result.stdout.strip().splitlines()[-1])
     assert facts["checked"] and not facts["errors"], facts
-    if mode not in ("final_close", "modal_close"):
+    if mode not in ("final_close", "modal_close", "read_close", "recovery_home", "recovery_characters"):
         assert facts["sent"], "editor/display retention alone is not recovery"

@@ -114,6 +114,12 @@ class ChatPanel(QWidget):
         self._render_history()
         return self._bridge_selection is selection and not self.bridge_render_pending
 
+    def saved_history_current(self, selection, page) -> bool:
+        """Observation only: accepted model plus completed native projection."""
+        return (page is not None and self._bridge_selection is selection
+                and (selection, page.metadata.read_id) in self._saved_pages
+                and not self.bridge_render_pending)
+
     def apply_bridge_presentation(self, projection: ChatPresentation) -> bool:
         """Exact request-keyed replacement survives render/caller return loss."""
         if (type(projection) is not ChatPresentation or projection.selection is not self._bridge_selection

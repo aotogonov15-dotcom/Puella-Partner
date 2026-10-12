@@ -48,6 +48,7 @@ class _Navigation:
     recovery_view: bool = False
     checkpoint: object = field(default=None, repr=False)
     previous: object = field(default=None, repr=False)
+    binding: object = field(default=None, repr=False)
 
 
 @dataclass(eq=False)
@@ -66,6 +67,32 @@ class _ResumeTarget:
     profile: CharacterProfile
     text_only: bool
     ref: ConversationRef
+
+
+@dataclass(frozen=True)
+class _Effect:
+    generation: int
+    navigation: _Navigation | None
+    binding: object
+
+
+@dataclass(frozen=True)
+class _ViewConfirmation:
+    effect: _Effect
+    selection: ConversationSelection
+    activation: ActivationAttempt
+    history: ConversationHistoryRead
+    view_revision: int
+
+
+@dataclass(frozen=True)
+class _NavigationPlan:
+    """Decision only; execution never uses an unvalidated old observation."""
+    effect: _Effect
+    kind: str
+    target: _ResumeTarget | None = None
+    activation: ActivationAttempt | None = None
+    selection: ConversationSelection | None = None
 
 
 def _action(method):
@@ -101,7 +128,11 @@ class PersistentStartup(QObject):
         self._start_result = None
         self._jobs = []
         self._unowned_receipts = []
-        self._navigation = None
+        self._generation = 0
+        self._nav = None
+        self._view_revision = 0
+        self._view_confirmation = None
+        self._effect_depth = 0
         self._ready = False
         self._closing = False
         self._routed = False
@@ -118,6 +149,7 @@ class PersistentStartup(QObject):
         self.panel = StartupPanel(self.stack)
         self.stack.addWidget(self.panel)
         self.stack.addWidget(self.chat_page)
+        self.stack.currentChanged.connect(self._view_changed)
         window.setCentralWidget(self.stack)
         window.persistent_startup = self
         window.product_composition._selection_action.setText("別のConversationを開く…")
@@ -168,12 +200,80 @@ class PersistentStartup(QObject):
     @property
     def sending_ready(self):
         nav = self._navigation
+        view = self._view_confirmation
         return (self._ready and not self._closing and nav is not None
+                and not self._effect_depth and not self.close.is_closing
+                and view is not None and self._effect_current(view.effect)
+                and view.view_revision == self._view_revision
+                and self.stack.currentWidget() is self.chat_page
+                and view.selection is nav.selection and view.activation is nav.activation
+                and view.history is nav.history
+                and self.window.chat_panel.saved_history_current(nav.selection, nav.history)
                 and self.store.phase is StoragePhase.READY
                 and self.window.chat_activation is nav.activation
                 and self.window.activation_coordinator.current is nav.activation
                 and self.window.conversation_binding.selection is not None
                 and self.window.conversation_binding.selection is getattr(nav, "selection", None))
+
+    @property
+    def _navigation(self):
+        return self._nav
+
+    @_navigation.setter
+    def _navigation(self, nav):
+        self._generation += 1  # includes nested HOME -> HOME
+        self._nav = nav
+        self._view_confirmation = None
+
+    def _view_changed(self, _index):
+        self._view_revision += 1
+        self._view_confirmation = None
+
+    def _effect(self):
+        return _Effect(self._generation, self._navigation, self.window.conversation_binding.navigation_identity)
+
+    def _effect_current(self, effect):
+        return (not self._closing and not self.close.is_closing
+                and effect.generation == self._generation and effect.navigation is self._navigation
+                and effect.binding == self.window.conversation_binding.navigation_identity)
+
+    def _run_effect(self, effect, callback):
+        """Close send entry across all callback-capable view/read effects."""
+        if not self._effect_current(effect):
+            return False, None
+        self._effect_depth += 1
+        try:
+            self.window._refresh_chat_panel_state()
+            if not self._effect_current(effect):
+                return False, None
+            result = callback()
+        finally:
+            self._effect_depth -= 1
+            self.window._refresh_chat_panel_state()
+        return self._effect_current(effect), result
+
+    def capture_send_view(self):
+        """Inert confirmation token; never a Conversation/request authority."""
+        return self._view_confirmation if self.sending_ready else None
+
+    def send_view_current(self, view):
+        return view is not None and view is self._view_confirmation and self.sending_ready
+
+    def _view(self, widget):
+        current, _ = self._run_effect(self._effect(), lambda: self.stack.setCurrentWidget(widget))
+        return current
+
+    def _confirm_view(self, nav):
+        if (self._current(nav) and nav.stage == "ready"
+                and self.stack.currentWidget() is self.chat_page
+                and self.window.conversation_binding.selection is nav.selection
+                and self.window.chat_panel.saved_history_current(nav.selection, nav.history)):
+            effect = self._effect()
+            self._view_confirmation = _ViewConfirmation(effect, nav.selection,
+                nav.activation, nav.history, self._view_revision)
+            self.window._refresh_chat_panel_state()
+            return self._effect_current(effect)
+        return False
 
     @property
     def settled(self):
@@ -223,103 +323,118 @@ class PersistentStartup(QObject):
         elif self._resume_target is None:
             self._resume_target = self._target(nav)
 
-    def reconcile_navigation(self):
-        """Project latest owner state into a usable continuation, idempotently.
+    def _plan_navigation(self):
+        """Observe existing Owners, then decide without mutating the view."""
+        effect = self._effect()
+        nav, identity = effect.navigation, effect.binding
+        attention = self.window.persistence_product.ux.snapshot().needs_attention
+        target = self._target(nav) or self._resume_target
+        if self._closing or self.close.is_closing:
+            return _NavigationPlan(effect, "closing" if attention else "keep")
+        selection = self.window.conversation_binding.selection
+        load = identity.load
+        if load is not None:
+            if load.state not in (ConversationLoadState.LOADING, ConversationLoadState.READY):
+                return _NavigationPlan(effect, "recover" if attention or nav is not None and nav.recovery_view else "keep",
+                                       self._resume_target or target)
+            activation = self._reusable_activation(load.character_id)
+            matches = (nav is not None and nav.ref is not None and nav.load is load
+                       and nav.ref.character_id == load.character_id
+                       and nav.ref.conversation_id == load.conversation_id
+                       and nav.activation is activation and activation is not None)
+            if matches:
+                if nav.stage in ("read_failed", "render_failed"):
+                    return _NavigationPlan(effect, "recover_read", target, activation, selection)
+                return _NavigationPlan(effect, "show" if attention else "keep", target, activation, selection)
+            profile = self.profiles.get(load.character_id)
+            if profile is not None:
+                mode = target.text_only if target is not None and target.ref.character_id == load.character_id else True
+                target = _ResumeTarget(profile, activation.plan.is_text_only if activation is not None else mode,
+                    ConversationRef(self.store.store_id, load.character_id, load.conversation_id))
+                if activation is not None:
+                    return _NavigationPlan(effect, "adopt", target, activation, selection)
+        else:
+            if nav is not None and nav.stage in (
+                    "character", "catalogue", "missing_main", "reserving_main", "creating"):
+                return _NavigationPlan(effect, "show" if attention else "keep", target)
+            if not attention and (nav is None or nav.ref is None or nav.stage in ("failed", "render_failed", "read_failed")):
+                return _NavigationPlan(effect, "keep")
+            activation = self._reusable_activation(target.ref.character_id) if target is not None else None
+            if (target is not None and activation is not None and self.store.phase is StoragePhase.READY
+                    and self.settings is not None):
+                return _NavigationPlan(effect, "reopen", target, activation)
+        return _NavigationPlan(effect, "recover", target)
 
-        The same contract covers rejected preflight, modal cancel/return,
-        post-commit notification and async read progress. Old selections are
-        never revived. A new Binding is adopted, a clear is independently read
-        again, and missing runtime authority requires an explicit exact resume.
+    def reconcile_navigation(self):
+        """Bounded convergence through validated effects, never recursive replay.
+
+        Every effect return is reobserved. A continually mutating callback leaves
+        send closed and the next existing progress tick observes it afresh.
         """
         self._thread()
         if self._reconciling or not isValid(self.window):
             return
         self._reconciling = True
         try:
-            attention = self.window.persistence_product.ux.snapshot().needs_attention
-            if self._closing or self.close.is_closing:
-                if attention:
+            for _ in range(4):
+                plan = self._plan_navigation()
+                if plan.kind == "closing":
+                    # No new authority/read after shutdown; body access only.
                     self.stack.setCurrentWidget(self.chat_page)
-                return
-            binding = self.window.conversation_binding
-            identity, selection = binding.navigation_identity, binding.selection
-            nav = self._navigation
-            if identity.load is not None:
-                load = identity.load
-                if load.state not in (ConversationLoadState.LOADING, ConversationLoadState.READY):
-                    if attention or nav is not None and nav.recovery_view:
-                        self._show_input_recovery(self._resume_target or self._target(nav))
-                    return  # failed reads retain their ordinary error path, never auto retry
-                matches = (nav is not None and nav.ref is not None and nav.load is load
-                           and nav.ref.character_id == load.character_id
-                           and nav.ref.conversation_id == load.conversation_id
-                           and nav.activation is self._reusable_activation(load.character_id)
-                           and nav.activation is not None)
-                if matches:
-                    if attention:
-                        nav.recovery_view = True
-                        self.stack.setCurrentWidget(self.chat_page)
-                        if nav.stage == "ready" and selection is nav.selection and self.settings is not None:
-                            self._ready = True
-                            self.page = "chat"  # confirmed source can continue after an invalid outer action
-                        if nav.stage == "render_failed":
-                            self._recovery_target = self._target(nav)
-                            self._resume_action.setEnabled(True)
-                    return  # already owns this read/history/render duty
-                profile = self.profiles.get(load.character_id)
-                if profile is None:
-                    self._show_input_recovery(self._resume_target or self._target(nav))
-                    return
-                previous = self._target(nav) or self._resume_target
-                mode = previous.text_only if previous is not None and previous.ref.character_id == load.character_id else True
-                target = _ResumeTarget(profile, mode,
-                    ConversationRef(self.store.store_id, load.character_id, load.conversation_id))
-                activation = self._reusable_activation(load.character_id)
-                if activation is not None:
-                    target = replace(target, text_only=activation.plan.is_text_only)
-                    restored = _Navigation(profile, target.text_only, target.ref, activation,
-                        load=load, selection=selection, stage="history" if selection is not None else "opening",
-                        recovery_view=True)
-                    self._navigation = restored
-                    if selection is not None:
-                        self._resume_target = target
-                    self._recovery_target = None
-                    self._resume_action.setEnabled(False)
-                    self._ready = False
-                    self.page = "conversation_loading"
-                    self.stack.setCurrentWidget(self.chat_page)
-                    if selection is not None and self._current(restored):
-                        self._read_job("history", restored, lambda: self.store.read_product_history(
-                            target.ref.conversation_id, character_id=target.ref.character_id))
-                    return
-            else:
-                # Accepted character/create work can complete with raw input
-                # present. It is not an invalidated old Conversation selection.
-                if nav is not None and nav.stage in (
-                        "character", "catalogue", "missing_main", "reserving_main", "creating"):
-                    if attention:
-                        nav.recovery_view = True
-                        self.stack.setCurrentWidget(self.chat_page)
-                    return
-                if not attention and (nav is None or nav.ref is None
-                                      or nav.stage in ("failed", "render_failed")):
-                    return  # normal HOME, missing-main/inspection and error contracts
-                target = self._target(nav) or self._resume_target
-                activation = self._reusable_activation(target.ref.character_id) if target is not None else None
-                if (target is not None and activation is not None and self.store.phase is StoragePhase.READY
-                        and self.settings is not None):
-                    restored = _Navigation(target.profile, activation.plan.is_text_only,
-                        target.ref, activation, recovery_view=True)
-                    self._navigation, self._resume_target = restored, target
-                    self._recovery_target = None
-                    self._resume_action.setEnabled(False)
-                    self._ready = False
-                    self.stack.setCurrentWidget(self.chat_page)
-                    self._open(restored)  # fresh metadata validation, never old authority
-                    return
-            # Exact target retained without runtime authority. Keep editor
-            # accessible; only the user's explicit resume can reactivate it.
-            self._show_input_recovery(target)
+                    break
+                if not self._effect_current(plan.effect):
+                    break
+                nav = plan.effect.navigation
+                if plan.kind == "keep":
+                    if nav is not None:
+                        self._confirm_view(nav)
+                    break
+                if plan.kind in ("show", "recover_read"):
+                    nav.recovery_view = True
+                    if not self._view(self.chat_page):
+                        continue
+                    if plan.kind == "recover_read":
+                        self._recovery_target = plan.target
+                        current, _ = self._run_effect(self._effect(), lambda: self._resume_action.setEnabled(
+                            self.settings is not None and self.store.phase is StoragePhase.READY))
+                        if not current:
+                            continue
+                        current, _ = self._run_effect(self._effect(), lambda: self.window.statusBar().showMessage(
+                            "入力を保持しています。画面メニューから会話の読込を再試行できます。"))
+                        if not current:
+                            continue
+                    elif nav.stage == "ready" and plan.selection is nav.selection and self.settings is not None:
+                        self._ready, self.page = True, "chat"
+                        self._confirm_view(nav)
+                    break
+                if plan.kind == "recover":
+                    if not self._show_input_recovery(plan.target):
+                        continue
+                    break
+                target = plan.target
+                restored = _Navigation(target.profile, plan.activation.plan.is_text_only,
+                    target.ref, plan.activation, load=plan.effect.binding.load,
+                    selection=plan.selection, recovery_view=True,
+                    stage="history" if plan.selection is not None else "opening",
+                    binding=plan.effect.binding)
+                self._navigation = restored
+                self._recovery_target = None
+                self._ready, self.page = False, "conversation_loading"
+                if plan.selection is not None:
+                    self._resume_target = target
+                current, _ = self._run_effect(self._effect(), lambda: self._resume_action.setEnabled(False))
+                if not current:
+                    continue
+                if not self._view(self.chat_page):
+                    continue  # newest Binding/intent wins before any following read/open
+                if plan.kind == "reopen":
+                    self._open(restored)
+                elif plan.selection is not None:
+                    self._read_job("history", restored, lambda submission: self.store.read_product_history(
+                        target.ref.conversation_id, character_id=target.ref.character_id, submission=submission))
+                if not self._current(restored) or self.window.conversation_binding.navigation_identity.load is not restored.load:
+                    continue
+                break
         finally:
             self._reconciling = False
 
@@ -331,14 +446,17 @@ class PersistentStartup(QObject):
                 self._navigation = _Navigation(target.profile, target.text_only, target.ref,
                     stage="input_recovery", recovery_view=True)
         self.page = "input_recovery"
-        self.stack.setCurrentWidget(self.chat_page)
-        self._resume_action.setEnabled(target is not None and self.settings is not None
-                                       and self.store.phase is StoragePhase.READY)
-        self.window.statusBar().showMessage(
+        if not self._view(self.chat_page):
+            return False
+        current, _ = self._run_effect(self._effect(), lambda: self._resume_action.setEnabled(
+            target is not None and self.settings is not None and self.store.phase is StoragePhase.READY))
+        if not current:
+            return False
+        current, _ = self._run_effect(self._effect(), lambda: self.window.statusBar().showMessage(
             ("入力を保持しています。復帰先: " + target.profile.display_name + " / "
              + target.ref.conversation_id.value + "。「画面 → 保持した入力の会話を開き直す」を選んでください。")
-            if target is not None else "入力を保持しています。送信できるConversationを確認できません。")
-        self.window._refresh_chat_panel_state()
+            if target is not None else "入力を保持しています。送信できるConversationを確認できません。"))
+        return current
 
     @_action
     def resume_conversation(self):
@@ -349,6 +467,20 @@ class PersistentStartup(QObject):
             return
         if (target.ref.store_id != self.store.store_id
                 or self.profiles.get(target.ref.character_id) is not target.profile):
+            return
+        if (original is not None and original.stage in ("read_failed", "render_failed")
+                and self.window.conversation_binding.selection is original.selection
+                and self._reusable_activation(target.ref.character_id) is original.activation):
+            self._recovery_target = None
+            current, _ = self._run_effect(self._effect(), lambda: self._resume_action.setEnabled(False))
+            if not current:
+                return
+            if original.stage == "render_failed":
+                original.stage = "rendering"
+            else:
+                original.stage = "history"
+                self._read_job("history", original, lambda submission: self.store.read_product_history(
+                    target.ref.conversation_id, character_id=target.ref.character_id, submission=submission))
             return
         activation = self._reusable_activation(target.ref.character_id)
         plan = None
@@ -364,11 +496,14 @@ class PersistentStartup(QObject):
         nav = _Navigation(target.profile, target.text_only, target.ref, activation, recovery_view=True)
         self._navigation = nav
         self._recovery_target = None  # duplicate/reentrant resume joins this preparation
-        self._resume_action.setEnabled(False)
+        current, _ = self._run_effect(self._effect(), lambda: self._resume_action.setEnabled(False))
+        if not current:
+            return
         cleared = self._suspend()
         if (not self._current(nav) or self.close.is_closing
                 or self.window.conversation_binding.navigation_identity != cleared):
             return
+        nav.binding = cleared
         if activation is not None:
             if self._reusable_activation(target.ref.character_id) is activation:
                 self._open(nav)
@@ -387,14 +522,20 @@ class PersistentStartup(QObject):
     def _present(self, title, detail, actions=()):
         if self._closing:
             return
-        self.panel.present(title, detail, actions)
+        effect = self._effect()
+        current, _ = self._run_effect(effect, lambda: self.panel.present(title, detail, actions))
+        if not current:
+            return False
         nav = self._navigation
         if nav is not None and nav.recovery_view:
-            self.stack.setCurrentWidget(self.chat_page)
+            if not self._view(self.chat_page):
+                return False
             self.window.statusBar().showMessage(detail)
         else:
-            self.stack.setCurrentWidget(self.panel)
+            if not self._view(self.panel):
+                return False
         self.window._refresh_chat_panel_state()
+        return self._effect_current(effect)
 
     def _suspend(self):
         self._ready = False
@@ -411,8 +552,9 @@ class PersistentStartup(QObject):
         if nav is not None:
             nav.checkpoint, nav.previous = checkpoint, original
         self._navigation = nav  # publish before callback-capable clear
+        generation = self._generation
         cleared = self._suspend()
-        if not self._current(nav):
+        if not self._current(nav) or self._generation != generation:
             return None  # newer navigation/shutdown owns the view
         checkpoint = replace(checkpoint, binding_identity=cleared)
         if not ux.navigation_current(checkpoint, after_clear=True):
@@ -420,6 +562,7 @@ class PersistentStartup(QObject):
             return None
         if nav is not None:
             nav.checkpoint = checkpoint
+            nav.binding = cleared
         return checkpoint
 
     def _cancel_navigation(self, cancelled, original):
@@ -441,10 +584,11 @@ class PersistentStartup(QObject):
         checkpoint = self._transition(checkpoint, None)
         if checkpoint is None:
             return
+        generation = self._generation
         self.page = "home"
         self._present("Puella Partner", "キャラクターのメインチャットを作成・再開できます。",
                       [("キャラクターを選択", self.character_selection)])
-        if self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
+        if self._generation == generation and self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
             self._cancel_navigation(None, original)
 
     @_action
@@ -459,6 +603,7 @@ class PersistentStartup(QObject):
         checkpoint = self._transition(checkpoint, None)
         if checkpoint is None:
             return
+        generation = self._generation
         self.page = "characters"
         actions = [(f"{profile.display_name} — テキストのみ",
                     lambda _checked=False, profile=profile: self.select_character(profile, text_only=True))
@@ -471,7 +616,7 @@ class PersistentStartup(QObject):
         if self.window.character_profile_errors:
             detail += "\n" + "\n".join(self.window.character_profile_errors)
         self._present("キャラクター選択", detail, actions)
-        if self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
+        if self._generation == generation and self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
             self._cancel_navigation(None, original)
 
     def _fail(self, message, *, retry=None):
@@ -583,7 +728,7 @@ class PersistentStartup(QObject):
                 return
         else:
             self._navigation = nav
-            self._suspend()  # explicit lower-level fence/cleanup probes
+            nav.binding = self._suspend()  # explicit lower-level fence/cleanup probes
         if not self._current(nav):
             return
         if self._reusable_activation(ref.character_id) is not activation:
@@ -602,15 +747,40 @@ class PersistentStartup(QObject):
         return None
 
     def _read_job(self, kind, nav, read):
-        job = _Job(kind, nav)
-        self._jobs.append(job)
+        if not self._current(nav) or self.close.is_closing:
+            return
+        identity = self.window.conversation_binding.navigation_identity
+        if self._reusable_activation(nav.profile.character_id) is not nav.activation:
+            return
+        if kind == "catalogue":
+            if identity.load is not None:
+                return
+        elif (identity.load is not nav.load or self.window.conversation_binding.selection is not nav.selection
+              or nav.selection is None):
+            return
+        if any(job.kind == kind and job.navigation is nav for job in self._jobs):
+            return  # existing admitted work, not a new navigation permission
+        before = nav.history.turns[0].turn.turn_seq if kind == "history_older" else 2**63 - 1
         try:
-            job.future = read()
+            submission = self.store.prepare_product_read(nav.profile.character_id,
+                None if kind == "catalogue" else nav.ref.conversation_id, before)
         except Exception:
-            self._jobs.remove(job)
-            if self._current(nav):
-                self._fail("Conversationを読み込めませんでした。",
-                    retry=lambda: self.select_character(nav.profile, text_only=nav.text_only, ref=nav.ref))
+            nav.stage = "failed" if kind == "catalogue" else "read_failed"
+            self._recovery_target = self._target(nav)
+            self._fail("Conversation読込の受付を準備できませんでした。", retry=self.retry)
+            return
+        job = _Job(kind, nav, future=submission.future, submission=submission)
+        self._jobs.append(job)
+        effect = self._effect()
+        try:
+            current, result = self._run_effect(effect, lambda: read(submission))
+            if not submission.accepted and (result is not submission.future or not Future.done(submission.future)):
+                raise ValueError("display read was not admitted with its prepared identity")
+        except Exception as exc:
+            if not submission.accepted and not Future.done(submission.future):
+                submission.future.set_exception(exc)
+            # Accepted Future/result survives both inner and outer return loss.
+            # Collection occurs in advance even when this navigation is stale.
 
     @_action
     def create_main(self, nav=None):
@@ -625,6 +795,8 @@ class PersistentStartup(QObject):
         job.command = command
         if job.future is None:
             nav.stage = "failed"
+            return
+        if not self._current(nav):
             return
         self.page = "creating"
         self._present("メインチャット作成中", "保存先の予約を確認しています。")
@@ -648,22 +820,34 @@ class PersistentStartup(QObject):
         if not self._current(nav):
             return
         nav.stage = "opening"
+        expected = nav.binding or self.window.conversation_binding.navigation_identity
+        nav.binding = expected
         self.page = "conversation_loading"
         if nav.recovery_view:
-            self.stack.setCurrentWidget(self.chat_page)
+            if not self._view(self.chat_page):
+                return
         else:
-            self._present("Conversation読込中", "保存された会話を確認しています。")
-        if not self._current(nav):
+            if not self._present("Conversation読込中", "保存された会話を確認しています。"):
+                return
+        if not self._current(nav) or self.window.conversation_binding.navigation_identity != expected:
             return
         if (nav.checkpoint is not None and not self.window.persistence_product.ux.navigation_current(
                 nav.checkpoint, after_clear=True, activation=nav.activation)):
             self._cancel_navigation(nav, nav.previous)
             return
         try:
-            nav.load = self.window.open_conversation(nav.ref.conversation_id,
-                                                     character_id=nav.ref.character_id)
+            self._effect_depth += 1
+            try:
+                load = self.window.open_conversation(nav.ref.conversation_id,
+                    character_id=nav.ref.character_id, expected=expected)
+            finally:
+                self._effect_depth -= 1
+            if self._current(nav) and self.window.conversation_binding.navigation_identity.load is load:
+                nav.load = load
+                nav.binding = self.window.conversation_binding.navigation_identity
         except Exception:
-            if self._current(nav):
+            if self._current(nav) and self.window.conversation_binding.navigation_identity == expected:
+                nav.stage = "failed"
                 self._fail("Conversationを開けませんでした。",
                     retry=lambda: self.select_character(nav.profile, text_only=nav.text_only, ref=nav.ref))
 
@@ -731,23 +915,33 @@ class PersistentStartup(QObject):
             if (type(result) is not ConversationHistoryRead or selection is not nav.selection
                     or result.metadata.store_id != selection.store_id
                     or result.metadata.owner_session_id != selection.owner_session_id
+                    or result.metadata.read_id != job.submission.read_id
                     or result.metadata.conversation != selection.conversation):
                 raise ValueError("history identity mismatch")
             nav.history = result
             nav.stage = "rendering"
         elif job.kind == "remember":
+            if (self.window.conversation_binding.selection is not nav.selection
+                    or self._reusable_activation(nav.ref.character_id) is not nav.activation):
+                return
             self._resume_target = self._target(nav)
             nav.previous = None
             nav.checkpoint = None
             nav.stage = "ready"
             self._ready = True
             self.page = "chat"
-            self.stack.setCurrentWidget(self.chat_page)
+            if not self._view(self.chat_page):
+                return
+            if not self._confirm_view(nav):
+                return
             role = ("メインチャット" if self.settings.main_for(nav.ref.store_id, nav.ref.character_id) == nav.ref
                     else "サブConversation")
-            self.window.setWindowTitle(f"Puella Partner — {nav.profile.display_name} — {role}")
-            self.window.statusBar().showMessage(f"{role}: {nav.ref.conversation_id.value} | 起動先: "
-                                               + DESTINATIONS[self.settings.destination])
+            current, _ = self._run_effect(self._effect(), lambda: self.window.setWindowTitle(
+                f"Puella Partner — {nav.profile.display_name} — {role}"))
+            if not current:
+                return
+            self._run_effect(self._effect(), lambda: self.window.statusBar().showMessage(
+                f"{role}: {nav.ref.conversation_id.value} | 起動先: " + DESTINATIONS[self.settings.destination]))
 
     def advance(self):
         self._thread()
@@ -792,8 +986,17 @@ class PersistentStartup(QObject):
                     except Exception:
                         self._jobs.remove(job)
                         if job.navigation is None or self._current(job.navigation):
-                            self._fail("設定またはConversationの読込・保存に失敗しました。",
-                                       retry=self.retry)
+                            if job.kind in ("history", "history_older"):
+                                job.navigation.stage = "read_failed"
+                                self._ready = False
+                                self._recovery_target = self._target(job.navigation)
+                                self._resume_action.setEnabled(not self._closing and self.store.phase is StoragePhase.READY)
+                                self._fail("Conversationの履歴読込に失敗しました。",
+                                           retry=self.resume_conversation)
+                            else:
+                                if job.navigation is not None:
+                                    job.navigation.stage = "failed"
+                                self._fail("設定またはConversationの読込・保存に失敗しました。", retry=self.retry)
                         continue
                 self._jobs.remove(job)
                 try:
@@ -812,12 +1015,18 @@ class PersistentStartup(QObject):
             if nav is not None and self._current(nav):
                 if nav.stage == "character" and nav.activation is not None:
                     if self.window.chat_activation is nav.activation:
-                        if nav.ref is not None:
-                            self._open(nav)
-                        else:
-                            nav.stage = "catalogue"
-                            self._read_job("catalogue", nav,
-                                lambda: self.store.read_product_conversations(nav.profile.character_id))
+                        identity = self.window.conversation_binding.navigation_identity
+                        if identity.load is None and identity.selection is None:
+                            # Accepted Character preparation owns its ordinary
+                            # invalidation. Capture its actual empty handoff;
+                            # never replace a cleanup-installed later load.
+                            nav.binding = identity
+                            if nav.ref is not None:
+                                self._open(nav)
+                            else:
+                                nav.stage = "catalogue"
+                                self._read_job("catalogue", nav,
+                                    lambda submission: self.store.read_product_conversations(nav.profile.character_id, submission=submission))
                     elif not nav.activation.has_authority:
                         nav.stage = "failed"
                         self._fail("キャラクターの準備に失敗しました。", retry=self.retry)
@@ -825,22 +1034,24 @@ class PersistentStartup(QObject):
                     if nav.load.state is ConversationLoadState.READY:
                         nav.selection = self.window.conversation_binding.selection
                         nav.stage = "history"
-                        self._read_job("history", nav, lambda: self.store.read_product_history(
-                            nav.ref.conversation_id, character_id=nav.ref.character_id))
+                        self._read_job("history", nav, lambda submission: self.store.read_product_history(
+                            nav.ref.conversation_id, character_id=nav.ref.character_id, submission=submission))
                     elif nav.load.state is not ConversationLoadState.LOADING:
                         nav.stage = "failed"
                         self._fail("指定したConversationは存在しないか、無効です。" + nav.load.state.value,
                                    retry=self.retry)
                 elif nav.stage == "rendering":
                     try:
-                        rendered = self.window.chat_panel.apply_saved_history(nav.selection, nav.history, nav.profile.display_name)
+                        effect = self._effect()
+                        current, rendered = self._run_effect(effect, lambda: self.window.chat_panel.apply_saved_history(
+                            nav.selection, nav.history, nav.profile.display_name))
                     except Exception:
                         rendered = False
-                        if self._current(nav):
+                        if self._effect_current(effect):
                             nav.stage = "render_failed"
                             self._fail("保存履歴を表示できませんでした。", retry=lambda: self.retry_history(nav))
                     if rendered:
-                        if self._current(nav):
+                        if current:
                             nav.stage = "remembering"
                             self._settings_job("remember", nav, nav.ref)
             if self.store.phase not in (StoragePhase.READY, StoragePhase.NOT_STARTED, StoragePhase.STARTING):
@@ -871,7 +1082,10 @@ class PersistentStartup(QObject):
             self._settings_job("load")
         elif self._navigation is not None:
             nav = self._navigation
-            self.select_character(nav.profile, text_only=nav.text_only, ref=nav.ref)
+            if nav.stage in ("read_failed", "render_failed"):
+                self.resume_conversation()
+            else:
+                self.select_character(nav.profile, text_only=nav.text_only, ref=nav.ref)
         else:
             self.character_selection()
 
@@ -902,9 +1116,9 @@ class PersistentStartup(QObject):
             return
         self._ready = False
         nav.stage = "history_older"
-        self._read_job("history_older", nav, lambda: self.store.read_product_history(
+        self._read_job("history_older", nav, lambda submission: self.store.read_product_history(
             nav.ref.conversation_id, character_id=nav.ref.character_id,
-            before_turn_seq=nav.history.turns[0].turn.turn_seq))
+            before_turn_seq=nav.history.turns[0].turn.turn_seq, submission=submission))
         self.window._refresh_chat_panel_state()
 
     def detach(self):

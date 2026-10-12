@@ -58,7 +58,9 @@ def run(mode, directory):
     stage, original, activation, secondary = "boot", None, None, None
     expected = None
     fired = []
-    closing = mode in ("final_close", "modal_close")
+    closing = mode in ("final_close", "modal_close", "read_close")
+    read_futures = []
+    read_calls = []
     if mode == "modal_during_recovery":
         read_job = s._read_job
         def reenter_history(kind, nav, read):
@@ -103,6 +105,8 @@ def run(mode, directory):
     def inject():
         nonlocal expected
         if fired:
+            return
+        if mode in ("recovery_rebind", "view_aba", "recovery_home", "recovery_characters") and s.page != "home":
             return
         if mode.startswith("late_final") or mode.startswith("final_") or mode == "recursive_final":
             page = "characters" if mode == "late_final_characters" else "home"
@@ -155,7 +159,7 @@ def run(mode, directory):
                 # Supported accept revokes current authority without shutdown.
                 window.activation_coordinator.reactivate(
                     sessions.resolve_activation(s.profiles["test"]))
-            if closing:
+            if closing and mode != "read_close":
                 close.request_close()
             if mode == "modal_nested":
                 root._selection_action.trigger()
@@ -169,6 +173,110 @@ def run(mode, directory):
         text = dialog.textValue()
         dialog.deleteLater()
         return text, result == QDialog.DialogCode.Accepted
+
+    def install_read_fault():
+        read = store.read_product_history
+        observed_hook = store._hook
+        def observe_read(name):
+            if name == "before_product_read":
+                out["physical_reads"] = out.get("physical_reads", 0) + 1
+            return observed_hook(name)
+        store._hook = observe_read
+        def fault(*args, **kwargs):
+            nonlocal expected
+            submission = kwargs.get("submission")
+            read_calls.append((args[0], submission))
+            if out.get("read_fault"):
+                return read(*args, **kwargs)
+            out["read_fault"] = True
+            if mode in ("read_raise", "read_retry_rebind", "read_retry_action_rebind"):
+                raise RuntimeError("synthetic pre-admission failure")
+            if mode == "read_future_fail":
+                submission.future.set_exception(RuntimeError("synthetic definite read rejection"))
+                return submission.future
+            if mode == "read_queue_loss":
+                queue = store._thread.commands
+                put = queue.put
+                def lost(job, *a, **k):
+                    put(job, *a, **k)
+                    raise RuntimeError("synthetic queue admission return loss")
+                queue.put = lost
+                try:
+                    return read(*args, **kwargs)
+                finally:
+                    queue.put = put
+            if mode in ("read_stale_before", "read_close"):
+                release.clear()
+                hook = store._hook
+                def gate(name):
+                    if name == "before_product_read" and not out.get("gate_entered"):
+                        out["gate_entered"] = True
+                        assert release.wait(12)
+                    return hook(name)
+                store._hook = gate
+            future = read(*args, **kwargs)
+            read_futures.append(future)
+            if mode == "read_join":
+                assert read(*args, **kwargs) is future
+            if mode == "read_return_loss":
+                assert submission.accepted and submission.future is future
+                raise RuntimeError("synthetic accepted history return loss")
+            if mode == "read_stale_after":
+                dialog = QDialog(window)
+                timer = QTimer(dialog)
+                def done():
+                    nonlocal expected
+                    if not future.done():
+                        return
+                    future.result()
+                    expected = SECOND
+                    window.open_conversation(SECOND, character_id="test")
+                    timer.stop()
+                    dialog.accept()
+                timer.timeout.connect(done)
+                timer.start(0)
+                dialog.exec()  # result done, still inside the original read return
+                dialog.deleteLater()
+            elif mode == "read_stale_before":
+                expected = SECOND
+                window.open_conversation(SECOND, character_id="test")
+                release.set()
+            elif mode == "read_close":
+                close.request_close()
+                assert not s.sending_ready
+                assert submission.accepted and not future.done()
+                before_count = len(read_calls)
+                s.resume_conversation()
+                s.home()
+                assert len(read_calls) == before_count, "shutdown admitted another display read"
+                out["close_waited_for_read"] = not store.observe().physically_closed
+                release.set()
+            return future
+        store.read_product_history = fault
+
+    def recovery_view_change(index):
+        nonlocal expected
+        if (not s._reconciling or s.stack.currentWidget() is not s.chat_page
+                or out.get("recovery_callback")):
+            return
+        out["recovery_callback"] = True
+        assert not s.sending_ready, "send admitted during a view effect"
+        window.send_current_message()  # entry gate, even if QPushButton was stale
+        assert not provider.calls and not rows(), "transition callback sent a body"
+        if mode in ("recovery_home", "recovery_characters"):
+            window.message_input.clear()
+            if mode == "recovery_home":
+                s.home()
+            else:
+                s.character_selection()
+            out["nested_page"] = s.page
+        else:
+            expected = SECOND
+            installed = window.open_conversation(SECOND, character_id="test")
+            assert p.binding.navigation_identity.load is installed
+            if mode == "view_aba":
+                expected = original
+                window.open_conversation(original, character_id="test")
 
     def assert_accessible():
         assert window.message_input.text() == BODY, "retained editor body changed"
@@ -226,7 +334,51 @@ def run(mode, directory):
                 if not secondary.done():
                     return
                 secondary.result()
-                if mode.startswith("modal_"):
+                if mode.startswith("read_"):
+                    install_read_fault()
+                    QInputDialog.getText = modal
+                    root._selection_action.trigger()
+                    if mode in ("read_raise", "read_future_fail", "read_retry_rebind", "read_retry_action_rebind"):
+                        stage = "read_retry"
+                        return
+                    if mode == "read_close":
+                        stage = "read_closing"
+                        return
+                elif mode in ("recovery_rebind", "view_aba", "recovery_home", "recovery_characters"):
+                    s.stack.currentChanged.connect(recovery_view_change)
+                    window.chat_quiescence_changed.connect(inject)
+                    s.home()
+                    window.chat_quiescence_changed.disconnect(inject)
+                    assert out.get("recovery_callback")
+                    if mode in ("recovery_home", "recovery_characters"):
+                        assert s.page == out["nested_page"]
+                        assert not window.message_input.text() and not provider.calls
+                        finish()
+                        return
+                elif mode in ("cleanup_rebind", "open_cleanup_rebind"):
+                    changed = p.bridge.selection_changed
+                    def cleanup(*args, **kwargs):
+                        nonlocal expected
+                        result = changed(*args, **kwargs)
+                        if not fired:
+                            fired.append(True)
+                            p.bridge.selection_changed = changed
+                            expected = SECOND
+                            window.open_conversation(SECOND, character_id="test")
+                            window.message_input.setText(BODY)
+                        return result
+                    p.bridge.selection_changed = cleanup
+                    if mode == "cleanup_rebind":
+                        s.home()
+                    else:
+                        try:
+                            window.open_conversation(original, character_id="test")
+                        except ValueError:
+                            out["old_open_rejected"] = True
+                        s.reconcile_navigation()
+                        assert out.get("old_open_rejected")
+                    p.bridge.selection_changed = changed
+                elif mode.startswith("modal_"):
                     QInputDialog.getText = modal
                     root._selection_action.trigger()
                 elif mode == "nested_home":
@@ -286,6 +438,41 @@ def run(mode, directory):
                     finish()
                 else:
                     stage = "usable"
+            elif stage == "read_closing":
+                if not close.is_closing:
+                    return
+                assert out.get("close_waited_for_read")
+                assert window.message_input.text() == BODY and window.message_input.isVisible()
+                assert not s.sending_ready and not provider.calls and not rows()
+                finish()
+            elif stage == "read_retry":
+                if not s._resume_action.isEnabled() or s._jobs:
+                    return
+                assert s._navigation.stage == "read_failed" and not s.sending_ready
+                assert window.message_input.text() == BODY and not provider.calls and not rows()
+                assert len(read_calls) == 1 and not read_calls[0][1].accepted
+                if mode == "read_retry_rebind":
+                    old = s._read_job
+                    def reenter(kind, nav, read):
+                        nonlocal expected
+                        result = old(kind, nav, read)
+                        if not out.get("retry_rebound"):
+                            out["retry_rebound"] = True
+                            expected = SECOND
+                            window.open_conversation(SECOND, character_id="test")
+                        return result
+                    s._read_job = reenter
+                elif mode == "read_retry_action_rebind":
+                    def action_changed():
+                        nonlocal expected
+                        if not s._resume_action.isEnabled() and not out.get("action_rebound"):
+                            out["action_rebound"] = True
+                            expected = SECOND
+                            window.open_conversation(SECOND, character_id="test")
+                    s._resume_action.changed.connect(action_changed)
+                s._resume_action.trigger()
+                out["explicit_retry"] = True
+                stage = "usable"
             elif stage == "retry_original":
                 if not s._resume_action.isEnabled():
                     return
@@ -298,6 +485,8 @@ def run(mode, directory):
                     return
                 if mode == "modal_accepted" and p.core.observe().unresolved_logical_tickets:
                     return
+                if mode == "modal_accepted" and not window._thread_pool.all_executions_completed():
+                    return  # the cancelled original may never have entered provider
                 if mode not in ("modal_revoke", "modal_revoke_bound"):
                     assert_accessible()
                 assert p.binding.selection is s._navigation.selection
@@ -314,6 +503,22 @@ def run(mode, directory):
                 assert window.message_input.text() == BODY
                 # No navigation timer is allowed to submit the retained editor.
                 assert not [row for row in rows() if row[2] == BODY]
+                if mode == "send_capture_view" and not out.get("capture_tested"):
+                    capture = p.editor._capture
+                    def switch_view(*args):
+                        intent = capture(*args)
+                        s.stack.setCurrentWidget(s.panel)
+                        s.stack.setCurrentWidget(s.chat_page)
+                        return intent
+                    p.editor._capture = switch_view
+                    window.send_current_message()
+                    p.editor._capture = capture
+                    assert not rows() and not provider.calls
+                    assert window.message_input.text() == BODY and not s.sending_ready
+                    out["capture_tested"] = True
+                    s.reconcile_navigation()
+                    return
+                out["provider_calls_before_send"] = len(provider.calls)
                 window.send_button.click()
                 stage = "saved"
             elif stage == "saved":
@@ -331,7 +536,17 @@ def run(mode, directory):
                     return  # DB COMMIT alone is not Core receipt/retirement completion
                 assert not p.core.observe().unresolved_logical_tickets
                 assert window.message_input.text() == ""
-                assert provider.calls
+                assert len(provider.calls) == out["provider_calls_before_send"] + 1
+                out["provider_calls"] = len(provider.calls)
+                assert len(saved) == (2 if mode == "modal_accepted" else 1)
+                assert s.settings.last_conversation.conversation_id == expected
+                if mode.startswith("read_"):
+                    assert all(future.done() for future in read_futures)
+                    assert len(read_calls) == (3 if mode == "read_retry_rebind" else
+                        2 if mode in ("read_raise", "read_future_fail", "read_stale_before", "read_stale_after", "read_retry_action_rebind") else 1)
+                    assert len({submission.read_id for _, submission in read_calls}) == len(read_calls)
+                    assert out["physical_reads"] == sum(submission.accepted for _, submission in read_calls)
+                    out["read_count"] = len(read_calls)
                 out["sent"], out["saved_target"] = True, "secondary" if expected == SECOND else "original"
                 finish()
             elif stage == "drain":

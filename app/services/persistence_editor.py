@@ -98,6 +98,7 @@ class PersistenceEditor(QObject):
         startup = getattr(self.window, "persistent_startup", None)
         if startup is not None and not startup.sending_ready:
             return  # loading/error gate retains raw editor and its revision
+        view = startup.capture_send_view() if startup is not None else None
         if self._active:
             return  # outer action retains its exact intent; new text remains in editor
         self._active = True
@@ -109,6 +110,8 @@ class PersistenceEditor(QObject):
                 while intent.resubmission is not None:
                     intent = intent.resubmission
                 if intent.receipt is not None and intent.receipt.disposition is InputDisposition.DRAFT:
+                    if startup is not None and not startup.send_view_current(view):
+                        return
                     self._intent = intent
                     if intent not in self._pending:
                         self._pending.append(intent)
@@ -126,6 +129,8 @@ class PersistenceEditor(QObject):
                         intent = self._capture(self.window.chat_activation, self.admission.binding.selection)
                     else:
                         intent = self.admission.capture(intent.submission, intent.activation, intent.selection)
+            if startup is not None and not startup.send_view_current(view):
+                return
             self._intent = intent  # ownership precedes fallible submit/caller return
             if intent not in self._pending:
                 self._pending.append(intent)

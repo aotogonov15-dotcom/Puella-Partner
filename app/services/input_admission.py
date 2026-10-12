@@ -555,12 +555,12 @@ class InputAdmissionOwner:
         self._stop(record, cause)
         self._drive_stops()
 
-    def selection_changed(self, cause: StopCause = StopCause.CONVERSATION_SWITCHED):
+    def selection_changed(self, cause: StopCause = StopCause.CONVERSATION_SWITCHED, *, expected=None):
         """Caller fences before open/character switch; draft keeps its old target."""
         self._thread()
         if type(cause) is not StopCause:
             raise TypeError("typed selection stop required")
-        cleared = self.binding.clear(cause)
+        cleared = self.binding.clear(cause, expected=expected)
         if self._held is not None:
             self._stop(self._held, cause)
         for record in tuple(self._records):

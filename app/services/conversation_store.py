@@ -1462,6 +1462,28 @@ class ConversationReadSubmission:
     future: Future[ConversationRead] = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class ProductReadSubmission:
+    """Caller-retained display read, allocated before the admission call.
+
+    accepted is queue ownership, not Future completion or physical return.
+    No write receipt, runtime authority or cancellation permission is granted.
+    """
+    store_id: str
+    owner_session_id: str
+    read_id: str
+    character_id: str
+    conversation_id: ConversationId | None
+    before_turn_seq: int
+    future: Future = field(repr=False)
+    _owner: object = field(repr=False)
+    _accepted: bool = field(default=False, repr=False)
+
+    @property
+    def accepted(self):
+        return self._accepted
+
+
 @dataclass(frozen=True, slots=True)
 class _ConversationReadJob:
     submission: ConversationReadSubmission
@@ -1488,6 +1510,7 @@ class _ProductReadJob:
     read_id: str
     future: Future
     closed_error: StorageClosedError
+    submission: ProductReadSubmission
 
 
 @dataclass(frozen=True, slots=True)
@@ -1606,6 +1629,8 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         reconciliation = (job.submission_owner if type(job) is _InspectInitialJob
                           or type(job) is _InspectTerminalJob else None)
         self.queue.append(job)
+        if type(job) is _ProductReadJob:
+            object.__setattr__(job.submission, "_accepted", True)
         if admission is not None:
             admission.accepted = True
             admission.attempt.state = AttemptState.QUEUED
@@ -3430,29 +3455,56 @@ class ConversationStore:
                 StorageClosedError("storage admission closed")))
             return future
 
-    def read_product_conversations(self, character_id: str) -> Future[tuple[Conversation, ...]]:
+    def read_product_conversations(self, character_id: str, *,
+                                   submission: ProductReadSubmission | None = None) -> Future[tuple[Conversation, ...]]:
         """Body-free catalogue, including tombstones. No role inference."""
-        return self._submit_product_read(character_id, None, 2**63 - 1)
+        return self._submit_product_read(character_id, None, 2**63 - 1, submission)
 
     def read_product_history(self, conversation_id: ConversationId, *, character_id: str,
-                             before_turn_seq: int = 2**63 - 1) -> Future[ConversationHistoryRead]:
+                             before_turn_seq: int = 2**63 - 1,
+                             submission: ProductReadSubmission | None = None) -> Future[ConversationHistoryRead]:
         if type(conversation_id) is not ConversationId:
             raise TypeError("exact ConversationId required")
-        return self._submit_product_read(character_id, conversation_id, before_turn_seq)
+        return self._submit_product_read(character_id, conversation_id, before_turn_seq, submission)
 
-    def _submit_product_read(self, character_id, conversation_id, before_turn_seq):
+    def prepare_product_read(self, character_id: str, conversation_id: ConversationId | None = None,
+                             before_turn_seq: int = 2**63 - 1) -> ProductReadSubmission:
+        """Allocate identity/Future without starting work or extending admission."""
         if type(character_id) is not str or not character_id:
             raise ValueError("CharacterId required")
         if type(before_turn_seq) is not int or not 1 <= before_turn_seq <= 2**63 - 1:
             raise ValueError("invalid history bound")
+        if conversation_id is not None and type(conversation_id) is not ConversationId:
+            raise TypeError("exact ConversationId required")
         with self._lock:
+            return ProductReadSubmission(self._store_id, self._owner_session_id, uuid4().hex,
+                character_id, conversation_id, before_turn_seq, Future(), self)
+
+    def _submit_product_read(self, character_id, conversation_id, before_turn_seq, submission=None):
+        submission = submission or self.prepare_product_read(character_id, conversation_id, before_turn_seq)
+        with self._lock:
+            if (type(submission) is not ProductReadSubmission or submission._owner is not self
+                    or submission.store_id != self._store_id or submission.owner_session_id != self._owner_session_id
+                    or (submission.character_id, submission.conversation_id, submission.before_turn_seq)
+                    != (character_id, conversation_id, before_turn_seq)):
+                raise ValueError("exact prepared display read required")
+            if submission.accepted:
+                return submission.future  # join the exact admitted read; never enqueue twice
+            if Future.done(submission.future):
+                raise ValueError("rejected display read requires a fresh explicit submission")
             self._advance_obligation_generation_locked()
-            if self._phase is not StoragePhase.READY or self._thread is None:
-                raise StorageClosedError("storage is not ready for product reads")
-            future = Future()
-            self._thread.commands.put(_ProductReadJob(character_id, conversation_id, before_turn_seq,
-                uuid4().hex, future, StorageClosedError("storage admission closed")))
-            return future
+            try:
+                if self._phase is not StoragePhase.READY or self._thread is None:
+                    raise StorageClosedError("storage is not ready for product reads")
+                self._thread.commands.put(_ProductReadJob(character_id, conversation_id, before_turn_seq,
+                    submission.read_id, submission.future, StorageClosedError("storage admission closed"), submission))
+            except BaseException as exc:
+                if submission.accepted:
+                    self._thread.commands._wake_accepted()
+                else:
+                    submission.future.set_exception(exc)
+                raise
+            return submission.future
 
     def create_conversation(self, command: CreateConversationCommand) -> CreateSubmission:
         if type(command) is not CreateConversationCommand:
