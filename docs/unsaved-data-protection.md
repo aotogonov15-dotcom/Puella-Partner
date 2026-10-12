@@ -90,12 +90,35 @@ authorityにはならない。編集後clearしたABA revisionも古い許可を
 reentrant navigationは外側のintentを失効させ、再帰notificationや遅延navigationを作らない。
 HOME、Character選択、Conversation選択、caller-started opt-inメニューに共通適用する。
 
-Binding clear/画面描画/activation plan解決もcallback境界として扱う。本文や条件が変われば中止し、
-元のeditorを隠さない。clear済みの場合は元のexact Conversationだけを新しいread/bindingで開き直す。
-callbackが既に新しいload/selectionを設置した場合はそのexact read dutyを採用し、元のtargetで
-上書きしない。revoked selectionを復活させず、accepted requestやdraftを新selectionへ付け替えない。元のActivationが
-有効な間は通常の履歴read/handoff後に同じ会話を継続できる。authorityが失効した場合はeditorを
-再表示して送信を閉じたまま保持する。shutdown後の再開は行わない。
+`PersistentStartup` は許可判定だけでなく、操作開始、proposed destination、実Binding変更、
+UI表示、最後の同期notificationとその帰還を一つのpresentation処理として扱う。
+callback frameは最後のnotification/復旧の帰還まで保持し、AppCloseのChat barrierへ含める。
+modal Conversation選択のaccept/cancel/失効もProductCompositionのframe内で同じ復旧へ合流する。
+async read/history/settingsの進捗は既存Startup driveで収束させる。
+
+共通の `reconcile_navigation()` が最新Owner状態を投影する。失効した外側のdestinationを
+再実行せず、最新Binding/readとStartup/viewを揃える。取消処理は自分のproposed navigationが
+まだcurrentの場合だけsourceを採用し、後続の正当なnavigationを古いsourceで上書きしない。
+復旧自体から最終notificationを再発行せず、再入guardと同一read dutyの照合で重複復旧を防ぐ。
+
+| 最新状態 | 継続状態 |
+|---|---|
+| 同じexact load/selectionと確認済みhistory/settings | 同じ会話を継続。本文があればeditorを表示する |
+| callbackが別load/selectionを設置 | そのOwnerのreadを採用し、履歴表示・Settings確認後に送信を開く |
+| clearされ、元のtargetと有効なActivationがある | 元のtargetを独立したmetadata readで開き直す。古いselectionは復活させない |
+| runtime authority失効、read失敗/無効 | 本文を表示して送信を閉じる。「画面 → 保持した入力の会話を開き直す」でexact targetへ明示復帰する |
+| 受理済みCharacter/createの途中 | その既存操作の完了を待つ。editorを表示し、必要な明示main作成は同じOwnerへのmenu操作でも利用可能にする |
+| shutdown開始済み | 本文へのアクセスを保つ。再開/再activation/readは開始しない |
+
+`_ResumeTarget` はprofile/mode/exact ConversationRefだけの不活性なpresentation参照であり、
+本文や保存責任、revoked selection、runtime authorityを所有しない。無効なreadを自動retryしない。
+直前の確認済みtargetへ明示復帰する場合も、新しいmetadata検証を通す。同一Characterの有効な
+Activation/Sessionは再利用する。authorityが失効した場合だけユーザーの明示復帰から既存
+Orchestratorで新しいActivationを準備する。復帰中の入力変更はその同じtargetに保持し、
+二重復帰を合流させる。新しいBindingやnavigationが入れば最新状態を尊重する。
+accepted requestやdraftの保存先を再設定せず、保持editorを自動送信しない。
+通常のmissing-main/inspection/error契約、create UNKNOWNの追加作成禁止も維持する。
+shutdown後の再開は行わない。
 
 UX操作frameもwindowのChat終了barrierへ含める。AppCloseの保存/物理帰還predicateやgenerationを
 UXで置き換えない。全責任解消後、既存finalizerがGUI threadでUX/dialog/timerをwindowの子として
@@ -117,6 +140,10 @@ shutdown開始後の会話再開も提供しない。したがってSafe close U
 revision ABA、Binding identity変更、callback中のaccepted inputと元保存先、clear/描画後の取消、
 再帰navigation、close競合、canonical draft/FAILED assistant、選択範囲、描画/clipboard再入を検証する。
 `clipboard_read_probe.py` は別processのWindows clipboardのUTF-8/標準text/native textの一致範囲を検証する。
+`test_navigation_state_consistency.py` / `navigation_state_consistency_probe.py` は最終通知、
+modalのclear/rebind/cancel、後続navigation、復旧中のBinding変更、authority失効、無効readからの
+明示復帰、受理済み保存先、close再入を検証する。本文保持/可視性だけで成功にせず、
+実MainWindow/Qt event loopの明示sendから正しいConversationへのSUCCEEDED保存まで確認する。
 既存product/startup/storage-settings/executor/Bridge/Input/AppClose/legacy回帰と最終exact HEAD
 全件pytestも実施する。実OpenAI API/GPU/TTS/upstream writeは行わない。既知のWinError 5、
 4件の待機不安定性、過去native abortの根因は別follow-upであり、本sliceで解消したとは主張しない。

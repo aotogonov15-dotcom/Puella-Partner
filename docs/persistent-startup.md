@@ -124,6 +124,14 @@ window title/statusでmain/subとexact IDを区別する。履歴はStorage上�
 「起動準備中」「キャラクター準備中」「Conversation読込中」「メインチャット作成中」は
 実際のFuture/activation/load/render/settings進捗を表す。時間待ちやsplash演出は無い。
 READY、正しいactivation/binding、履歴表示とSettings確認の成立前は実editor送信も不可。
+Navigation操作は最終同期notificationの帰還までを含み、modal cancel/失効後も
+共通のpresentation復旧で最新BindingとStartup/viewを揃える。clear済みselectionは復活させず、
+同じtargetの新規metadata readか、callbackが設置した最新readを用いる。
+authority失効時の明示復帰は「画面 → 保持した入力の会話を開き直す」から行う。
+有効な同一CharacterのActivation/Sessionは再利用し、失効時だけ既存Orchestratorで準備する。
+未保存editorを表示中のmain未作成状態では、「画面 → メインチャットを作成」も同じ明示
+create操作に合流する。本文の自動送信、accepted保存先変更、UNKNOWN write retryは行わない。
+詳細は[未保存本文保護の状態遷移](unsaved-data-protection.md#終了切替再入)を参照する。
 履歴render/return lossは同じselection/pageを保持して明示再試行できる。
 未保存editorのraw本文/revision、draft/held、accepted保存先、旧Speech/Playback cleanupは既存契約を維持する。
 

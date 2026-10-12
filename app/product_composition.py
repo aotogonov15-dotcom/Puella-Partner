@@ -44,10 +44,15 @@ class ProductComposition(QObject):
         try:
             self._select_conversation_in_frame()
         finally:
-            self.callback_frames -= 1
-            self._selecting_conversation = False
-            if isValid(self.window):
-                self.window.chat_quiescence_changed.emit()
+            try:
+                if isValid(self.window):
+                    self.window.chat_quiescence_changed.emit()
+                    startup = getattr(self.window, "persistent_startup", None)
+                    if startup is not None:
+                        startup.reconcile_navigation()  # includes modal rejection and final callbacks
+            finally:
+                self.callback_frames -= 1
+                self._selecting_conversation = False
 
     def _select_conversation_in_frame(self):
         window = self.window
