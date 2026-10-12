@@ -31,7 +31,7 @@ BODY = "synthetic navigation continuation"
 ACCEPTED = "synthetic original accepted body"
 
 
-def run(mode, directory):
+def run(mode, directory, *, failure=None):
     app = QApplication([])
     directory.mkdir(parents=True)
     store = ConversationStore(app_root=directory / "PuellaPartner")
@@ -61,6 +61,8 @@ def run(mode, directory):
     closing = mode in ("final_close", "modal_close", "read_close")
     read_futures = []
     read_calls = []
+    if failure is not None:
+        failure.bind(window, store, out, release)
     if mode == "modal_during_recovery":
         read_job = s._read_job
         def reenter_history(kind, nav, read):
@@ -334,7 +336,13 @@ def run(mode, directory):
                 if not secondary.done():
                     return
                 secondary.result()
-                if mode.startswith("read_"):
+                if failure is not None:
+                    failure.install(original)
+                    QInputDialog.getText = modal
+                    root._selection_action.trigger()
+                    stage = "failure_retry"
+                    return
+                elif mode.startswith("read_"):
                     install_read_fault()
                     QInputDialog.getText = modal
                     root._selection_action.trigger()
@@ -438,6 +446,15 @@ def run(mode, directory):
                     finish()
                 else:
                     stage = "usable"
+            elif stage == "failure_retry":
+                if not failure.advance():
+                    return
+                expected = failure.expected
+                if failure.closed:
+                    assert not s.sending_ready and not provider.calls and not rows()
+                    finish()
+                else:
+                    stage = "usable"
             elif stage == "read_closing":
                 if not close.is_closing:
                     return
@@ -491,7 +508,7 @@ def run(mode, directory):
                     assert_accessible()
                 assert p.binding.selection is s._navigation.selection
                 assert p.binding.selection.conversation.conversation_id == expected
-                if mode not in ("modal_revoke", "modal_revoke_bound"):
+                if mode not in ("modal_revoke", "modal_revoke_bound") and not (failure and failure.reactivated):
                     assert window.chat_activation is activation, "same-Character Session was replaced"
                 elif mode in ("modal_revoke", "modal_revoke_bound"):
                     assert window.chat_activation is not activation and window.chat_activation.has_authority
@@ -540,6 +557,8 @@ def run(mode, directory):
                 out["provider_calls"] = len(provider.calls)
                 assert len(saved) == (2 if mode == "modal_accepted" else 1)
                 assert s.settings.last_conversation.conversation_id == expected
+                if failure is not None:
+                    failure.verify_saved()
                 if mode.startswith("read_"):
                     assert all(future.done() for future in read_futures)
                     assert len(read_calls) == (3 if mode == "read_retry_rebind" else

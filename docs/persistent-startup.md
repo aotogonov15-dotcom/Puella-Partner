@@ -166,6 +166,31 @@ stale結果も回収するが、最新履歴・表示確認・送信許可・Set
 Future完了はstorageの物理帰還を証明せず、既存AppClose barrierが実job・Settings帰還・native cleanupを待つ。
 shutdown後は新規Navigation/read/reactivationを許可せず、受付済みreadの回収だけを継続する。
 
+### WAIT・FAILED・明示復帰
+
+submission、Future結果、結果identity検証、native renderの失敗は共通のNavigation失敗出口へ集約する。
+失敗時は送信許可と表示確認を閉じ、失敗した継続処理（history、render、Settings remember等）と
+不活性なexact復帰先を保持する。jobを回収・削除したあと、`history`や`remembering`を待機状態として残さない。
+progress境界でもjob待ち段階と登録済みjobを照合し、追跡のない待機を明示FAILEDへ移す。
+Character/metadata準備は既存Ownerのcanonical attempt/load、renderは保持した検証済みpageとnative
+projection責任を追跡する。呼出し中の副作用は既存callback frameで所有する。C1Bのreturn loss/UNKNOWNは
+既存のexact command/result回収責任を保持し、job除去やwrite再試行で解消しない。
+
+本文保持中のFAILEDはeditorを隠さず、「画面 → 保持した入力の会話を開き直す」を可視・有効にする。
+本文がない通常エラーではpanelのretryも維持する。初期Settings読込の一時失敗では本文を保持した
+read-only設定retryを提供する。Storage READYでない場合やshutdown後は新規復帰を許可しない。
+不可逆discardや本文の自動送信は行わない。
+
+明示復帰は通常navigationの本文preflightを繰り返す操作ではなく、同じintentの失敗した処理を継続する。
+最新Profile/Store/Conversation/Binding/Activationを確認してから予約を公開し、menu通知より先に
+二重retryを閉じる。history実行失敗は新しいread、render失敗は同じpageの冪等projection、remember
+失敗は確認済み履歴とexact selectionの再確認後に同じrefのSettings確認を再実行する。
+history identity不一致ではページを採用せず、明示操作で現在のmetadata selectionを再検証して新しいreadを行う。
+現在のBindingが有効なら同じselectionを維持し、draft/accepted保存先を不要な失効で変更しない。
+Bindingやauthorityが変わっていれば、最新Ownerの状態を採用するか、既存の明示metadata/Activation準備へ進む。
+stale結果は回収だけを行い、最新画面の失敗・retry・送信許可を変更しない。
+失敗後のshutdownは`closing`として表し、受付済みjobの回収と既存physical barrierを継続する。
+
 ## 検証・未実装範囲
 
 `test_navigation_state_consistency.py`の隔離実MainWindow/Qt event loop回帰は、最終signal、modal
@@ -173,6 +198,12 @@ accept/cancel、cleanup、復旧表示のBinding差替え、A→B→A、history�
 queue return loss、結果到着前後の失効、明示retry中の再入、未完readとのAppClose競合を検証する。
 継続可能なケースはfake provider呼出し回数、exact ConversationへのSUCCEEDED保存件数、Settingsの
 最新参照まで確認する。保持本文のあるcloseケースの強制teardownはテスト隔離専用で、安全終了保証ではない。
+
+`test_navigation_failure_recovery.py`は隔離実MainWindow/Qt event loop/一時SQLiteで、実
+`QSettings.AccessError`、Settings受付失敗・publication後return loss、history identity/type/revision拒否、
+read準備失敗、jobのないWAIT、retry再入/Binding差替え/authority失効/close、stale失敗を検証する。
+本文/revisionと可視復帰操作を確認し、明示復帰後のprovider増分1・正しいConversationへのSUCCEEDED
+1件まで確認する。watchdogは隔離用で、WAIT/job不整合は時間待ちではなく直接検出する。
 
 `test_persistent_startup.py`は実Qt MainWindow、fake provider、temporary SQLite/INIで
 4起動先、main/sub、二重create、stale navigation、callback再入、初回保存待ち/draft、
