@@ -1426,7 +1426,8 @@ class TtsService(QObject):
     def is_quiescent(self) -> bool:
         """Whether shutdown completed for every TtsService-owned responsibility."""
 
-        return self._shutdown_finished_emitted and self._shutdown_prerequisites_met()
+        return (self._shutdown_finished_emitted and not self._shutdown_completion_active
+                and self._shutdown_prerequisites_met())
 
     def dispose_qt_resources(self) -> bool:
         """既存physical barrier後だけ、同じQt owner threadでnative寿命を回収する。"""
@@ -3351,6 +3352,13 @@ class TtsService(QObject):
 
     def shutdown(self) -> None:
         """Request graceful asynchronous worker shutdown."""
+
+        # The public frame still reads native process/timer state after terminal
+        # batch notifications. Completion must not authorize Qt disposal there.
+        with self._lifecycle_notification_barrier():
+            self._shutdown_impl()
+
+    def _shutdown_impl(self) -> None:
 
         if self._closing:
             self.retry_shutdown_maintenance()
@@ -7266,6 +7274,9 @@ class TtsService(QObject):
             self.shutdown_finished.emit()
         finally:
             self._shutdown_completion_active = False
+            # A nested Qt loop can consume the earlier wake while completion's
+            # synchronous callback is still active. Publish its actual return.
+            self.quiescence_changed.emit()
 
     def _shutdown_prerequisites_met(self) -> bool:
         """Return the physical TtsService boundary, excluding handed-off media."""

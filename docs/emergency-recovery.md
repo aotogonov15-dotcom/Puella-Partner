@@ -80,6 +80,8 @@ Thread startの受理不明は同じthreadを保持してfail closed。completio
 通知の正常帰還で既存AppCloseを起こし、Storage帰還後に残ったfile責任の解消も再観測する。
 これらのpending job、callback frame、観測中frameをMainWindowの既存Chat barrierへ追加する。
 worker未帰還・通知未完の間はQt ownerを破棄しない。永久filesystem待ちの強制終了は提供しない。
+全件検証で露出したTTS終了再入について、public shutdown frameを既存lifecycle barrierに含め、
+completion callback実行中のquiescent判定を閉じた。callback帰還を再通知し、元QProcessの早期破棄を防ぐ。
 
 ## 再起動のUXと復旧範囲
 
