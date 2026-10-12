@@ -69,6 +69,17 @@ def test_immutable_revision_integrity_and_no_overwrite(tmp_path):
         files.read(b)
 
 
+def test_private_checkpoint_and_scan_support_windows_long_paths(tmp_path):
+    root = tmp_path / ("long" * 30) / "private"
+    root.parent.mkdir(parents=True)
+    files = EmergencyFiles(root)
+    path = files.publish(uuid4().hex, 1, [entry()])
+    assert len(str(path)) > 260
+    assert files.read(path)["entries"] == [entry()]
+    snapshots, issues = files.scan("0" * 32)
+    assert not issues and len(snapshots) == 1 and snapshots[0][0] == path
+
+
 def test_old_unknown_format_and_broad_acl_preserved(tmp_path):
     files = EmergencyFiles(tmp_path / "private")
     files.prepare()
@@ -152,7 +163,8 @@ def test_export_preserves_original_bytes_and_refuses_overwrite(tmp_path):
     assert destination.read_bytes() == text.encode("utf-8")
 
 
-def test_export_callback_return_loss_retries_delivery_only(product, tmp_path, monkeypatch):
+@pytest.mark.parametrize("close_during", [False, True])
+def test_export_callback_return_loss_retries_delivery_only(product, tmp_path, monkeypatch, close_during):
     from app.services import emergency_backup as module
     from app.services.unsaved_data_ux import BodySnapshot
     env = product()
@@ -169,10 +181,15 @@ def test_export_callback_return_loss_retries_delivery_only(product, tmp_path, mo
         if len(callbacks) == 1:
             raise RuntimeError("synthetic callback return loss")
     assert backup.export(tmp_path / "callback.txt", BodySnapshot((1,), "synthetic", "original"), receive)
+    if close_during:
+        env.close.request_close()
     wait_for(lambda: bool(callbacks))
     assert callbacks == [True] and not backup.settled and backup._notification is not None
     wait_for(lambda: backup.settled)
     assert callbacks == [True, True] and writes == [1]
+    if close_during:
+        wait_for(lambda: bool(env.quit_calls))
+        assert env.quit_calls == [True] and env.root.qt_disposed and env.store.observe().physically_closed
 
 
 def test_delayed_worker_old_snapshot_never_reports_new_body_saved(product, monkeypatch):

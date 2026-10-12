@@ -247,6 +247,10 @@ class EmergencyBackup(QObject):
                     self._notification = None
                 finally:
                     self.callback_frames -= 1
+                # A recovered callback can be the final remaining duty after
+                # storage has closed. Wake AppClose after its acknowledgement;
+                # it re-reads the barrier from its queued, outside-frame drive.
+                self.window.chat_quiescence_changed.emit()
             job = None
             if self._pending is not None and monotonic() >= self._due:
                 job = ("backup", self._pending, None)

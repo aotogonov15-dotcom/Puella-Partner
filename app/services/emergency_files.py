@@ -23,6 +23,19 @@ MAX_FILES = 2048
 NAME = re.compile(r"([0-9a-f]{32})\.([0-9]{16})\.([0-9a-f]{64})\.json")
 
 
+def _native_path(path):
+    """Explicit long-path namespace for direct Win32 calls, including UNC."""
+    value = str(path)
+    if os.name != "nt":
+        return value
+    if value.startswith("\\\\?\\"):
+        return value
+    value = os.path.abspath(value)
+    if value.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + value[2:]
+    return "\\\\?\\" + value
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -68,12 +81,13 @@ class WindowsPrivacy:
             w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.POINTER(w.DWORD)]
 
     def check(self, path, *, directory=False):
-        _reject_reparse_components(path)
-        info = path.stat(follow_symlinks=False)
-        if info.st_nlink != 1 or (directory != path.is_dir()):
+        native = Path(_native_path(path))
+        _reject_reparse_components(native)
+        info = native.stat(follow_symlinks=False)
+        if info.st_nlink != 1 or (directory != native.is_dir()):
             raise OSError("ambiguous private object")
         sd = w.LPVOID()
-        if self.a.GetNamedSecurityInfoW(str(path), 1, 4, None, None, None, None, ctypes.byref(sd)):
+        if self.a.GetNamedSecurityInfoW(_native_path(path), 1, 4, None, None, None, None, ctypes.byref(sd)):
             raise OSError("ACL unreadable")
         value = w.LPWSTR()
         try:
@@ -93,8 +107,9 @@ class WindowsPrivacy:
             self.k.LocalFree(sd)
 
     def directory(self, path):
-        _reject_reparse_components(path)
-        if not path.exists():
+        native = Path(_native_path(path))
+        _reject_reparse_components(native)
+        if not native.exists():
             class SA(ctypes.Structure):
                 _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
             sd = w.LPVOID()
@@ -104,7 +119,7 @@ class WindowsPrivacy:
             try:
                 sa = SA(ctypes.sizeof(SA), sd, False)
                 self.k.CreateDirectoryW.argtypes = [w.LPCWSTR, ctypes.POINTER(SA)]
-                if not self.k.CreateDirectoryW(str(path), ctypes.byref(sa)) and ctypes.get_last_error() != 183:
+                if not self.k.CreateDirectoryW(_native_path(path), ctypes.byref(sa)) and ctypes.get_last_error() != 183:
                     raise OSError("private directory creation failed")
             finally:
                 self.k.LocalFree(sd)
@@ -133,12 +148,12 @@ class EmergencyFiles:
         raw = encode(payload)
         digest = sha256(raw).hexdigest()
         final = self.root / f"{session}.{revision:016d}.{digest}.json"
-        if final.exists():
+        if Path(_native_path(final)).exists():
             if self.read(final) != payload:
                 raise OSError("checkpoint conflict")
             return final
         total = count = 0
-        with os.scandir(self.root) as listing:
+        with os.scandir(_native_path(self.root)) as listing:
             for item in listing:
                 count += 1
                 total += item.stat(follow_symlinks=False).st_size
@@ -148,7 +163,7 @@ class EmergencyFiles:
             raise OSError("checkpoint too large")
         staging = self.root / f"{session}.{revision:016d}.{uuid4().hex}.partial"
         # Parent is private before any bytes exist. A stopped write stays partial.
-        with staging.open("xb") as output:
+        with open(_native_path(staging), "xb") as output:
             self.privacy.check(staging)
             self.hook("before_write")
             if output.write(raw) != len(raw):
@@ -161,7 +176,7 @@ class EmergencyFiles:
         k = self.privacy.k
         k.MoveFileExW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.DWORD]
         # Same directory/volume, exclusive destination; never replace old data.
-        if not k.MoveFileExW(str(staging), str(final), 8):
+        if not k.MoveFileExW(_native_path(staging), _native_path(final), 8):
             raise OSError("checkpoint publication failed")
         self.hook("after_publish")
         if self.read(final) != payload:
@@ -173,7 +188,7 @@ class EmergencyFiles:
             raise ValueError("checkpoint name invalid")
         self.privacy.check(self.root, directory=True)
         self.privacy.check(path)
-        with path.open("rb") as source:
+        with open(_native_path(path), "rb") as source:
             raw = source.read(MAX_FILE + 1)
         if len(raw) > MAX_FILE:
             raise ValueError("checkpoint size invalid")
@@ -195,7 +210,7 @@ class EmergencyFiles:
         latest, issues = {}, 0
         total = 0
         deadline = monotonic() + 5
-        with os.scandir(self.root) as listing:
+        with os.scandir(_native_path(self.root)) as listing:
             for index, item in enumerate(listing):
                 total += item.stat(follow_symlinks=False).st_size
                 if index >= MAX_FILES or total > MAX_TOTAL or monotonic() > deadline:
@@ -208,10 +223,11 @@ class EmergencyFiles:
                 if match[1] == current_session:
                     continue
                 try:
-                    value = self.read(Path(item.path))
+                    path = self.root / item.name
+                    value = self.read(path)
                     prior = latest.get(match[1])
                     if prior is None or value["revision"] > prior[1]["revision"]:
-                        latest[match[1]] = (Path(item.path), value)
+                        latest[match[1]] = (path, value)
                     elif value["revision"] == prior[1]["revision"] and value != prior[1]:
                         issues += 1
                 except Exception:
@@ -325,13 +341,13 @@ def reconcile(database, entry, *, batch_deadline=None):
 def export_body(destination, text):
     """Explicit alternative destination, exclusive file: never overwrite user data."""
     path = Path(destination)
-    _reject_reparse_components(path)
+    _reject_reparse_components(Path(_native_path(path)))
     raw = text.encode("utf-8")
-    with path.open("xb") as output:
+    with open(_native_path(path), "xb") as output:
         if output.write(raw) != len(raw):
             raise OSError("short export write")
         output.flush()
         os.fsync(output.fileno())
-    with path.open("rb") as source:
+    with open(_native_path(path), "rb") as source:
         if source.read(len(raw) + 1) != raw:
             raise OSError("export readback failed")

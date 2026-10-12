@@ -51,6 +51,7 @@ scanは合計64 MiB/256 entries/5秒、照合batchは5秒の予算も持ち、�
 private parentでexclusive `.partial` 作成 → 全bytes書込 → flush/fsync → 同じdirectory内に
 exclusive MoveFileExW（WRITE_THROUGH）公開 → ACL・形式・checksum・原文readback検証を行う。
 destination置換は使わず、異なるprocessは別sessionなので互いの記録を上書きしない。
+direct Win32 APIにはextended-length path形式を渡し、長いuser/temp pathでも同じ検証を行う。
 同じ論理snapshotは再公開せず、遅延した古いworker結果は新しいrevisionの成功を意味しない。
 起動scanは各sessionの最新の完全・検証済みsnapshotを読む。不完全・破損・未知version等が
 あれば記録を残して問題件数を表示し、送信を開かない。有効な旧revisionも確認できる。
@@ -76,6 +77,7 @@ latest pending snapshot一件と最大8件の操作queueを持ち、GUIでjoin�
 file jobの結果公開だけで終了させず、exact Threadの実帰還後に回収する。
 Thread startの受理不明は同じthreadを保持してfail closed。completion callbackのreturn lossは
 結果を保持して通知だけ再配送し、同じfile jobを再実行しない。
+通知の正常帰還で既存AppCloseを起こし、Storage帰還後に残ったfile責任の解消も再観測する。
 これらのpending job、callback frame、観測中frameをMainWindowの既存Chat barrierへ追加する。
 worker未帰還・通知未完の間はQt ownerを破棄しない。永久filesystem待ちの強制終了は提供しない。
 
