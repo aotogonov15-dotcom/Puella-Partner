@@ -391,11 +391,14 @@ class TurnPersistenceOwner:
                     any(op.reconciliation_required for op in operations),
                     record.block is not None,
                     any(op.retry_at is not None for op in operations),
+                    record.data.initial_command, record.terminal_command,
+                    getattr(record.request_owner, "request_id", None),
                 )
             for recipient in self._data_owners:
                 for data in recipient.retained_data():
                     bodies.setdefault(data.ticket, RetainedTurnBody(
-                        data.ticket, data.initial_command.user_text, None, False, True, False))
+                        data.ticket, data.initial_command.user_text, None, False, True, False,
+                        data.initial_command))
             return tuple(bodies.values())
 
     def snapshot_for(self, ticket: TurnTicket, request_owner: object) -> ChatContextSnapshot | None:

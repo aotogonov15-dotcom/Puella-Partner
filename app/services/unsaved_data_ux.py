@@ -1,10 +1,10 @@
 """B1/R3の製品表示。本文・保存・終了authorityは既存ownerに残す。"""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 
 from PySide6.QtCore import QObject, QSignalBlocker, QTimer
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
                               QPushButton, QTextEdit, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
@@ -105,6 +105,8 @@ class UnsavedDataUX(QObject):
         self._dialog_bodies = ()
         self._displayed_body = None
         self._copying = False
+        self._external_bodies = ()
+        self._exporting = False
         # Empty Qt-native MIME factory only: it never holds user text and is
         # unrelated to the visible body widget. Avoid PySide's Python-shell
         # QMimeData teardown crash while publishing all formats atomically.
@@ -116,9 +118,12 @@ class UnsavedDataUX(QObject):
         self.label = QLabel(self.strip)
         self.inspect_button = QPushButton("未保存の内容を確認・コピー", self.strip)
         self.retry_button = QPushButton("保存の再試行を続ける", self.strip)
+        self.recovery_button = QPushButton("退避データの復旧", self.strip)
         row.addWidget(self.label)
         row.addWidget(self.inspect_button)
         row.addWidget(self.retry_button)
+        row.addWidget(self.recovery_button)
+        self.recovery_button.clicked.connect(lambda: self.product.emergency.show_recovery())
         self.window.statusBar().addPermanentWidget(self.strip, 1)
         self.inspect_button.clicked.connect(self.inspect)
         self.retry_button.clicked.connect(self.retry)
@@ -177,6 +182,9 @@ class UnsavedDataUX(QObject):
         self._refreshing = True
         try:
             snapshot = self.snapshot()
+            emergency = getattr(self.product, "emergency", None)
+            if emergency is not None:
+                emergency.capture()
             phase = self.product.store.phase
             if phase is StoragePhase.READY:
                 self._storage_was_ready = True
@@ -198,9 +206,15 @@ class UnsavedDataUX(QObject):
                            if snapshot.needs_attention else "保存と処理の終了を待っています。")
                 if snapshot.unknown or snapshot.unavailable:
                     message += " 保存結果を確認できません。"
+            if emergency is not None and snapshot.needs_attention:
+                message += " " + emergency.message
             self.label.setText(message)
             self.retry_button.setVisible(snapshot.retry_pending)
-            self.strip.setVisible(snapshot.needs_attention or closing)
+            recovery = emergency is not None and bool(emergency.recovery or emergency.scan_issues)
+            if recovery and not snapshot.needs_attention and not closing:
+                self.label.setText("退避データの復旧確認が必要です。原文の確認・コピー・書出しを利用できます。")
+            self.recovery_button.setVisible(recovery)
+            self.strip.setVisible(snapshot.needs_attention or closing or recovery)
             if self.dialog is not None and isValid(self.dialog) and self.dialog.isVisible():
                 self._render_dialog(snapshot, closing)
         finally:
@@ -210,6 +224,7 @@ class UnsavedDataUX(QObject):
     def request_close(self):
         if self.close is None:
             return
+        self.product.emergency.capture(urgent=True)
         if self.close.is_closing:
             self._request_cleanup()
             self._show_dialog("closing")
@@ -294,6 +309,11 @@ class UnsavedDataUX(QObject):
     def inspect(self):
         self._show_dialog("inspect")
 
+    @_action
+    def inspect_external(self, bodies):
+        self._external_bodies = bodies
+        self._show_dialog("recovery")
+
     def _show_dialog(self, mode):
         if self.dialog is None:
             self.dialog = QDialog(self.window)
@@ -314,10 +334,12 @@ class UnsavedDataUX(QObject):
             row = QHBoxLayout()
             close_row = QHBoxLayout()
             self.copy_button = QPushButton("選択中の本文をそのままコピー", self.dialog)
+            self.export_button = QPushButton("選択中の原文を別ファイルへ書出し", self.dialog)
+            self.backup_retry_button = QPushButton("自動退避を再試行", self.dialog)
             self.save_retry_button = QPushButton("保存の再試行を続ける", self.dialog)
             self.begin_close_button = QPushButton("保存・終了処理を進める", self.dialog)
             self.continue_button = QPushButton("このまま会話を続ける", self.dialog)
-            for button in (self.copy_button, self.save_retry_button):
+            for button in (self.copy_button, self.export_button, self.save_retry_button, self.backup_retry_button):
                 button.setAutoDefault(False)
                 row.addWidget(button)
             self.begin_close_button.setAutoDefault(False)
@@ -327,6 +349,8 @@ class UnsavedDataUX(QObject):
             layout.addLayout(row)
             layout.addLayout(close_row)
             self.copy_button.clicked.connect(self.copy_displayed)
+            self.export_button.clicked.connect(self.export_displayed)
+            self.backup_retry_button.clicked.connect(self.product.emergency.retry)
             self.body_choice.currentIndexChanged.connect(self._select_body)
             self.save_retry_button.clicked.connect(self.retry)
             self.begin_close_button.clicked.connect(self.begin_close)
@@ -340,6 +364,12 @@ class UnsavedDataUX(QObject):
 
     def _render_dialog(self, snapshot, closing):
         detail = snapshot.message
+        emergency = getattr(self.product, "emergency", None)
+        if self._dialog_mode == "recovery":
+            snapshot = replace(snapshot, bodies=self._external_bodies)
+            detail = "退避した原文です。元の会話へ自動書戻し・再送はしません。DB照合は「退避データの復旧」から利用できます。"
+        elif emergency is not None and snapshot.needs_attention:
+            detail += "\n" + emergency.message
         if closing:
             detail += "\n終了処理は開始済みです。会話の再開はできません。本文の確認・コピーは利用できます。"
         elif self._dialog_mode == "navigation":
@@ -348,7 +378,7 @@ class UnsavedDataUX(QObject):
             detail += "\n会話を続けると入力と作業状態を保持します。終了処理を開始すると、会話の再開はできません。"
         if snapshot.needs_attention:
             detail += "\n未保存内容の問題が解消するまで終了できません。コピーしても保存・破棄の完了にはなりません。"
-            detail += "\nこのアプリを強制終了した場合や再起動後の本文復旧は保証されません。"
+            detail += "\nOS強制終了・停電・突然の停止では警告を表示できない場合があります。検証済み退避までの本文を復旧対象とし、100%の復元は保証されません。"
         self.detail.setText(detail)
         if not self._rendering_body and snapshot.bodies:
             previous = self._displayed_body
@@ -366,6 +396,8 @@ class UnsavedDataUX(QObject):
         # never granting disposition/exit authority to this UI copy.
         self.body_choice.setVisible(len(self._dialog_bodies) > 1)
         self.copy_button.setEnabled(self._displayed_body is not None and not self._rendering_body)
+        self.export_button.setEnabled(self._displayed_body is not None and not self._rendering_body and not self._exporting)
+        self.backup_retry_button.setVisible(emergency is not None and emergency.status == "failed")
         self.save_retry_button.setVisible(snapshot.retry_pending)
         self.begin_close_button.setVisible(self._dialog_mode == "close" and not closing)
         self.continue_button.setText("確認を閉じる" if closing or self._dialog_mode == "inspect"
@@ -417,6 +449,29 @@ class UnsavedDataUX(QObject):
             self._copying = False
 
     @_action
+    def export_displayed(self):
+        if self._rendering_body or self._exporting or self._displayed_body is None:
+            return
+        body = self._displayed_body  # freeze before nested native file dialog
+        self._exporting = True
+        try:
+            destination, _filter = QFileDialog.getSaveFileName(self.dialog, "原文の書出し（新しいファイル名）", "", "Text (*.txt)")
+            if not destination:
+                self._exporting = False
+                return
+            def complete(success, _result):
+                self._exporting = False
+                if isValid(self.copy_status):
+                    self.copy_status.setText("UTF-8原文の書出しと読戻しを確認しました。通常DBへの保存完了とは異なります。"
+                        if success else "書出しを確認できません。本文は保持しています。別の保存先・新しいファイル名を選んでください。")
+                    self.export_button.setEnabled(True)
+            if not self.product.emergency.export(destination, body, complete):
+                complete(False, None)
+        except Exception:
+            self._exporting = False
+            self.copy_status.setText("書出しを開始できません。本文は保持しています。")
+
+    @_action
     def retry(self):
         if not self.snapshot().retry_pending:
             self.refresh()
@@ -435,6 +490,7 @@ class UnsavedDataUX(QObject):
     @_action
     def begin_close(self):
         if self.close is not None:
+            self.product.emergency.capture(urgent=True)
             self._dialog_mode = "closing"
             self._request_cleanup()
             self.refresh()

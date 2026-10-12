@@ -2331,6 +2331,11 @@ class ConversationStore:
             return self._storage_location
 
     @property
+    def emergency_location(self) -> Path:
+        """Inert sibling namespace, independent of SQLite admission/bootstrap."""
+        return Path(os.path.abspath(self._app_root or _production_app_root())).parent / "PuellaPartnerEmergency"
+
+    @property
     def phase(self) -> StoragePhase:
         with self._lock:
             return self._phase

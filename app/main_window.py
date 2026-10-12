@@ -578,6 +578,7 @@ class MainWindow(QMainWindow):
                 and (composition is None or composition.callback_frames == 0)
                 and (self.persistence_product is None or not self._is_closing
                      or (self.persistence_product.editor.settled
+                         and self.persistence_product.emergency.settled
                          and not self.persistence_product.ux.callback_frames))
                 and (self._conversation_binding is None
                      or not self._conversation_binding.observe().pending_loads)

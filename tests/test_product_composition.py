@@ -97,7 +97,7 @@ def product(qapp, tmp_path, monkeypatch):
 
 def select(env, cid=CID):
     env.window.open_conversation(cid, character_id="test")
-    wait_for(lambda: env.p.binding.selection is not None)
+    wait_for(lambda: env.p.binding.selection is not None and env.p.emergency.recovery_ready)
     assert env.p.binding.selection.conversation.conversation_id == cid
 
 

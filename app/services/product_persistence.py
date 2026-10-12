@@ -36,6 +36,8 @@ class ProductPersistence(QObject):
         self._detached = False
         from app.services.unsaved_data_ux import UnsavedDataUX
         self.ux = UnsavedDataUX(self)
+        from app.services.emergency_backup import EmergencyBackup
+        self.emergency = EmergencyBackup(self)
 
     @staticmethod
     def voice_for_request(request):
@@ -54,9 +56,10 @@ class ProductPersistence(QObject):
     def detach(self):
         if self._detached:
             return
-        if not self.shutdown.observe().settled or not self.editor.settled:
+        if not self.shutdown.observe().settled or not self.editor.settled or not self.emergency.settled:
             raise RuntimeError("product ownership remains")
         self.editor.detach()
+        self.emergency.detach()
         self.ux.detach()
         self.window.chat_panel.set_submission_owner_capture(None)
         try:

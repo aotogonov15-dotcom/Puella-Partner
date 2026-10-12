@@ -1,5 +1,9 @@
 # B1/R3 未保存本文保護と安全な終了UX
 
+後続の[自動退避・復旧確認](emergency-recovery.md)でprivate永続checkpoint、元DB照合、
+再起動後の原文書出し・復旧gateを追加した。以下は導入時の契約を記録する。
+現在もB1 abandonment marker、R3不可逆discard、UNKNOWN write recovery、bounded exitは未実装である。
+
 明示 `--persistent` と caller-started opt-in composition に適用する。default の
 legacy 送信、schema、migration、ADR-0001〜0006、Storage/AppClose authority は変更しない。
 本sliceは既存ownerの表示・操作を追加する。B1の永続recovery markerとR3の不可逆discardは導入しない。

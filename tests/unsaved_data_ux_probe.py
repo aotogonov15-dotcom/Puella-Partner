@@ -164,7 +164,7 @@ def run(mode, directory):
                     s.select_character(s.profiles["test"])
                     stage = "create_main"
                     return
-                if p.binding.selection is None:
+                if p.binding.selection is None or not p.emergency.recovery_ready:
                     return
                 if mode in ("draft_close", "observation_failure", "idle_close"):
                     window.message_input.setText("synthetic unsent raw body")

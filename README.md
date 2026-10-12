@@ -103,10 +103,12 @@ WindowsユーザーのLocal data領域を既存Storage契約で検証し、ホ�
 通常の引数なし起動は従来のlegacy送信で、default保存付き送信はdisabledのままです。
 
 明示永続経路では[未保存本文の保護と安全な終了UX](docs/unsaved-data-protection.md)を利用できます。
-未保存内容があるclose・画面切替では警告し、本文を確認・コピーできます。終了開始前は
+未保存内容があるclose・画面切替では警告し、本文を確認・コピー・別ファイルへ書き出せます。終了開始前は
 「このまま会話を続ける」で入力を保ちます。保存retryは既存の安全条件内だけで行い、UNKNOWNを
-無条件に再送しません。終了開始後の再開、不可逆discard、強制終了・再起動後の未保存本文復旧は
-提供していません。保存責任が解消しない場合は本文を保持して終了を待ちます。
+無条件に再送しません。[自動退避と再起動後の復旧確認](docs/emergency-recovery.md)では、
+privateな独立fileへの退避、元DBとの非変更照合、退避原文の確認・copy・書出しを提供します。
+未復旧データがある間は保存付き送信を閉じます。DB書戻し・復旧完了の永続disposition、
+終了開始後の再開・不可逆discard・強制終了は提供しません。保存責任が解消しない場合は本文を保持して終了を待ちます。
 
 実MainWindow/ChatPanelの保存対応は[明示opt-in composition](docs/product-composition.md)で利用できます。
 `app.main.compose_application(app, profile, persistence_store=store)` に専用storeとそのclose責任を渡し、

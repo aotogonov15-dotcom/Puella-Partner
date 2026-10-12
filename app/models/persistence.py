@@ -5,7 +5,7 @@ from enum import Enum
 
 from app.models.conversation import ConversationId, TurnId, TurnState
 from app.models.conversation_initial import InitialReceipt, InitialTurnCommand
-from app.models.conversation_terminal import TerminalReceipt
+from app.models.conversation_terminal import TerminalReceipt, TerminalTurnCommand
 from app.models.storage_progress import TurnAttemptObservation
 
 
@@ -170,3 +170,6 @@ class RetainedTurnBody:
     result_unknown: bool
     save_failed: bool
     retry_pending: bool
+    initial_command: InitialTurnCommand | None = field(default=None, repr=False)
+    terminal_command: TerminalTurnCommand | None = field(default=None, repr=False)
+    request_id: str | None = field(default=None, repr=False)

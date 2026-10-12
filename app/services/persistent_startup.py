@@ -210,6 +210,7 @@ class PersistentStartup(QObject):
         nav = self._navigation
         view = self._view_confirmation
         return (self._ready and not self._closing and nav is not None
+                and self.window.persistence_product.emergency.recovery_ready
                 and not self._effect_depth and not self.close.is_closing
                 and view is not None and self._effect_current(view.effect)
                 and view.view_revision == self._view_revision

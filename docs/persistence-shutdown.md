@@ -1,5 +1,9 @@
 # Optional persistence shutdown participant
 
+後続の[自動退避・復旧確認](emergency-recovery.md)はfileworkerの実帰還と通知frameを
+MainWindowの既存Chat barrierへ追加する。退避・書出し・ユーザー同意は、本書の保存・
+mandatory settlement・Storage/Settings排他・Qt cleanup条件を解除しない。
+
 `PersistenceShutdownParticipant` は、注入した composition の保存責任を既存
 `AppCloseCoordinator` の runtime barrier に合成する。default `main.py` と
 `MainWindow` の通常送信は legacy path のまま。Conversation 自動作成・選択、

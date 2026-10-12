@@ -27,6 +27,8 @@ class PersistenceEditor(QObject):
         self._shutdown_text = None
         self._late_shutdown_values = []
         self._next_id = 1
+        self._protection_target = None
+        self._protection_targets = {}
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self.recover_acknowledgements)
@@ -38,14 +40,28 @@ class PersistenceEditor(QObject):
             raise RuntimeError("product editor must run on its owner thread")
 
     def _notify(self):
+        product = getattr(self.window, "persistence_product", None)
+        emergency = getattr(product, "emergency", None)
+        if emergency is not None:
+            emergency.capture()
         if isValid(self.window):
             self.window.chat_quiescence_changed.emit()
 
     def _edited(self, _text):
         self._thread()
         # Nested textChanged can make its payload stale. Read the real widget.
-        self._text = self.panel.message_input.text()
+        current = self.panel.message_input.text()
+        draft = self.admission.draft
+        if current and (not self._text or draft is not None):
+            selection = draft.selection if draft is not None else self.admission.binding.selection
+            self._protection_target = ((selection.store_id, selection.conversation.character_id,
+                selection.conversation.conversation_id.value) if selection is not None else None)
+        self._text = current
         self._revision = self.panel.input_revision
+        if not self._closed:
+            self._protection_targets.clear()
+        if current:
+            self._protection_targets[self._revision] = self._protection_target
         if self._closed and self._text:
             value = (self._revision, self._text)
             if not self._late_shutdown_values or self._late_shutdown_values[-1] != value:
@@ -80,6 +96,11 @@ class PersistenceEditor(QObject):
         values.extend(self._late_shutdown_values)
         return tuple(dict.fromkeys(values))
 
+    def protected_values(self):
+        """Original inert target per revision; never retarget retained text."""
+        return tuple((revision, text, self._protection_targets.get(revision))
+                     for revision, text in self.retained_values())
+
     @property
     def current_revision(self):
         self._thread()
@@ -90,11 +111,19 @@ class PersistenceEditor(QObject):
         if not self._closed:
             self._closed = True
             self._shutdown_text = self._text
+            self._protection_targets[None] = self._protection_target
 
     def submit(self):
         self._thread()
         if self._closed:
             return
+        product = getattr(self.window, "persistence_product", None)
+        emergency = getattr(product, "emergency", None)
+        if emergency is not None:
+            emergency.advance()  # collect a returned scan without blocking GUI
+            if not emergency.recovery_ready and self.admission.binding.selection is not None:
+                self.window.statusBar().showMessage("退避データの検出・復旧確認が必要です。入力は保持しています。")
+                return
         startup = getattr(self.window, "persistent_startup", None)
         if startup is not None and not startup.sending_ready:
             return  # loading/error gate retains raw editor and its revision

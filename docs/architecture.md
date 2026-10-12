@@ -13,6 +13,12 @@
 
 ## 実装状況と依存境界
 
+Emergency Recovery & Safe Shutdownの追加保護は[実装契約](emergency-recovery.md)を参照する。
+通常DBと独立したprivate fileへの自動退避・再起動後の非変更照合・原文書出しを実装した。
+これはB1 abandonment markerやlive ticketの解決ではなく、既存B1/R3/R5、UNKNOWN write禁止、
+mandatory settlement、AppClose/Navigation authorityを緩和しない。未復旧copyの送信gateを維持し、
+DB write recovery・永続disposition・不可逆discard・default有効化は未実装のままである。
+
 storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`（C1C-T）、orchestration 契約の baseline は `872a661dd40e878da25193c8f601bc2ed165bc92`。その上に volatile owner core を実装した。製品統合とは区別する。
 
 | Slice | 状況と証拠 |
