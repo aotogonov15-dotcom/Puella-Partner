@@ -117,6 +117,9 @@ Activation/Sessionは再利用する。authorityが失効した場合だけユ�
 Orchestratorで新しいActivationを準備する。復帰中の入力変更はその同じtargetに保持し、
 二重復帰を合流させる。新しいBindingやnavigationが入れば最新状態を尊重する。
 accepted requestやdraftの保存先を再設定せず、保持editorを自動送信しない。
+既存の復帰先はOwnerの検証済みselectionから更新し、clear中に公開された未成立の
+proposed destinationで上書きしない。候補の準備中に後続HOME/Character選択が成立した場合も、
+最終通知で追加された入力は直前の成立済みConversationから継続する。
 通常のmissing-main/inspection/error契約、create UNKNOWNの追加作成禁止も維持する。
 shutdown後の再開は行わない。
 

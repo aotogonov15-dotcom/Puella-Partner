@@ -16,6 +16,7 @@ import pytest
     "modal_during_recovery", "final_close", "modal_close",
     "create_draft",
     "preexisting_rebind", "preexisting_clear",
+    "nested_home",
 ])
 def test_cancelled_navigation_remains_sendable_and_saves_exact_target(tmp_path, mode):
     result = subprocess.run([

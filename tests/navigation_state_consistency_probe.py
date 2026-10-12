@@ -229,6 +229,24 @@ def run(mode, directory):
                 if mode.startswith("modal_"):
                     QInputDialog.getText = modal
                     root._selection_action.trigger()
+                elif mode == "nested_home":
+                    clear = window.clear_conversation
+                    def changed():
+                        state = clear()
+                        if not fired:
+                            fired.append(True)
+                            window.clear_conversation = clear
+                            def late_body():
+                                if s.page == "home" and not out.get("late_body"):
+                                    out["late_body"] = True
+                                    window.message_input.setText(BODY)
+                            window.chat_quiescence_changed.connect(late_body)
+                            s.home()  # valid later intent cancels the unbound SECOND proposal
+                            window.chat_quiescence_changed.disconnect(late_body)
+                        return state
+                    window.clear_conversation = changed
+                    s.open_saved(ConversationRef(store.store_id, "test", SECOND))
+                    window.clear_conversation = clear
                 elif mode in ("preexisting_rebind", "preexisting_clear"):
                     fired.append(True)
                     if mode == "preexisting_rebind":

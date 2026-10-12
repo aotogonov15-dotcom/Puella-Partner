@@ -206,6 +206,23 @@ class PersistentStartup(QObject):
             return _ResumeTarget(nav.profile, nav.text_only, nav.ref)
         return None
 
+    def _remember_source(self, nav):
+        # A published proposal is not the previous conversation. In nested
+        # clear/navigation, only the Owner's validated selection can replace
+        # the last continuation target; an unbound proposal cannot do so.
+        selection = self.window.conversation_binding.selection
+        if selection is not None:
+            character_id = selection.conversation.character_id
+            profile = self.profiles.get(character_id)
+            activation = self._reusable_activation(character_id)
+            if profile is not None:
+                mode = activation.plan.is_text_only if activation is not None else (
+                    nav.text_only if nav is not None and nav.profile.character_id == character_id else True)
+                self._resume_target = _ResumeTarget(profile, mode, ConversationRef(
+                    selection.store_id, character_id, selection.conversation.conversation_id))
+        elif self._resume_target is None:
+            self._resume_target = self._target(nav)
+
     def reconcile_navigation(self):
         """Project latest owner state into a usable continuation, idempotently.
 
@@ -390,7 +407,7 @@ class PersistentStartup(QObject):
         if not ux.navigation_current(checkpoint):
             return None
         original = self._navigation
-        self._resume_target = self._target(original) or self._resume_target
+        self._remember_source(original)
         if nav is not None:
             nav.checkpoint, nav.previous = checkpoint, original
         self._navigation = nav  # publish before callback-capable clear
@@ -408,7 +425,7 @@ class PersistentStartup(QObject):
     def _cancel_navigation(self, cancelled, original):
         # A later legitimate navigation is never replaced by the old source.
         if self._navigation is cancelled:
-            self._resume_target = self._target(original) or self._resume_target
+            self._resume_target = self._resume_target or self._target(original)
             self._navigation = original
         self.reconcile_navigation()
 
