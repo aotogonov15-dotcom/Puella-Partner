@@ -64,6 +64,8 @@ flush/publication/readback済みのcheckpointを再起動後の検出対象と�
 ## タイミング・応答性・終了競合
 
 Editorの変更通知と100msのOwner projectionでsnapshotを取得する。通常変更は350ms debounce、
+本文が一度もない新規sessionは空checkpointを作らず、不要なfile待ちで通常終了を遅らせない。
+本文が発生した後の空snapshotは、以前の退避が不要になった現在状態を記録するため公開する。
 FAILED/UNKNOWNとuser closeは即時にfile jobを準備する。入力中に変更が続く間は最新値へ
 coalesceするため、まだ公開・検証されていない編集の復元は保証しない。
 保存失敗前の未送信draftも対象だが、正式受理・DB成功・送信の証拠にはしない。

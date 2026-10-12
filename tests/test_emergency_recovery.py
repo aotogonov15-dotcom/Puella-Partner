@@ -170,7 +170,7 @@ def test_export_callback_return_loss_retries_delivery_only(product, tmp_path, mo
             raise RuntimeError("synthetic callback return loss")
     assert backup.export(tmp_path / "callback.txt", BodySnapshot((1,), "synthetic", "original"), receive)
     wait_for(lambda: bool(callbacks))
-    assert callbacks == [True] and not backup.settled and backup._delivery is not None
+    assert callbacks == [True] and not backup.settled and backup._notification is not None
     wait_for(lambda: backup.settled)
     assert callbacks == [True, True] and writes == [1]
 

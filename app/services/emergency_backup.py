@@ -91,15 +91,17 @@ class EmergencyBackup(QObject):
         self.session = uuid4().hex
         self._thread_id = get_ident()
         self._revision = 0
-        self._wanted = None
+        # A new session with no body has nothing to checkpoint. Publishing an
+        # initial empty file would delay ordinary close without protecting data.
+        self._wanted = encode([])
         self._written = None
         self._pending = None
         self._due = 0
         self._jobs = [("scan", None, None)]
         self._worker = None
         self._result = None
-        self._delivery = None
-        self._delivery_due = 0
+        self._notification = None
+        self._notification_due = 0
         self._launch_uncertain = False
         self._capturing = False
         self._observation_failed = False
@@ -133,7 +135,7 @@ class EmergencyBackup(QObject):
     def settled(self):
         self._thread()
         return (self._worker is None and self._pending is None and not self._jobs
-                and self._delivery is None
+                and self._notification is None
                 and not self._launch_uncertain
                 and not self.callback_frames and not self._capturing and not self._driving)
 
@@ -228,21 +230,21 @@ class EmergencyBackup(QObject):
                         self._scan_presented = True
                         self.show_recovery()
                 if callback is not None:
-                    self._delivery = (callback, success, result)
+                    self._notification = (callback, success, result)
                 self.window.chat_quiescence_changed.emit()
                 self.window._refresh_chat_panel_state()
-            if self._delivery is not None:
-                if monotonic() < self._delivery_due:
+            if self._notification is not None:
+                if monotonic() < self._notification_due:
                     return
-                callback, success, result = self._delivery
+                callback, success, result = self._notification
                 self.callback_frames += 1
                 try:
                     callback(success, result)
                 except Exception:
-                    self._delivery_due = monotonic() + .25
+                    self._notification_due = monotonic() + .25
                     return  # retry notification only, never repeat the file job
                 else:
-                    self._delivery = None
+                    self._notification = None
                 finally:
                     self.callback_frames -= 1
             job = None

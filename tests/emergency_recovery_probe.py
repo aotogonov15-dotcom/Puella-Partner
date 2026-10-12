@@ -165,7 +165,8 @@ def run(mode, directory):
             elif stage == "switched":
                 if any(b.save_failed for b in p.core.retained_bodies()):
                     stage = "check_backup"
-            elif stage == "normal_backup" and emergency.settled and emergency.status == "saved":
+            elif (stage == "normal_backup" and emergency.settled and emergency.status == "saved"
+                  and not ux.snapshot().needs_attention):
                 out["empty_checkpoint"] = EmergencyFiles(emergency._files_root).read(emergency.last_file)["entries"] == []
                 window.request_safe_close()
                 stage = "quit"
@@ -205,7 +206,9 @@ def run(mode, directory):
     timer.start()
     def watchdog():
         print(json.dumps(dict(stage=stage, status=emergency.status, issues=emergency.scan_issues,
-                             phase=store.phase.value, file_pending=emergency._pending is not None)), flush=True)
+                             phase=store.phase.value, file_pending=emergency._pending is not None,
+                             closing=close.is_closing, attention=ux.snapshot().needs_attention,
+                             input_observation=str(p.admission.observe()), core_observation=str(p.core.observe()))), flush=True)
         os._exit(94)
     QTimer.singleShot(20000, app, watchdog)
     result = app.exec()
