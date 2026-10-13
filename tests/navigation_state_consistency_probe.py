@@ -131,6 +131,18 @@ def run(mode, directory, *, failure=None):
         nonlocal expected
         dialog = QInputDialog(window)
         dialog.setTextValue(original.value)
+        publish = p.admission._publish
+        if mode == "modal_accepted":
+            def observe_acceptance(*args, **kwargs):
+                receipt = publish(*args, **kwargs)
+                if receipt.accepted is not None and receipt.intent.submission.user_text == ACCEPTED:
+                    # Same pre-preparation custody assertion at the canonical
+                    # publication point, before async progress can transfer it.
+                    assert any(intent.receipt is receipt and intent.receipt.accepted is not None
+                               for intent in p.admission.protected_inputs())
+                    out["accepted_owned"] = True
+                return receipt
+            p.admission._publish = observe_acceptance
 
         def callback():
             nonlocal expected
@@ -140,9 +152,10 @@ def run(mode, directory, *, failure=None):
                 if not out.get("accepted_started"):
                     window.message_input.setText(ACCEPTED)
                     window.send_current_message()
-                    assert any(intent.receipt is not None and intent.receipt.accepted is not None
-                               for intent in p.admission.protected_inputs())
                     out["accepted_started"] = True
+                if not out.get("accepted_owned"):
+                    QTimer.singleShot(0, dialog, callback)
+                    return  # exact canonical asynchronous Input acceptance
                 if not [row for row in rows() if row[2] == ACCEPTED]:
                     QTimer.singleShot(0, dialog, callback)
                     return  # real initial COMMIT; no elapsed-time assumption
@@ -172,6 +185,7 @@ def run(mode, directory, *, failure=None):
 
         QTimer.singleShot(0, dialog, callback)
         result = dialog.exec()  # actual nested Qt event loop
+        p.admission._publish = publish
         text = dialog.textValue()
         dialog.deleteLater()
         return text, result == QDialog.DialogCode.Accepted
