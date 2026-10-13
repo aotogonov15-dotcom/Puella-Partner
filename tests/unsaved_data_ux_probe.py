@@ -352,13 +352,19 @@ def run(mode, directory):
                 checked()
                 return
             if stage == "idle_close_wait":
-                if not store.observe().physically_closed:
+                # Store return does not imply file worker / notification return.
+                # Count stable idle polling only after the aggregate mechanical duties.
+                if not store.observe().physically_closed or not p.emergency.settled:
                     return
                 if idle_start is None:
                     ux.refresh()
                     idle_start = out["gui_ticks"]
-                    window.chat_quiescence_changed.connect(lambda: idle_notifications.append(True))
+                    def idle_notification():
+                        frames = traceback.extract_stack()[-5:-1]
+                        idle_notifications.append([(Path(f.filename).name, f.name, f.lineno) for f in frames])
+                    window.chat_quiescence_changed.connect(idle_notification)
                 elif out["gui_ticks"] - idle_start >= 100:
+                    out["idle_notifications"] = idle_notifications
                     assert len(idle_notifications) < 3  # stable display polling is not owner progress
                     assert not root.qt_disposed and isValid(window) and close.is_closing
                     checked()
