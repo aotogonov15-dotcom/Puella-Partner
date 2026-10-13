@@ -32,6 +32,20 @@ def interrupt_value(entry):
         context_sha256=entry["terminal"]["context_sha256"] if entry["terminal"] is not None else None)
 
 
+def canonical_interruption(files, context, entry, states):
+    from app.services.emergency_interruption import freeze, identity, evidence
+    existing = []
+    for path, value in context.records:
+        for source in value["entries"]:
+            state = states.get(state_key(path, source))
+            if state is None or state["interruption"] is None: continue
+            other = mapped_entry(context, path, source)
+            if other["kind"] != "turn" or identity(other) != identity(entry): continue
+            if evidence(other) != evidence(entry): raise ValueError("original Turn acceptance conflict")
+            existing.append(state["interruption"])
+    return freeze(files, entry, existing=existing, create=interrupt_value)
+
+
 def submit_and_wait(core, record):
     submission = record["submission"]
     if not submission.accepted:
@@ -77,7 +91,31 @@ def confirm_again(backup, record, entry, source, action):
     return pending.store.collect_recovery(pending, record["token"], acknowledge=True)
 
 
-def operate(backup, refs, action, *, automatic=False, progress=None):
+def inventory_certificate(files, session, refs):
+    """Exact immutable inventory + disposition generations; never consent.
+
+    Current application copies remain with live Input/core owners. Historical
+    projection follows the scanner's verified revision/correspondence contract.
+    All historical files enter the stamp, including superseded revisions.
+    """
+    from hashlib import sha256
+    observations = []
+    recovery, issues = files.scan(session, on_observation=observations.append)
+    context = files.identity_context()
+    if issues or not observations[0].complete or not context.observation.complete:
+        return None
+    states = state_records(files)
+    available = {(Path(p).name, sha256(encode(e)).hexdigest()) for p, e in refs}
+    required = [(p, e) for p, v in recovery for e in v["entries"]]
+    if any((p.name, sha256(encode(e)).hexdigest()) not in available
+           or states.get(state_key(p, e), {}).get("state") not in FINAL for p, e in required):
+        return None
+    sources = [(p.name, sha256(encode(v)).hexdigest()) for p, v in context.records if v["session"] != session]
+    dispositions = [(state_key(p, e), states[state_key(p, e)]) for p, e in required]
+    return sha256(encode(dict(sources=sorted(sources), dispositions=sorted(dispositions)))).hexdigest()
+
+
+def operate(backup, refs, action, *, automatic=False, progress=None, certification=None):
     files = EmergencyFiles(backup._files_root)
     outcomes = [] if progress is None else progress
     with files.locked():
@@ -105,7 +143,13 @@ def operate(backup, refs, action, *, automatic=False, progress=None):
             if operation in (RecoveryAction.INTERRUPT, RecoveryAction.CHECK_INTERRUPTION):
                 if prior is None or prior["interruption"] is None:
                     raise ValueError("missing durable interruption consent")
-                record["submission"].auxiliary = encode(prior["interruption"])
+                try:
+                    interruption = canonical_interruption(files, context, entry, records)
+                except ValueError:
+                    backup.product.core.cancel_unaccepted_recovery(record)
+                    outcomes.append((record, None, False, "NEEDS_REVIEW"))
+                    continue
+                record["submission"].auxiliary = encode(interruption)
             if operation is RecoveryAction.RESTORE and (prior is None or prior["state"] not in ("RESTORE_PENDING", "DB_CONFIRMED")):
                 try:
                     prior = publish_disposition(files, path, source, "RESTORE_PENDING",
@@ -141,11 +185,17 @@ def operate(backup, refs, action, *, automatic=False, progress=None):
                 final_state = "ABANDON_AUTHORIZED"
             generation = 0 if prior is None else prior["generation"]
             interruption = (prior["interruption"] if prior is not None else None)
-            if final_state == "ABANDON_AUTHORIZED" and interruption is None:
-                interruption = interrupt_value(entry)
+            if final_state == "ABANDON_AUTHORIZED":
+                try:
+                    interruption = canonical_interruption(files, context, entry, records)
+                except ValueError:
+                    outcomes.append((record, result, False, "NEEDS_REVIEW"))
+                    continue
             if prior is None or prior["state"] != final_state:
                 prior = publish_disposition(files, path, source, final_state, expected_generation=generation,
                     interruption=interruption, authorized_session=backup.session)
             record["disposition"] = prior
             outcomes.append((record, result, True, final_state))
+        if certification is not None:
+            certification["certificate"] = inventory_certificate(files, backup.session, refs)
     return tuple(outcomes)

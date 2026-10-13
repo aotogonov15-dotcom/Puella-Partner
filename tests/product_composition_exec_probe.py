@@ -158,11 +158,14 @@ def run(mode, target_name, directory):
             selection = p.binding.selection
             window.send_current_message()
             intent = p.editor._intent or p.admission.held.intent
-            out["accepted"] = intent.receipt.disposition.value
             out["current_target"] = intent.selection is selection
             out["same_revision"] = intent.submission.input_revision == revision
 
             def finish_when_saved():
+                if intent.receipt is None:
+                    QTimer.singleShot(5, app, finish_when_saved)
+                    return
+                out["accepted"] = intent.receipt.disposition.value
                 accepted = intent.receipt.accepted
                 if accepted is None or accepted.execution is None or not accepted.execution.retired:
                     QTimer.singleShot(5, app, finish_when_saved)

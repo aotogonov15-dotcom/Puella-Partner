@@ -58,6 +58,11 @@ gate 解除には通常 READY、PENDING / recovery / maintenance 不在、完全
 
 ## 排他・整理・終了
 
+P1是正（2026-10-14、契約の緩和なし）: 操作refsと最新inventory/disposition世代のcoverageを照合する。
+handoff/READY後の明示sendも、共通file排他を保持したfile workerの新照合とexact Input受付を順序付ける。
+追加copyを旧同意へ含めず、古い結果だけでは通常送信を許可しない。同一元Turnのalias/revisionは
+元initial/request証拠に結び付けた不変のbody-free interruption registryを参照し、ID/時刻を再生成しない。
+
 Store 排他取得後、file worker が共通 process 間排他で source / disposition を固定し、Store に限定
 command を渡す。SQL は Store QThread だけが実行する。Store が file worker を待つ循環を作らず、
 GUI で lock / SQL / fsync を待たない。publication / disposition / recovery / prune は同じ file 排他と

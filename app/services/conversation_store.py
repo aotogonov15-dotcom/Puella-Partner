@@ -2121,6 +2121,9 @@ class _StorageThread(QThread):
                 connection.rollback()
                 return result("ABANDONED" if prior == "DB_ALREADY_SAVED" else code)
             if action is RecoveryAction.OPEN_NORMAL:
+                if submission.inventory_authorization is not submission.owner:
+                    connection.rollback()
+                    return result("INVENTORY_UNCONFIRMED")
                 pending = connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone()
                 connection.rollback()
                 if pending is not None:

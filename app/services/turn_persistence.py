@@ -502,6 +502,23 @@ class TurnPersistenceOwner:
                 raise PersistenceAdmissionClosed("recovery admission closed")
             return record["store"].submit_recovery(record["submission"])
 
+    def seal_recovery_inventory(self, record, files, session, refs, certificate):
+        """OPEN_NORMAL requires current whole-inventory/disposition coverage.
+
+        The existing file worker retains the outer process mutex through SQL
+        acceptance/return. Store never performs file I/O or waits for that worker.
+        """
+        from app.models.recovery import RecoveryAction
+        from app.services.recovery_workflow import inventory_certificate
+        with files.locked():
+            if (certificate is None or inventory_certificate(files, session, refs) != certificate
+                    or files.root != record["store"].emergency_location):
+                raise ValueError("recovery inventory not current")
+            with self._lock:
+                if self._shutdown or self._closed or record["submission"].action is not RecoveryAction.OPEN_NORMAL:
+                    raise PersistenceAdmissionClosed("recovery promotion closed")
+                record["submission"].inventory_authorization = record["token"]
+
     def seal_empty_recovery(self, record, files):
         """C1AX retry with no historical body; fresh namespace proof, no file capability."""
         from app.models.recovery import RecoveryAction
@@ -512,6 +529,7 @@ class TurnPersistenceOwner:
                     or context.observation.issues or any(value["entries"] for _, value in context.records)):
                 raise ValueError("empty recovery namespace is not proven")
             record["submission"].source_authorization = record["token"]
+            record["submission"].inventory_authorization = record["token"]
 
     def finish_recovery(self, record, *, disposition_confirmed):
         with self._lock:

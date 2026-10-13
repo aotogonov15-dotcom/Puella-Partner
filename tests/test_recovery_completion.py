@@ -611,9 +611,13 @@ def test_accepted_normal_promotion_cannot_reactivate_after_core_appclose_latch(b
             assert release.wait(10)
     env.store._hook = pause
     path, entry = refs[0]
+    run(env, refs, A.CHECK)
     with env.files.locked():
         record = env.core.prepare_recovery(A.OPEN_NORMAL, entry)
         env.core.seal_recovery(record, env.files, Path(path), entry)
+        from app.services.recovery_workflow import inventory_certificate
+        env.core.seal_recovery_inventory(record, env.files, env.backup.session, refs,
+            inventory_certificate(env.files, env.backup.session, refs))
         env.core.submit_recovery(record)
         assert entered.wait(10)
         env.core.latch_shutdown()

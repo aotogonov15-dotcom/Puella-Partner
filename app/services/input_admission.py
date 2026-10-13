@@ -260,6 +260,7 @@ class InputAdmissionOwner:
         self._unsaved: list[AcceptedInput] = []
         self._acks: set[InputIntent] = set()
         self._candidate_retirements: list = []
+        self._inventory_gate = None  # opt-in product's existing EmergencyBackup
         adapter.attach_input_admission(self)
 
     def _thread(self):
@@ -369,7 +370,7 @@ class InputAdmissionOwner:
         return None
 
     @contextmanager
-    def _admission_guard(self, intent: InputIntent, bound=None):
+    def _admission_guard(self, intent: InputIntent, bound=None, *, inventory_required=True):
         """Pure publication under binding → registry → core → storage → admission."""
         b, selection, activation = self.binding, intent.selection, intent.activation
         if selection is None or activation is None:
@@ -380,6 +381,8 @@ class InputAdmissionOwner:
                 with activation.admission._scoped_start_guard(activation.activation_id) as admitted:
                     current = (not self._closed and ready and admitted and b._selected_locked(selection)
                                and selection.conversation.character_id == activation.plan.character_id)
+                    if inventory_required and self._inventory_gate is not None:
+                        current = current and self._inventory_gate.admission_current(intent)
                     if bound is not None:
                         current = (current and bound.selection is selection and bound in b._active
                                    and not bound.fence._revoked and bound.store is b.store
@@ -452,6 +455,13 @@ class InputAdmissionOwner:
             return intent.receipt
         if self._operating:
             return InputReceipt(intent, InputDisposition.IN_PROGRESS)
+        if (self._inventory_gate is not None and not draft_only and not self._closed
+                and self._validate(intent) is None and intent.selection is not None and intent.activation is not None):
+            ready = self._inventory_gate.request_admission(intent)
+            if ready is None:
+                return InputReceipt(intent, InputDisposition.IN_PROGRESS)
+            if not ready:
+                return self._publish(intent, InputDisposition.REJECTED, InputReason.NOT_READY)
         self._operating = True  # before callback-capable activation/selection observations
         candidate = None
         candidate_id = None
@@ -468,7 +478,7 @@ class InputAdmissionOwner:
                 return self._publish(intent, InputDisposition.REJECTED, InputReason.STALE)
             if not self.binding.registry.can_accept(intent.activation):
                 return self._publish(intent, InputDisposition.REJECTED, InputReason.NOT_READY)
-            with self._admission_guard(intent) as ready:
+            with self._admission_guard(intent, inventory_required=not draft_only) as ready:
                 if not ready or generation != self._generation:
                     return self._publish(intent, InputDisposition.REJECTED, InputReason.NOT_READY)
                 route = InputDisposition.DRAFT if draft_only else self._route(intent)

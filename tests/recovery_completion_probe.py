@@ -24,11 +24,15 @@ def main():
     while not Path(barrier).exists():
         assert monotonic() < deadline
         sleep(.01)
-    if mode == "publish":
+    if mode in ("publish", "publish-after-admission"):
         files = EmergencyFiles(root / "PuellaPartnerEmergency")
         source = json.loads((root / "synthetic-input.json").read_text(encoding="utf-8"))
         files.writer_version = 2
+        if mode == "publish-after-admission":
+            (root / "publication-attempted").touch()
         path = files.publish(source["session"], source["revision"], source["entries"])
+        if mode == "publish-after-admission":
+            assert (root / "admission-accepted").exists(), "publication overtook formal Input acceptance"
         print(json.dumps(dict(published=path.name)), flush=True)
         return
     while True:

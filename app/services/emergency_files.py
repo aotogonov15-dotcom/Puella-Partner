@@ -338,11 +338,14 @@ class EmergencyFiles:
                         complete = False
                         break
                     path = self.root / item.name
-                    if item.name in (".state", ".prune"):
+                    if item.name in (".state", ".prune", ".interruptions"):
                         self.privacy.check(path, directory=True)
                         if item.name == ".state":
                             from app.services.emergency_disposition import state_records
                             state_records(self)
+                        elif item.name == ".interruptions":
+                            from app.services.emergency_interruption import records as interruption_records
+                            interruption_records(self)
                         else:
                             from app.services.emergency_disposition import prune_plans
                             prune_plans(self)

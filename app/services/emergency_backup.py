@@ -4,7 +4,7 @@ from dataclasses import fields
 from enum import Enum
 from functools import wraps
 import json
-from threading import Lock, Thread, get_ident
+from threading import Event, Lock, Thread, get_ident
 from time import monotonic
 from uuid import uuid4
 
@@ -138,6 +138,9 @@ class EmergencyBackup(QObject):
         self._operation_progress = {}
         self._promoting = False
         self._promotion_attempt = None
+        self._certificate = None
+        self._admission_lease = None
+        product.admission._inventory_gate = self
         self._prune_requested = False
         self._files_root = product.store.emergency_location
         self._database = self._files_root.parent / "PuellaPartner" / "conversations" / "conversations.sqlite3"
@@ -275,6 +278,20 @@ class EmergencyBackup(QObject):
             return
         self._driving = True
         try:
+            # The file worker retains its mutex until formal Input publication.
+            # This is nonblocking GUI observation, not a worker-return receipt.
+            lease = self._admission_lease
+            if lease is not None and lease["ready"].is_set() and not lease["done"].is_set():
+                try:
+                    current = self.admission_current(lease["intent"])
+                    try:
+                        self.product.admission.submit(lease["intent"])
+                    except Exception:
+                        pass  # exact Input receipt survives caller return loss
+                    self.product.editor.recover_acknowledgements()
+                    if not current and not self._closing(): self.rescan()
+                finally:
+                    lease["done"].set()
             if self._capture_due:
                 self.capture(urgent=True)
             if self._worker is not None:
@@ -302,7 +319,8 @@ class EmergencyBackup(QObject):
                         success = False
                     self._scan_complete = current
                     if success:
-                        self.recovery, issues, observation = result
+                        self.recovery, issues, observation, certificate = result
+                        self._certificate = certificate
                         self.scan_issues = issues
                         self._peer_problems.clear()
                         self._peer_conflicts = 0
@@ -377,10 +395,13 @@ class EmergencyBackup(QObject):
                             files.writer_version = 2
                             result = files.publish(self.session, data[0], data[1])
                         elif kind == "scan":
+                            from app.services.recovery_workflow import inventory_certificate
                             observations = []
-                            recovery, issues = EmergencyFiles(self._files_root).scan(self.session,
-                                on_observation=observations.append)
-                            result = (recovery, issues, observations[0])
+                            files = EmergencyFiles(self._files_root)
+                            with files.locked():
+                                recovery, issues = files.scan(self.session, on_observation=observations.append)
+                                refs = [(str(p), e) for p, v in recovery for e in v["entries"]]
+                                result = (recovery, issues, observations[0], inventory_certificate(files, self.session, refs))
                         elif kind == "export":
                             export_body(*data)
                         elif kind == "reconcile":
@@ -392,7 +413,17 @@ class EmergencyBackup(QObject):
                             result = (results, observations[0])
                         elif kind == "recover":
                             from app.services.recovery_workflow import operate
-                            result = operate(self, data["refs"], data["action"], automatic=data["automatic"], progress=data["progress"])
+                            result = operate(self, data["refs"], data["action"], automatic=data["automatic"], progress=data["progress"], certification=data)
+                        elif kind in ("verify_ready", "admit"):
+                            from app.services.recovery_workflow import inventory_certificate
+                            files = EmergencyFiles(self._files_root)
+                            with files.locked():
+                                current = inventory_certificate(files, self.session, data["refs"])
+                                result = current is not None and current == data["certificate"]
+                                if kind == "admit":
+                                    data["valid"] = result
+                                    data["ready"].set()
+                                    data["done"].wait()  # GUI never waits; AppClose owns this exact worker
                         elif kind == "retire_store":
                             store, settings = data
                             if settings is not None:
@@ -407,17 +438,21 @@ class EmergencyBackup(QObject):
                             files = EmergencyFiles(self._files_root)
                             from pathlib import Path
                             with files.locked():
+                                from app.services.recovery_workflow import inventory_certificate
+                                if data["certificate"] is None or inventory_certificate(files, self.session, data["refs"]) != data["certificate"]:
+                                    raise ValueError("recovery inventory changed before READY")
                                 record = None
                                 try:
-                                    if data is None:
+                                    if data["ref"] is None:
                                         entry = dict(key="editor:0", kind="editor", target=None, request=dict(revision=0), user="", assistant=None,
                                             initial=None, terminal=None, state="UNSENT")
                                         record = self.product.core.prepare_recovery(RecoveryAction.OPEN_NORMAL, entry)
                                         self.product.core.seal_empty_recovery(record, files)
                                     else:
-                                        path, entry = data
+                                        path, entry = data["ref"]
                                         record = self.product.core.prepare_recovery(RecoveryAction.OPEN_NORMAL, entry)
                                         self.product.core.seal_recovery(record, files, Path(path), entry)
+                                        self.product.core.seal_recovery_inventory(record, files, self.session, data["refs"], data["certificate"])
                                 except BaseException:
                                     if record is not None:
                                         self.product.core.cancel_unaccepted_recovery(record)
@@ -449,6 +484,10 @@ class EmergencyBackup(QObject):
                         elif capacity:
                             result = StartupFailure.CAPACITY
                         pass  # body/paths/raw exceptions never go to logs
+                    if kind == "admit" and not data["ready"].is_set():
+                        data["valid"] = False
+                        data["ready"].set()
+                        data["done"].wait()
                     self._result = (kind, data, callback, success, result)
                 worker = Thread(target=run, name="puella-emergency-file", daemon=False)
                 self._worker = worker  # exact duty before thread start
@@ -597,6 +636,7 @@ class EmergencyBackup(QObject):
         self._action_epoch += 1
         epoch = self._action_epoch
         self._db_matches = self._dispositions_confirmed = False
+        self._certificate = None
         self._resume_physical_pending = True
         if not automatic and action.value in ("RESTORE", "ABANDON"):
             # Recovery does not authorize a previously held request to enter a
@@ -616,10 +656,9 @@ class EmergencyBackup(QObject):
                 if confirmed and not self.product.core.finish_recovery(record, disposition_confirmed=True):
                     raise RuntimeError("exact recovery handoff pending")
             if epoch != self._action_epoch: return
-            final = bool(success and outcomes and not self.scan_issues and self.identity_observation.complete
+            final = bool(success and data.get("certificate") is not None and outcomes and not self.scan_issues and self.identity_observation.complete
                 and self._scan_complete and all(confirmed and state in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED") for _, _, confirmed, state in outcomes))
-            self._dispositions_confirmed = final
-            self._db_matches = final
+            self._certificate = data.get("certificate") if final else None
             if self.recovery_dialog is not None and isValid(self.recovery_label):
                 all_abandoned = final and all(state == "ABANDONED" for _, _, _, state in outcomes)
                 message = ("復旧断念の対象とDB状態を確認しました。原文コピーは保持しています。" if all_abandoned else
@@ -629,6 +668,10 @@ class EmergencyBackup(QObject):
                     "復旧確認は未完了です。原文を保持しています。PENDINGの断念は次回起動の処理完了まで送信を再開しません。")
             if final and self.product.store.phase.value == "RECOVERY" and not self._closing():
                 self._promote(refs[0])
+            elif final and not self._closing():
+                self._verify_ready(refs)
+            elif success and data.get("certificate") is None and all(state in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED") for _, _, _, state in outcomes):
+                self.rescan()  # new copies are checked, never added to this consent
             self.window._refresh_chat_panel_state()
         queued = self._enqueue("recover", data, complete)
         self.advance()
@@ -640,6 +683,7 @@ class EmergencyBackup(QObject):
         self._scan_epoch += 1
         self._scan_complete = False
         self._db_matches = self._dispositions_confirmed = False
+        self._certificate = None
         self._action_epoch += 1
         return self._enqueue("scan", self._scan_epoch, None)
 
@@ -671,14 +715,52 @@ class EmergencyBackup(QObject):
                 record, receipt = value
                 self.product.core.finish_recovery(record, disposition_confirmed=True)
             self._promoting = False
-            if not success or value is None or value[1].code != "READY" or self._closing(): return
+            if not success or value is None or value[1].code != "READY":
+                if not self._closing(): self.rescan()
+                return
+            if self._closing() or attempt != (self.product.store.owner_session_id, self._scan_epoch, self._action_epoch): return
+            self._db_matches = self._dispositions_confirmed = True
             startup = getattr(self.window, "persistent_startup", None)
             if startup is not None:
                 startup._ready = False
                 startup._view_confirmation = None
                 startup._routed = True
                 startup.character_selection()
-        self._enqueue("promote", ref, complete)
+        self._enqueue("promote", dict(ref=ref, refs=self._source_refs(False), certificate=self._certificate), complete)
+
+    def _verify_ready(self, refs):
+        epoch = (self._scan_epoch, self._action_epoch)
+        def complete(success, valid):
+            if epoch != (self._scan_epoch, self._action_epoch) or self._closing(): return
+            if success and valid:
+                self._db_matches = self._dispositions_confirmed = True
+            else:
+                self.rescan()
+        self._enqueue("verify_ready", dict(refs=refs, certificate=self._certificate), complete)
+
+    def admission_current(self, intent):
+        lease = self._admission_lease
+        return bool(lease is not None and lease["intent"] is intent and lease["ready"].is_set()
+            and lease["valid"] and not lease["done"].is_set() and not self.product.core._shutdown
+            and lease["epoch"] == (self._scan_epoch, self._action_epoch)
+            and self.recovery_ready)
+
+    def request_admission(self, intent):
+        """Freeze a user send; approval is consumed by exact Input publication."""
+        self._thread()
+        if self.admission_current(intent): return True
+        prior = self._admission_lease
+        if prior is not None and prior["intent"] is intent and not prior["done"].is_set():
+            return False if prior["ready"].is_set() else None
+        if self._closing() or not self.recovery_ready or prior is not None and not prior["done"].is_set(): return False
+        lease = dict(intent=intent, ready=Event(), done=Event(), valid=False,
+            refs=self._source_refs(False), certificate=self._certificate,
+            epoch=(self._scan_epoch, self._action_epoch))
+        self._admission_lease = lease
+        def complete(success, result):
+            if self._admission_lease is lease: self._admission_lease = None
+        self._enqueue("admit", lease, complete)
+        return None
 
     @_operation
     def retry_storage(self, continuation=None):

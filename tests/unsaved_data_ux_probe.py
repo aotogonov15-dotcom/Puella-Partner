@@ -34,6 +34,7 @@ def run(mode, directory):
     app = QApplication([])
     directory.mkdir(parents=True)
     release, entered = Event(), Event()
+    terminal_release = Event()
     counts = {"initial": 0, "terminal": 0}
     arm = [False]
 
@@ -52,6 +53,10 @@ def run(mode, directory):
         if event == "before_terminal_commit" and mode in ("pending_terminal", "late_close"):
             entered.set()
             assert release.wait(12)
+        if event == "before_terminal_commit" and mode == "held_draft":
+            # Preserve the original pre-COMMIT inspection point across async
+            # admission stages; no elapsed-time assumption or assertion change.
+            assert terminal_release.wait(12)
 
     if mode.startswith("unknown_"):
         original_connect = storage._connect
@@ -114,7 +119,7 @@ def run(mode, directory):
         assert root.qt_disposed and store.observe().physically_closed
         real_quit()
     app.quit = quit_app
-    stage, intent, saved_count = "starting", None, None
+    stage, intent, saved_count, held, draft = "starting", None, None, None, None
     failed = []
     done_tick = None
     idle_notifications = []
@@ -153,7 +158,7 @@ def run(mode, directory):
             player.shutdown()
 
     def tick():
-        nonlocal stage, intent, saved_count, idle_start
+        nonlocal stage, intent, saved_count, idle_start, held, draft
         out["gui_ticks"] += 1
         try:
             if stage == "starting":
@@ -221,7 +226,26 @@ def run(mode, directory):
                 assert_copy("synthetic navigation draft")
                 checked()
                 return
+            if stage == "held_admission":
+                if held.receipt is None: return
+                assert held.receipt.accepted is not None
+                draft = send("synthetic unaccepted draft")
+                stage = "draft_admission"
+                return
+            if stage == "draft_admission":
+                if draft.receipt is None: return
+                assert p.admission.draft is not None
+                assert_copy("synthetic exact user body", "synthetic held body", "synthetic unaccepted draft")
+                window.close()
+                ux.continue_button.click()
+                assert close.state is AppCloseState.RUNNING
+                window.open_conversation(SECOND, character_id="test")  # exact primitive safety remains
+                release.set()
+                stage = "held_retention"
+                terminal_release.set()
+                return
             if stage == "result":
+                if intent.receipt is None: return  # asynchronous exact inventory admission
                 if mode in ("pending_terminal", "late_close"):
                     if not entered.is_set():
                         return
@@ -246,16 +270,7 @@ def run(mode, directory):
                     if not entered.is_set():
                         return
                     held = send("synthetic held body")
-                    assert held.receipt.accepted is not None
-                    send("synthetic unaccepted draft")
-                    assert p.admission.draft is not None
-                    assert_copy("synthetic exact user body", "synthetic held body", "synthetic unaccepted draft")
-                    window.close()
-                    ux.continue_button.click()
-                    assert close.state is AppCloseState.RUNNING
-                    window.open_conversation(SECOND, character_id="test")  # exact primitive safety remains
-                    release.set()
-                    stage = "held_retention"
+                    stage = "held_admission"
                     return
                 snapshot = ux.snapshot()
                 if mode.startswith("unknown_"):
@@ -401,6 +416,7 @@ def run(mode, directory):
         except Exception:
             failed.append(traceback.format_exc())
             release.set()
+            terminal_release.set()
             app.exit(91)
 
     timer = QTimer(app)
@@ -413,17 +429,21 @@ def run(mode, directory):
             admission=p.admission.observe().__dict__ if hasattr(p.admission.observe(), "__dict__") else str(p.admission.observe()),
             core=str(p.core.observe()), adapter=str(p.adapter.observe_shutdown()),
             ticket=str(p.core.inspect(intent.receipt.accepted.execution.ticket)) if intent is not None
+                and intent.receipt is not None and intent.receipt.accepted is not None
                 and intent.receipt.accepted.execution is not None else None)
         release.set()
         app.exit(92)
     QTimer.singleShot(18000, app, watchdog)
     result = app.exec()
     release.set()
+    terminal_release.set()
     out["qt_disposed"] = root.qt_disposed
     out["storage_closed"] = store.observe().physically_closed
     out["destroyed_on_owner_thread"] = bool(destroyed) and set(destroyed) == {gui_thread}
     out["counts"] = counts
     out["failed"] = failed
+    if failed:
+        print(json.dumps(dict(stage=stage, failed=failed)), flush=True)
     # Explicit owner-thread synthetic teardown; never a product discard path.
     if isValid(window):
         close._state = AppCloseState.QUIT_REQUESTED

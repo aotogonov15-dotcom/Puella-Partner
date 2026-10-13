@@ -40,6 +40,11 @@ DB成功後のfile失敗やreturn lossでは同じrecordの結果を再取得し
 ID/timeを先に永続化し、同じアプリ起動中はStoreを交代してもterminal化しない。
 次回起動で元terminal保存済みならそれを優先し、元PENDINGが一致する場合だけ中断を保存する。
 その中断自身も次回以降、保存した同じcommandで非変更照合する。異なるterminalを上書きしない。
+元Store/Character/Conversation/Turnのkeyと、元initial・orchestration requestのdigestを持つ
+private `.interruptions` に一意なcommandを先に不変publication/readbackする。本文は保存しない。
+Turn copy、正当なACCEPTED_WAIT alias、複数revisionは同じID/time/contextを参照する。
+既存dispositionのcommandは元受理証拠を照合して取り込む。矛盾は拒否し、別targetへ共有しない。
+return lossやprocess競合でも同じfileを読み戻し、新しいcommandを生成しない。
 元live ticketの結果はRESOLVED_BY_DISCARD。元input receipt／editor revisionとtargetが一致する
 custodyだけを解放し、新しい入力、未帰還worker、未完handoffは残す。
 
@@ -53,6 +58,16 @@ custodyだけを解放し、新しい入力、未帰還worker、未完handoffは
 gateはdispositionだけで開かない。完全scan、DB再確認、durable file、exact handoff、
 PENDING不在、通常READY、新しいBinding/Navigation/history、AppClose未開始を要する。
 手動復旧では既存Input/Bindingでheld requestをfenceし、自動送信しない。
+操作refsは同意時に固定し、scanの有効projection全体のcoverageと全historical fileのdigest、
+最終disposition世代をcertificateへ対応付ける。旧refsで追加copyを網羅できなければREADYへ昇格せず、
+元の成功結果を保持したまま再scan・CHECKへ進む。追加copyへwrite/断念同意を拡張しない。
+handoff後とStore OPEN_NORMALで現在性を再検証し、Storeには既存Ownerが封印したinventory capabilityを要する。
+READYの表示は送信permitではない。明示送信はexact InputIntentを保持して非同期確認し、既存file workerが
+共通process mutex内でcertificateを照合する。GUIはEventをnonblockingに読み、同じintentの正式受理・
+Binding/registry/core/Store guard内のpure publicationまでfile workerが排他を保持する。
+受付前のpublicationは再照合で拒否され、受付後のpublicationは次の送信で再照合する。
+scan/action世代変更、AppClose、通知return lossは古いpermitを再利用しない。GUIでfile I/O/排他待ちは行わない。
+この待機中のfile worker、Input receipt/ack、原文は従来のAppClose barrierへ残る。
 「元の会話を開く」は通常Navigationを使い、次の会話contextを保存履歴から組み直す。
 
 StartResult.failureはTRANSIENT/PERMISSION/CAPACITY/CORRUPT/SCHEMA/MISSING_DATABASE/VERSION/
@@ -74,6 +89,8 @@ v1はpublisher寿命証拠がなく、自動prune対象にしない。v2でもpu
 空sessionや参照元の解決証拠が不足する旧revisionも保持する。これは復旧互換性と別の保守的な整理条件。
 
 本文quotaは64MiB/2048 files/8MiB per file、disposition/planは別の4MiB枠と最終記録のreserveを持つ。
+本文なしのinterruption registryも4MiB/8192 recordsと64KiBのreserveを持つ。commandの再生成を防ぐため
+30日copy整理後もregistryは保持する。容量不足では新しい凍結を停止し、原文を削除しない。
 容量不足は保存・退避未確認として警告し、原文確認・exportを案内する。期限や容量を理由に
 未解決copyを捨てない。通常Conversation DB、upstream、既知cacheのACLに触れない。
 
@@ -84,6 +101,8 @@ v1はpublisher寿命証拠がなく、自動prune対象にしない。v2でもpu
 復旧対復旧/断念/prune、pending断念とStore retry、rescan、C1AX、retention/quota、Qt/AppCloseを検証する。
 既存Emergency/Input/Turn/Startup/Storage/Navigation/Settings/default legacy回帰も実施する。
 最終exact HEADの全件結果とcommitはタスク最終報告に記録する。
+[P1回帰](../tests/test_recovery_p1.py)はpeer publicationから実send admissionまでの競合、
+alias/revision/processのinterruption一意性、return loss、次回起動の実送信・保存とQt終了を固定する。
 
 審査では特にtransaction guard、source seal、disposition→exact handoff、UNKNOWNのsettlement、
 同一起動の断念gate、Store/Settingsの登録と帰還、prune直前の参照／generation検証を独立に確認する。

@@ -43,6 +43,7 @@ class RecoverySubmission:
     auxiliary: bytes = field(default=b"null", repr=False)
     source_payload: bytes = field(default=b"", repr=False)
     source_authorization: object = field(default=None, repr=False)
+    inventory_authorization: object = field(default=None, repr=False)
     store: object = field(default=None, repr=False)
     initial_progress: object = field(default=None, repr=False)
     terminal_progress: object = field(default=None, repr=False)

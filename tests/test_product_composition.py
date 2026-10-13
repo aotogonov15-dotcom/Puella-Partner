@@ -107,7 +107,11 @@ def select(env, cid=CID):
 def send(env, text):
     env.window.message_input.setText(text)
     env.window.send_current_message()
-    return env.p.editor._intent or (env.p.admission.held.intent if env.p.admission.held is not None else None)
+    intent = env.p.editor._intent or (env.p.admission.held.intent if env.p.admission.held is not None else None)
+    if intent is not None:
+        wait_for(lambda: intent.receipt is not None)
+        env.p.editor.recover_acknowledgements()
+    return intent
 
 
 def rows(env):
@@ -167,6 +171,7 @@ def test_unselected_rejection_explicit_resend_captures_live_selection_without_ed
     selection = env.p.binding.selection
     env.window.send_current_message()
     retry = env.p.editor._intent or env.p.admission.held.intent
+    wait_for(lambda: retry.receipt is not None)
     assert retry.receipt.disposition is InputDisposition.ACCEPTED
     assert retry.selection is selection and retry.activation is env.window.chat_activation
     assert retry.submission.input_revision == revision
@@ -237,6 +242,8 @@ def test_return_loss_recovers_without_duplicate_input_or_final(product, monkeypa
 def test_ack_reentry_new_revision_and_switch_never_clear_new_value(product, monkeypatch):
     env = product()
     select(env)
+    advance = env.p.admission.advance
+    monkeypatch.setattr(env.p.admission, "advance", lambda: None)  # pin acceptance before preparation
     original = env.p.admission.acknowledge
     called = []
 
@@ -252,6 +259,7 @@ def test_ack_reentry_new_revision_and_switch_never_clear_new_value(product, monk
     monkeypatch.setattr(env.p.admission, "acknowledge", reenter)
     send(env, "accepted original")
     assert env.window.message_input.text() == "newer editor value"
+    monkeypatch.setattr(env.p.admission, "advance", advance)
     wait_for(lambda: env.p.binding.selection is not None)
     assert env.p.binding.selection.conversation.conversation_id == SECOND
     wait_for(lambda: env.p.admission.unsaved_owner.observe()[0] == 1)
@@ -292,14 +300,17 @@ def test_initial_wait_draft_edit_explicit_resend_and_original_target(product):
     wait_for(lambda: len(rows(env)) == 2 and rows(env)[1][1] == "SUCCEEDED")
 
 
-def test_unsent_editor_and_unsaved_held_block_close_without_native_disposal(product):
+def test_unsent_editor_and_unsaved_held_block_close_without_native_disposal(product, monkeypatch):
     env = product()
     select(env)
+    advance = env.p.admission.advance
+    monkeypatch.setattr(env.p.admission, "advance", lambda: None)  # exact pre-preparation window
     # Accepted preparation-before-progress is retained on Conversation switch.
     intent = send(env, "held original")
     assert intent.receipt.disposition is InputDisposition.ACCEPTED
     env.window.open_conversation(SECOND, character_id="test")
     env.window.message_input.setText("unsent editor body")
+    monkeypatch.setattr(env.p.admission, "advance", advance)
     env.close.request_close()
     wait_for(lambda: env.p.admission.unsaved_owner.observe()[0] == 1)
     QTest.qWait(150)
@@ -314,7 +325,7 @@ def test_opt_in_store_does_not_enable_default_mainwindow(qapp):
         MainWindow(persistence_sending=True)
 
 
-def test_provider_entry_held_supersede_and_draft_keep_exact_bodies(product):
+def test_provider_entry_held_supersede_and_draft_keep_exact_bodies(product, monkeypatch):
     entered, release = Event(), Event()
     provider = Provider()
     original = provider.stream_snapshot_with_metrics
@@ -330,6 +341,8 @@ def test_provider_entry_held_supersede_and_draft_keep_exact_bodies(product):
     first = send(env, "active predecessor")
     try:
         wait_for(entered.is_set)
+        advance = env.p.admission.advance
+        monkeypatch.setattr(env.p.admission, "advance", lambda: None)
         second = send(env, "accepted held body")
         assert second.receipt.disposition is InputDisposition.ACCEPTED
         assert second.receipt.accepted.phase is InputPhase.WAIT_PREDECESSOR_STORAGE
@@ -339,6 +352,7 @@ def test_provider_entry_held_supersede_and_draft_keep_exact_bodies(product):
         assert third.receipt.disposition is InputDisposition.DRAFT
         assert env.window.message_input.text() == "latest draft body"
         env.window.open_conversation(SECOND, character_id="test")
+        monkeypatch.setattr(env.p.admission, "advance", advance)
     finally:
         release.set()
     wait_for(lambda: first.receipt.accepted.execution.retired, timeout=12)
@@ -548,16 +562,18 @@ def test_draft_resend_return_loss_with_new_editor_revision_recovers_old_ack(prod
     finally:
         release.set()
     wait_for(lambda: first.receipt.accepted.execution.retired)
-    resubmit = env.p.admission.resubmit_draft
+    submit = env.p.admission.submit
 
     def lost(intent):
-        receipt = resubmit(intent)
-        assert receipt.disposition is InputDisposition.ACCEPTED
-        env.window.message_input.setText("new editor revision during resend return")
-        raise RuntimeError("synthetic resend caller return loss")
+        receipt = submit(intent)
+        if intent is draft.resubmission and receipt.disposition is InputDisposition.ACCEPTED:
+            env.window.message_input.setText("new editor revision during resend return")
+            raise RuntimeError("synthetic resend caller return loss")
+        return receipt
 
-    monkeypatch.setattr(env.p.admission, "resubmit_draft", lost)
+    monkeypatch.setattr(env.p.admission, "submit", lost)
     env.window.send_current_message()
+    wait_for(lambda: draft.resubmission.receipt is not None)
     assert draft.resubmission.receipt.disposition is InputDisposition.ACCEPTED
     wait_for(lambda: env.p.admission.observe().pending_acknowledgements == 0)
     assert env.window.message_input.text() == "new editor revision during resend return"

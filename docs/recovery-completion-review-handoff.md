@@ -4,6 +4,34 @@
 正式な承認範囲は[ADR-0007](decisions/0007-recovery-write-authority.md)、実装契約は[Recovery Completion](recovery-completion.md)。
 最終commitとexact HEAD pytest結果はタスク最終報告を正本とする。
 
+## P1×2 是正 Handoff（2026-10-14）
+
+原因A: operateは最新inventoryを読んでも操作refsだけの成功を完了とし、cached recovery集合で
+READYを判定していた。refs coverage・全historical file digest・最終disposition世代のcertificateを
+導入し、handoff後/Store OPEN_NORMALで再照合する。明示sendは同じ既存file workerが共通mutex内で
+新照合し、exact InputIntentの正式receipt publicationまでmutexを保持する。GUIはEventを読み、
+Input/Binding/registry/core/Storeの既存pure guardで受理する。追加copyは再scan/CHECKし、旧同意へ含めない。
+
+原因B: source別dispositionごとにinterruption ID/timeを生成していた。元Store/Character/Conversation/Turnと
+元initial/requestのdigestに結び付けたprivate `.interruptions`へ先に不変commandを保存する。
+正当なalias/revisionは同じcommandを参照し、return loss/process競合でも再生成しない。
+既存矛盾commandは拒否し、無関係なDB一致copyの確認は継続する。原文/既存terminalは変更しない。
+
+元Astra probeは修正前4 FAIL。修正後はalias/revision/製品再起動の3 PASS。
+inventory probeは `open_original() == True` という旧経路の前提で先に失敗するが、実inventory/cached inventoryは
+ともに2件、追加copyはNEEDS_REVIEW、gate=false、Store=RECOVERYとなり、provider前に安全拒否する。
+外部probeは変更していない。[P1回帰](../tests/test_recovery_p1.py)は安全拒否に加え、READY後・
+受付直前publicationで実Binding/provider呼出し/DB件数を検証する。
+
+次回起動のINTERRUPTED、最終disposition、handoff、新Bindingからの実送信とseq=2/SUCCEEDED保存、
+Qt owner-thread終了を検証する。Eventによる競合点固定を使い、既存watchdog/assertionは緩和していない。
+default persistence sending、schema、inspection-only、UNKNOWN write retry、AppClose authorityは変更しない。
+本文なしregistryはcopy整理後も保持し、quotaで停止する。未知/矛盾の既存記録の自動repairは提供しない。
+
+再審査では特に、certificateのcoverage/世代とsource sealの分離、mutex保持と正式Input publication、
+late callback/rescan/AppCloseでのexact intent拒否、registry証拠のtarget分離・一意性を独立probeで確認する。
+focused/関連/最終exact HEAD全件の確定結果とSHAはタスク最終報告に記録する。
+
 ## 独立確認する境界
 
 - ConversationStoreの限定RECOVERY admission、fresh schema/identity/file binding、same-transaction compare→guard→既存initial/terminal primitive。既存INSPECTIONは変更しない。
