@@ -138,6 +138,31 @@ canonical command一致を確認するだけで、runtime authority再構成や�
 照合中の追加publicationも再観測し、照合待ちでは既存の一致flagを閉じる。
 比較で新しい矛盾を見つければissueを保持する。永続disposition・自動削除・再scan policyは追加しない。
 
+### 観測したpeer問題の伝播
+
+`identity_context` のcompleteは、列挙が最後まで戻っただけでは成立しない。
+peerの読取不能、schema/checksum/ACL不正、partial/未知file、列挙や上限/deadlineの問題があれば
+不完全とする。immutableな観測値は問題recordの識別子を保持し、照合前後の集合を合算する。
+同じrecordの再観測を二重計上せず、途中で読めるようになった問題も当該照合では失わない。
+問題識別子やraw例外・本文をUI/logへ出さず、件数と状態を伝える。
+
+| 観測 | 判定 |
+|---|---|
+| 読取が完全で、対応矛盾なし | 固定DBのcanonical commandとの一致時にだけALREADY_SAVED。全体の未復旧issueもなければ復旧gate判定に利用できる |
+| 読取は完全だが対応矛盾が確定 | 矛盾集合を隔離。単件照合はCONFLICT、集合照合は該当entryをUNAVAILABLEとし、確定した矛盾群の件数を別に渡す。無関係な正常entryのDB一致・原文利用は維持する |
+| 読取・schema・partial等で不完全 | 読めなかったrecordのRequest/Conversationを推測しない。対応を保証できない照合はUNAVAILABLEで、復旧gateを開けない。これは確定矛盾ではない |
+
+Turn/accepted Inputのpublication・readbackは、不完全なpeer観測を成功として返さず、
+観測情報付きの失敗を既存EmergencyBackupへ渡す。未送信editorのbyte退避にTurn対応は要求しない。
+scanは読める正常recordを返しながら問題を保持する。正常recordの確認・canonical copy・別file書出しは
+全体の復旧確定から独立して利用できる。不正file・partialを削除/上書きせず、DB write/retryも行わない。
+
+集合照合と固定DB側の単件照合は同じ前後観測・判定経路を使う。UIはpeer問題件数、
+完全/不完全、確定した対応矛盾の証拠群を区別し、問題があればDB一致flagと送信gateを閉じる。
+問題解消後の新しい非変更照合は可能だが、既に問題を観測したlive recoveryのissueを黙って消さない。
+cached scanから漏れた本文の再確認や明示的再scan/永続dispositionのpolicyは追加していない。
+観測後に別processが書く将来の状態を認証する仕組みや、process全体の排他ledgerは設けない。
+
 ### 元DBの非変更照合
 
 固定の元DBを `mode=ro` / query_onlyで開き、read transaction中に
@@ -147,7 +172,7 @@ UNAVAILABLEのまま保持し、repair/recovery writeを行わない。
 
 | 照合結果 | 提供する操作・意味 |
 |---|---|
-| ALREADY_SAVED | 同じstore/Character/Conversation/Turn、initial本文・bytes・受理時刻・policy/persona、および退避に存在するterminalの全不変fieldが一致。再送不要。全entry一致時だけ復旧gateを開ける |
+| ALREADY_SAVED | 完全なpeer観測と対応検証に加え、同じstore/Character/Conversation/Turn、initial本文・bytes・受理時刻・policy/persona、および退避に存在するterminalの全不変fieldが一致。再送不要。全entry一致と全体issue不在時だけ復旧gateを開ける |
 | DRAFT / UNTARGETED | Turn identityのない本文。同じtextの別Turnを保存済みと推定しない。原文の確認・書出し |
 | ABSENT | 観測時点のTurn不在。UNKNOWN解消やwrite retry許可ではない。保持・書出し |
 | PENDING | DB保存途中。inspection-onlyからterminalization/READYへ昇格しない。保持・書出し |
@@ -209,6 +234,11 @@ fixtureはadapterの実accepted request/ticketを使う。DBの行一致だけ�
 正当とするfixtureを修正した。file workerの観測はquiescence signalで実Qt event loopを起こし、
 6秒watchdogと元assertionを維持する。既存TTS 250msの一過性FAILは根因未確定のfollow-upであり、
 assertion緩和・固定sleep・TTS変更で隠さない。
+`test_emergency_observed_issues.py` はscan後の読取不能/schema不正/partialを各入口で検証し、
+原文表示・canonical copy/export、実processの読取ロックとpartial publication、問題解消後の
+非変更照合、SQL前後の問題集合の保持と重複除去、固定DB側のroot読取失敗を確認する。
+同時publisherの回帰は事前検証直後のbarrierで両者を予約し、同時commitと最終readbackを検証する。
+readback時のpeer partialは成功に緩和せず、不完全な結果として区別する。
 
 関連回帰は既存B1/R3、Navigation、Persistent Startup、Storage/Settings lifetime、Product composition、
 Input/AppClose、Persistence shutdown、executor/Bridge/Core、legacy。最終報告にexact HEADの

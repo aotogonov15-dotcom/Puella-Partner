@@ -251,7 +251,9 @@ def test_exact_db_comparison_rejects_equal_text_other_turn_and_conflicts(product
     select(env)
     wait_for(lambda: env.p.emergency.recovery_ready)
     intent = send(env, "synthetic duplicate body")
-    wait_for(lambda: intent.receipt.accepted.execution is not None and intent.receipt.accepted.execution.retired)
+    from test_emergency_recovery_handoff import wait_for_backup
+    wait_for_backup(env, lambda: intent.receipt.accepted.execution is not None and intent.receipt.accepted.execution.retired)
+    wait_for_backup(env, lambda: env.p.emergency.settled)
     database = env.store.storage_location
     with sqlite3.connect(database) as db:
         row = db.execute("SELECT turn_id,accepted_at_us,user_text,user_utf8_bytes,context_policy_version,persona_sha256,"

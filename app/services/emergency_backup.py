@@ -12,7 +12,8 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from shiboken6 import isValid
 
-from app.services.emergency_files import EmergencyFiles, PublicationSuperseded, encode, export_body, reconcile_groups, validate_entries
+from app.services.emergency_files import (EmergencyFiles, IdentityContextIncomplete, IdentityCorrespondenceConflict,
+    IdentityObservation, PublicationSuperseded, encode, export_body, reconcile_groups, validate_entries)
 
 
 def command_value(command):
@@ -113,6 +114,9 @@ class EmergencyBackup(QObject):
         self.callback_frames = 0
         self.status = "pending"
         self.scan_issues = 0
+        self._peer_problems = set()
+        self._peer_conflicts = 0
+        self.identity_observation = IdentityObservation(frozenset(), False)
         self.recovery = ()
         self.recovery_dialog = None
         self._scan_presented = False
@@ -154,7 +158,19 @@ class EmergencyBackup(QObject):
     @property
     def recovery_ready(self):
         """Historical unresolved copies cannot reopen persistent product sending."""
-        return self._scan_complete and not self.scan_issues and (not self.recovery or self._db_matches)
+        return (self._scan_complete and self.identity_observation.complete and not self.scan_issues
+                and (not self.recovery or self._db_matches))
+
+    def _remember_identity(self, observation):
+        self.identity_observation = observation
+        self._peer_problems.update(observation.problems)
+        self._peer_conflicts = max(self._peer_conflicts, observation.conflicts)
+        self.scan_issues = max(self.scan_issues, len(self._peer_problems) + self._peer_conflicts)
+        if observation.issues or not observation.complete:
+            self._db_matches = False
+            self.comparison_results = ()
+        if self.recovery_dialog is not None and isValid(self.recovery_label):
+            self._render_recovery_status()
 
     def capture(self, *, urgent=False):
         self._thread()
@@ -247,6 +263,8 @@ class EmergencyBackup(QObject):
                 self._launch_uncertain = False
                 self._result = None
                 if kind == "backup":
+                    if isinstance(result, IdentityObservation):
+                        self._remember_identity(result)
                     if success:
                         self._written = data[2]
                         self.last_file = result
@@ -255,10 +273,12 @@ class EmergencyBackup(QObject):
                 elif kind == "scan":
                     self._scan_complete = True
                     if success:
-                        self.recovery, self.scan_issues = result
+                        self.recovery, issues, observation = result
+                        self.scan_issues = max(self.scan_issues, issues)
+                        self._remember_identity(observation)
                     else:
                         self.scan_issues = 1
-                    if (self.recovery or self.scan_issues) and not self._scan_presented:
+                    if (self.recovery or self.scan_issues or not self.identity_observation.complete) and not self._scan_presented:
                         self._scan_presented = True
                         self.show_recovery()
                 if callback is not None:
@@ -299,17 +319,22 @@ class EmergencyBackup(QObject):
                                 publication=lambda commit: self._publish_current(data, commit)).publish(
                                     self.session, data[0], data[1])
                         elif kind == "scan":
-                            result = EmergencyFiles(self._files_root).scan(self.session)
+                            observations = []
+                            recovery, issues = EmergencyFiles(self._files_root).scan(self.session,
+                                on_observation=observations.append)
+                            result = (recovery, issues, observations[0])
                         elif kind == "export":
                             export_body(*data)
                         elif kind == "reconcile":
                             deadline = monotonic() + 5
-                            conflicts = []
+                            observations = []
                             results = reconcile_groups(self._database, data,
                                 files=EmergencyFiles(self._files_root), batch_deadline=deadline,
-                                on_conflicts=conflicts.append)
-                            result = (results, max(conflicts, default=0))
+                                on_observation=observations.append)
+                            result = (results, observations[0])
                         success = True
+                    except (IdentityContextIncomplete, IdentityCorrespondenceConflict) as error:
+                        result = error.observation
                     except Exception:
                         pass  # body/paths/raw exceptions never go to logs
                     self._result = (kind, data, callback, success, result)
@@ -350,12 +375,26 @@ class EmergencyBackup(QObject):
             row.addWidget(dismiss)
             layout.addLayout(row)
             self.recovery_dialog = dialog
-        self.recovery_label.setText(f"未確認の退避データ: {len(self.recovery)}件。読めない・不完全な記録: {self.scan_issues}件。\n"
-            "元Character・Conversation・Turnを確認し、DBとの一致を照合します。自動書戻し・再送・削除は行いません。"
-            "曖昧な場合は本文を保持し、別ファイルへ復旧できます。")
+        self._render_recovery_status()
         self.review_button.setEnabled(bool(self.recovery))
         self.compare_button.setEnabled(bool(self.recovery))
         self.recovery_dialog.show()
+
+    def _render_recovery_status(self):
+        results, identity = self.comparison_results, self.identity_observation
+        labels = {"ALREADY_SAVED": "同じTurnのDB保存を確認（再送不要）", "DRAFT": "未送信本文（書出し可能）",
+            "ABSENT": "Turn不在（再書込みは未許可）", "PENDING": "DB保存途中（自動retry禁止）",
+            "CONFLICT": "本文・操作identity不一致", "TARGET_MISMATCH": "元の会話が不一致・不在",
+            "UNAVAILABLE": "DB照合不可", "UNTARGETED": "元の会話未確定"}
+        text = ("\n".join(f"{labels[code]}: {results.count(code)}件" for code in sorted(set(results)))
+            if results else f"未確認の退避データ: {len(self.recovery)}件。読めない・不完全な記録: {self.scan_issues}件。\n"
+            "元Character・Conversation・Turnを確認し、DBとの一致を照合します。自動書戻し・再送・削除は行いません。")
+        text += (f"\n観測したpeer読取・schema・partial問題: {len(identity.problems)}件。"
+            f"identity観測: {'完全' if identity.complete else '不完全'}。対応矛盾のある証拠群: {identity.conflicts}件。"
+            f"保持中の観測issue: {self.scan_issues}件。")
+        if not self.recovery_ready:
+            text += "\n未復旧データがあるため保存付き送信を閉じています。原文の書出しと安全な終了は利用できます。"
+        self.recovery_label.setText(text)
 
     def recovery_bodies(self):
         from app.services.unsaved_data_ux import BodySnapshot
@@ -387,18 +426,12 @@ class EmergencyBackup(QObject):
         def complete(success, observation):
             if not isValid(self.recovery_label):
                 return
-            results, conflicts = observation if success else ((), 0)
-            self.scan_issues = max(self.scan_issues, conflicts)
-            labels = {"ALREADY_SAVED": "同じTurnのDB保存を確認（再送不要）", "DRAFT": "未送信本文（書出し可能）",
-                "ABSENT": "Turn不在（再書込みは未許可）", "PENDING": "DB保存途中（自動retry禁止）",
-                "CONFLICT": "本文・操作identity不一致", "TARGET_MISMATCH": "元の会話が不一致・不在",
-                "UNAVAILABLE": "DB照合不可", "UNTARGETED": "元の会話未確定"}
+            results, identity = observation if success else ((), IdentityObservation(frozenset(), False))
+            self._remember_identity(identity)
             self.comparison_results = results if success else ()
-            self.recovery_label.setText("\n".join(f"{labels[code]}: {results.count(code)}件" for code in sorted(set(results)))
-                if success and results else "DB照合を完了できません。退避データは保持しています。")
-            self._db_matches = bool(success and results and all(code == "ALREADY_SAVED" for code in results))
-            if not self._db_matches:
-                self.recovery_label.setText(self.recovery_label.text() + "\n未復旧データがあるため保存付き送信を閉じています。原文の書出しと安全な終了は利用できます。")
+            self._db_matches = bool(success and identity.complete and not self.scan_issues and results
+                                    and all(code == "ALREADY_SAVED" for code in results))
+            self._render_recovery_status()
             self.compare_button.setEnabled(True)
             self.window._refresh_chat_panel_state()
         if not self._enqueue("reconcile", entries, complete):

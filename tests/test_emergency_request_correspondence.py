@@ -210,16 +210,25 @@ def test_simultaneous_process_publication_scan_and_readback(correspondence, tmp_
     code = """import json,sys
 from pathlib import Path
 from uuid import uuid4
-from app.services.emergency_files import EmergencyFiles
-def hook(event):
- if event=='after_flush':
+from app.services.emergency_files import EmergencyFiles,IdentityContextIncomplete
+files=EmergencyFiles(Path(sys.argv[1]))
+real=files._check_correspondence
+first=True
+def check(*args):
+ global first
+ real(*args)
+ if first:
+  first=False
   print('READY',flush=True)
   assert sys.stdin.readline().strip()=='GO'
+files._check_correspondence=check
 try:
- path=EmergencyFiles(Path(sys.argv[1]),hook=hook).publish(sys.argv[2],1,[json.loads(sys.argv[3])])
+ path=files.publish(sys.argv[2],1,[json.loads(sys.argv[3])])
  print('VERIFIED',flush=True)
 except ValueError:
  print('REJECTED',flush=True)
+except IdentityContextIncomplete:
+ print('INCOMPLETE',flush=True)
 """
     children = [subprocess.Popen([sys.executable, '-u', '-c', code, str(files.root), uuid4().hex, json.dumps(e)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -241,7 +250,11 @@ except ValueError:
             for path in paths:
                 with pytest.raises(ValueError): files.read(path)
         else:
-            assert outcomes == ['VERIFIED', 'VERIFIED'] and issues == 0 and keys == [first['key']] * 2
+            # A concurrent partial can make one readback unverified. After
+            # both physical returns, both valid immutable copies must read.
+            assert 'VERIFIED' in outcomes and set(outcomes) <= {'VERIFIED', 'INCOMPLETE'}
+            assert issues == 0 and keys == [first['key']] * 2
+            for path in paths: assert files.read(path)['entries'] == [first]
     finally:
         for child in children:
             if child.poll() is None: child.kill(); child.communicate(timeout=5)  # isolated test watchdog only

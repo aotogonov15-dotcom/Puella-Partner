@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import closing
 from ctypes import wintypes as w
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
@@ -21,6 +22,43 @@ MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_FILES = 2048
 NAME = re.compile(r"([0-9a-f]{32})\.([0-9]{16})\.([0-9a-f]{64})\.json")
+
+
+@dataclass(frozen=True)
+class IdentityObservation:
+    problems: frozenset
+    complete: bool
+    conflicts: int = 0
+
+    @property
+    def issues(self):
+        return len(self.problems) + self.conflicts
+
+    def merge(self, other):
+        return IdentityObservation(self.problems | other.problems,
+                                   self.complete and other.complete, max(self.conflicts, other.conflicts))
+
+
+@dataclass(frozen=True)
+class IdentityContext:
+    records: tuple
+    observation: IdentityObservation
+
+    def __iter__(self):
+        # Preserve the inventory's existing (records, issue count, complete) API.
+        return iter((self.records, self.observation.issues, self.observation.complete))
+
+
+class IdentityContextIncomplete(OSError):
+    def __init__(self, observation):
+        super().__init__("recovery identity observation incomplete")
+        self.observation = observation
+
+
+class IdentityCorrespondenceConflict(ValueError):
+    def __init__(self, observation):
+        super().__init__("conflicting recovery correspondence")
+        self.observation = observation
 
 
 def _native_path(path):
@@ -227,57 +265,61 @@ class EmergencyFiles:
 
     def identity_context(self, *, deadline=None):
         """Bounded, read-only inventory. Never create/repair/delete source data."""
-        self.privacy.check(self.root, directory=True)
-        records, issues, complete = [], 0, True
+        records, problems, complete = [], set(), True
         total = 0
         deadline = min(monotonic() + 5, deadline) if deadline is not None else monotonic() + 5
-        with os.scandir(_native_path(self.root)) as listing:
-            for index, item in enumerate(listing):
-                if index >= MAX_FILES or monotonic() > deadline:
-                    issues += 1
-                    complete = False
-                    break
-                try:
-                    total += item.stat(follow_symlinks=False).st_size
-                except OSError:
-                    issues += 1
-                    continue
-                if total > MAX_TOTAL:
-                    issues += 1
-                    complete = False
-                    break
-                match = NAME.fullmatch(item.name)
-                if not match:
-                    issues += 1  # preserve unknown/partial/old artifacts, no auto deletion
-                    continue
-                try:
+        try:
+            self.privacy.check(self.root, directory=True)
+            with os.scandir(_native_path(self.root)) as listing:
+                for index, item in enumerate(listing):
+                    if index >= MAX_FILES or monotonic() > deadline:
+                        problems.add((str(self.root), "inventory-limit"))
+                        complete = False
+                        break
                     path = self.root / item.name
-                    records.append((path, self._read_payload(path)))
-                except Exception:
-                    issues += 1
-        return tuple(records), issues, complete
+                    try:
+                        total += item.stat(follow_symlinks=False).st_size
+                        if total > MAX_TOTAL:
+                            problems.add((str(self.root), "inventory-limit"))
+                            complete = False
+                            break
+                        if not NAME.fullmatch(item.name):
+                            problems.add((str(path), "record"))  # preserve partial/unknown artifacts
+                            continue
+                        records.append((path, self._read_payload(path)))
+                    except Exception:
+                        problems.add((str(path), "record"))
+        except Exception:
+            problems.add((str(self.root), "inventory-unavailable"))
+            complete = False
+        return IdentityContext(tuple(records), IdentityObservation(frozenset(problems), complete and not problems))
 
     def _check_correspondence(self, session, entries):
         if not any(e["kind"] == "turn" or e["state"] == "ACCEPTED_WAIT" for e in entries):
             return
-        records, _issues, complete = self.identity_context()
-        if not complete:
-            raise OSError("recovery identity observation incomplete")
+        context = self.identity_context()
+        records, _issues, complete = context
         groups = [(v["session"], v["entries"]) for _p, v in records]
         candidate = len(groups)
         groups.append((session, entries))
-        if any(group == candidate for group, _entry in entry_conflicts(groups)):
-            raise ValueError("conflicting recovery correspondence")
+        bad = entry_conflicts(groups)
+        if any(group == candidate for group, _entry in bad):
+            raise IdentityCorrespondenceConflict(IdentityObservation(context.observation.problems,
+                complete, len({group for group, _entry in bad})))
+        if not complete:
+            raise IdentityContextIncomplete(context.observation)
 
-    def scan(self, current_session):
+    def scan(self, current_session, *, on_observation=None):
         self.prepare()
-        records, issues, _complete = self.identity_context()
+        context = self.identity_context()
+        records, _issues, complete = context
+        problems, conflicts = set(context.observation.problems), 0
         bad = entry_conflicts([(v["session"], v["entries"]) for _p, v in records])
         latest = {}
         for group, (path, value) in enumerate(records):
             rejected = {index for g, index in bad if g == group}
             if rejected:
-                issues += 1
+                conflicts += 1
                 # A recovery projection of individually verified, unrelated
                 # entries; the original immutable file is never rewritten.
                 value = dict(value, entries=[e for i, e in enumerate(value["entries"]) if i not in rejected])
@@ -289,17 +331,21 @@ class EmergencyFiles:
             if prior is None or value["revision"] > prior[1]["revision"]:
                 latest[value["session"]] = (path, value)
             elif value["revision"] == prior[1]["revision"] and value != prior[1]:
-                issues += 1
+                conflicts += 1
         result, entries = [], 0
         for path, value in latest.values():
             if not value["entries"]:
                 continue
             entries += len(value["entries"])
             if entries > 256:
-                issues += 1
+                problems.add((str(self.root), "recovery-entry-limit"))
+                complete = False
                 break
             result.append((path, value))
-        return tuple(result), issues
+        observation = IdentityObservation(frozenset(problems), complete, conflicts)
+        if on_observation is not None:
+            on_observation(observation)
+        return tuple(result), observation.issues
 
 
 def entry_conflicts(groups):
@@ -470,51 +516,57 @@ def _database_identity_context(database, deadline):
     # Same fixed sibling namespace as ConversationStore.emergency_location.
     # JSON cannot choose either the DB or its peer evidence directory.
     root = Path(database).parent.parent.parent / "PuellaPartnerEmergency"
-    if not Path(_native_path(root)).exists():
-        return (), True
-    records, _issues, complete = EmergencyFiles(root).identity_context(deadline=deadline)
-    return [(v["session"], v["entries"]) for _p, v in records], complete
+    try:
+        os.stat(_native_path(root), follow_symlinks=False)
+    except FileNotFoundError:
+        return IdentityContext((), IdentityObservation(frozenset(), True))
+    except OSError:
+        return IdentityContext((), IdentityObservation(
+            frozenset({(str(root), "inventory-unavailable")}), False))
+    return EmergencyFiles(root).identity_context(deadline=deadline)
 
 
-def reconcile_groups(database, groups, *, files=None, batch_deadline=None, on_conflicts=None):
+def reconcile_groups(database, groups, *, files=None, batch_deadline=None, on_conflicts=None, on_observation=None):
     """Check correspondence before/after read-only DB comparison, per entry."""
+    return _compare_groups(database, groups, files=files, batch_deadline=batch_deadline,
+                           on_conflicts=on_conflicts, on_observation=on_observation)
+
+
+def _compare_groups(database, groups, *, files=None, batch_deadline=None,
+                    on_conflicts=None, on_observation=None, conflict_code="UNAVAILABLE"):
     deadline = batch_deadline if batch_deadline is not None else monotonic() + 5
     def observe():
         if files is None:
-            return _database_identity_context(database, deadline)
-        records, _issues, complete = files.identity_context(deadline=deadline)
-        return [(v["session"], v["entries"]) for _p, v in records], complete
-    peers, complete = observe()
-    bad = entry_conflicts(groups + list(peers))
-    if on_conflicts is not None:
-        on_conflicts(len({g for g, _i in bad}))
-    results = ["UNAVAILABLE" if not complete or (g, i) in bad else
+            context = _database_identity_context(database, deadline)
+        else:
+            context = files.identity_context(deadline=deadline)
+        peers = [(v["session"], v["entries"]) for _p, v in context.records]
+        bad = entry_conflicts(groups + peers)
+        observation = IdentityObservation(context.observation.problems, context.observation.complete,
+                                          len({g for g, _i in bad}))
+        return bad, observation
+    bad, observation = observe()
+    results = [conflict_code if (g, i) in bad else "UNAVAILABLE" if not observation.complete else
                _reconcile_validated(database, entry, batch_deadline=deadline)
                for g, (_session, entries) in enumerate(groups) for i, entry in enumerate(entries)]
-    peers, complete = observe()  # incorporate publication arriving during SQL reads
-    bad = entry_conflicts(groups + list(peers))
+    later_bad, later = observe()  # incorporate publication arriving during SQL reads
+    bad |= later_bad
+    observation = observation.merge(later)  # never lose an issue that disappeared during SQL
     if on_conflicts is not None:
-        on_conflicts(len({g for g, _i in bad}))
-    return tuple("UNAVAILABLE" if not complete or (g, i) in bad else result
+        on_conflicts(observation.conflicts)
+    if on_observation is not None:
+        on_observation(observation)
+    return tuple(conflict_code if (g, i) in bad else "UNAVAILABLE" if not observation.complete else result
                  for (g, i), result in zip(
                      ((g, i) for g, (_s, entries) in enumerate(groups) for i in range(len(entries))), results))
 
 
-def reconcile(database, entry, *, batch_deadline=None):
+def reconcile(database, entry, *, batch_deadline=None, on_observation=None):
     """Bounded read-only single-entry comparison with existing peer evidence."""
     validate_entry(entry)
-    deadline = batch_deadline if batch_deadline is not None else monotonic() + 5
     try:
-        peers, complete = _database_identity_context(database, deadline)
-        if not complete:
-            return "UNAVAILABLE"
-        if (0, 0) in entry_conflicts([(None, [entry])] + list(peers)):
-            return "CONFLICT"
-        result = _reconcile_validated(database, entry, batch_deadline=deadline)
-        peers, complete = _database_identity_context(database, deadline)
-        if not complete:
-            return "UNAVAILABLE"
-        return "CONFLICT" if (0, 0) in entry_conflicts([(None, [entry])] + list(peers)) else result
+        return _compare_groups(database, [(None, [entry])], batch_deadline=batch_deadline,
+                               on_observation=on_observation, conflict_code="CONFLICT")[0]
     except Exception:
         return "UNAVAILABLE"
 

@@ -14,7 +14,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtCore import QEventLoop, QTimer
 from conftest import qapp, stop_receipt_polling_at_teardown
 from test_product_composition import product, select, send, wait_for, CID
-from app.services.emergency_files import EmergencyFiles, reconcile, validate_entry
+from app.services.emergency_files import EmergencyFiles, IdentityContextIncomplete, reconcile, validate_entry
 from app.services.unsaved_data_ux import BodySnapshot
 from test_emergency_recovery import probe
 
@@ -51,7 +51,8 @@ def wait_for_backup(env, predicate):
 
 def saved_entry(env, text='synthetic identity original'):
     intent=send(env,text)
-    wait_for(lambda: intent.receipt.accepted.execution is not None and intent.receipt.accepted.execution.retired)
+    wait_for_backup(env, lambda: intent.receipt.accepted.execution is not None and intent.receipt.accepted.execution.retired)
+    wait_for_backup(env, lambda: env.p.emergency.settled)  # no active partial in normal DB fixtures
     accepted = intent.receipt.accepted
     ticket = accepted.execution.ticket
     with sqlite3.connect(env.store.storage_location) as db:
@@ -284,6 +285,7 @@ def test_identity_rejected_at_each_trust_boundary(product, tmp_path, field, valu
     files = EmergencyFiles(tmp_path / 'independent-private')
     session = uuid4().hex
     prior = files.publish(session, 1, [good])
+    prior_snapshot = files.read(prior)
     bad = copy.deepcopy(good); bad['request'][field] = value
     with pytest.raises((ValueError, TypeError)):
         files.publish(session, 2, [bad])
@@ -295,7 +297,9 @@ def test_identity_rejected_at_each_trust_boundary(product, tmp_path, field, valu
     with pytest.raises((ValueError, TypeError)):
         files.read(path)
     recovered, issues = files.scan('0'*32)
-    assert issues == 1 and recovered == ((prior, files.read(prior)),)
+    assert issues == 1 and recovered == ((prior, prior_snapshot),)
+    with pytest.raises(IdentityContextIncomplete):
+        files.read(prior)  # complete correspondence cannot be claimed with an unreadable peer
     with pytest.raises((ValueError, TypeError)):
         reconcile(env.store.storage_location, bad)
     assert reconcile(env.store.storage_location, good) == 'ALREADY_SAVED'
@@ -466,6 +470,9 @@ def test_db_comparison_revalidates_each_frozen_snapshot_without_poisoning_valid_
     env = product(); select(env); b = env.p.emergency
     e = saved_entry(env)
     disputed = saved_entry(env, 'synthetic independent disputed request') if conflict == 'cross_ticket' else e
+    wait_for(lambda: not env.p.ux.snapshot().needs_attention)
+    b.capture(urgent=True)
+    wait_for_backup(env, lambda: b.settled and b.status == 'saved')
     files = EmergencyFiles(b._files_root)
     first = files.publish(uuid4().hex, 1, [e])
     second = files.publish(uuid4().hex, 1, [disputed])
