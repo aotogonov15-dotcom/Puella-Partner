@@ -11,7 +11,8 @@ from uuid import uuid4
 
 import pytest
 
-from app.services.emergency_files import EmergencyFiles, encode, entry_conflicts, reconcile, reconcile_groups, validate_entries
+from app.services.emergency_files import (EmergencyFiles, IdentityCorrespondenceConflict, encode,
+    entry_conflicts, reconcile, reconcile_groups, validate_entries)
 from test_emergency_recovery_handoff import draft, saved_entry, wait_for_backup
 from test_product_composition import product, select, wait_for
 
@@ -71,8 +72,10 @@ def test_astra_same_request_two_committed_turns_rejected_at_all_boundaries(corre
         files.publish(uuid4().hex, 1, [first, bad_second])
     before = Path(database).read_bytes()
     path, snapshot = forge(files, [first, bad_second])
-    with pytest.raises(ValueError):
+    with pytest.raises(IdentityCorrespondenceConflict) as rejected:
         files.read(path)
+    assert rejected.value.observation.complete and rejected.value.observation.conflicts
+    assert not rejected.value.observation.problems
     keys, issues = child_scan(files.root)
     assert first['key'] not in keys and second['key'] not in keys and issues
     assert reconcile(database, first) == reconcile(database, bad_second) == 'CONFLICT'

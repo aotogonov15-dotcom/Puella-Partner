@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.services.emergency_files import EmergencyFiles, export_body
+from app.services.emergency_files import EmergencyFiles, IdentityContextIncomplete, export_body
 from test_product_composition import product, select, wait_for
 
 
@@ -65,8 +65,9 @@ def test_immutable_revision_integrity_and_no_overwrite(tmp_path):
     snapshots, issues = files.scan(uuid4().hex)
     assert issues == 1 and snapshots[0][0] == a
     # Validation failure cannot turn a partial/latest record into success.
-    with pytest.raises(ValueError):
+    with pytest.raises(IdentityContextIncomplete) as rejected:
         files.read(b)
+    assert rejected.value.observation.issues == 1 and not rejected.value.observation.complete
 
 
 def test_private_checkpoint_and_scan_support_windows_long_paths(tmp_path):

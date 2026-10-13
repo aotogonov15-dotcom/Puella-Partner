@@ -192,9 +192,7 @@ class EmergencyFiles:
         digest = sha256(raw).hexdigest()
         final = self.root / f"{session}.{revision:016d}.{digest}.json"
         if Path(_native_path(final)).exists():
-            if self.read(final) != payload:
-                raise OSError("checkpoint conflict")
-            return final
+            return self._verify_readback(final, payload)
         total = count = 0
         with os.scandir(_native_path(self.root)) as listing:
             for item in listing:
@@ -230,13 +228,36 @@ class EmergencyFiles:
             os.unlink(_native_path(staging))
             raise
         self.hook("after_publish")
-        if self.read(final) != payload:
-            raise OSError("checkpoint readback failed")
-        return final
+        return self._verify_readback(final, payload)
+
+    def _readback_failure(self, path):
+        # A later inventory may read the object successfully. Preserve the
+        # exact failed observation, together with any observed peer problems.
+        observation = self.identity_context().observation.merge(
+            IdentityObservation(frozenset({(str(path), "record")}), False))
+        return IdentityContextIncomplete(observation)
+
+    def _verify_readback(self, path, expected):
+        try:
+            if self.read(path) != expected:
+                raise OSError("checkpoint readback mismatch")
+        except (IdentityContextIncomplete, IdentityCorrespondenceConflict):
+            raise
+        except Exception:
+            raise self._readback_failure(path) from None
+        return path
 
     def read(self, path):
-        value = self._read_payload(path)
-        validate_entries(value["entries"], checkpoint_session=value["session"])
+        try:
+            value = self._read_payload(path)
+        except (IdentityContextIncomplete, IdentityCorrespondenceConflict):
+            raise
+        except Exception:
+            if path.parent != self.root or not NAME.fullmatch(path.name):
+                raise  # invalid caller path is not checkpoint evidence
+            raise self._readback_failure(path) from None
+        # Individual schema was checked above; this common record-set check
+        # also carries confirmed within-checkpoint correspondence conflicts.
         self._check_correspondence(value["session"], value["entries"])
         return value
 

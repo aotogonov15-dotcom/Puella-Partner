@@ -294,8 +294,9 @@ def test_identity_rejected_at_each_trust_boundary(product, tmp_path, field, valu
     raw = encode(payload)
     path = files.root / f'{session}.0000000000000002.{sha256(raw).hexdigest()}.json'
     path.write_bytes(raw)
-    with pytest.raises((ValueError, TypeError)):
+    with pytest.raises(IdentityContextIncomplete) as rejected:
         files.read(path)
+    assert rejected.value.observation.issues == 1 and not rejected.value.observation.complete
     recovered, issues = files.scan('0'*32)
     assert issues == 1 and recovered == ((prior, prior_snapshot),)
     with pytest.raises(IdentityContextIncomplete):

@@ -389,7 +389,7 @@ class EmergencyBackup(QObject):
         text = ("\n".join(f"{labels[code]}: {results.count(code)}件" for code in sorted(set(results)))
             if results else f"未確認の退避データ: {len(self.recovery)}件。読めない・不完全な記録: {self.scan_issues}件。\n"
             "元Character・Conversation・Turnを確認し、DBとの一致を照合します。自動書戻し・再送・削除は行いません。")
-        text += (f"\n観測したpeer読取・schema・partial問題: {len(identity.problems)}件。"
+        text += (f"\n観測したcheckpoint/peer読取・schema・partial問題: {len(identity.problems)}件。"
             f"identity観測: {'完全' if identity.complete else '不完全'}。対応矛盾のある証拠群: {identity.conflicts}件。"
             f"保持中の観測issue: {self.scan_issues}件。")
         if not self.recovery_ready:

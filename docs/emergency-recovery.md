@@ -153,11 +153,15 @@ peerの読取不能、schema/checksum/ACL不正、partial/未知file、列挙や
 | 読取・schema・partial等で不完全 | 読めなかったrecordのRequest/Conversationを推測しない。対応を保証できない照合はUNAVAILABLEで、復旧gateを開けない。これは確定矛盾ではない |
 
 Turn/accepted Inputのpublication・readbackは、不完全なpeer観測を成功として返さず、
-観測情報付きの失敗を既存EmergencyBackupへ渡す。未送信editorのbyte退避にTurn対応は要求しない。
+観測情報付きの失敗を既存EmergencyBackupへ渡す。公開したcheckpoint自身の読取・ACL・schema・
+checksum・期待payloadのreadback失敗も、同じ不完全観測として対象pathとpeer問題を渡す。
+再inventoryで対象が読めても、その操作で失った観測は消さず、旧DB一致・復旧gate・UI成功表示を失効させる。
+読めるschemaから確定したRequest/Turn対応矛盾は従来のconflictとして区別する。
+未送信editorのbyte退避にTurn対応は要求しないが、自身のreadback成功は必要である。
 scanは読める正常recordを返しながら問題を保持する。正常recordの確認・canonical copy・別file書出しは
 全体の復旧確定から独立して利用できる。不正file・partialを削除/上書きせず、DB write/retryも行わない。
 
-集合照合と固定DB側の単件照合は同じ前後観測・判定経路を使う。UIはpeer問題件数、
+集合照合と固定DB側の単件照合は同じ前後観測・判定経路を使う。UIはcheckpoint/peer問題件数、
 完全/不完全、確定した対応矛盾の証拠群を区別し、問題があればDB一致flagと送信gateを閉じる。
 問題解消後の新しい非変更照合は可能だが、既に問題を観測したlive recoveryのissueを黙って消さない。
 cached scanから漏れた本文の再確認や明示的再scan/永続dispositionのpolicyは追加していない。
@@ -239,6 +243,10 @@ assertion緩和・固定sleep・TTS変更で隠さない。
 非変更照合、SQL前後の問題集合の保持と重複除去、固定DB側のroot読取失敗を確認する。
 同時publisherの回帰は事前検証直後のbarrierで両者を予約し、同時commitと最終readbackを検証する。
 readback時のpeer partialは成功に緩和せず、不完全な結果として区別する。
+`test_emergency_checkpoint_readback.py` は旧DB一致後の新checkpoint読取不能/schema/checksum/破損、
+peer問題との同時観測、実processの自身のfileロック、遅延readbackと新revision、期待payload不一致を検証する。
+旧成功表示とgateを失効させ、正常copyのcanonical copy/exportとDB bytes、破損fileを保持する。
+障害解消後の非変更照合は許容し、live Ownerの既存未解決issueを黙って解消しない。
 
 関連回帰は既存B1/R3、Navigation、Persistent Startup、Storage/Settings lifetime、Product composition、
 Input/AppClose、Persistence shutdown、executor/Bridge/Core、legacy。最終報告にexact HEADの
