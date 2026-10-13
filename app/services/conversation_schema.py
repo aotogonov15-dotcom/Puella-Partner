@@ -139,10 +139,15 @@ MIGRATION_SHA256 = sha256("\n".join(DDL.values()).encode("utf-8")).hexdigest()
 class StoreVerificationError(RuntimeError):
     """The opened store cannot be admitted as trustworthy v1."""
 
+    def __init__(self, message, failure=None):
+        from app.models.recovery import StartupFailure
+        self.failure = failure or StartupFailure.SCHEMA
+        super().__init__(message)
 
-def _require(condition: bool, message: str) -> None:
+
+def _require(condition: bool, message: str, failure=None) -> None:
     if not condition:
-        raise StoreVerificationError(message)
+        raise StoreVerificationError(message, failure)
 
 
 def _valid_title(title: object) -> bool:
@@ -204,6 +209,7 @@ def bootstrap(connection: sqlite3.Connection, store_id: str) -> None:
 
 
 def verify(connection: sqlite3.Connection, expected_store_id: str, *, read_only: bool = False) -> None:
+    from app.models.recovery import StartupFailure
     if read_only:
         # No journal-mode assignment: a read-only inspection must never ask
         # SQLite to convert or recover persistent sidecars.
@@ -214,7 +220,7 @@ def verify(connection: sqlite3.Connection, expected_store_id: str, *, read_only:
         _require(connection.execute("PRAGMA foreign_keys").fetchone() == (1,), "foreign keys")
     else:
         configure(connection)
-    _require(connection.execute("PRAGMA user_version").fetchone()[0] == 1, "user version")
+    _require(connection.execute("PRAGMA user_version").fetchone()[0] == 1, "user version", StartupFailure.VERSION)
     actual = {row[0]: row[1] for row in connection.execute(
         "SELECT name, sql FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_autoindex_%'"
     )}
@@ -224,7 +230,7 @@ def verify(connection: sqlite3.Connection, expected_store_id: str, *, read_only:
     migration = connection.execute("SELECT version, applied_at_us, migration_sha256, maintenance_id FROM schema_migrations").fetchall()
     _require(len(migration) == 1 and migration[0][0] == 1 and migration[0][1] >= 0
              and migration[0][2] == MIGRATION_SHA256 and migration[0][3] is None, "migration metadata")
-    _require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity")
+    _require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity", StartupFailure.CORRUPT)
     _require(not connection.execute("PRAGMA foreign_key_check").fetchall(), "foreign keys")
     _verify_domain(connection)
 

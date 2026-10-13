@@ -2,7 +2,7 @@
 
 import sqlite3
 from threading import Event, Thread, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +37,9 @@ def wait_for(predicate, timeout=6):
         if predicate():
             return
         QTest.qWait(5)
+        # Production app.exec() releases the GIL. QTest's native wait can
+        # retain it; yield to Python Storage/file workers within the same watchdog.
+        sleep(.001)
     assert predicate(), "product progress did not complete"
 
 

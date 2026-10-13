@@ -30,6 +30,7 @@ class LogicalOutcome(str, Enum):
     UNRESOLVED = "UNRESOLVED"
     TERMINAL_COMMITTED = "TERMINAL_COMMITTED"
     NOT_MATERIALIZED = "NOT_MATERIALIZED"
+    RESOLVED_BY_DISCARD = "RESOLVED_BY_DISCARD"
 
 
 class PersistenceOperation(str, Enum):
@@ -173,3 +174,4 @@ class RetainedTurnBody:
     initial_command: InitialTurnCommand | None = field(default=None, repr=False)
     terminal_command: TerminalTurnCommand | None = field(default=None, repr=False)
     request_id: str | None = field(default=None, repr=False)
+    order: dict | None = field(default=None, repr=False)

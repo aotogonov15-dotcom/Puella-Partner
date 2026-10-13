@@ -215,16 +215,8 @@ from pathlib import Path
 from uuid import uuid4
 from app.services.emergency_files import EmergencyFiles,IdentityContextIncomplete
 files=EmergencyFiles(Path(sys.argv[1]))
-real=files._check_correspondence
-first=True
-def check(*args):
- global first
- real(*args)
- if first:
-  first=False
-  print('READY',flush=True)
-  assert sys.stdin.readline().strip()=='GO'
-files._check_correspondence=check
+print('READY',flush=True)
+assert sys.stdin.readline().strip()=='GO'
 try:
  path=files.publish(sys.argv[2],1,[json.loads(sys.argv[3])])
  print('VERIFIED',flush=True)
@@ -237,7 +229,8 @@ except IdentityContextIncomplete:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 for e in (first, other)]
     try:
-        # Both have passed prepublication checks; no sleep determines the race.
+        # Both contenders start together. ADR-0007 puts correspondence checks
+        # inside the shared mutex; no barrier may hold that lock indefinitely.
         for child in children: assert child.stdout.readline().strip() == 'READY'
         for child in children: child.stdin.write('GO\n'); child.stdin.flush()
         outcomes = []
@@ -246,16 +239,13 @@ except IdentityContextIncomplete:
             assert child.returncode == 0, err
             outcomes.append(out.strip())
         paths = list(files.root.glob('*.json'))
-        assert len(paths) == 2  # contradictory files are preserved, not deleted
         keys, issues = child_scan(files.root)
         if conflicting:
-            assert 'REJECTED' in outcomes and not keys and issues == 2
-            for path in paths:
-                with pytest.raises(ValueError): files.read(path)
+            assert sorted(outcomes) == ['REJECTED', 'VERIFIED'] and len(paths) == 1
+            assert issues == 0 and len(keys) == 1 and keys[0] in (first['key'], other['key'])
+            assert files.read(paths[0])['entries'] in ([first], [other])
         else:
-            # A concurrent partial can make one readback unverified. After
-            # both physical returns, both valid immutable copies must read.
-            assert 'VERIFIED' in outcomes and set(outcomes) <= {'VERIFIED', 'INCOMPLETE'}
+            assert outcomes == ['VERIFIED', 'VERIFIED'] and len(paths) == 2
             assert issues == 0 and keys == [first['key']] * 2
             for path in paths: assert files.read(path)['entries'] == [first]
     finally:

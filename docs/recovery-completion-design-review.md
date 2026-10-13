@@ -1,6 +1,8 @@
 # Recovery Completion — 設計停止・製品準備状況
 
-2026-10-13。状態: **設計承認待ち。製品実装は未着手。**
+2026-10-13 の安全停止時点の履歴資料。後続のユーザー明示承認により、
+[ADR-0007](decisions/0007-recovery-write-authority.md)と[Recovery Completion実装契約](recovery-completion.md)へ進んだ。
+以下の「未承認・未着手」は当時の状態を表す。
 
 調査基点は `b868cb5f8505faa1e6cb319f6136a1a6fe126082`。
 本書は未承認の提案と現行実装の棚卸しであり、architecture や Accepted ADR を変更しない。

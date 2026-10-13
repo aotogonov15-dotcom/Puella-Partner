@@ -53,9 +53,43 @@ from app.models.turn_evidence import (
     validate_turn_result_agreement,
 )
 from app.services import conversation_schema as schema
+from app.models.recovery import RecoveryAction, RecoveryResult, RecoverySubmission, StartupFailure, StartupStage
 
 
 _NO_DELIVERY = object()
+
+
+def _startup_failure(exc, target):
+    import errno
+    if isinstance(exc, _AdmissionFailure) and exc.failure is not StartupFailure.UNKNOWN:
+        return exc.failure
+    cause = exc
+    visited = set()
+    while cause.__cause__ is not None and id(cause) not in visited:
+        visited.add(id(cause))
+        cause = cause.__cause__
+    if isinstance(cause, OSError):
+        if cause.errno in (errno.EACCES, errno.EPERM) or getattr(cause, "winerror", None) == 5:
+            return StartupFailure.PERMISSION
+        if cause.errno == errno.ENOSPC or getattr(cause, "winerror", None) in (39, 112):
+            return StartupFailure.CAPACITY
+        if cause.errno in (errno.EBUSY, errno.EAGAIN, errno.EIO):
+            return StartupFailure.TRANSIENT
+    if isinstance(cause, sqlite3.Error):
+        numeric = getattr(cause, "sqlite_errorcode", None)
+        code = numeric & 255 if type(numeric) is int else 0
+        if code in (5, 6, 10): return StartupFailure.TRANSIENT
+        if code in (8, 23): return StartupFailure.PERMISSION
+        if code == 13: return StartupFailure.CAPACITY
+        if code in (11, 26): return StartupFailure.CORRUPT
+    if isinstance(exc, schema.StoreVerificationError):
+        return getattr(exc, "failure", StartupFailure.SCHEMA)
+    try:
+        if target is not None and Path(target.intent).exists() and not Path(target.database).exists():
+            return StartupFailure.MISSING_DATABASE
+    except OSError:
+        pass  # classification cannot create an unreturned startup obligation
+    return StartupFailure.UNKNOWN
 
 
 def _published_future_result(future):
@@ -79,6 +113,7 @@ class StoragePhase(str, Enum):
     STARTING = "STARTING"
     READY = "READY"
     INSPECTION = "INSPECTION"
+    RECOVERY = "RECOVERY"
     FAILED = "FAILED"
     CLOSING = "CLOSING"
     CLOSED = "CLOSED"
@@ -98,6 +133,8 @@ class StartResult:
     ready: bool
     detail: str
     stages: tuple[Admission, ...] = ()
+    failure: StartupFailure = StartupFailure.NONE
+    startup_stage: StartupStage = StartupStage.COMPLETE
 
 
 class StorageClosedError(RuntimeError):
@@ -105,9 +142,10 @@ class StorageClosedError(RuntimeError):
 
 
 class _AdmissionFailure(Exception):
-    def __init__(self, admission: Admission, detail: str):
+    def __init__(self, admission: Admission, detail: str, failure=StartupFailure.UNKNOWN):
         self.admission = admission
         self.detail = detail
+        self.failure = failure
         super().__init__(detail)
 
 
@@ -416,7 +454,7 @@ class _ExclusiveOwner:
     def acquire(self) -> None:
         with _local_owner_lock:
             if self.key in _local_owners:
-                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "store already owned")
+                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "store already owned", StartupFailure.TRANSIENT)
             _local_owners.add(self.key)
             self._local_acquired = True
         try:
@@ -439,7 +477,7 @@ class _ExclusiveOwner:
                 if result == 0x80:
                     kernel.ReleaseMutex(ctypes.c_void_p(handle))
                 kernel.CloseHandle(ctypes.c_void_p(handle))
-                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "exclusive ownership unavailable")
+                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "exclusive ownership unavailable", StartupFailure.TRANSIENT)
             self.handle = handle
         except BaseException:
             if self._local_acquired:
@@ -967,6 +1005,7 @@ class _InitialProgress:
     # prepared_result alone protects only a newly confirmed COMMIT.
     acquired_result: InitialResult | None = None
     captured_history: InitialHistoryInput | None = None
+    order_evidence: dict | None = None
 
     def reach(self, stage: WriteStage) -> None:
         if tuple(WriteStage).index(stage) > tuple(WriteStage).index(self.stage):
@@ -1085,7 +1124,7 @@ def _classify_initial(connection: sqlite3.Connection, command: InitialTurnComman
 def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand,
                      session_id: str, attempt_id: str, verified_store_id: str,
                      hook: Callable[[str], None], settling: Callable[[], None],
-                     progress: _InitialProgress) -> tuple[InitialResult, bool]:
+                     progress: _InitialProgress, *, recovery_guard=None) -> tuple[InitialResult, bool]:
     began = False
     inspecting = True
     try:
@@ -1114,6 +1153,10 @@ def _execute_initial(connection: sqlite3.Connection, command: InitialTurnCommand
         ).fetchone()
         assert parent is not None
         seq, revision = parent[8], parent[6]
+        if recovery_guard is not None:
+            recovery_guard(connection)
+        from app.services.recovery_sql import capture_order
+        progress.order_evidence = capture_order(connection, command.conversation_id.value, revision, seq)
         if type(seq) is not int or not 1 <= seq <= 2**63 - 1:
             raise schema.StoreVerificationError("next sequence domain")
         if seq == 2**63 - 1:
@@ -1326,7 +1369,7 @@ def _classify_terminal(connection: sqlite3.Connection, command: TerminalTurnComm
 def _execute_terminal(connection: sqlite3.Connection, command: TerminalTurnCommand,
                       session_id: str, attempt_id: str, verified_store_id: str,
                       hook: Callable[[str], None], settling: Callable[[], None],
-                      progress: _TerminalProgress) -> tuple[TerminalResult, bool]:
+                      progress: _TerminalProgress, *, recovery_guard=None) -> tuple[TerminalResult, bool]:
     began, inspecting = False, True
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -1340,6 +1383,8 @@ def _execute_terminal(connection: sqlite3.Connection, command: TerminalTurnComma
         if actual[0] != command.expected_store_id:
             raise _TerminalRejection(TerminalReason.STORE_ID_MISMATCH, ParentObservation.NOT_OBSERVED,
                                      TurnObservation.NOT_OBSERVED)
+        if recovery_guard is not None:
+            recovery_guard(connection)
         classified, parent, turn = _classify_terminal(
             connection, command, session_id, attempt_id, verified_store_id, progress.stage)
         if classified is not None:
@@ -1608,8 +1653,13 @@ def _create_fallback(job: _CreateJob, durability: AttemptDurability,
     return receipt
 
 
+@dataclass(slots=True)
+class _RecoveryJob:
+    submission: RecoverySubmission
+
+
 _StorageJob = (_ProductReadJob | _ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
-               | _TerminalJob | _InspectTerminalJob)
+               | _TerminalJob | _InspectTerminalJob | _RecoveryJob)
 
 
 class _OwnedCommandQueue(Queue[_StorageJob | None]):
@@ -1629,6 +1679,8 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         reconciliation = (job.submission_owner if type(job) is _InspectInitialJob
                           or type(job) is _InspectTerminalJob else None)
         self.queue.append(job)
+        if type(job) is _RecoveryJob:
+            job.submission.accepted = True
         if type(job) is _ProductReadJob:
             object.__setattr__(job.submission, "_accepted", True)
         if admission is not None:
@@ -1674,21 +1726,29 @@ class _StorageThread(QThread):
 
     def _release_active_job(self) -> None:
         with self.commands.mutex:
+            job = self._active_job
             self._active_job = None
             self.commands.generation += 1
+            if type(job) is _RecoveryJob:
+                job.submission.returned.set()
 
     def run(self) -> None:
         owner = self._owner
         connection: sqlite3.Connection | None = None
         exclusive: _ExclusiveOwner | None = None
+        startup_stage = StartupStage.RESOLVE
         try:
             target = _resolve_target(owner._app_root or _production_app_root())
             with owner._lock:
                 owner._storage_location = target.database
             exclusive = _ExclusiveOwner(target)
+            startup_stage = StartupStage.OWNERSHIP
             exclusive.acquire()
+            startup_stage = StartupStage.DISCOVERY
             anchor_identity = _identity(target.anchor)
             state = _discover(target, owner._unrelated)
+            if owner._recovery_expected_store is not None and state is not Admission.EXISTING_STORE:
+                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "fixed recovery requires existing database")
             stages = (state,)
             if owner._inspection_source is not None and state is not Admission.EXISTING_STORE:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "inspection requires existing store")
@@ -1727,11 +1787,15 @@ class _StorageThread(QThread):
                         or _discover(target, owner._unrelated, created_c=True) != Admission.CURRENT_BOOTSTRAP_CONTINUES):
                     raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "unexpected pre-SQLite artifact")
                 stages += (Admission.CURRENT_BOOTSTRAP_CONTINUES,)
+                startup_stage = StartupStage.OPEN
                 connection = _connect(target, fresh=True)
                 schema.configure(connection)
                 schema.bootstrap(connection, store_id)
             elif state == Admission.EXISTING_STORE:
                 intent = _read_intent(target)
+                with open(target.database, "rb") as primary:
+                    if primary.read(16) != b"SQLite format 3\x00":
+                        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "invalid primary header", StartupFailure.CORRUPT)
                 if owner._inspection_source is not None and str(intent["store_id"]) != owner._inspection_source:
                     raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "inspection store identity changed")
                 if owner._inspection_source is not None:
@@ -1741,19 +1805,24 @@ class _StorageThread(QThread):
                     if _discover(target, owner._unrelated) is not Admission.EXISTING_STORE:
                         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "inspection evidence changed")
                     _inspection_header(target)
+                    startup_stage = StartupStage.OPEN
                     connection = _connect(target, fresh=False, immutable_inspection=True)
                 else:
+                    startup_stage = StartupStage.OPEN
                     connection = _connect(target, fresh=False)
                 store_id = str(intent["store_id"])
+                if owner._recovery_expected_store is not None and store_id != owner._recovery_expected_store:
+                    raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "recovery store identity changed")
             else:
                 raise _AdmissionFailure(state, "conversation evidence requires recovery")
+            startup_stage = StartupStage.VERIFY
             if owner._inspection_source is not None:
                 schema.verify(connection, store_id, read_only=True)
             else:
                 schema.verify(connection, store_id)
             has_pending = connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is not None
-            if has_pending and owner._inspection_source is None:
-                raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred")
+            if has_pending and owner._inspection_source is None and not owner._recovery_enabled:
+                raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
             if owner._inspection_source is not None and not has_pending:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "inspection needs residual PENDING")
             exclusive.check()
@@ -1769,29 +1838,41 @@ class _StorageThread(QThread):
                 connection = None
                 owner._hook("after_verification_close")
                 _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                startup_stage = StartupStage.OPEN
                 connection = _connect(target, fresh=False, writable_existing=True)
                 _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                startup_stage = StartupStage.VERIFY
                 schema.verify(connection, store_id)
-                if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone():
-                    raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred")
+                if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() and not owner._recovery_enabled:
+                    raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 closing = owner._phase == StoragePhase.CLOSING
                 if not closing:
                     owner._phase = (StoragePhase.INSPECTION if owner._inspection_source is not None
-                                    else StoragePhase.READY)
+                                    else StoragePhase.RECOVERY if owner._recovery_expected_store is not None or has_pending and owner._recovery_enabled else StoragePhase.READY)
                     owner._store_id = store_id
             owner._start_future.set_result(StartResult(
                 Admission.RECOVERY_REQUIRED if owner._inspection_source is not None else stages[-1],
-                not closing and owner._inspection_source is None,
+                not closing and owner._inspection_source is None and not has_pending and owner._recovery_expected_store is None,
                 "verified residual PENDING inspection" if owner._inspection_source is not None else "verified v1",
-                stages))
+                stages, StartupFailure.RECOVERY_REQUIRED if has_pending else StartupFailure.NONE))
             while True:
                 command = self.commands.get()
                 if command is None:
                     break
-                if isinstance(command, _ConversationReadJob):
+                if isinstance(command, _RecoveryJob):
+                    submission = command.submission
+                    if submission.result is None:
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        submission.result = self._execute_recovery(connection, submission, store_id)
+                    self._publish_recovery(submission)
+                    if owner.phase is StoragePhase.FAILED:
+                        self._release_active_job()
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _ConversationReadJob):
                     if not command.future.set_running_or_notify_cancel():
                         self._release_active_job()
                         continue
@@ -1954,7 +2035,8 @@ class _StorageThread(QThread):
                 if owner._phase != StoragePhase.CLOSING:
                     owner._phase = StoragePhase.FAILED
             if not owner._start_future.done():
-                owner._start_future.set_result(StartResult(classification, False, type(exc).__name__))
+                owner._start_future.set_result(StartResult(classification, False, type(exc).__name__,
+                    failure=_startup_failure(exc, target if 'target' in locals() else None), startup_stage=startup_stage))
         finally:
             command = None  # only _active_job owns an escaped execution frame
             with owner._lock:
@@ -2007,6 +2089,144 @@ class _StorageThread(QThread):
                     # must not dequeue a successor over the still-owned job.
                     self._settlement_retry.wait()
 
+    def _execute_recovery(self, connection, submission, store_id):
+        from app.services.emergency_files import initial_command, terminal_command
+        from app.services.recovery_sql import compare_entry, require_tail, require_absent_order
+        entry = json.loads(submission.payload)
+        action = submission.action
+        seq, initial_receipt, terminal_receipt = None, None, None
+        changed = False
+        def result(code):
+            return RecoveryResult(code, store_id, self._owner._owner_session_id, submission.operation_id,
+                submission.entry_digest, seq, changed, initial_receipt, terminal_receipt)
+        def check(db):
+            try:
+                schema.verify(db, store_id, read_only=True)
+            finally:
+                db.execute("PRAGMA query_only=OFF")
+            return compare_entry(db, entry, store_id)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            code, seq = check(connection)
+            if action is RecoveryAction.CHECK_INTERRUPTION:
+                terminal = terminal_command(json.loads(submission.auxiliary))
+                terminal.validate()
+                original = initial_command(entry["initial"])
+                if (terminal.turn_id != original.turn_id or terminal.conversation_id != original.conversation_id
+                        or terminal.expected_store_id != store_id or terminal.character_id != original.character_id
+                        or terminal.terminal_state is not TurnState.INTERRUPTED or terminal.reason_code != "unclean_exit"):
+                    connection.rollback()
+                    return result("NEEDS_REVIEW")
+                prior, seq = compare_entry(connection, dict(entry, terminal=json.loads(submission.auxiliary), assistant=None), store_id)
+                connection.rollback()
+                return result("ABANDONED" if prior == "DB_ALREADY_SAVED" else code)
+            if action is RecoveryAction.OPEN_NORMAL:
+                pending = connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone()
+                connection.rollback()
+                if pending is not None:
+                    return result("PENDING")
+                self._owner._hook("before_recovery_promote")
+                with self._owner._lock:
+                    if (self._owner._phase is not StoragePhase.RECOVERY
+                            or submission.shutdown_gate is not None and submission.shutdown_gate.is_set()):
+                        return result("ADMISSION_CLOSED")
+                    self._owner._phase = StoragePhase.READY
+                    self._owner._advance_obligation_generation_locked()
+                return result("READY")
+            if code == "DB_ALREADY_SAVED":
+                connection.rollback()
+                return result(code)
+            if action is RecoveryAction.CHECK:
+                connection.rollback()
+                return result(code)
+            if action is RecoveryAction.ABANDON:
+                if code == "DRAFT" and connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone():
+                    code = "NEEDS_REVIEW"
+                if code == "ABSENT" and not submission.proven_nonmaterialization and (entry.get("order") is None or entry["order"]["materialization"] != "PROVEN_NONCOMMIT"):
+                    code = "NEEDS_REVIEW"
+                if code == "PENDING":
+                    require_tail(connection, entry)
+                    with self._owner._lock:
+                        if self._owner._phase is not StoragePhase.CLOSING:
+                            self._owner._phase = StoragePhase.RECOVERY
+                            self._owner._advance_obligation_generation_locked()
+                connection.rollback()
+                return result("ABANDON_AUTHORIZED" if code == "PENDING" else "ABANDONED" if code in ("ABSENT", "DRAFT") else code)
+            connection.rollback()
+            if action is RecoveryAction.INTERRUPT:
+                terminal = terminal_command(json.loads(submission.auxiliary))
+                terminal.validate()
+                original = initial_command(entry["initial"])
+                if (terminal.turn_id != original.turn_id or terminal.conversation_id != original.conversation_id
+                        or terminal.expected_store_id != store_id or terminal.character_id != original.character_id
+                        or terminal.terminal_state is not TurnState.INTERRUPTED or terminal.reason_code != "unclean_exit"):
+                    return result("NEEDS_REVIEW")
+                interrupted = dict(entry, terminal=json.loads(submission.auxiliary), assistant=None)
+                connection.execute("BEGIN IMMEDIATE")
+                prior, seq = compare_entry(connection, interrupted, store_id)
+                connection.rollback()
+                if prior == "DB_ALREADY_SAVED":
+                    return result("ABANDONED")
+                if code != "PENDING":
+                    return result("NEEDS_REVIEW")
+            elif action is RecoveryAction.RESTORE:
+                if entry["kind"] != "turn" or entry["terminal"] is None:
+                    return result("NEEDS_REVIEW")
+                terminal = terminal_command(entry["terminal"])
+                if code == "ABSENT":
+                    progress = _InitialProgress(_PrivateInitialHistory())
+                    submission.initial_progress = progress
+                    initial, incident = _execute_initial(connection, initial_command(entry["initial"]),
+                        self._owner._owner_session_id, submission.operation_id, store_id, self._owner._hook,
+                        lambda: None, progress, recovery_guard=lambda db: require_absent_order(db, entry))
+                    initial_receipt = initial.receipt
+                    if incident or initial.receipt.initial_evidence is not InitialEvidence.CONFIRMED:
+                        if incident: self._owner._fail_closed()
+                        return result("UNKNOWN" if incident else "NEEDS_REVIEW")
+                    changed = initial.receipt.attempt_durability is AttemptDurability.COMMITTED
+                    seq = initial.receipt.confirmed_turn_seq
+                    self._owner._hook("after_recovery_initial")
+                    code = "PENDING"
+                if code != "PENDING":
+                    return result(code)
+            else:
+                return result("NEEDS_REVIEW")
+            def guard(db):
+                current, _ = check(db)
+                if current != "PENDING":
+                    raise ValueError("recovery initial changed")
+                require_tail(db, entry)
+            submission.terminal_progress = _TerminalProgress()
+            terminal_result, incident = _execute_terminal(connection, terminal, self._owner._owner_session_id,
+                submission.operation_id, store_id, self._owner._hook, lambda: None, submission.terminal_progress, recovery_guard=guard)
+            terminal_receipt = terminal_result.receipt
+            if incident or terminal_receipt.terminal_evidence is not TerminalEvidence.CONFIRMED:
+                if incident: self._owner._fail_closed()
+                return result("UNKNOWN" if incident else "NEEDS_REVIEW")
+            changed |= terminal_receipt.attempt_durability is AttemptDurability.COMMITTED
+            return result("ABANDONED" if action is RecoveryAction.INTERRUPT else "RESTORED")
+        except ValueError:
+            _settle_rollback(connection)
+            return result("NEEDS_REVIEW")
+        except BaseException:
+            _settle_rollback(connection)
+            self._owner._fail_closed()
+            progress = submission.terminal_progress
+            if progress is not None and progress.stage is WriteStage.COMMIT_CONFIRMED and progress.prepared_result is not None:
+                terminal_receipt = progress.prepared_result.receipt
+                changed = True
+                return result("ABANDONED" if action is RecoveryAction.INTERRUPT else "RESTORED")
+            return result("UNKNOWN")
+
+    @staticmethod
+    def _publish_recovery(submission):
+        if not Future.done(submission.future):
+            try:
+                submission.future.set_result(submission.result)
+            except BaseException:
+                if not Future.done(submission.future):
+                    raise
+
     def _process_initial_job(self, owner: ConversationStore, job: _InitialJob,
                              connection: sqlite3.Connection, target: _Target,
                              exclusive: _ExclusiveOwner, identities: tuple[object, ...],
@@ -2039,6 +2259,9 @@ class _StorageThread(QThread):
             incident = True
         result = progress.acquired_result
         assert result is not None
+        if progress.order_evidence is not None:
+            with owner._lock:
+                owner._initial_order_evidence[job.attempt_id] = progress.order_evidence
         incident = self._retain_initial_result(owner, job.attempt_id, result) or incident
         # A confirmed public result owns its wrapper, and a proven rollback
         # ends the raw body's responsibility. UNKNOWN keeps its pre-registered
@@ -2088,7 +2311,22 @@ class _StorageThread(QThread):
         return incident
 
     def _fail_unexecuted(self, owner: ConversationStore, job: _StorageJob) -> None:
-        if isinstance(job, (_ProductReadJob, _ConversationReadJob, _HistoryJob)):
+        if isinstance(job, _RecoveryJob):
+            submission = job.submission
+            if submission.result is None:
+                terminal = submission.terminal_progress
+                initial = submission.initial_progress
+                known_terminal = terminal.prepared_result if terminal is not None and terminal.stage is WriteStage.COMMIT_CONFIRMED else None
+                known_initial = initial.prepared_result if initial is not None and initial.stage is WriteStage.COMMIT_CONFIRMED else None
+                submission.result = RecoveryResult(
+                    ("ABANDONED" if submission.action is RecoveryAction.INTERRUPT else "RESTORED") if known_terminal is not None else "UNKNOWN",
+                    owner._store_id or "", owner._owner_session_id, submission.operation_id, submission.entry_digest,
+                    known_initial.receipt.confirmed_turn_seq if known_initial is not None else None,
+                    known_initial is not None or known_terminal is not None,
+                    known_initial.receipt if known_initial is not None else None,
+                    known_terminal.receipt if known_terminal is not None else None)
+            self._publish_recovery(submission)
+        elif isinstance(job, (_ProductReadJob, _ConversationReadJob, _HistoryJob)):
             if not job.future.done():
                 job.future.set_exception(job.closed_error)
         elif isinstance(job, _CreateJob):
@@ -2323,6 +2561,11 @@ class ConversationStore:
         self._unknown_terminal_commands: dict[str, TerminalTurnCommand | None] = {}
         self._write_admissions: dict[str, _WriteAdmission] = {}
         self._inspection_source: str | None = None
+        self._recovery_enabled = False
+        self._recovery_expected_store = None
+        self._recovery_submissions = {}
+        self._initial_order_evidence = {}
+        self._recovery_candidates = {}
 
     @property
     def storage_location(self) -> Path | None:
@@ -2396,6 +2639,7 @@ class ConversationStore:
             extra_jobs = sum(getattr(job, "attempt_id", None) not in attempts for job in queued)
             extra_jobs += int(active is not None and getattr(active, "attempt_id", None) not in attempts)
             handoffs = sum(not a.handed_off for a in self._create_attempts.values())
+            handoffs += sum(not s.acknowledged for s in self._recovery_submissions.values())
             handoffs += sum(not a.handed_off for a in self._terminal_attempts.values())
             handoffs += sum(int(not a.receipt_handed_off) + int(
                 a.result is not None and history_requirement(a.command, a.result) is HistoryRequirement.REQUIRED
@@ -2403,6 +2647,7 @@ class ConversationStore:
                 for a in self._initial_attempts.values())
             private = sum(h.history is not None or h.raw_history is not None or h.pending_row is not None
                           for h in self._private_initial_history.values())
+            private += sum(not s.acknowledged and s.initial_progress is not None for s in self._recovery_submissions.values())
             private += sum(command is not None for command in self._unknown_initial_commands.values())
             private += sum(command is not None for command in self._unknown_terminal_commands.values())
             closed = self._physically_closed_locked()
@@ -3367,12 +3612,13 @@ class ConversationStore:
             return tuple(attempt_id for attempt_id, attempt in self._create_attempts.items()
                          if attempt.receipt is not None)
 
-    def start(self) -> Future[StartResult]:
+    def start(self, *, recovery=False) -> Future[StartResult]:
         with self._lock:
             self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started or closed")
             self._phase = StoragePhase.STARTING
+            self._recovery_enabled = bool(recovery) and self._inspection_source is None
             self._thread = _StorageThread(self)
             with _active_store_lock:
                 _active_stores.add(self)
@@ -3386,6 +3632,75 @@ class ConversationStore:
                 self._settlement_attempt.set()
                 self._start_future.set_result(StartResult(Admission.RECOVERY_BLOCKED, False, "thread start failed"))
         return self._start_future
+
+    def start_recovery(self, expected_store_id: str) -> Future[StartResult]:
+        if type(expected_store_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", expected_store_id):
+            raise ValueError("invalid fixed recovery store")
+        self._recovery_expected_store = expected_store_id
+        return self.start(recovery=True)
+
+    def original_order_evidence(self, attempt_id):
+        with self._lock:
+            value = self._initial_order_evidence.get(attempt_id)
+            return None if value is None else dict(value)
+
+    def prepare_recovery(self, action, entry, result_owner, *, source_entry=None):
+        from app.services.emergency_files import encode, validate_entry
+        if type(action) is not RecoveryAction:
+            raise TypeError("typed recovery action required")
+        validate_entry(entry)
+        payload = encode(entry)
+        source = encode(source_entry or entry)
+        submission = RecoverySubmission(result_owner, action, payload, sha256(source).hexdigest(),
+            source_payload=source, store=self)
+        with self._lock:
+            self._recovery_candidates[submission.operation_id] = submission
+        return submission
+
+    def submit_recovery(self, submission):
+        if type(submission) is not RecoverySubmission:
+            raise TypeError("exact historical submission required")
+        with self._lock:
+            if (submission.store is not self or self._recovery_candidates.get(submission.operation_id) is not submission
+                    or submission.source_authorization is not submission.owner):
+                raise ValueError("unsealed recovery source")
+            if submission.accepted:
+                if self._recovery_submissions.get(submission.operation_id) is not submission:
+                    raise ValueError("foreign recovery operation")
+                return submission
+            if self._phase not in (StoragePhase.READY, StoragePhase.RECOVERY):
+                raise StorageClosedError("limited recovery admission closed")
+            if self._inspection_source is not None:
+                raise StorageClosedError("inspection remains read-only")
+            self._recovery_submissions[submission.operation_id] = submission
+            self._advance_obligation_generation_locked()
+            try:
+                self._thread.commands.put(_RecoveryJob(submission))
+            except BaseException:
+                if submission.accepted:
+                    self._thread.commands._wake_accepted()
+                else:
+                    self._recovery_submissions.pop(submission.operation_id, None)
+                raise
+        return submission
+
+    def collect_recovery(self, submission, result_owner, *, acknowledge=False):
+        with self._lock:
+            if (self._recovery_submissions.get(submission.operation_id) is not submission
+                    or submission.owner is not result_owner or not submission.returned.is_set()
+                    or submission.result is None):
+                raise RuntimeError("recovery result not physically available to exact owner")
+            result = submission.result
+            if acknowledge:
+                if result.code == "UNKNOWN" and not self._physically_closed_locked():
+                    raise RuntimeError("UNKNOWN recovery requires physical settlement")
+                submission.acknowledged = True
+                submission.payload = b""
+                submission.source_payload = b""
+                submission.initial_progress = None
+                submission.terminal_progress = None
+                self._advance_obligation_generation_locked()
+            return result
 
     def start_initial_inspection(self, prior_store: ConversationStore,
                                  prior_receipt: InitialReceipt) -> Future[StartResult]:

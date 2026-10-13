@@ -17,7 +17,9 @@ Emergency Recovery & Safe Shutdownの追加保護は[実装契約](emergency-rec
 通常DBと独立したprivate fileへの自動退避・再起動後の非変更照合・原文書出しを実装した。
 これはB1 abandonment markerやlive ticketの解決ではなく、既存B1/R3/R5、UNKNOWN write禁止、
 mandatory settlement、AppClose/Navigation authorityを緩和しない。未復旧copyの送信gateを維持し、
-DB write recovery・永続disposition・不可逆discard・default有効化は未実装のままである。
+[ADR-0007](decisions/0007-recovery-write-authority.md)で承認された限定 Recovery Write Authority、
+永続disposition、明示断念、再scan、C1AX、30日整理を[Recovery Completion](recovery-completion.md)に追加した。
+旧ticket/provider authority、inspection-only、schema、default persistence sendingは維持する。
 
 storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`（C1C-T）、orchestration 契約の baseline は `872a661dd40e878da25193c8f601bc2ed165bc92`。その上に volatile owner core を実装した。製品統合とは区別する。
 
@@ -38,10 +40,11 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | R2 / R3 | delete と依存 ticket 不要化／不可逆discard consent は未実装。R3のclose開始前の継続・警告、開始後の本文確認と安全な待機は[未保存本文保護](unsaved-data-protection.md)で部分実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | 永続起動 / メインConversation / 起動先設定 | 明示`--persistent`経路で実装済み。[製品起動契約](persistent-startup.md)。既存Storage start、Binding/Activation/Input/Bridge/AppCloseを再利用し、UserSettings、home/selection、明示main create/reopen、保存履歴ページ表示、4起動先を追加。schema/migration/default persistence sendingは変更しない。 |
 | B1 / R5 | B1のvolatile本文の確認・コピーと保存状態表示は[未保存本文保護](unsaved-data-protection.md)で実装済み。marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
-| C1AX | `StartResult` の詳細な typed failure classification／startup・inspection stage は独立した未実装 slice。B1/R5 の具体分岐前に必須だが ticket core の前提ではない。 |
+| C1AX | `StartResult.failure / startup_stage`で一時障害、権限、容量、DB欠落、schema/version、整合不良、復旧待ち、未知を分類。detailをparseせず、旧Store/Settingsの物理帰還後に固定DBを再検証する。[Recovery Completion](recovery-completion.md)。 |
+| Recovery Completion | ADR-0007の限定歴史的復旧、元Turn/seq/凍結command、v2順序証拠、disposition/readback/exact handoff、次回起動限定断念処理、共通file排他、30日retentionを実装。[focused/E2E/process回帰](../tests/test_recovery_completion.py)。独立審査待ち。 |
 | executor post-return receipt | [ADR-0006](decisions/0006-executor-owned-physical-return.md) の A＋D を実装済み。[実装契約](executor-post-return.md)、[backend](../app/workers/chat_delivery_executor.py)、[独立検証](../tests/test_executor_post_return_receipt.py)。専有 Qt pool、exact receipt、上限8、runner/adapter/AppClose 接続、F1/F2/F3 修正。feature branch は独立審査待ち。default persistence sending は disabled。 |
 
-storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。C1C receipt には [typed failure facts と physical observation](../app/models/storage_progress.py) を追加した。`SQLITE_PROVEN_NONCOMMIT` という reason だけでは BUSY/LOCKED を証明せず、取得できた numeric SQLite code を別に用いる。C1B の failure surface および C1AX の startup 分類は変更していない。
+storage の物理所有権の証拠には [admission](../tests/test_conversation_admission_ownership.py)、[dequeue](../tests/test_conversation_dequeue_ownership.py)、[retirement](../tests/test_conversation_retirement.py) の fault-injection テストも含む。C1C receipt には [typed failure facts と physical observation](../app/models/storage_progress.py) を追加した。`SQLITE_PROVEN_NONCOMMIT` という reason だけでは BUSY/LOCKED を証明せず、取得できた numeric SQLite code を別に用いる。C1B の failure surface は維持し、C1AX はADR-0007の後続実装でtyped分類を追加した。
 
 ticket core は C1B/C1C と pure builder の上で論理所有権を実装する範囲に限る。R1 と provider/UI wiring は明示opt-in製品compositionで接続し、optional storage-integrated AppClose はその契約を利用する独立 participant とする。R2 delete、R3 discard consent、B1 marker/abandonment/recovery mutation、R5 migration を core に混入させない。後述の R2/R3/B1 outcome は将来の明示的な解決経路であり、core 単独で成功扱い・同意・回復 write を生成する許可ではない。
 
@@ -253,7 +256,7 @@ C1B の最大 write stage `ADMISSION`／`PRECHECK`／`TRANSACTION_ACTIVE`／`MUT
 
 ## Persistence orchestration — Turn lifecycle ticket
 
-この節は owner core の canonical contract である。判断理由と承認済み三選択は [ADR-0003](decisions/0003-persistence-orchestration.md) に記す。ticket、receipt、Future、SQL transaction を同一視せず、initial operation と terminal operation の間も同じ lifecycle owner が責任を持つ。
+この節は owner core の canonical contract である。判断理由と承認済み三選択は [ADR-0003](decisions/0003-persistence-orchestration.md) に記す。限定歴史的復旧だけは[ADR-0007](decisions/0007-recovery-write-authority.md)を追加適用する。ticket、receipt、Future、SQL transaction を同一視せず、initial operation と terminal operation の間も同じ lifecycle owner が責任を持つ。
 
 ### Identity、creation、owner
 
@@ -657,7 +660,7 @@ owner は attempt/receipt/transaction/connection/thread と marker I/O を物理
 
 identity/format、完全な `integrity_check`、`foreign_key_check`、schema の table/column/index/trigger、user/schema version、migration checksum、Turn 状態・NULL・seq・next_seq・byte 数、title/deleted/tombstone domain を検証する。利用可能な store の残存 `PENDING` だけを `INTERRUPTED` / `unclean_exit` に transaction で移す。書けなければ admission は閉じる。旧 ticket/payload の replay、provider/TTS 再実行、Activation/Session/Runtime authority の復元は行わない。解決済み incident は本文なしの resolution generation で閉じ、失敗すれば blocked。利用可能な現在状態は、失われた歴史的 outcome の証明ではない。
 
-C1AX は独立 slice として、具体的な B1／R5 分岐の実装前に startup failure の安定した typed failure classification と到達した startup／inspection stage を提供する。C1B と ticket core はその追加を前提とせず、非 READY を fail closed とする。`StartResult.detail` を parse して分岐しない。上記の起動時 PENDING terminal 化は未実装の B1 recovery mutation に属する。C1C の inspection-only 経路は非変更照合専用であり、通常 READY や write recovery の代替ではない。inspection-only から write 復帰を導入する場合は ADR-0003 のとおり別 ADR を要する。
+C1AXのtyped failure/stageはADR-0007の後続実装に追加した。C1Bとticket coreは非READYをfail closedとし、`StartResult.detail`はparseしない。上記の一般B1 startup mutationは未実装であり、今回許可したのは検証済み凍結payloadの歴史的復旧と、明示断念済みの元PENDINGだけの次回起動中断である。C1Cのinspection-onlyは非変更照合専用のまま。限定writeは別ADR-0007の独立RECOVERY admissionに従う。
 
 ## R5 migration composition
 

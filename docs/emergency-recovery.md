@@ -5,6 +5,8 @@
 mandatory settlement・UNKNOWN write禁止・Navigation authorityは維持する。
 本実装はB1の `ABANDONED_TO_RECOVERY` markerではない。終了同意・退避・書出しを
 live Ownerの責任解消へ変換しない。
+後続の[Recovery Completion](recovery-completion.md)は、ADR-0007で明示承認された限定復旧・
+disposition/readback/exact handoffと明示断念を追加する。本書の非変更照合経路は引き続きread-only。
 
 ## 責任とデータ
 
@@ -187,9 +189,9 @@ UNAVAILABLEのまま保持し、repair/recovery writeを行わない。
 fail closedにする。起動scan未完でも受理済みwriteを新たに作らない。UNBOUNDの正式拒否は従来通り。
 通常DBへのreplay、UNKNOWNの無断retry、PENDING terminalization、別会話への自動転用はない。
 照合・コピー・書出しだけではlive OwnerのUNKNOWN/保存責任を解消しない。
-復旧完了の永続ack/disposition・管理copy削除・元editor/DBへの書戻しは未実装である。
-DB一致を確認した記録も再起動時には再案内する。書出し済みでも未一致の記録は保護gateに残る。
-この限界を隠して製品の完全復旧と主張しない。Startup recoveryはPARTIALである。
+限定復旧・永続disposition・明示断念・retentionは[Recovery Completion](recovery-completion.md)へ接続した。
+DB一致とdisposition、handoffは別々に確認する。書出し済みでも未一致の記録は保護gateに残る。
+証拠不足ABSENT、未知artifact、terminal不一致を修復成功として扱わない。
 
 ## 安全終了と標準有効化
 

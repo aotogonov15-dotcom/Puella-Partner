@@ -101,6 +101,22 @@ class PersistenceEditor(QObject):
         return tuple((revision, text, self._protection_targets.get(revision))
                      for revision, text in self.retained_values())
 
+    def abandon_recovered(self, core, record):
+        self._thread()
+        source = core.recovery_source(record)
+        if source is None or source["kind"] not in ("editor", "input") or record["disposition"]["state"] != "ABANDONED":
+            return False
+        revision = source["request"]["revision"]
+        target = self._protection_targets.get(revision)
+        expected = tuple(source["target"][n] for n in ("store", "character", "conversation")) if source["target"] is not None else None
+        # A newly typed value, nested clear callback, or another target survives.
+        if (self._closed or self._active or self._acking or self._pending
+                or self.panel.input_revision != revision or self._revision != revision
+                or self._text != source["user"] or self.panel.message_input.text() != source["user"] or target != expected):
+            return True  # this older source has no current native custody
+        self.panel.message_input.clear()
+        return True
+
     @property
     def current_revision(self):
         self._thread()

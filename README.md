@@ -107,7 +107,8 @@ WindowsユーザーのLocal data領域を既存Storage契約で検証し、ホ�
 「このまま会話を続ける」で入力を保ちます。保存retryは既存の安全条件内だけで行い、UNKNOWNを
 無条件に再送しません。[自動退避と再起動後の復旧確認](docs/emergency-recovery.md)では、
 privateな独立fileへの退避、元DBとの非変更照合、退避原文の確認・copy・書出しを提供します。
-未復旧データがある間は保存付き送信を閉じます。DB書戻し・復旧完了の永続disposition、
+未復旧データがある間は保存付き送信を閉じます。[Recovery Completion](docs/recovery-completion.md)は、
+承認済みADR-0007に従い元Conversationへの限定復旧、永続disposition、明示断念、再確認と30日整理を提供します。
 終了開始後の再開・不可逆discard・強制終了は提供しません。保存責任が解消しない場合は本文を保持して終了を待ちます。
 
 実MainWindow/ChatPanelの保存対応は[明示opt-in composition](docs/product-composition.md)で利用できます。

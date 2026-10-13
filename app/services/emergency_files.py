@@ -24,6 +24,10 @@ MAX_FILES = 2048
 NAME = re.compile(r"([0-9a-f]{32})\.([0-9]{16})\.([0-9a-f]{64})\.json")
 
 
+class EmergencyQuotaExceeded(OSError):
+    """Typed capacity failure; never discard an existing record to fit."""
+
+
 @dataclass(frozen=True)
 class IdentityObservation:
     problems: frozenset
@@ -174,11 +178,36 @@ class EmergencyFiles:
         self.privacy = WindowsPrivacy()
         self.hook = hook or (lambda _event: None)
         self.publication = publication or (lambda commit: commit())
+        self.writer_version = 1
+
+    def locked(self):
+        from app.services.emergency_disposition import file_mutex
+        self.prepare()
+        return file_mutex(self)
 
     def prepare(self):
         self.privacy.directory(self.root)
 
     def publish(self, session, revision, entries):
+        try:
+            with self.locked():
+                return self._publish_locked(session, revision, entries)
+        except OSError as error:
+            if isinstance(error, EmergencyQuotaExceeded):
+                raise
+            # A peer holding publication may have a visible partial. Preserve
+            # that observed uncertainty even when mutex admission itself failed.
+            context = self.identity_context()
+            if not context.observation.complete or context.observation.issues:
+                uncertainty = IdentityContextIncomplete(context.observation)
+                import errno
+                if error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112):
+                    from app.models.recovery import StartupFailure
+                    uncertainty.failure = StartupFailure.CAPACITY
+                raise uncertainty from None
+            raise
+
+    def _publish_locked(self, session, revision, entries):
         if (not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session)
                 or type(revision) is not int or not 1 <= revision < 10**16
                 or type(entries) is not list or len(entries) > 256):
@@ -186,8 +215,11 @@ class EmergencyFiles:
         validate_entries(entries, checkpoint_session=session)
         self.prepare()
         self._check_correspondence(session, entries)
-        payload = {"type": "puella-emergency", "version": 1, "session": session,
+        payload = {"type": "puella-emergency", "version": 2 if self.writer_version == 2 or any("order" in e for e in entries) else 1, "session": session,
                    "revision": revision, "entries": entries}
+        if payload["version"] == 2:
+            from app.services.emergency_disposition import publisher_identity
+            payload["publisher"] = publisher_identity()
         raw = encode(payload)
         digest = sha256(raw).hexdigest()
         final = self.root / f"{session}.{revision:016d}.{digest}.json"
@@ -199,9 +231,9 @@ class EmergencyFiles:
                 count += 1
                 total += item.stat(follow_symlinks=False).st_size
                 if count >= MAX_FILES or total + len(raw) > MAX_TOTAL:
-                    raise OSError("checkpoint quota exhausted")
+                    raise EmergencyQuotaExceeded("checkpoint quota exhausted")
         if len(raw) > MAX_FILE:
-            raise OSError("checkpoint too large")
+            raise EmergencyQuotaExceeded("checkpoint too large")
         staging = self.root / f"{session}.{revision:016d}.{uuid4().hex}.partial"
         # Parent is private before any bytes exist. A stopped write stays partial.
         with open(_native_path(staging), "xb") as output:
@@ -273,14 +305,22 @@ class EmergencyFiles:
             raise ValueError("checkpoint size invalid")
         value = json.loads(raw)
         match = NAME.fullmatch(path.name)
+        keys = {"type", "version", "session", "revision", "entries"}
         if (encode(value) != raw or sha256(raw).hexdigest() != match[3]
-                or type(value) is not dict or set(value) != {"type", "version", "session", "revision", "entries"}
-                or value["type"] != "puella-emergency" or type(value["version"]) is not int or value["version"] != 1
+                or type(value) is not dict or set(value) != (keys | {"publisher"} if value.get("version") == 2 else keys)
+                or value["type"] != "puella-emergency" or type(value["version"]) is not int or value["version"] not in (1, 2)
                 or value["session"] != match[1] or type(value["revision"]) is not int
                 or value["revision"] != int(match[2]) or type(value["entries"]) is not list
                 or len(value["entries"]) > 256):
             raise ValueError("checkpoint format invalid")
+        if value["version"] == 2:
+            publisher = value["publisher"]
+            if (type(publisher) is not dict or set(publisher) != {"pid", "created"}
+                    or any(type(publisher[k]) is not int or publisher[k] < 1 for k in publisher)):
+                raise ValueError("invalid publisher lifetime")
         for entry in value["entries"]:
+            if value["version"] == 1 and "order" in entry:
+                raise ValueError("v1 cannot claim order evidence")
             validate_entry(entry)
         return value
 
@@ -298,6 +338,15 @@ class EmergencyFiles:
                         complete = False
                         break
                     path = self.root / item.name
+                    if item.name in (".state", ".prune"):
+                        self.privacy.check(path, directory=True)
+                        if item.name == ".state":
+                            from app.services.emergency_disposition import state_records
+                            state_records(self)
+                        else:
+                            from app.services.emergency_disposition import prune_plans
+                            prune_plans(self)
+                        continue
                     try:
                         total += item.stat(follow_symlinks=False).st_size
                         if total > MAX_TOTAL:
@@ -363,6 +412,14 @@ class EmergencyFiles:
                 complete = False
                 break
             result.append((path, value))
+        from app.services.emergency_disposition import state_records, state_key
+        dispositions = state_records(self)
+        # An empty later checkpoint cannot hide a consent awaiting next-startup
+        # interruption, including the original process's final empty capture.
+        for path, value in records:
+            pending = [e for e in value["entries"] if dispositions.get(state_key(path, e), {}).get("state") == "ABANDON_AUTHORIZED"]
+            if pending and not any(p == path for p, _ in result):
+                result.append((path, dict(value, entries=pending)))
         observation = IdentityObservation(frozenset(problems), complete, conflicts)
         if on_observation is not None:
             on_observation(observation)
@@ -397,6 +454,9 @@ def entry_conflicts(groups):
                       (request["submission"], request["revision"], entry["target"], entry["user"], accepted), coordinate)
             if kind != "turn":
                 continue
+            if entry.get("order") is not None:
+                claim(("turn-order", entry["target"]["store"], request["turn"]),
+                      {k:v for k,v in entry["order"].items() if k != "materialization"}, coordinate)
             session, ticket, turn = request["session"], request["ticket"], request["turn"]
             initial = entry["initial"]
             claim(("ticket", session, ticket), initial, coordinate)
@@ -443,13 +503,18 @@ def validate_entries(entries, *, checkpoint_session=None):
 
 def validate_entry(entry):
     keys = {"key", "kind", "target", "request", "user", "assistant", "initial", "terminal", "state"}
-    if (type(entry) is not dict or set(entry) != keys or type(entry["key"]) is not str
+    if (type(entry) is not dict or set(entry) not in (keys, keys | {"order"}) or type(entry["key"]) is not str
             or type(entry["kind"]) is not str or type(entry["state"]) is not str
             or entry["kind"] not in ("editor", "input", "turn") or type(entry["user"]) is not str
             or (entry["assistant"] is not None and type(entry["assistant"]) is not str)
             or type(entry["request"]) is not dict
             or entry["state"] not in ("UNSENT", "ACCEPTED_WAIT", "SAVE_WAIT", "RETRY_WAIT", "FAILED", "UNKNOWN")):
         raise ValueError("invalid recovery entry")
+    if "order" in entry:
+        from app.services.recovery_sql import validate_order
+        if entry["kind"] != "turn":
+            raise ValueError("only a Turn has owner ordering evidence")
+        validate_order(entry["order"])
     target = entry["target"]
     if target is not None and (type(target) is not dict or set(target) != {"store", "character", "conversation"}
             or any(type(target[n]) is not str or not target[n] for n in target)

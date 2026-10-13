@@ -129,7 +129,7 @@ def run(mode, directory):
                     ux._select_body(next(i for i,b in enumerate(ux._dialog_bodies) if b.text == TEXT))
                     ux.export_displayed()
                     stage = "export_restart"
-                elif stage == "export_restart" and target.exists() and not ux._exporting and emergency.comparison_results:
+                elif stage == "export_restart" and target.exists() and not ux._exporting and emergency.comparison_results and emergency.settled:
                     out["comparisons"] = emergency.comparison_results
                     assert emergency.recovery_ready == all(code == "ALREADY_SAVED" for code in emergency.comparison_results)
                     out["export_exact"] = target.read_bytes() == TEXT.encode("utf-8")

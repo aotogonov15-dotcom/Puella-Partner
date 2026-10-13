@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
-from threading import RLock
+from threading import RLock, Event
 from time import monotonic, time_ns
 from typing import Callable
 from uuid import uuid4
@@ -182,6 +182,8 @@ class _Ticket:
     initial: _Operation = field(default_factory=_Operation)
     terminal: _Operation = field(default_factory=_Operation)
     terminal_command: TerminalTurnCommand | None = None
+    recovery_terminal: TerminalTurnCommand | None = field(default=None, repr=False)
+    recovery_request_id: str | None = field(default=None, repr=False)
     semantic: TerminalDecision | None = None
     snapshot: ChatContextSnapshot | None = None
     raw_history: InitialHistoryInput | None = None
@@ -225,8 +227,10 @@ class TurnPersistenceOwner:
         self._tickets: dict[str, _Ticket] = {}
         self._turns: set[tuple[str, TurnId]] = set()
         self._data_owners: set[NonMaterializedDataOwner] = set()
+        self._recovery_records = {}
         self._closed = False
         self._shutdown = False
+        self._recovery_shutdown_gate = Event()
         self._driving = False
         self._generation = 0
         self._generation_pending = False
@@ -393,13 +397,189 @@ class TurnPersistenceOwner:
                     any(op.retry_at is not None for op in operations),
                     record.data.initial_command, record.terminal_command,
                     getattr(record.request_owner, "request_id", None),
+                    self._original_order(record),
                 )
             for recipient in self._data_owners:
                 for data in recipient.retained_data():
+                    record = self._record(data.ticket)
+                    terminal = record.recovery_terminal
                     bodies.setdefault(data.ticket, RetainedTurnBody(
-                        data.ticket, data.initial_command.user_text, None, False, True, False,
-                        data.initial_command))
+                        data.ticket, data.initial_command.user_text, terminal.assistant_text if terminal is not None else None,
+                        False, True, False, data.initial_command, terminal, record.recovery_request_id, self._original_order(record)))
             return tuple(bodies.values())
+
+    def _original_order(self, record):
+        for run in record.initial.writes:
+            if run.submission is None or not hasattr(run.store, "original_order_evidence"):
+                continue
+            order = run.store.original_order_evidence(run.submission.attempt_id)
+            if order is not None:
+                noncommit = (not record.initial.confirmed and not record.evidence_mismatch
+                    and all(w.complete and w.receipt is not None and w.receipt.attempt_durability is D.NOT_COMMITTED
+                            and w.receipt.initial_evidence is InitialEvidence.UNDETERMINED for w in record.initial.writes))
+                return dict(order, materialization="CONFIRMED" if record.initial.confirmed else "PROVEN_NONCOMMIT" if noncommit else "UNCONFIRMED")
+        return None
+
+    def prepare_recovery(self, action, entry, store=None, *, source_entry=None):
+        """Register a historical duty without reconstructing a runtime ticket."""
+        from app.services.emergency_files import encode, initial_command, terminal_command
+        with self._lock:
+            if self._shutdown or self._closed:
+                raise PersistenceAdmissionClosed("recovery after AppClose prohibited")
+            store = store or self._store
+            live = None
+            from app.models.recovery import RecoveryAction
+            if action is not RecoveryAction.OPEN_NORMAL and entry["kind"] == "turn" and entry["request"]["session"] == self.orchestration_session_id:
+                live = self._tickets.get(entry["request"]["ticket"])
+                if live is not None and live.retired and not live.evidence_mismatch:
+                    live = None
+                elif (live is None or live.data is None or live.ticket.turn_id.value != entry["request"]["turn"]
+                        or live.data.initial_command != initial_command(entry["initial"])
+                        or live.terminal_command != (terminal_command(entry["terminal"]) if entry["terminal"] is not None else None)
+                        or any(not w.complete for op in (live.initial, live.terminal) for w in op.writes)
+                        or live.handoff_active or live.evidence_mismatch):
+                    raise ValueError("live recovery has unresolved physical or conflicting duties")
+            from hashlib import sha256
+            source_digest = sha256(encode(source_entry or entry)).hexdigest()
+            for pending in self._recovery_records.values():
+                if not pending["done"] and pending["submission"].entry_digest == source_digest:
+                    if pending["submission"].action is action or action is RecoveryAction.CHECK:
+                        return pending
+                    raise ValueError("another operation owns this recovery source")
+            key = (action, source_digest)
+            prior = self._recovery_records.get(key)
+            if prior is not None and not prior["done"]:
+                return prior
+            token = object()
+            submission = store.prepare_recovery(action, entry, token, source_entry=source_entry)
+            submission.shutdown_gate = self._recovery_shutdown_gate
+            if live is not None and action is RecoveryAction.ABANDON:
+                submission.proven_nonmaterialization = self._nonmaterialization_proven(live) and self._check_ticket_evidence(live)
+            elif entry["kind"] == "turn" and entry["request"]["session"] == self.orchestration_session_id and action is RecoveryAction.ABANDON:
+                old = self._tickets.get(entry["request"]["ticket"])
+                submission.proven_nonmaterialization = (old is not None and old.retired
+                    and old.materialization is Materialization.PROVEN_ABSENT and not old.evidence_mismatch
+                    and old.ticket.turn_id.value == entry["request"]["turn"]
+                    and old.recovery_terminal == (terminal_command(entry["terminal"]) if entry["terminal"] is not None else None)
+                    and any(data.ticket is old.ticket and data.initial_command == initial_command(entry["initial"])
+                            for recipient in self._data_owners for data in recipient.retained_data()))
+            record = dict(submission=submission, store=store, token=token, live=live, done=False)
+            self._recovery_records[key] = record
+            self._stores.add(store)
+            _advance_generation_locked(self)
+            return record
+
+    def cancel_unaccepted_recovery(self, record):
+        with self._lock:
+            if record["submission"].accepted:
+                return False
+            record["done"] = True
+            record["submission"].payload = b""
+            record["submission"].source_payload = b""
+            _advance_generation_locked(self)
+            return True
+
+    def seal_recovery(self, record, files, path, source_entry):
+        """Require a fresh, complete source under EmergencyFiles' process lock."""
+        from app.services.emergency_files import encode
+        from app.services.emergency_disposition import file_mutex
+        with file_mutex(files):
+            actual = files.read(path)
+            context = files.identity_context()
+            if (path.parent != record["store"].emergency_location or source_entry not in actual["entries"]
+                    or not context.observation.complete or context.observation.issues
+                    or encode(source_entry) != record["submission"].source_payload):
+                raise ValueError("recovery source unavailable or changed")
+            with self._lock:
+                if self._shutdown or self._closed:
+                    raise PersistenceAdmissionClosed("recovery after AppClose prohibited")
+                record["submission"].source_authorization = record["token"]
+                record["source_session"] = actual["session"]
+
+    def submit_recovery(self, record):
+        with self._lock:
+            if self._shutdown or self._closed or not any(r is record for r in self._recovery_records.values()):
+                raise PersistenceAdmissionClosed("recovery admission closed")
+            return record["store"].submit_recovery(record["submission"])
+
+    def seal_empty_recovery(self, record, files):
+        """C1AX retry with no historical body; fresh namespace proof, no file capability."""
+        from app.models.recovery import RecoveryAction
+        context = files.identity_context()
+        with self._lock:
+            if (self._shutdown or self._closed or record["submission"].action is not RecoveryAction.OPEN_NORMAL
+                    or files.root != record["store"].emergency_location or not context.observation.complete
+                    or context.observation.issues or any(value["entries"] for _, value in context.records)):
+                raise ValueError("empty recovery namespace is not proven")
+            record["submission"].source_authorization = record["token"]
+
+    def finish_recovery(self, record, *, disposition_confirmed):
+        with self._lock:
+            if not any(r is record for r in self._recovery_records.values()):
+                raise ValueError("foreign recovery record")
+            if record["done"]:
+                return True
+            result = record["store"].collect_recovery(record["submission"], record["token"])
+            from app.models.recovery import RecoveryAction
+            source = self.recovery_source(record)
+            if not disposition_confirmed or (record["submission"].action is not RecoveryAction.OPEN_NORMAL and source is None):
+                return False
+            live = record["live"]
+            if live is not None and not live.retired and result.code in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED", "ABANDON_AUTHORIZED"):
+                if any(not w.complete for op in (live.initial, live.terminal) for w in op.writes) or live.handoff_active or live.evidence_mismatch:
+                    return False
+                for op in (live.initial, live.terminal):
+                    op.retry_at = None
+                    op.reconciliation_required = False
+                if result.code in ("RESTORED", "DB_ALREADY_SAVED"):
+                    live.initial.confirmed = True
+                    live.terminal.confirmed = True
+                    live.materialization = Materialization.CONFIRMED
+                    live.outcome = LogicalOutcome.TERMINAL_COMMITTED
+                else:
+                    live.outcome = LogicalOutcome.RESOLVED_BY_DISCARD
+                    live.saving_stopped = True
+                _set_block(live, None)
+                self._finish(live)
+                if not live.retired:
+                    return False
+            if source is not None and source["kind"] == "turn" and result.code in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED"):
+                from app.services.emergency_files import initial_command
+                for recipient in self._data_owners:
+                    with recipient._lock:
+                        for ticket, (data, receipt) in tuple(recipient._data.items()):
+                            if (ticket.orchestration_session_id == source["request"]["session"] and ticket.ticket_id == source["request"]["ticket"]
+                                    and data.initial_command == initial_command(source["initial"])):
+                                del recipient._data[ticket]
+                                _advance_generation_locked(recipient)
+                                old = self._record(ticket)
+                                old.recovery_terminal = None
+                                old.recovery_request_id = None
+                                old.outcome = LogicalOutcome.TERMINAL_COMMITTED if result.code in ("RESTORED", "DB_ALREADY_SAVED") else LogicalOutcome.RESOLVED_BY_DISCARD
+            record["store"].collect_recovery(record["submission"], record["token"], acknowledge=True)
+            record["done"] = True
+            _advance_generation_locked(self)
+            return True
+
+    def recovery_source(self, record):
+        """Exact held result plus durable, source-bound disposition readback."""
+        import json
+        from app.services.emergency_disposition import entry_digest
+        with self._lock:
+            if not any(r is record for r in self._recovery_records.values()) or record["done"]:
+                return None
+            result = record["store"].collect_recovery(record["submission"], record["token"])
+            proof = record.get("disposition")
+            if proof is None or proof["entry_digest"] != result.entry_digest:
+                return None
+            source = json.loads(record["submission"].source_payload)
+            if proof["entry_digest"] != entry_digest(source) or proof["target"] != source["target"]:
+                return None
+            expected = {"RESTORED": {"RESTORED", "DB_ALREADY_SAVED"}, "DB_ALREADY_SAVED": {"RESTORED", "DB_ALREADY_SAVED", "ABANDONED"},
+                "ABANDONED": {"ABANDONED"}, "ABANDON_AUTHORIZED": {"ABANDON_AUTHORIZED"}}
+            if result.code in expected and proof["state"] not in expected[result.code]:
+                return None
+            return source
 
     def snapshot_for(self, ticket: TurnTicket, request_owner: object) -> ChatContextSnapshot | None:
         """Data bound to the accepted exact request; this is no entry permit."""
@@ -725,6 +905,7 @@ class TurnPersistenceOwner:
         """Callback-free admission latch, before semantic claim/close actions."""
         with self._lock:
             if not self._shutdown:
+                self._recovery_shutdown_gate.set()
                 self._closed = self._shutdown = True
                 _advance_generation_locked(self)
 
@@ -1432,6 +1613,8 @@ class TurnPersistenceOwner:
                 record.handoff_active = False
                 success = success and self._nonmaterialization_proven(record) and self._check_ticket_evidence(record)
                 if success:
+                    record.recovery_terminal = record.terminal_command
+                    record.recovery_request_id = getattr(record.request_owner, "request_id", None)
                     record.materialization = Materialization.PROVEN_ABSENT
                     record.outcome = LogicalOutcome.NOT_MATERIALIZED
                     _set_block(record, None)
@@ -1532,7 +1715,8 @@ class TurnPersistenceOwner:
             operations = [op for record in active for op in (record.initial, record.terminal)]
             return PersistenceObservation(
                 self._closed or not admission.write_admission_open,
-                sum(record.outcome is LogicalOutcome.UNRESOLVED or record.block is PersistenceBlock.EVIDENCE_MISMATCH
+                sum(not r["done"] for r in self._recovery_records.values())
+                + sum(record.outcome is LogicalOutcome.UNRESOLVED or record.block is PersistenceBlock.EVIDENCE_MISMATCH
                     for record in active),
                 sum(s.pending_physical_work for s in stores)
                 + sum(record.handoff_active for record in active)

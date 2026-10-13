@@ -127,8 +127,9 @@ class PersistentStartup(QObject):
         self.store = window.conversation_binding.store
         self.profiles = {profile.character_id: profile for profile in profiles}
         self.settings_worker = SettingsWorker(ini_path=settings_path, store=self.store)
+        initial_settings_worker = self.settings_worker
         window.persistence_product.shutdown.register_storage_close_guard(
-            self.store, lambda: self.settings_worker.physically_closed)
+            self.store, lambda: initial_settings_worker.physically_closed)
         self.settings = None
         self._thread_id = get_ident()
         self._start = starting
@@ -1064,8 +1065,18 @@ class PersistentStartup(QObject):
             if self._start is not None and self._start_result is None and Future.done(self._start):
                 self._start_result = Future.result(self._start)
                 if not self._start_result.ready or self.store.phase is not StoragePhase.READY:
-                    self._fail("永続Storageを起動できません。" + self._start_result.admission.value
-                               + "。データを変更せず、終了して再起動で再試行してください。")
+                    from app.models.recovery import StartupFailure
+                    messages = {
+                        StartupFailure.TRANSIENT: "保存先を一時的に利用できません。安全な再確認ができます。",
+                        StartupFailure.PERMISSION: "保存先の権限が不足しています。権限を確認して再試行してください。",
+                        StartupFailure.CAPACITY: "保存先の容量が不足しています。空き容量を確認して再試行してください。",
+                        StartupFailure.MISSING_DATABASE: "既存の会話DBが見つかりません。新規DBへの置換は行いません。",
+                        StartupFailure.VERSION: "アプリと会話DBのバージョンが一致しません。",
+                        StartupFailure.CORRUPT: "会話DBの整合性を確認できません。原文の確認・書出しを利用してください。",
+                        StartupFailure.SCHEMA: "会話DBの形式が一致しません。自動修復は行いません。",
+                        StartupFailure.RECOVERY_REQUIRED: "退避データの復旧確認が必要です。復旧画面で確認してください。",
+                    }
+                    self._fail(messages.get(self._start_result.failure, "会話の保存先を確認できません。送信を停止し、原文を保護しています。"))
                 location = self.store.storage_location
                 self.panel.location.setText("会話の保存先: " + (str(location) if location else "取得できません"))
             for job in tuple(self._jobs):
@@ -1173,6 +1184,9 @@ class PersistentStartup(QObject):
     @_action
     def retry(self):
         if self._closing:
+            return
+        if self.store.phase is not StoragePhase.READY:
+            self.window.persistence_product.emergency.retry_storage()
             return
         if self.settings is None:
             self._settings_job("load")

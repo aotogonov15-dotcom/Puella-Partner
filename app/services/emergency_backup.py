@@ -9,11 +9,12 @@ from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
 from shiboken6 import isValid
 
 from app.services.emergency_files import (EmergencyFiles, IdentityContextIncomplete, IdentityCorrespondenceConflict,
-    IdentityObservation, PublicationSuperseded, encode, export_body, reconcile_groups, validate_entries)
+    IdentityObservation, PublicationSuperseded, EmergencyQuotaExceeded, encode, export_body, reconcile_groups, validate_entries)
+from app.models.recovery import StartupFailure
 
 
 def command_value(command):
@@ -60,14 +61,17 @@ def collect_entries(product):
             assistant=None, initial=None, terminal=None, state="ACCEPTED_WAIT" if accepted else "UNSENT"))
     for body in product.core.retained_bodies():
         ticket = body.ticket
-        entries.append(dict(key=f"turn:{ticket.turn_id.value}", kind="turn",
+        entry = dict(key=f"turn:{ticket.turn_id.value}", kind="turn",
             target=dict(store=ticket.store_id, character=ticket.character_id, conversation=ticket.conversation_id.value),
             request=dict(session=ticket.orchestration_session_id, ticket=ticket.ticket_id, turn=ticket.turn_id.value,
                          request_id=body.request_id),
             user=body.user_text, assistant=body.assistant_text, initial=command_value(body.initial_command),
             terminal=command_value(body.terminal_command),
             state="UNKNOWN" if body.result_unknown else "FAILED" if body.save_failed else
-                  "RETRY_WAIT" if body.retry_pending else "SAVE_WAIT"))
+                  "RETRY_WAIT" if body.retry_pending else "SAVE_WAIT")
+        if body.order is not None:
+            entry["order"] = body.order
+        entries.append(entry)
     if len(entries) > 256:
         raise ValueError("checkpoint entry capacity")
     return entries
@@ -102,6 +106,7 @@ class EmergencyBackup(QObject):
         self._jobs = [("scan", None, None)]
         self._worker = None
         self._result = None
+        self._result_capacity = False
         self._notification = None
         self._notification_due = 0
         self._launch_uncertain = False
@@ -113,6 +118,7 @@ class EmergencyBackup(QObject):
         self._detached = False
         self.callback_frames = 0
         self.status = "pending"
+        self._capacity_failed = False
         self.scan_issues = 0
         self._peer_problems = set()
         self._peer_conflicts = 0
@@ -123,6 +129,16 @@ class EmergencyBackup(QObject):
         self._scan_complete = False
         self._db_matches = False
         self.comparison_results = ()
+        self._scan_epoch = 0
+        self._action_epoch = 0
+        self._dispositions_confirmed = False
+        self._resume_physical_pending = False
+        self._live_source = None
+        self._automatic_pending = False
+        self._operation_progress = {}
+        self._promoting = False
+        self._promotion_attempt = None
+        self._prune_requested = False
         self._files_root = product.store.emergency_location
         self._database = self._files_root.parent / "PuellaPartner" / "conversations" / "conversations.sqlite3"
         self.last_file = None
@@ -152,6 +168,8 @@ class EmergencyBackup(QObject):
         if self.status == "saved":
             return "自動退避を検証しました。通常DBへの保存完了とは異なります。"
         if self.status == "failed":
+            if self._capacity_failed:
+                return "自動退避を確認できません。退避領域の容量またはquotaが不足しています。原文を保持しています。空き容量を確保し、本文のコピー・別ファイルへの書出しを利用してください。"
             return "自動退避を確認できません。データを失う可能性があります。本文のコピー・別ファイルへの書出しを利用してください。"
         return "自動退避を準備・処理中です。完了前の本文復旧は保証されません。"
 
@@ -159,7 +177,8 @@ class EmergencyBackup(QObject):
     def recovery_ready(self):
         """Historical unresolved copies cannot reopen persistent product sending."""
         return (self._scan_complete and self.identity_observation.complete and not self.scan_issues
-                and (not self.recovery or self._db_matches))
+                and not self._resume_physical_pending
+                and (not self.recovery or self._db_matches and self._dispositions_confirmed))
 
     def _remember_identity(self, observation):
         self.identity_observation = observation
@@ -169,6 +188,7 @@ class EmergencyBackup(QObject):
         if observation.issues or not observation.complete:
             self._db_matches = False
             self.comparison_results = ()
+            self._automatic_pending = False
         if self.recovery_dialog is not None and isValid(self.recovery_label):
             self._render_recovery_status()
 
@@ -191,9 +211,13 @@ class EmergencyBackup(QObject):
         try:
             entries = collect_entries(self.product)
             # Incomplete/failed owner observation must never publish an empty tombstone.
-            core = self.product.core.observe()
+            with self.product.core._lock:
+                core = self.product.core.observe()
+                # Historical records already retain their exact private source;
+                # they are AppClose duties, not missing live checkpoint bodies.
+                historical = sum(not record["done"] for record in self.product.core._recovery_records.values())
             inputs = self.product.admission.observe()
-            if (core.unresolved_logical_tickets > sum(e["kind"] == "turn" for e in entries)
+            if (core.unresolved_logical_tickets - historical > sum(e["kind"] == "turn" for e in entries)
                     or not entries and (inputs.pending_preparations or inputs.pending_private_retention)):
                 raise ValueError("incomplete protected-body projection")
             validate_entries(entries)
@@ -268,16 +292,25 @@ class EmergencyBackup(QObject):
                     if success:
                         self._written = data[2]
                         self.last_file = result
+                        self._live_source = (result, dict(session=self.session, revision=data[0], entries=data[1]))
                     if data[2] == self._wanted:
                         self.status = "saved" if success and not self._observation_failed else "failed"
+                        self._capacity_failed = self._result_capacity or result is StartupFailure.CAPACITY
                 elif kind == "scan":
-                    self._scan_complete = True
+                    current = data is None or data == self._scan_epoch
+                    if not current:
+                        success = False
+                    self._scan_complete = current
                     if success:
                         self.recovery, issues, observation = result
-                        self.scan_issues = max(self.scan_issues, issues)
+                        self.scan_issues = issues
+                        self._peer_problems.clear()
+                        self._peer_conflicts = 0
                         self._remember_identity(observation)
+                        self._automatic_pending = bool(self.recovery) and not issues and observation.complete
                     else:
-                        self.scan_issues = 1
+                        if current:
+                            self.scan_issues = 1
                     if (self.recovery or self.scan_issues or not self.identity_observation.complete) and not self._scan_presented:
                         self._scan_presented = True
                         self.show_recovery()
@@ -285,6 +318,19 @@ class EmergencyBackup(QObject):
                     self._notification = (callback, success, result)
                 self.window.chat_quiescence_changed.emit()
                 self.window._refresh_chat_panel_state()
+            if (self._automatic_pending and self._worker is None and not self._jobs
+                    and self.product.store.phase.value in ("READY", "RECOVERY") and not self._closing()):
+                from app.models.recovery import RecoveryAction
+                self._automatic_pending = False
+                self._queue_recovery(RecoveryAction.CHECK, include_live=False, automatic=True)
+            if (self.recovery_ready and not self.recovery and self.product.store.phase.value == "RECOVERY"
+                    and self._worker is None and not self._jobs and self._notification is None and not self._closing()):
+                self._promote(None)
+            if (not self._prune_requested and self.recovery_ready and self._worker is None
+                    and not self._jobs and self._notification is None and not self._closing()
+                    and self.product.store.phase.value == "READY"):
+                self._prune_requested = True
+                self.prune_recovery()
             if self._notification is not None:
                 if monotonic() < self._notification_due:
                     return
@@ -303,6 +349,17 @@ class EmergencyBackup(QObject):
                 # storage has closed. Wake AppClose after its acknowledgement;
                 # it re-reads the barrier from its queued, outside-frame drive.
                 self.window.chat_quiescence_changed.emit()
+            if (self._resume_physical_pending and self._db_matches and self._dispositions_confirmed
+                    and self._worker is None and self._notification is None and not self._closing()
+                    and self.product.store.phase.value == "READY"):
+                duties = self.product.core.observe()
+                execution = self.product.adapter.observe_shutdown()
+                if (not any((duties.unresolved_logical_tickets, duties.pending_physical_work,
+                            duties.pending_handoffs, duties.pending_private_retention))
+                        and not execution.progress_pending and not execution.pending_registry_retirements):
+                    self._resume_physical_pending = False
+                    self.window.chat_quiescence_changed.emit()
+                    self.window._refresh_chat_panel_state()
             job = None
             if self._pending is not None and not self._capture_due and monotonic() >= self._due:
                 job = ("backup", self._pending, None)
@@ -313,11 +370,12 @@ class EmergencyBackup(QObject):
                 kind, data, callback = job
                 def run():
                     success, result = False, None
+                    self._result_capacity = False
                     try:
                         if kind == "backup":
-                            result = EmergencyFiles(self._files_root,
-                                publication=lambda commit: self._publish_current(data, commit)).publish(
-                                    self.session, data[0], data[1])
+                            files = EmergencyFiles(self._files_root, publication=lambda commit: self._publish_current(data, commit))
+                            files.writer_version = 2
+                            result = files.publish(self.session, data[0], data[1])
                         elif kind == "scan":
                             observations = []
                             recovery, issues = EmergencyFiles(self._files_root).scan(self.session,
@@ -332,10 +390,64 @@ class EmergencyBackup(QObject):
                                 files=EmergencyFiles(self._files_root), batch_deadline=deadline,
                                 on_observation=observations.append)
                             result = (results, observations[0])
+                        elif kind == "recover":
+                            from app.services.recovery_workflow import operate
+                            result = operate(self, data["refs"], data["action"], automatic=data["automatic"], progress=data["progress"])
+                        elif kind == "retire_store":
+                            store, settings = data
+                            if settings is not None:
+                                settings.close()
+                                while not settings.physically_closed:
+                                    from time import sleep
+                                    sleep(.05)
+                            store.close()
+                        elif kind == "promote":
+                            from app.models.recovery import RecoveryAction
+                            from app.services.recovery_workflow import submit_and_wait
+                            files = EmergencyFiles(self._files_root)
+                            from pathlib import Path
+                            with files.locked():
+                                record = None
+                                try:
+                                    if data is None:
+                                        entry = dict(key="editor:0", kind="editor", target=None, request=dict(revision=0), user="", assistant=None,
+                                            initial=None, terminal=None, state="UNSENT")
+                                        record = self.product.core.prepare_recovery(RecoveryAction.OPEN_NORMAL, entry)
+                                        self.product.core.seal_empty_recovery(record, files)
+                                    else:
+                                        path, entry = data
+                                        record = self.product.core.prepare_recovery(RecoveryAction.OPEN_NORMAL, entry)
+                                        self.product.core.seal_recovery(record, files, Path(path), entry)
+                                except BaseException:
+                                    if record is not None:
+                                        self.product.core.cancel_unaccepted_recovery(record)
+                                    raise
+                                result = (record, submit_and_wait(self.product.core, record))
+                        elif kind == "prune":
+                            from app.services.emergency_disposition import prune
+                            from app.services.recovery_workflow import operate
+                            from app.models.recovery import RecoveryAction
+                            def confirm(path, entry, state):
+                                outcomes = operate(self, [(str(path), entry)], RecoveryAction.CHECK)
+                                data.extend(outcomes)
+                                return bool(outcomes and outcomes[0][3] in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED"))
+                            result = prune(EmergencyFiles(self._files_root), current_session=self.session, confirm=confirm)
                         success = True
                     except (IdentityContextIncomplete, IdentityCorrespondenceConflict) as error:
                         result = error.observation
-                    except Exception:
+                        self._result_capacity = getattr(error, "failure", None) is StartupFailure.CAPACITY
+                        if kind == "recover":
+                            data["capacity_failed"] = self._result_capacity
+                            result = tuple(data["progress"])
+                    except Exception as error:
+                        import errno
+                        capacity = isinstance(error, EmergencyQuotaExceeded) or isinstance(error, OSError) and (
+                            error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112))
+                        if kind == "recover":
+                            data["capacity_failed"] = capacity
+                            result = tuple(data["progress"])
+                        elif capacity:
+                            result = StartupFailure.CAPACITY
                         pass  # body/paths/raw exceptions never go to logs
                     self._result = (kind, data, callback, success, result)
                 worker = Thread(target=run, name="puella-emergency-file", daemon=False)
@@ -357,7 +469,7 @@ class EmergencyBackup(QObject):
         if self.recovery_dialog is None:
             dialog = QDialog(self.window)
             dialog.setWindowTitle("退避データの復旧")
-            dialog.resize(640, 240)
+            dialog.resize(720, 320)
             layout = QVBoxLayout(dialog)
             self.recovery_label = QLabel(dialog)
             self.recovery_label.setWordWrap(True)
@@ -365,11 +477,30 @@ class EmergencyBackup(QObject):
             row = QHBoxLayout()
             self.review_button = QPushButton("本文を確認・コピー・書出し", dialog)
             self.compare_button = QPushButton("元のDBと照合する", dialog)
+            self.rescan_button = QPushButton("再確認", dialog)
+            self.restore_button = QPushButton("元の会話へ復旧する", dialog)
+            self.abandon_button = QPushButton("復旧を断念する", dialog)
+            self.prune_button = QPushButton("30日経過した解決済みコピーを整理", dialog)
+            self.open_button = QPushButton("元の会話を開く", dialog)
             self.review_button.clicked.connect(self.inspect_recovery)
             self.compare_button.clicked.connect(self.compare_recovery)
-            for button in (self.review_button, self.compare_button):
+            self.rescan_button.clicked.connect(self.rescan)
+            self.restore_button.clicked.connect(self.restore_recovery)
+            self.abandon_button.clicked.connect(self.abandon_recovery)
+            self.prune_button.clicked.connect(self.prune_recovery)
+            self.open_button.clicked.connect(self.open_original)
+            for button in (self.review_button, self.compare_button, self.rescan_button):
                 button.setAutoDefault(False)
                 row.addWidget(button)
+            layout.addLayout(row)
+            row = QHBoxLayout()
+            for button in (self.restore_button, self.abandon_button, self.open_button):
+                button.setAutoDefault(False)
+                row.addWidget(button)
+            layout.addLayout(row)
+            row = QHBoxLayout()
+            self.prune_button.setAutoDefault(False)
+            row.addWidget(self.prune_button)
             dismiss = QPushButton("後で確認する", dialog)
             dismiss.clicked.connect(dialog.reject)
             row.addWidget(dismiss)
@@ -395,11 +526,19 @@ class EmergencyBackup(QObject):
         if not self.recovery_ready:
             text += "\n未復旧データがあるため保存付き送信を閉じています。原文の書出しと安全な終了は利用できます。"
         self.recovery_label.setText(text)
+        if hasattr(self, "restore_button"):
+            enabled = not self._closing() and self._worker is None and not self._jobs and self._notification is None
+            self.restore_button.setEnabled(enabled and bool(self._source_refs(True)))
+            self.abandon_button.setEnabled(enabled and bool(self._source_refs(True)))
+            self.rescan_button.setEnabled(not self._closing())
+            self.prune_button.setEnabled(enabled)
+            self.open_button.setEnabled(enabled and self.recovery_ready)
 
     def recovery_bodies(self):
         from app.services.unsaved_data_ux import BodySnapshot
         result = []
-        for path, snapshot in self.recovery:
+        sources = self.recovery + ((self._live_source,) if self._live_source is not None else ())
+        for path, snapshot in sources:
             for entry in snapshot["entries"]:
                 target = entry["target"]
                 label = (f"{target['character']} / {target['conversation']}" if target else "元の会話未確定")
@@ -431,11 +570,181 @@ class EmergencyBackup(QObject):
             self.comparison_results = results if success else ()
             self._db_matches = bool(success and identity.complete and not self.scan_issues and results
                                     and all(code == "ALREADY_SAVED" for code in results))
+            if self._db_matches and not self._closing():
+                from app.models.recovery import RecoveryAction
+                self._queue_recovery(RecoveryAction.CHECK, include_live=False)
             self._render_recovery_status()
             self.compare_button.setEnabled(True)
             self.window._refresh_chat_panel_state()
         if not self._enqueue("reconcile", entries, complete):
             self.compare_button.setEnabled(True)
+
+    def _closing(self):
+        return self.product.shutdown.observe().shutdown_started or self.product.core._shutdown
+
+    def _source_refs(self, include_live):
+        sources = list(self.recovery)
+        if include_live and self._live_source is not None and self._live_source[1]["entries"]:
+            sources.append(self._live_source)
+        return json.loads(encode([(str(path), entry) for path, value in sources for entry in value["entries"]]))
+
+    def _queue_recovery(self, action, *, include_live=True, automatic=False, refs=None):
+        if self._closing(): return False
+        refs = self._source_refs(include_live) if refs is None else refs
+        if not refs: return False
+        if self.product.store.phase.value not in ("READY", "RECOVERY"):
+            return self.retry_storage(lambda: self._queue_recovery(action, include_live=include_live, automatic=automatic, refs=refs))
+        self._action_epoch += 1
+        epoch = self._action_epoch
+        self._db_matches = self._dispositions_confirmed = False
+        self._resume_physical_pending = True
+        if not automatic and action.value in ("RESTORE", "ABANDON"):
+            # Recovery does not authorize a previously held request to enter a
+            # provider when its predecessor becomes resolved. Fence it through
+            # the existing Input/Binding owner before completing that predecessor.
+            self.product.admission.selection_changed(expected=self.product.binding.navigation_identity)
+        progress = []
+        data = dict(refs=refs, action=action, automatic=automatic, progress=progress)
+        def complete(success, outcomes):
+            outcomes = outcomes or ()
+            for record, result, confirmed, state in outcomes:
+                if confirmed and state == "ABANDONED" and not record["done"] and record.get("source_session") == self.session:
+                    source = self.product.core.recovery_source(record)
+                    if source is not None and source["kind"] == "input" and not self.product.admission.abandon_recovered(self.product.core, record):
+                        raise RuntimeError("exact input recovery handoff pending")
+                    self.product.editor.abandon_recovered(self.product.core, record)
+                if confirmed and not self.product.core.finish_recovery(record, disposition_confirmed=True):
+                    raise RuntimeError("exact recovery handoff pending")
+            if epoch != self._action_epoch: return
+            final = bool(success and outcomes and not self.scan_issues and self.identity_observation.complete
+                and self._scan_complete and all(confirmed and state in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED") for _, _, confirmed, state in outcomes))
+            self._dispositions_confirmed = final
+            self._db_matches = final
+            if self.recovery_dialog is not None and isValid(self.recovery_label):
+                all_abandoned = final and all(state == "ABANDONED" for _, _, _, state in outcomes)
+                message = ("復旧断念の対象とDB状態を確認しました。原文コピーは保持しています。" if all_abandoned else
+                    "元のDB保存を確認しました。復旧と保存先の確認が完了しました。原文コピーは保持しています。")
+                self.recovery_label.setText(message if final else
+                    "容量またはquotaが不足し、復旧の永続記録を確認できません。原文を保持し、送信を停止しています。" if data.get("capacity_failed") else
+                    "復旧確認は未完了です。原文を保持しています。PENDINGの断念は次回起動の処理完了まで送信を再開しません。")
+            if final and self.product.store.phase.value == "RECOVERY" and not self._closing():
+                self._promote(refs[0])
+            self.window._refresh_chat_panel_state()
+        queued = self._enqueue("recover", data, complete)
+        self.advance()
+        return queued
+
+    @_operation
+    def rescan(self):
+        if self._closing(): return False
+        self._scan_epoch += 1
+        self._scan_complete = False
+        self._db_matches = self._dispositions_confirmed = False
+        self._action_epoch += 1
+        return self._enqueue("scan", self._scan_epoch, None)
+
+    @_operation
+    def restore_recovery(self):
+        from app.models.recovery import RecoveryAction
+        return self._queue_recovery(RecoveryAction.RESTORE)
+
+    @_operation
+    def abandon_recovery(self, *, confirmed=False):
+        from app.models.recovery import RecoveryAction
+        if self._closing(): return False
+        refs = self._source_refs(True)
+        epoch = self._action_epoch
+        if not confirmed:
+            answer = QMessageBox.question(self.window, "復旧を断念する", "選択中の退避記録の復旧を断念します。原文は直ちに消しません。保存途中のTurnは次回起動で確認を終えるまで会話を再開できません。解決確認から30日後に安全な整理の対象になります。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes: return False
+        if epoch != self._action_epoch or self._closing(): return False
+        return self._queue_recovery(RecoveryAction.ABANDON, refs=refs)
+
+    def _promote(self, ref):
+        attempt = (self.product.store.owner_session_id, self._scan_epoch, self._action_epoch)
+        if self._promoting or self._promotion_attempt == attempt: return
+        self._promotion_attempt = attempt
+        self._promoting = True
+        def complete(success, value):
+            if value is not None:
+                record, receipt = value
+                self.product.core.finish_recovery(record, disposition_confirmed=True)
+            self._promoting = False
+            if not success or value is None or value[1].code != "READY" or self._closing(): return
+            startup = getattr(self.window, "persistent_startup", None)
+            if startup is not None:
+                startup._ready = False
+                startup._view_confirmation = None
+                startup._routed = True
+                startup.character_selection()
+        self._enqueue("promote", ref, complete)
+
+    @_operation
+    def retry_storage(self, continuation=None):
+        if self._closing() or self._worker is not None: return False
+        old = self.product.store
+        if old.phase.value in ("STARTING", "NOT_STARTED"): return False
+        startup = getattr(self.window, "persistent_startup", None)
+        settings = startup.settings_worker if startup is not None else None
+        transition = {}
+        def complete(success, _result):
+            if not success or self._closing(): return
+            from app.services.conversation_store import ConversationStore
+            replacement = transition.get("replacement")
+            if replacement is None:
+                replacement = ConversationStore(app_root=old._app_root)
+                transition["replacement"] = replacement
+            # Register every owner before thread start; a fallible start/adoption
+            # must never leave a native Store outside AppClose's owner set.
+            self.product.replace_closed_store(replacement)
+            try:
+                if replacement.phase.value == "NOT_STARTED":
+                    if old.store_id is None:
+                        replacement.start(recovery=True)
+                    else:
+                        replacement.start_recovery(old.store_id)
+            finally:
+                if startup is not None:
+                    startup._start = replacement._start_future
+            if continuation is not None:
+                def resume():
+                    if self._closing(): return
+                    if replacement.phase.value == "STARTING":
+                        QTimer.singleShot(50, self, resume)
+                    elif replacement.phase.value in ("READY", "RECOVERY"):
+                        continuation()
+                QTimer.singleShot(0, self, resume)
+            self.rescan()
+        return self._enqueue("retire_store", (old, settings), complete)
+
+    @_operation
+    def open_original(self):
+        if self._closing() or not self.recovery_ready: return False
+        refs = self._source_refs(True)
+        target = next((entry["target"] for _, entry in refs if entry["target"] is not None), None)
+        if target is None: return False
+        from app.models.conversation import ConversationId
+        startup = getattr(self.window, "persistent_startup", None)
+        if startup is not None:
+            from app.services.user_settings import ConversationRef
+            startup.open_saved(ConversationRef(target["store"], target["character"], ConversationId(target["conversation"])))
+        else:
+            self.window.open_conversation(ConversationId(target["conversation"]), character_id=target["character"])
+        return True
+
+    @_operation
+    def prune_recovery(self):
+        if self._closing(): return False
+        progress = []
+        def complete(success, result):
+            for record, _, confirmed, _ in progress:
+                self.product.core.finish_recovery(record, disposition_confirmed=confirmed)
+            if self.recovery_dialog is not None and isValid(self.recovery_label):
+                self.recovery_label.setText("安全に確認できたコピーの整理が完了しました。未解決・生存する保存責任者の記録は保持しています。" if success else "安全な整理を確認できません。コピーを保持しています。")
+            if success and result:
+                self.rescan()
+        return self._enqueue("prune", progress, complete)
 
     def detach(self):
         if not self.settled:

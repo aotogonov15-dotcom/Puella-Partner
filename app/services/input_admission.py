@@ -144,6 +144,12 @@ class NonMaterializedInputOwner:
     def observe(self) -> tuple[int, int]:
         return len(self._data), self._generation
 
+    def _release_recovered(self, data, receipt):
+        if not self.owns(data, receipt):
+            raise ValueError("exact retained input receipt required")
+        del self._data[data]
+        self._generation += 1
+
 
 @dataclass(frozen=True, slots=True)
 class InputAdmissionObservation:
@@ -288,6 +294,35 @@ class InputAdmissionOwner:
                 intents.append(record.intent)
         intents.extend(data.accepted.intent for data in self.unsaved_owner.retained())
         return tuple(dict.fromkeys(intents))
+
+    def abandon_recovered(self, core, recovery_record):
+        """ADR-0007 handoff; no resend, Turn creation or physical shortcut."""
+        self._thread()
+        source = core.recovery_source(recovery_record)
+        if source is None or source["kind"] != "input" or recovery_record["disposition"]["state"] != "ABANDONED":
+            return False
+        def matches(intent):
+            selection = intent.selection
+            target = None if selection is None else dict(store=selection.store_id,
+                character=selection.conversation.character_id, conversation=selection.conversation.conversation_id.value)
+            return (intent.submission.submission_id == source["request"]["submission"]
+                and intent.submission.input_revision == source["request"]["revision"]
+                and intent.submission.user_text == source["user"] and target == source["target"])
+        if self._draft is not None and matches(self._draft):
+            if self._draft.receipt is None or self._draft.receipt.disposition is not InputDisposition.DRAFT:
+                return False
+            self._draft = None
+            self._generation += 1
+        for data in self.unsaved_owner.retained():
+            if not matches(data.accepted.intent): continue
+            record = data.accepted
+            if (not record._released or record._handoff_active or record.execution is not None and not record.execution.retired
+                    or source["state"] == "ACCEPTED_WAIT" and (source["request"]["request_id"] != record.request.request_id
+                        or source["request"]["accepted_at_us"] != record.accepted_at_us)):
+                return False
+            self.unsaved_owner._release_recovered(data, record.data_receipt)
+        # Any still-unreturned preparation or handoff keeps the same source duty.
+        return not any(matches(intent) for intent in self.protected_inputs())
 
     def capture(self, submission: ChatSubmission, activation: ActivationAttempt | None,
                 selection: ConversationSelection | None) -> InputIntent:

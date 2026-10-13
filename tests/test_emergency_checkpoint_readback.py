@@ -174,7 +174,13 @@ def test_transient_delayed_readback_keeps_evidence_and_obeys_latest_generation(o
     monkeypatch.setattr(EmergencyFiles, '_read_payload', read)
     monkeypatch.setattr(module, 'collect_entries', lambda _product: wanted)
     try:
-        backup.capture(urgent=True); wait_for(entered.is_set)
+        backup.capture(urgent=True)
+        try:
+            wait_for_backup(env, entered.is_set)
+        except AssertionError:
+            pytest.fail(str((backup.status, backup._worker is not None, len(backup._jobs), backup._notification is not None,
+                backup._pending is not None, backup._observation_failed, backup._capture_due,
+                env.p.core.observe(), backup.scan_issues, backup.identity_observation)))
         old_revision = backup._revision
         if superseded:
             wanted[:] = [draft('synthetic newer canonical body')]

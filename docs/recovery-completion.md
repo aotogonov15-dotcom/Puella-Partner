@@ -1,0 +1,91 @@
+# Recovery Completion 実装契約
+
+2026-10-14。承認基準は[ADR-0007](decisions/0007-recovery-write-authority.md)とAstra architecture Handoff。
+通常起動はlegacy送信のまま。製品利用は明示`--persistent`。独立Astra審査前のfeature実装である。
+
+## Authority と責任
+
+TurnPersistenceOwnerが元live ticketまたは新しいhistorical recordを副作用前に登録する。
+ConversationStoreの既存QThread、排他、transaction、mandatory settlementが全SQLを実施する。
+EmergencyBackupの一つのfile workerがsource/disposition/pruneを担当する。第二の保存Ownerはない。
+JSONとdispositionはauthorityを与えず、完全inventory、元source bytes/digest、opaque result-owner token、
+Store sessionと元targetの照合を要する。Future完了とは別の、SQL job frame外の帰還証拠を回収する。
+INSPECTIONはread-onlyのまま。RECOVERYでは通常write/provider/Settings writeを受け付けない。
+SQLite schema/migration/DDLは変更していない。
+
+## 状態と互換性
+
+| DB観測 | 処理 |
+|---|---|
+| 完全一致 | DB_ALREADY_SAVED。FAILEDも同じ凍結terminalなら無変更で確認 |
+| PENDING | 元initial/seqが一致し、凍結terminalがあり、元Conversationの末尾である場合だけ復旧 |
+| ABSENT v2 | PROVEN_NONCOMMIT、元revision/next_seq/predecessor/prefixの一致、凍結REJECTED/CANCELLEDがある場合だけ同じTurnIdでinitial→terminalを別transactionで保存 |
+| ABSENT v1／UNKNOWN／COMMIT確認済み | 順序・非materializationの証拠不足ならINSERTも不在断念の確定もしない。元live Ownerのexact proven noncommit receiptが残る場合の無変更断念は許可 |
+| DRAFT／元target未確定 | DB保存は生成しない。明示断念、原文確認・書出しを利用 |
+| 不一致／tombstone／DB・artifact不明 | NEEDS_REVIEW。通常送信を開かず原文を保持 |
+
+v1の読取とexact/PENDING復旧は対応する。v2は元initial Owner由来の順序証拠とpublisherの
+PID/作成時刻を加える。history本文やpersona/provider snapshotは退避しない。terminalを再生成せず、
+元Turn、本文、terminal op/time/reason/context digestを維持する。providerを再実行しない。
+
+## disposition と明示断念
+
+private `.state`へchecksum付きの不変世代を保存する。RESTORE_PENDING→DB_CONFIRMED→RESTORED、
+DB_ALREADY_SAVED、ABANDON_AUTHORIZED→ABANDONED、NEEDS_REVIEWを区別する。
+DB確認、flush/atomic publication/readback、既存Ownerへのexact handoffは別工程。
+DB成功後のfile失敗やreturn lossでは同じrecordの結果を再取得し、最新DBを再読取する。
+未知COMMITは物理settlement後の新sessionで照合し、ABSENTを無条件に再実行しない。
+
+断念の同意はcopyを直ちに削除しない。PENDINGではserialized INTERRUPTED/unclean_exitの
+ID/timeを先に永続化し、同じアプリ起動中はStoreを交代してもterminal化しない。
+次回起動で元terminal保存済みならそれを優先し、元PENDINGが一致する場合だけ中断を保存する。
+その中断自身も次回以降、保存した同じcommandで非変更照合する。異なるterminalを上書きしない。
+元live ticketの結果はRESOLVED_BY_DISCARD。元input receipt／editor revisionとtargetが一致する
+custodyだけを解放し、新しい入力、未帰還worker、未完handoffは残す。
+
+## UX、再開、C1AX
+
+復旧画面は「再確認」「元の会話へ復旧」「復旧を断念」「元の会話を開く」「30日整理」を提供する。
+現状の操作対象は画面で検出した記録群全体。本文確認・copy・exportを併用できる。
+起動と再scanの安全な照合は自動、復旧writeと断念は明示操作。断念済みPENDINGの次回起動処理は
+先の同意範囲だけを使う。古い画面callbackは新しい操作世代を更新しない。
+
+gateはdispositionだけで開かない。完全scan、DB再確認、durable file、exact handoff、
+PENDING不在、通常READY、新しいBinding/Navigation/history、AppClose未開始を要する。
+手動復旧では既存Input/Bindingでheld requestをfenceし、自動送信しない。
+「元の会話を開く」は通常Navigationを使い、次の会話contextを保存履歴から組み直す。
+
+StartResult.failureはTRANSIENT/PERMISSION/CAPACITY/CORRUPT/SCHEMA/MISSING_DATABASE/VERSION/
+RECOVERY_REQUIRED/UNKNOWN、startup_stageはRESOLVE/OWNERSHIP/DISCOVERY/OPEN/VERIFY/COMPLETEを返す。
+detail文字列は解析しない。再試行は旧Settings/Storeの実帰還後、固定元DBのidentityとschemaを
+再検証し、core/Binding/Startup/Settings/AppCloseへ新Ownerを登録してからstartする。
+copyもPENDINGもない場合は空namespaceの完全検証後にREADYへ進む。旧revisionに証拠不足の
+本文が残る場合は推測でgateを開かず、個別確認が必要である。
+
+## 排他、30日整理、容量
+
+Windowsの共通process mutexがpublish/disposition/recovery/pruneを直列化する。
+Store排他→file排他→Store SQLの順で、Storeからfile workerを待つ循環を作らない。
+GUIでfilesystem/SQL/fsyncを待たない。全source/revision/entryのfinal dispositionと最新DB、
+30日経過、生存publisher不在、private ACLを再確認したsession全体だけを整理する。
+削除直前にもinventory/generationを再読取し、private `.prune`のbody-free planで中断を再開する。
+未解決、UNKNOWN、partial、不正形式、読取不可、時計逆行、quota不足では元copyを削除しない。
+v1はpublisher寿命証拠がなく、自動prune対象にしない。v2でもpublisherが生存／不明なら保持する。
+空sessionや参照元の解決証拠が不足する旧revisionも保持する。これは復旧互換性と別の保守的な整理条件。
+
+本文quotaは64MiB/2048 files/8MiB per file、disposition/planは別の4MiB枠と最終記録のreserveを持つ。
+容量不足は保存・退避未確認として警告し、原文確認・exportを案内する。期限や容量を理由に
+未解決copyを捨てない。通常Conversation DB、upstream、既知cacheのACLに触れない。
+
+## 検証と審査入口
+
+[focused/E2E](../tests/test_recovery_completion.py)、[隔離process](../tests/recovery_completion_probe.py)は
+元Conversation/seq/本文/terminal、次のcontext、v1/v2、partial initial、COMMIT/Future/file return loss、
+復旧対復旧/断念/prune、pending断念とStore retry、rescan、C1AX、retention/quota、Qt/AppCloseを検証する。
+既存Emergency/Input/Turn/Startup/Storage/Navigation/Settings/default legacy回帰も実施する。
+最終exact HEADの全件結果とcommitはタスク最終報告に記録する。
+
+審査では特にtransaction guard、source seal、disposition→exact handoff、UNKNOWNのsettlement、
+同一起動の断念gate、Store/Settingsの登録と帰還、prune直前の参照／generation検証を独立に確認する。
+DB全体repair/backup restore、一般B1 marker/R5 migration、障害中のprovider会話継続、
+force quit、終了開始後のreactivation、default有効化は範囲外。

@@ -2,6 +2,9 @@
 
 [自動退避・復旧確認](emergency-recovery.md)を追加した。scanはDB/Settings非READYでも動作し、
 未復旧copyがあれば保存付き送信を開かない。Startupは従来のStorage/Settings/Navigation契約を維持する。
+後続の[Recovery Completion](recovery-completion.md)はADR-0007のRECOVERY sessionとtyped C1AXを追加する。
+通常`ConversationStore.start()`は残存PENDINGを閉じる。製品opt-inだけが`start(recovery=True)`を利用し、
+通常write/Settings/providerを閉じたまま検証する。復旧後の再開は新しいNavigation/Binding/historyを要する。
 
 後続のB1/R3 [未保存本文保護](unsaved-data-protection.md)で、製品navigationとuser closeの
 preflight、本文確認・コピーを追加した。起動設定、create/readの責任と物理終了契約は維持する。

@@ -153,7 +153,7 @@ def compose_persistent_application(app, character_profile, *, persistence_store=
     catalogue = _character_catalogue(character_profile)
     # start() allocates the native owner on GUI, and returns without waiting for
     # filesystem/SQLite work. Existing composition requires this exact owner.
-    starting = store.start()
+    starting = store.start(recovery=True)
     graph = compose_application(app, character_profile, persistence_store=store,
                                 character_catalogue=catalogue, **owners)
     window, close, sessions, orchestrator = graph
