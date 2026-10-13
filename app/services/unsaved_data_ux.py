@@ -104,9 +104,11 @@ class UnsavedDataUX(QObject):
         self._rendering_body = False
         self._dialog_bodies = ()
         self._displayed_body = None
+        self._display_generation = 0
         self._copying = False
         self._external_bodies = ()
         self._exporting = False
+        self._export_operation = None
         # Empty Qt-native MIME factory only: it never holds user text and is
         # unrelated to the visible body widget. Avoid PySide's Python-shell
         # QMimeData teardown crash while publishing all formats atomically.
@@ -355,9 +357,11 @@ class UnsavedDataUX(QObject):
             self.save_retry_button.clicked.connect(self.retry)
             self.begin_close_button.clicked.connect(self.begin_close)
             self.continue_button.clicked.connect(self.dialog.reject)
+            self.dialog.finished.connect(self._invalidate_display)
         # Duplicate close/navigation never creates a second dialog or queued
         # navigation. Closing the dialog never latches shutdown or discards data.
         self._dialog_mode = mode
+        self._invalidate_display()
         self._render_dialog(self.snapshot(), self.close is not None and self.close.is_closing)
         self.dialog.show()  # no exec(), wait, nested Qt loop or write on GUI
         self.dialog.raise_()
@@ -411,6 +415,7 @@ class UnsavedDataUX(QObject):
         if self._displayed_body == body:
             return  # Qt plain-text normalization is never our change detector
         self._rendering_body = True
+        self._invalidate_display()
         self.copy_button.setEnabled(False)
         try:
             if self._displayed_body is None or self._displayed_body.text != body.text:
@@ -420,6 +425,11 @@ class UnsavedDataUX(QObject):
         finally:
             self._rendering_body = False
             self.copy_button.setEnabled(self._displayed_body is not None)
+
+    def _invalidate_display(self, *_args):
+        self._display_generation += 1
+        if self.dialog is not None and isValid(self.copy_status):
+            self.copy_status.clear()
 
     @_action
     def copy_displayed(self):
@@ -453,23 +463,34 @@ class UnsavedDataUX(QObject):
         if self._rendering_body or self._exporting or self._displayed_body is None:
             return
         body = self._displayed_body  # freeze before nested native file dialog
+        generation = self._display_generation
+        operation = object()
+        self._export_operation = operation
         self._exporting = True
+        def complete(success, _result):
+            # A redelivered completion cannot release or label a newer operation.
+            if self._export_operation is not operation:
+                return
+            current = self._displayed_body
+            if (success is not None and not self._detached and not self._rendering_body
+                    and generation == self._display_generation and current is not None
+                    and (current.identity, current.text) == (body.identity, body.text)
+                    and isValid(self.copy_status)):
+                self.copy_status.setText("UTF-8原文の書出しと読戻しを確認しました。通常DBへの保存完了とは異なります。"
+                    if success else "書出しを確認できません。本文は保持しています。別の保存先・新しいファイル名を選んでください。")
+            if isValid(self.export_button):
+                self.export_button.setEnabled(current is not None and not self._rendering_body)
+            self._exporting = False
+            self._export_operation = None
         try:
             destination, _filter = QFileDialog.getSaveFileName(self.dialog, "原文の書出し（新しいファイル名）", "", "Text (*.txt)")
             if not destination:
-                self._exporting = False
+                complete(None, None)
                 return
-            def complete(success, _result):
-                self._exporting = False
-                if isValid(self.copy_status):
-                    self.copy_status.setText("UTF-8原文の書出しと読戻しを確認しました。通常DBへの保存完了とは異なります。"
-                        if success else "書出しを確認できません。本文は保持しています。別の保存先・新しいファイル名を選んでください。")
-                    self.export_button.setEnabled(True)
             if not self.product.emergency.export(destination, body, complete):
                 complete(False, None)
         except Exception:
-            self._exporting = False
-            self.copy_status.setText("書出しを開始できません。本文は保持しています。")
+            complete(False, None)
 
     @_action
     def retry(self):

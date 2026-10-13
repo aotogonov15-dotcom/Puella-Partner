@@ -122,18 +122,25 @@ class ProductComposition(QObject):
         try:
             if not still_ready():
                 return False
-            if not self._detached:
-                startup = getattr(self.window, "persistent_startup", None)
-                if startup is not None:
-                    startup.detach()
-                self.persistence.detach()
-                self._selection_action.triggered.disconnect(self._select_conversation)
-                self._detached = True
             for store in self.persistence.core.storage_owners():
                 if not still_ready() or not store.dispose_qt_resources():
                     return False
                 if not still_ready():
                     return False
+            # Storage's native destroyed callbacks can introduce late protected
+            # bodies. Keep the same file/UX owner alive through that boundary;
+            # a revoked close never restarts the physically closed Storage.
+            if not self._detached:
+                startup = getattr(self.window, "persistent_startup", None)
+                if startup is not None:
+                    startup.detach()
+                if not still_ready():
+                    return False
+                self.persistence.detach()
+                self._selection_action.triggered.disconnect(self._select_conversation)
+                self._detached = True
+            if not still_ready():
+                return False
             for native in self._targets:
                 if not self._dispose_native(native, still_ready):
                     return False

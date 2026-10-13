@@ -71,6 +71,13 @@ FAILED/UNKNOWNとuser closeは即時にfile jobを準備する。入力中に変
 coalesceするため、まだ公開・検証されていない編集の復元は保証しない。
 保存失敗前の未送信draftも対象だが、正式受理・DB成功・送信の証拠にはしない。
 Owner観測失敗で空のsnapshotを公開せず、以前の退避を保持して警告する。
+観測失敗は既存のdebounce予約も失効させ、次の成功観測を新しいrevisionとして扱う。
+workerはflush/ACL確認後のexclusive rename直前に、観測と共通のlockでrevision・原文・
+観測失敗/再入による再観測待ちを検証する。失効済みjobは公開しない。GUIはlockを待たず、
+既にatomic moveが開始されていれば完了後に再観測し、その間は成功表示をしない。
+明示的な本文clearは成功した完全観測に限って空checkpointを公開する。
+取消しが確定した当該jobの未公開stagingだけを回収する。公開済み退避copyや、
+停止・flush/readback失敗で不明なpartialは保持し、retention/disposition policyを追加しない。
 
 filesystem・SQLite照合・書出しはGUI外の最大一つの非daemon Python threadで直列処理する。
 latest pending snapshot一件と最大8件の操作queueを持ち、GUIでjoin・fsync・SQLite writeを行わない。
@@ -89,10 +96,19 @@ DB/startupのREADYやSettings成功に依存せず、バックグラウンドsca
 記録を検出してnonmodalな「退避データの復旧」を表示する。後で閉じてもstatus barから再確認できる。
 元Character/Conversationと状態ごとに原文を確認・コピー・新規別ファイルへ書き出せる。
 書出しはユーザーが選んだ明示pathにexclusive作成し、UTF-8原文のflush/readbackまで確認する。
+開始時のcanonical body identity・原文snapshot・表示世代・操作tokenを保持する。
+別本文、同じidentityの本文更新、A→B→A切替、dialog再表示/閉鎖後には旧完了通知を表示しない。
+fileの成功/失敗と現在画面への通知可否を分け、通知再配送で新しいexportを解放しない。
 既存fileを上書きせず、失敗時は別path/新規名を案内する。選択先のprivacy/外部削除は
 退避領域の管理とは別であり、書出しが通常DBへの保存成功にならない。
 
-「元のDBと照合する」は固定の元DBを `mode=ro` / query_onlyで開き、read transaction中に
+「元のDBと照合する」はDBアクセス前に、退避のkind別必須field・型・
+key/request/Turn/target/initial/terminalのidentityを再検証する。
+同じsnapshot内でrequest IDやsession/ticket、store/Turnが矛盾する記録も拒否する。
+writer・readback・scan・DB照合の各入口が検証し、checksumの正しい不正記録も保存済みとしない。
+既存v1のCLOSED editorのnull revision、core custodyのnull request ID、terminal未生成を許容する。
+不正記録はscanの問題として保持し、別sessionや同じsessionの検証済み旧revisionを隠さない。
+固定の元DBを `mode=ro` / query_onlyで開き、read transaction中に
 既存v1 schema/domain/integrity/store IDを検証する。progress deadlineとbusy timeoutで
 SQLiteの待機を制限し、threadの実帰還は別に待つ。hot journal等でread-onlyアクセスできなければ
 UNAVAILABLEのまま保持し、repair/recovery writeを行わない。
@@ -124,7 +140,12 @@ OS強制終了・停電では警告自体を表示できないことをUIにも�
 
 退避、書出し、終了同意でStorage/Settingsのmandatory settlement、排他保持、executor receipt、
 Qt owner-thread cleanupを迂回しない。永久FAILED/UNKNOWN、draft custody、物理未帰還なら
-BLOCKEDを維持し、確認・書出しを使える状態で待つ。不可逆discard、bounded exit、
+BLOCKEDを維持し、確認・書出しを使える状態で待つ。
+StorageのQThread native cleanup callbackまで同じEmergencyBackup/UXを保持し、
+callbackが本文を追加してquitを撤回した場合もcapture/copy/exportを利用できる。
+元Storage/Settingsの物理終了やadmission閉鎖は維持し、worker再開や二重Ownerで補修しない。
+退避失敗時は成功表示をせず本文・Windowを保持する。
+不可逆discard、bounded exit、
 ABANDONED_TO_RECOVERY、実行worker強制破棄、shutdown後の会話再開は未実装。Safe closeはPARTIAL。
 
 通常起動のdefault persistence sendingはdisabledのまま。既存と追加の製品E2Eにより
@@ -142,6 +163,13 @@ nonmodal復旧・実UI照合・原文書出し、同一Characterの別Conversati
 既存全barrierを経たquitをassertする。別processのflush中/公開直後停止、2 processの独立session、
 破損・旧形式・ACL、同じ本文の別Turn、initial/terminalのfield不一致、quota、原文exclusive export、
 callback return loss、遅延worker/新revision、Owner観測喪失も検証する。
+`test_emergency_recovery_handoff.py` はAstraのP2×4を取り込み、queued/in-flight空checkpointの
+失効と別processの原文readback、checksumを再計算した不正requestのscan拒否、kind別必須field、
+snapshot内identity矛盾、exportの表示切替/再入/通知return lossを追加検証する。
+Storage native callbackでquitを撤回した後のcapture/exportは実Qtと隔離`app.exec()`で検証し、
+退避障害時も成功と表示せず原文exportを継続する。元独立probeのP2-4にあった
+「export拒否」の旧状態assertionは、継続利用成功と原文bytesのassertionへ置き換えた。
+既存テストの不完全なrequest fixtureを実writerのv1 schemaに揃え、拒否条件は緩和しない。
 
 関連回帰は既存B1/R3、Navigation、Persistent Startup、Storage/Settings lifetime、Product composition、
 Input/AppClose、Persistence shutdown、executor/Bridge/Core、legacy。最終報告にexact HEADの

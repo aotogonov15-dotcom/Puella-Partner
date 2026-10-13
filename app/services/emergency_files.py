@@ -126,11 +126,16 @@ class WindowsPrivacy:
         self.check(path, directory=True)
 
 
+class PublicationSuperseded(Exception):
+    """An uncommitted staging file lost its observation authority."""
+
+
 class EmergencyFiles:
-    def __init__(self, root: Path, *, hook=None):
+    def __init__(self, root: Path, *, hook=None, publication=None):
         self.root = Path(os.path.abspath(root))
         self.privacy = WindowsPrivacy()
         self.hook = hook or (lambda _event: None)
+        self.publication = publication or (lambda commit: commit())
 
     def prepare(self):
         self.privacy.directory(self.root)
@@ -140,8 +145,7 @@ class EmergencyFiles:
                 or type(revision) is not int or not 1 <= revision < 10**16
                 or type(entries) is not list or len(entries) > 256):
             raise ValueError("invalid checkpoint publication")
-        for entry in entries:
-            validate_entry(entry)
+        validate_entries(entries)
         self.prepare()
         payload = {"type": "puella-emergency", "version": 1, "session": session,
                    "revision": revision, "entries": entries}
@@ -176,8 +180,16 @@ class EmergencyFiles:
         k = self.privacy.k
         k.MoveFileExW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.DWORD]
         # Same directory/volume, exclusive destination; never replace old data.
-        if not k.MoveFileExW(_native_path(staging), _native_path(final), 8):
-            raise OSError("checkpoint publication failed")
+        def commit():
+            if not k.MoveFileExW(_native_path(staging), _native_path(final), 8):
+                raise OSError("checkpoint publication failed")
+        try:
+            self.publication(commit)
+        except PublicationSuperseded:
+            # Only our exact, closed, never-published staging object is removed.
+            # Verified checkpoints and interrupted/ambiguous writes are preserved.
+            os.unlink(_native_path(staging))
+            raise
         self.hook("after_publish")
         if self.read(final) != payload:
             raise OSError("checkpoint readback failed")
@@ -201,8 +213,7 @@ class EmergencyFiles:
                 or value["revision"] != int(match[2]) or type(value["entries"]) is not list
                 or len(value["entries"]) > 256):
             raise ValueError("checkpoint format invalid")
-        for entry in value["entries"]:
-            validate_entry(entry)
+        validate_entries(value["entries"])
         return value
 
     def scan(self, current_session):
@@ -244,6 +255,29 @@ class EmergencyFiles:
         return tuple(result), issues
 
 
+def validate_entries(entries):
+    requests, tickets, turns = {}, {}, {}
+    for entry in entries:
+        validate_entry(entry)
+        request, target = entry["request"], entry["target"]
+        request_key = request.get("request_id")
+        if request_key is not None:
+            signature = (target, entry["user"], entry["initial"]["accepted_at_us"]
+                         if entry["kind"] == "turn" else request["accepted_at_us"])
+            if request_key in requests and requests[request_key] != signature:
+                raise ValueError("conflicting recovery request")
+            requests[request_key] = signature
+        if entry["kind"] == "turn":
+            ticket_key = (request["session"], request["ticket"])
+            signature = (target, request["turn"], request_key, entry["initial"], entry["terminal"])
+            turn_key = (target["store"], request["turn"])
+            if ((ticket_key in tickets and tickets[ticket_key] != signature)
+                    or (turn_key in turns and turns[turn_key] != (ticket_key, signature))):
+                raise ValueError("conflicting recovery Turn")
+            tickets[ticket_key] = signature
+            turns[turn_key] = (ticket_key, signature)
+
+
 def validate_entry(entry):
     keys = {"key", "kind", "target", "request", "user", "assistant", "initial", "terminal", "state"}
     if (type(entry) is not dict or set(entry) != keys or type(entry["key"]) is not str
@@ -258,11 +292,42 @@ def validate_entry(entry):
             or not re.fullmatch(r"[0-9a-f]{32}", target["store"])
             or not re.fullmatch(r"[0-9a-f]{32}", target["conversation"])):
         raise ValueError("invalid recovery target")
+    if target is not None:
+        target["character"].encode("utf-8")
+    request, kind, state = entry["request"], entry["kind"], entry["state"]
+    def integer(name, minimum):
+        return type(request.get(name)) is int and minimum <= request[name] <= 2**63 - 1
+    def identity(name):
+        return type(request.get(name)) is str and re.fullmatch(r"[0-9a-f]{32}", request[name])
+    def request_id(optional=False):
+        value = request.get("request_id")
+        if value is None:
+            return optional
+        return type(value) is str and bool(value) and bool(value.encode("utf-8"))
+    if kind == "editor":
+        # v1 CLOSED-editor custody uses null for the frozen shutdown value.
+        if (set(request) != {"revision"} or not (integer("revision", 0) or request.get("revision") is None)
+                or entry["key"] != f"editor:{request['revision']}" or state != "UNSENT"):
+            raise ValueError("invalid editor identity")
+    elif kind == "input":
+        accepted = state == "ACCEPTED_WAIT"
+        expected = {"submission", "revision"} | ({"request_id", "accepted_at_us"} if accepted else set())
+        if (state not in ("UNSENT", "ACCEPTED_WAIT") or set(request) != expected
+                or not integer("submission", 1) or not integer("revision", 0)
+                or entry["key"] != f"input:{request['submission']}"
+                or accepted and (target is None or not request_id() or not integer("accepted_at_us", 0))):
+            raise ValueError("invalid input identity")
     if entry["kind"] == "turn":
+        if (set(request) != {"session", "ticket", "turn", "request_id"}
+                or not all(identity(name) for name in ("session", "ticket", "turn"))
+                or not request_id(optional=True) or entry["key"] != f"turn:{request['turn']}"
+                or state not in ("SAVE_WAIT", "RETRY_WAIT", "FAILED", "UNKNOWN")):
+            raise ValueError("invalid Turn request identity")
         initial = initial_command(entry["initial"])
         initial.validate()
         if (target != {"store": initial.expected_store_id, "character": initial.character_id,
-                       "conversation": initial.conversation_id.value} or entry["user"] != initial.user_text):
+                       "conversation": initial.conversation_id.value} or entry["user"] != initial.user_text
+                or request["turn"] != initial.turn_id.value):
             raise ValueError("initial recovery mismatch")
         if entry["terminal"] is not None:
             terminal = terminal_command(entry["terminal"])
@@ -280,6 +345,7 @@ def validate_entry(entry):
 def initial_command(value):
     from app.models.conversation import ConversationId, TurnId
     from app.models.conversation_initial import InitialTurnCommand
+    _command_fields(value, InitialTurnCommand)
     data = dict(value)
     data["conversation_id"] = ConversationId(data["conversation_id"])
     data["turn_id"] = TurnId(data["turn_id"])
@@ -289,11 +355,18 @@ def initial_command(value):
 def terminal_command(value):
     from app.models.conversation import ConversationId, TurnId, TurnState
     from app.models.conversation_terminal import TerminalTurnCommand
+    _command_fields(value, TerminalTurnCommand)
     data = dict(value)
     data["conversation_id"] = ConversationId(data["conversation_id"])
     data["turn_id"] = TurnId(data["turn_id"])
     data["terminal_state"] = TurnState(data["terminal_state"])
     return TerminalTurnCommand(**data)
+
+
+def _command_fields(value, command_type):
+    from dataclasses import fields
+    if type(value) is not dict or set(value) != {f.name for f in fields(command_type) if f.name != "kind"}:
+        raise ValueError("invalid recovery command fields")
 
 
 def reconcile(database, entry, *, batch_deadline=None):

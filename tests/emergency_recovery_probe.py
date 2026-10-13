@@ -55,11 +55,11 @@ def run(mode, directory):
                     unknown_arm[0] = False
                     raise sqlite3.OperationalError("synthetic COMMIT receipt loss")
         storage._connect = lambda *args, **kwargs: Connection(connect(*args, **kwargs))
-    if mode in ("backup_denied", "backup_full", "backup_close_race"):
+    if mode in ("backup_denied", "backup_full", "backup_close_race", "cancelled_cleanup_failed"):
         original = EmergencyFiles.publish
         def publish(files, *args):
             counters["workers"] += 1
-            if mode in ("backup_denied", "backup_full"):
+            if mode in ("backup_denied", "backup_full", "cancelled_cleanup_failed"):
                 raise OSError(13 if mode == "backup_denied" else 28, "synthetic write failure")
             if not published.is_set():
                 published.set()
@@ -82,6 +82,8 @@ def run(mode, directory):
     window, close, sessions, orchestrator = graph
     p, root = window.persistence_product, window.product_composition
     emergency, ux = p.emergency, p.ux
+    if mode in ("cancelled_cleanup", "cancelled_cleanup_failed"):
+        store._thread.destroyed.connect(lambda: window.message_input.setText(TEXT))
     if mode != "restart":
         orchestrator.reactivate(sessions.resolve_activation(make_profile(voice_enabled=False)))
         window.open_conversation(CID, character_id="test")
@@ -136,10 +138,38 @@ def run(mode, directory):
                     stage = "quit"
                 return
             if stage == "start" and p.binding.selection is not None and emergency.settled:
+                if mode in ("cancelled_cleanup", "cancelled_cleanup_failed"):
+                    close.request_close()
+                    stage = "cancelled_cleanup"
+                    return
                 window.message_input.setText(TEXT)
                 if mode in ("failed", "unknown", "switch", "normal"):
                     window.send_current_message()
                 stage = "backup"
+            elif stage == "cancelled_cleanup":
+                failure = mode == "cancelled_cleanup_failed"
+                if p.editor._text != TEXT or not emergency.settled or emergency.status != ("failed" if failure else "saved"):
+                    return
+                assert isValid(window) and not out["quit_called"] and not emergency._detached
+                assert store.observe().physically_closed and p.admission.observe().new_admission_closed
+                assert p.emergency is emergency and not ux._detached
+                out["backup_failed"], out["backup_verified"] = failure, not failure
+                if not failure:
+                    assert EmergencyFiles(emergency._files_root).read(emergency.last_file)["entries"][0]["user"] == TEXT
+                ux.inspect()
+                ux._select_body(next(i for i,b in enumerate(ux._dialog_bodies) if b.text == TEXT))
+                ux.copy_displayed()
+                out["copy_exact"] = bytes(app.clipboard().mimeData().data("application/x-puella-body-utf8")) == TEXT.encode("utf-8")
+                out["warning"] = "確認できません" in ux.detail.text() if failure else "通常DBへの保存完了とは異なります" in ux.detail.text()
+                ux.export_displayed()
+                stage = "cancelled_export"
+            elif stage == "cancelled_export" and target.exists() and not ux._exporting and emergency.settled:
+                out["export_exact"] = target.read_bytes() == TEXT.encode("utf-8")
+                out["body_retained"] = any(b.text == TEXT for b in ux.snapshot().bodies)
+                out["storage_closed"] = store.observe().physically_closed
+                out["same_owner"] = p.emergency is emergency and not emergency._detached
+                assert isValid(window) and not out["quit_called"] and out["storage_closed"]
+                crash_test_done()  # BLOCKED test-process end, never a safe-close claim
             elif stage == "backup":
                 bodies = p.core.retained_bodies()
                 if mode == "switch" and bodies:

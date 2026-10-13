@@ -3,7 +3,8 @@
 from dataclasses import fields
 from enum import Enum
 from functools import wraps
-from threading import Thread, get_ident
+import json
+from threading import Lock, Thread, get_ident
 from time import monotonic
 from uuid import uuid4
 
@@ -11,7 +12,7 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from shiboken6 import isValid
 
-from app.services.emergency_files import EmergencyFiles, encode, export_body, reconcile
+from app.services.emergency_files import EmergencyFiles, PublicationSuperseded, encode, export_body, reconcile, validate_entries
 
 
 def command_value(command):
@@ -104,6 +105,8 @@ class EmergencyBackup(QObject):
         self._notification_due = 0
         self._launch_uncertain = False
         self._capturing = False
+        self._publication_lock = Lock()
+        self._capture_due = False
         self._observation_failed = False
         self._driving = False
         self._detached = False
@@ -137,6 +140,7 @@ class EmergencyBackup(QObject):
         return (self._worker is None and self._pending is None and not self._jobs
                 and self._notification is None
                 and not self._launch_uncertain
+                and not self._capture_due
                 and not self.callback_frames and not self._capturing and not self._driving)
 
     @property
@@ -154,9 +158,20 @@ class EmergencyBackup(QObject):
 
     def capture(self, *, urgent=False):
         self._thread()
-        if self._capturing or self._detached:
+        if self._detached:
+            return
+        if self._capturing:
+            self._capture_due = True
+            self.status = "pending"
+            return
+        # Never wait for filesystem work on the GUI thread. If an atomic move
+        # already owns the publication point, observe again after it returns.
+        if not self._publication_lock.acquire(blocking=False):
+            self._capture_due = True
+            self.status = "pending"
             return
         self._capturing = True
+        self._capture_due = False
         try:
             entries = collect_entries(self.product)
             # Incomplete/failed owner observation must never publish an empty tombstone.
@@ -165,6 +180,7 @@ class EmergencyBackup(QObject):
             if (core.unresolved_logical_tickets > sum(e["kind"] == "turn" for e in entries)
                     or not entries and (inputs.pending_preparations or inputs.pending_private_retention)):
                 raise ValueError("incomplete protected-body projection")
+            validate_entries(entries)
             raw = encode(entries)
             self._observation_failed = False
             if raw != self._wanted:
@@ -173,13 +189,27 @@ class EmergencyBackup(QObject):
                 self._pending = (self._revision, entries, raw)
                 self._due = monotonic() + .35
                 self.status = "pending"
+            elif self._written == raw and self._pending is None and self._worker is None and not self._capture_due:
+                self.status = "saved"
             if urgent or any(e["state"] in ("FAILED", "UNKNOWN") for e in entries):
                 self._due = 0
         except Exception:
             self._observation_failed = True
+            self._pending = None
+            self._wanted = None  # the next successful observation gets a fresh revision
             self.status = "failed"
         finally:
             self._capturing = False
+            self._publication_lock.release()
+
+    def _publish_current(self, data, commit):
+        # Observation/invalidation and the exclusive rename share one ordering.
+        # Hooks, flush, ACL checks and readback run outside this critical section.
+        with self._publication_lock:
+            if (self._observation_failed or self._capture_due
+                    or data[0] != self._revision or data[2] != self._wanted):
+                raise PublicationSuperseded()
+            commit()
 
     def retry(self):
         self._thread()
@@ -201,10 +231,12 @@ class EmergencyBackup(QObject):
 
     def advance(self):
         self._thread()
-        if self._detached or self._driving:
+        if self._detached or self._driving or self._capturing:
             return
         self._driving = True
         try:
+            if self._capture_due:
+                self.capture(urgent=True)
             if self._worker is not None:
                 if self._launch_uncertain and self._worker.ident is None:
                     return  # an exception without acceptance evidence is not rejection
@@ -252,7 +284,7 @@ class EmergencyBackup(QObject):
                 # it re-reads the barrier from its queued, outside-frame drive.
                 self.window.chat_quiescence_changed.emit()
             job = None
-            if self._pending is not None and monotonic() >= self._due:
+            if self._pending is not None and not self._capture_due and monotonic() >= self._due:
                 job = ("backup", self._pending, None)
                 self._pending = None
             elif self._jobs:
@@ -263,14 +295,25 @@ class EmergencyBackup(QObject):
                     success, result = False, None
                     try:
                         if kind == "backup":
-                            result = EmergencyFiles(self._files_root).publish(self.session, data[0], data[1])
+                            result = EmergencyFiles(self._files_root,
+                                publication=lambda commit: self._publish_current(data, commit)).publish(
+                                    self.session, data[0], data[1])
                         elif kind == "scan":
                             result = EmergencyFiles(self._files_root).scan(self.session)
                         elif kind == "export":
                             export_body(*data)
                         elif kind == "reconcile":
                             deadline = monotonic() + 5
-                            result = tuple(reconcile(self._database, entry, batch_deadline=deadline) for entry in data)
+                            comparisons = []
+                            for entries in data:
+                                try:
+                                    validate_entries(entries)
+                                except Exception:
+                                    comparisons.extend("UNAVAILABLE" for _entry in entries)
+                                    continue  # one invalid snapshot cannot label another copy
+                                comparisons.extend(reconcile(self._database, entry, batch_deadline=deadline)
+                                                   for entry in entries)
+                            result = tuple(comparisons)
                         success = True
                     except Exception:
                         pass  # body/paths/raw exceptions never go to logs
@@ -340,7 +383,9 @@ class EmergencyBackup(QObject):
     def compare_recovery(self):
         if not self.compare_button.isEnabled():
             return
-        entries = [entry for _path, snapshot in self.recovery for entry in snapshot["entries"]]
+        # Freeze each file's evidence separately. Revalidate at the DB boundary;
+        # corruption in one copy must not suppress a valid independent copy.
+        entries = json.loads(encode([snapshot["entries"] for _path, snapshot in self.recovery]))
         self.compare_button.setEnabled(False)
         def complete(success, results):
             if not isValid(self.recovery_label):

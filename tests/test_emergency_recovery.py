@@ -143,7 +143,7 @@ def test_two_processes_have_separate_immutable_sessions(tmp_path):
 from pathlib import Path
 from uuid import uuid4
 from app.services.emergency_files import EmergencyFiles
-e=dict(key='editor:1',kind='editor',target=None,request={},user='synthetic',assistant=None,initial=None,terminal=None,state='UNSENT')
+e=dict(key='editor:1',kind='editor',target=None,request={'revision':1},user='synthetic',assistant=None,initial=None,terminal=None,state='UNSENT')
 EmergencyFiles(Path(sys.argv[1])).publish(uuid4().hex,1,[e])
 """
     root = tmp_path / "private"
@@ -260,8 +260,9 @@ def test_exact_db_comparison_rejects_equal_text_other_turn_and_conflicts(product
         ("turn_id", "accepted_at_us", "user_text", "user_utf8_bytes", "context_policy_version", "persona_sha256"), row[:6])))
     terminal = dict(expected_store_id=env.store.store_id, conversation_id="a"*32, character_id="test", turn_id=row[0],
         **dict(zip(("terminal_op_id", "terminal_state", "terminal_at_us", "reason_code", "assistant_text", "assistant_utf8_bytes", "context_sha256"), row[6:])))
-    original = dict(key="turn:synthetic", kind="turn", target=dict(store=env.store.store_id,character="test",conversation="a"*32),
-        request={}, user=row[2], assistant=row[10], initial=initial, terminal=terminal, state="UNKNOWN")
+    original = dict(key="turn:" + row[0], kind="turn", target=dict(store=env.store.store_id,character="test",conversation="a"*32),
+        request=dict(session=uuid4().hex, ticket=uuid4().hex, turn=row[0], request_id=None),
+        user=row[2], assistant=row[10], initial=initial, terminal=terminal, state="UNKNOWN")
     assert reconcile(database, original) == "ALREADY_SAVED"
     for field in ("user_text", "persona_sha256", "accepted_at_us"):
         changed = deepcopy(original)
@@ -275,6 +276,8 @@ def test_exact_db_comparison_rejects_equal_text_other_turn_and_conflicts(product
     assert reconcile(database, changed) == "CONFLICT"
     changed = deepcopy(original)
     changed["initial"]["turn_id"] = changed["terminal"]["turn_id"] = "f"*32
+    changed["request"]["turn"] = "f"*32
+    changed["key"] = "turn:" + "f"*32
     assert reconcile(database, changed) == "ABSENT"
     changed = deepcopy(original)
     changed["target"]["character"] = changed["initial"]["character_id"] = changed["terminal"]["character_id"] = "different"
