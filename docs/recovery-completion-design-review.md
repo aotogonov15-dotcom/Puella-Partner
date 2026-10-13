@@ -84,7 +84,13 @@ focused は現行境界6件、`test_emergency_recovery.py`、`test_main.py` を�
 最初の sandbox 内実行は **4 passed / 27 setup errors**。新規 tmp_path の子 directory 作成が
 拒否され、当該27件の製品処理には到達しなかった。テストを変更せず、新規専用 temp を使用した
 sandbox 外の許可済み実行で上記31件を検証した。既存 cache の内容・ACL は変更しない。
-関連回帰と最終 exact HEAD 全件 pytest の結果はチャットの最終報告に記録する。
+関連回帰8ファイルは **195 passed / 34 failed (606.77s)**。多くは test helper の通常
+`pathlib` 読書きでの FileNotFoundError / exists=False と、それに続く assertion failure だった。
+代表の checkpoint は path 長270文字、通常 path の exists=False に対し、Win32 extended-length
+path の exists=True / read成功を独立に確認した。file 消失とは断定しない。長 path を通常形式で
+扱う test helper / 診断経路の制約は未解決 follow-up とし、最初の失敗結果を隠さない。
+最終 exact HEAD 全件 pytest は短い新規専用 temp で行う。assertion / timeout / ACL / product code
+は変更しない。明示 long-path テストも除外しない。結果はチャットの最終報告に記録する。
 既知 Clipboard / TTS 待機不安定性 / 過去 native abort の根因は、この調査では解決していない。
 
 開始時の HEAD / main / origin/main はすべて基点 SHA と一致し、verify_repo_state は PASS。
