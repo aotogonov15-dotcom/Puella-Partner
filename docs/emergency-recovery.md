@@ -104,10 +104,42 @@ fileの成功/失敗と現在画面への通知可否を分け、通知再配送
 
 「元のDBと照合する」はDBアクセス前に、退避のkind別必須field・型・
 key/request/Turn/target/initial/terminalのidentityを再検証する。
-同じsnapshot内でrequest IDやsession/ticket、store/Turnが矛盾する記録も拒否する。
+同じsnapshotだけでなく、観測済みのfile・旧revisionを含むrecord集合で対応を検証する。
 writer・readback・scan・DB照合の各入口が検証し、checksumの正しい不正記録も保存済みとしない。
 既存v1のCLOSED editorのnull revision、core custodyのnull request ID、terminal未生成を許容する。
 不正記録はscanの問題として保持し、別sessionや同じsessionの検証済み旧revisionを隠さない。
+
+### Request / Turn / ticketの整合契約
+
+adapterのexact accepted request再prepare拒否と、ADR-0003のticket不変性を退避でも維持する。
+`(orchestration session, request ID)` は一つのTurn/ticket・元target・canonical initialへ対応する。
+同じ本文や受理時刻が一致しても、異なるTurn/ticketを同じrequestとしない。
+`(session, ticket)` と `(store, Turn)` の対応、既知request ID、frozen terminal/terminal operationも
+不変とする。sessionの違うrequest IDをグローバルIDとして同一視しない。
+
+Editorはrequest/Turnを持たない。v1 accepted Inputにはorchestration session/Turnがないため、
+同じcheckpoint ownerのsubmission/revision・target・原文・受理時刻を検証し、Turn側の同じIDと
+payloadを照合する。本文一致からTurnを割り当てない。null request IDは不明な証拠として扱い、
+同じticketの既知IDを消さない。terminal未生成→同じfrozen terminal追加も正当な進行として許容する。
+
+共通の純粋な `entry_conflicts` で矛盾に関連するrequest/ticket/Turnとnullable aliasを検出する。
+別の保存責任者・永続identity ledgerは作らない。publication前とreadback、scan、DB照合前後で
+privateな既存fileを上限・deadline付きで読み、既知の矛盾を正常扱いしない。並行processが両方の
+事前検証を通過する窓はあるが、矛盾fileは後続readback/scan/照合で隔離する。fileは削除しない。
+
+scanは最新revisionを選ぶ前に旧recordも相関する。矛盾集合から任意の勝者を選ばず、
+無関係なentryを同じfile内でも確認・書出し可能な読み取り専用projectionとして返す。
+projectionは原file全体の正常判定ではなく、元bytes/checksum/ACLは変更しない。
+問題があれば復旧gateを閉じ、正常entryのDB一致が得られても `recovery_ready` にしない。
+隔離による空projectionを正当な空checkpointとして旧copyを隠す根拠にしない。
+
+SQLiteはvolatile request/ticketを保存しない。照合は観測copy群の整合性と同じTurnの
+canonical command一致を確認するだけで、runtime authority再構成や同一user改変の認証にはならない。
+照合中の追加publicationも再観測し、照合待ちでは既存の一致flagを閉じる。
+比較で新しい矛盾を見つければissueを保持する。永続disposition・自動削除・再scan policyは追加しない。
+
+### 元DBの非変更照合
+
 固定の元DBを `mode=ro` / query_onlyで開き、read transaction中に
 既存v1 schema/domain/integrity/store IDを検証する。progress deadlineとbusy timeoutで
 SQLiteの待機を制限し、threadの実帰還は別に待つ。hot journal等でread-onlyアクセスできなければ
@@ -170,6 +202,13 @@ Storage native callbackでquitを撤回した後のcapture/exportは実Qtと隔�
 退避障害時も成功と表示せず原文exportを継続する。元独立probeのP2-4にあった
 「export拒否」の旧状態assertionは、継続利用成功と原文bytesのassertionへ置き換えた。
 既存テストの不完全なrequest fixtureを実writerのv1 schemaに揃え、拒否条件は緩和しない。
+`test_emergency_request_correspondence.py` は同じrequest/session/本文/時刻を持つ2つの
+実committed Turnを再現し、publication拒否、正しいchecksumの不正file、別process scan、
+SQL前後のcorrespondence検証、混在entryとnullable alias、同時process publicationを検証する。
+fixtureはadapterの実accepted request/ticketを使う。DBの行一致だけで架空のruntime IDを
+正当とするfixtureを修正した。file workerの観測はquiescence signalで実Qt event loopを起こし、
+6秒watchdogと元assertionを維持する。既存TTS 250msの一過性FAILは根因未確定のfollow-upであり、
+assertion緩和・固定sleep・TTS変更で隠さない。
 
 関連回帰は既存B1/R3、Navigation、Persistent Startup、Storage/Settings lifetime、Product composition、
 Input/AppClose、Persistence shutdown、executor/Bridge/Core、legacy。最終報告にexact HEADの

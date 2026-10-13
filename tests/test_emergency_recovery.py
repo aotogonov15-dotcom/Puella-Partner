@@ -260,8 +260,9 @@ def test_exact_db_comparison_rejects_equal_text_other_turn_and_conflicts(product
         ("turn_id", "accepted_at_us", "user_text", "user_utf8_bytes", "context_policy_version", "persona_sha256"), row[:6])))
     terminal = dict(expected_store_id=env.store.store_id, conversation_id="a"*32, character_id="test", turn_id=row[0],
         **dict(zip(("terminal_op_id", "terminal_state", "terminal_at_us", "reason_code", "assistant_text", "assistant_utf8_bytes", "context_sha256"), row[6:])))
+    ticket = intent.receipt.accepted.execution.ticket
     original = dict(key="turn:" + row[0], kind="turn", target=dict(store=env.store.store_id,character="test",conversation="a"*32),
-        request=dict(session=uuid4().hex, ticket=uuid4().hex, turn=row[0], request_id=None),
+        request=dict(session=ticket.orchestration_session_id, ticket=ticket.ticket_id, turn=row[0], request_id=None),
         user=row[2], assistant=row[10], initial=initial, terminal=terminal, state="UNKNOWN")
     assert reconcile(database, original) == "ALREADY_SAVED"
     for field in ("user_text", "persona_sha256", "accepted_at_us"):
@@ -278,12 +279,19 @@ def test_exact_db_comparison_rejects_equal_text_other_turn_and_conflicts(product
     changed["initial"]["turn_id"] = changed["terminal"]["turn_id"] = "f"*32
     changed["request"]["turn"] = "f"*32
     changed["key"] = "turn:" + "f"*32
+    changed["request"]["ticket"] = uuid4().hex  # absent Turn has its own ticket, never retarget an old one
+    changed["terminal"]["terminal_op_id"] = uuid4().hex
     assert reconcile(database, changed) == "ABSENT"
     changed = deepcopy(original)
     changed["target"]["character"] = changed["initial"]["character_id"] = changed["terminal"]["character_id"] = "different"
+    changed["initial"]["turn_id"] = changed["terminal"]["turn_id"] = changed["request"]["turn"] = "f"*32
+    changed["key"] = "turn:" + "f"*32
+    changed["request"]["ticket"] = uuid4().hex
+    changed["terminal"]["terminal_op_id"] = uuid4().hex
     assert reconcile(database, changed) == "TARGET_MISMATCH"
     changed = deepcopy(original)
     changed["target"]["store"] = changed["initial"]["expected_store_id"] = changed["terminal"]["expected_store_id"] = "f"*32
+    changed["request"]["session"] = changed["request"]["ticket"] = uuid4().hex
     assert reconcile(database, changed) == "UNAVAILABLE"
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT count(*) FROM turns").fetchone() == (1,)

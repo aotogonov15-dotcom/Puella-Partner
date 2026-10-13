@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from shiboken6 import isValid
 
-from app.services.emergency_files import EmergencyFiles, PublicationSuperseded, encode, export_body, reconcile, validate_entries
+from app.services.emergency_files import EmergencyFiles, PublicationSuperseded, encode, export_body, reconcile_groups, validate_entries
 
 
 def command_value(command):
@@ -304,16 +304,11 @@ class EmergencyBackup(QObject):
                             export_body(*data)
                         elif kind == "reconcile":
                             deadline = monotonic() + 5
-                            comparisons = []
-                            for entries in data:
-                                try:
-                                    validate_entries(entries)
-                                except Exception:
-                                    comparisons.extend("UNAVAILABLE" for _entry in entries)
-                                    continue  # one invalid snapshot cannot label another copy
-                                comparisons.extend(reconcile(self._database, entry, batch_deadline=deadline)
-                                                   for entry in entries)
-                            result = tuple(comparisons)
+                            conflicts = []
+                            results = reconcile_groups(self._database, data,
+                                files=EmergencyFiles(self._files_root), batch_deadline=deadline,
+                                on_conflicts=conflicts.append)
+                            result = (results, max(conflicts, default=0))
                         success = True
                     except Exception:
                         pass  # body/paths/raw exceptions never go to logs
@@ -385,11 +380,15 @@ class EmergencyBackup(QObject):
             return
         # Freeze each file's evidence separately. Revalidate at the DB boundary;
         # corruption in one copy must not suppress a valid independent copy.
-        entries = json.loads(encode([snapshot["entries"] for _path, snapshot in self.recovery]))
+        self._db_matches = False  # pending verification is never a saved-state proof
+        entries = json.loads(encode([(snapshot["session"], snapshot["entries"])
+                                     for _path, snapshot in self.recovery]))
         self.compare_button.setEnabled(False)
-        def complete(success, results):
+        def complete(success, observation):
             if not isValid(self.recovery_label):
                 return
+            results, conflicts = observation if success else ((), 0)
+            self.scan_issues = max(self.scan_issues, conflicts)
             labels = {"ALREADY_SAVED": "同じTurnのDB保存を確認（再送不要）", "DRAFT": "未送信本文（書出し可能）",
                 "ABSENT": "Turn不在（再書込みは未許可）", "PENDING": "DB保存途中（自動retry禁止）",
                 "CONFLICT": "本文・操作identity不一致", "TARGET_MISMATCH": "元の会話が不一致・不在",

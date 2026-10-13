@@ -145,8 +145,9 @@ class EmergencyFiles:
                 or type(revision) is not int or not 1 <= revision < 10**16
                 or type(entries) is not list or len(entries) > 256):
             raise ValueError("invalid checkpoint publication")
-        validate_entries(entries)
+        validate_entries(entries, checkpoint_session=session)
         self.prepare()
+        self._check_correspondence(session, entries)
         payload = {"type": "puella-emergency", "version": 1, "session": session,
                    "revision": revision, "entries": entries}
         raw = encode(payload)
@@ -196,6 +197,13 @@ class EmergencyFiles:
         return final
 
     def read(self, path):
+        value = self._read_payload(path)
+        validate_entries(value["entries"], checkpoint_session=value["session"])
+        self._check_correspondence(value["session"], value["entries"])
+        return value
+
+    def _read_payload(self, path):
+        """Structural/byte evidence only; correspondence requires the record set."""
         if path.parent != self.root or not NAME.fullmatch(path.name):
             raise ValueError("checkpoint name invalid")
         self.privacy.check(self.root, directory=True)
@@ -213,36 +221,75 @@ class EmergencyFiles:
                 or value["revision"] != int(match[2]) or type(value["entries"]) is not list
                 or len(value["entries"]) > 256):
             raise ValueError("checkpoint format invalid")
-        validate_entries(value["entries"])
+        for entry in value["entries"]:
+            validate_entry(entry)
         return value
 
-    def scan(self, current_session):
-        self.prepare()
-        latest, issues = {}, 0
+    def identity_context(self, *, deadline=None):
+        """Bounded, read-only inventory. Never create/repair/delete source data."""
+        self.privacy.check(self.root, directory=True)
+        records, issues, complete = [], 0, True
         total = 0
-        deadline = monotonic() + 5
+        deadline = min(monotonic() + 5, deadline) if deadline is not None else monotonic() + 5
         with os.scandir(_native_path(self.root)) as listing:
             for index, item in enumerate(listing):
-                total += item.stat(follow_symlinks=False).st_size
-                if index >= MAX_FILES or total > MAX_TOTAL or monotonic() > deadline:
+                if index >= MAX_FILES or monotonic() > deadline:
                     issues += 1
+                    complete = False
+                    break
+                try:
+                    total += item.stat(follow_symlinks=False).st_size
+                except OSError:
+                    issues += 1
+                    continue
+                if total > MAX_TOTAL:
+                    issues += 1
+                    complete = False
                     break
                 match = NAME.fullmatch(item.name)
                 if not match:
                     issues += 1  # preserve unknown/partial/old artifacts, no auto deletion
                     continue
-                if match[1] == current_session:
-                    continue
                 try:
                     path = self.root / item.name
-                    value = self.read(path)
-                    prior = latest.get(match[1])
-                    if prior is None or value["revision"] > prior[1]["revision"]:
-                        latest[match[1]] = (path, value)
-                    elif value["revision"] == prior[1]["revision"] and value != prior[1]:
-                        issues += 1
+                    records.append((path, self._read_payload(path)))
                 except Exception:
                     issues += 1
+        return tuple(records), issues, complete
+
+    def _check_correspondence(self, session, entries):
+        if not any(e["kind"] == "turn" or e["state"] == "ACCEPTED_WAIT" for e in entries):
+            return
+        records, _issues, complete = self.identity_context()
+        if not complete:
+            raise OSError("recovery identity observation incomplete")
+        groups = [(v["session"], v["entries"]) for _p, v in records]
+        candidate = len(groups)
+        groups.append((session, entries))
+        if any(group == candidate for group, _entry in entry_conflicts(groups)):
+            raise ValueError("conflicting recovery correspondence")
+
+    def scan(self, current_session):
+        self.prepare()
+        records, issues, _complete = self.identity_context()
+        bad = entry_conflicts([(v["session"], v["entries"]) for _p, v in records])
+        latest = {}
+        for group, (path, value) in enumerate(records):
+            rejected = {index for g, index in bad if g == group}
+            if rejected:
+                issues += 1
+                # A recovery projection of individually verified, unrelated
+                # entries; the original immutable file is never rewritten.
+                value = dict(value, entries=[e for i, e in enumerate(value["entries"]) if i not in rejected])
+                if not value["entries"]:
+                    continue  # quarantine is not an authoritative empty checkpoint
+            if value["session"] == current_session:
+                continue
+            prior = latest.get(value["session"])
+            if prior is None or value["revision"] > prior[1]["revision"]:
+                latest[value["session"]] = (path, value)
+            elif value["revision"] == prior[1]["revision"] and value != prior[1]:
+                issues += 1
         result, entries = [], 0
         for path, value in latest.values():
             if not value["entries"]:
@@ -255,32 +302,82 @@ class EmergencyFiles:
         return tuple(result), issues
 
 
-def validate_entries(entries):
-    requests, tickets, turns = {}, {}, {}
-    for entry in entries:
-        validate_entry(entry)
-        request, target = entry["request"], entry["target"]
-        request_key = request.get("request_id")
-        if request_key is not None:
-            signature = (target, entry["user"], entry["initial"]["accepted_at_us"]
-                         if entry["kind"] == "turn" else request["accepted_at_us"])
-            if request_key in requests and requests[request_key] != signature:
-                raise ValueError("conflicting recovery request")
-            requests[request_key] = signature
-        if entry["kind"] == "turn":
-            ticket_key = (request["session"], request["ticket"])
-            signature = (target, request["turn"], request_key, entry["initial"], entry["terminal"])
-            turn_key = (target["store"], request["turn"])
-            if ((ticket_key in tickets and tickets[ticket_key] != signature)
-                    or (turn_key in turns and turns[turn_key] != (ticket_key, signature))):
-                raise ValueError("conflicting recovery Turn")
-            tickets[ticket_key] = signature
-            turns[turn_key] = (ticket_key, signature)
+def entry_conflicts(groups):
+    """Pure correspondence check, scoped IDs and optional historical evidence.
+
+    Return affected (group, entry) coordinates, including nullable aliases of
+    disputed identities. This is evidence validation, never a persistence owner.
+    """
+    claims, payloads, bad = {}, {}, set()
+    def claim(key, value, coordinate):
+        claims.setdefault(key, {}).setdefault(encode(value), set()).add(coordinate)
+    for group, (checkpoint_session, entries) in enumerate(groups):
+        for index, entry in enumerate(entries):
+            coordinate = (group, index)
+            try:
+                validate_entry(entry)
+            except Exception:
+                bad.add(coordinate)
+                continue
+            request, kind = entry["request"], entry["kind"]
+            request_id = request.get("request_id")
+            if request_id is not None:
+                accepted = entry["initial"]["accepted_at_us"] if kind == "turn" else request["accepted_at_us"]
+                payloads.setdefault((checkpoint_session, request_id), []).append(
+                    (coordinate, kind, encode((entry["target"], entry["user"], accepted))))
+            if kind == "input" and request_id is not None:
+                claim(("input", checkpoint_session, request_id),
+                      (request["submission"], request["revision"], entry["target"], entry["user"], accepted), coordinate)
+            if kind != "turn":
+                continue
+            session, ticket, turn = request["session"], request["ticket"], request["turn"]
+            initial = entry["initial"]
+            claim(("ticket", session, ticket), initial, coordinate)
+            claim(("turn", entry["target"]["store"], turn), (session, ticket, initial), coordinate)
+            if request_id is not None:
+                claim(("request", session, request_id), (ticket, turn, initial), coordinate)
+                claim(("ticket-request", session, ticket), request_id, coordinate)
+            if entry["terminal"] is not None:
+                claim(("terminal", entry["target"]["store"], turn), entry["terminal"], coordinate)
+                claim(("terminal-op", entry["target"]["store"], entry["terminal"]["terminal_op_id"]),
+                      entry["terminal"], coordinate)
+    # v1 accepted input has no orchestration session or Turn. Its payload may
+    # corroborate a Turn in the same checkpoint owner, never invent that Turn.
+    for (session, request_id), values in payloads.items():
+        if any(kind == "input" for _coordinate, kind, _value in values):
+            for coordinate, _kind, value in values:
+                claim(("input-payload", session, request_id), value.hex(), coordinate)
+    links = {}
+    for values in claims.values():
+        coordinates = set().union(*values.values())
+        if len(values) > 1:
+            bad.update(coordinates)
+        for coordinate in coordinates:
+            links.setdefault(coordinate, []).append(coordinates)
+    pending, visited = list(bad), set()
+    while pending:
+        for related in links.get(pending.pop(), ()):
+            identity = id(related)
+            if identity in visited:
+                continue
+            visited.add(identity)  # each identity relation is expanded once
+            added = related - bad
+            bad.update(added)
+            pending.extend(added)
+    return bad
+
+
+def validate_entries(entries, *, checkpoint_session=None):
+    if type(entries) is not list or len(entries) > 256:
+        raise ValueError("invalid recovery entries")
+    if entry_conflicts([(checkpoint_session, entries)]):
+        raise ValueError("conflicting recovery correspondence")
 
 
 def validate_entry(entry):
     keys = {"key", "kind", "target", "request", "user", "assistant", "initial", "terminal", "state"}
     if (type(entry) is not dict or set(entry) != keys or type(entry["key"]) is not str
+            or type(entry["kind"]) is not str or type(entry["state"]) is not str
             or entry["kind"] not in ("editor", "input", "turn") or type(entry["user"]) is not str
             or (entry["assistant"] is not None and type(entry["assistant"]) is not str)
             or type(entry["request"]) is not dict
@@ -369,9 +466,61 @@ def _command_fields(value, command_type):
         raise ValueError("invalid recovery command fields")
 
 
+def _database_identity_context(database, deadline):
+    # Same fixed sibling namespace as ConversationStore.emergency_location.
+    # JSON cannot choose either the DB or its peer evidence directory.
+    root = Path(database).parent.parent.parent / "PuellaPartnerEmergency"
+    if not Path(_native_path(root)).exists():
+        return (), True
+    records, _issues, complete = EmergencyFiles(root).identity_context(deadline=deadline)
+    return [(v["session"], v["entries"]) for _p, v in records], complete
+
+
+def reconcile_groups(database, groups, *, files=None, batch_deadline=None, on_conflicts=None):
+    """Check correspondence before/after read-only DB comparison, per entry."""
+    deadline = batch_deadline if batch_deadline is not None else monotonic() + 5
+    def observe():
+        if files is None:
+            return _database_identity_context(database, deadline)
+        records, _issues, complete = files.identity_context(deadline=deadline)
+        return [(v["session"], v["entries"]) for _p, v in records], complete
+    peers, complete = observe()
+    bad = entry_conflicts(groups + list(peers))
+    if on_conflicts is not None:
+        on_conflicts(len({g for g, _i in bad}))
+    results = ["UNAVAILABLE" if not complete or (g, i) in bad else
+               _reconcile_validated(database, entry, batch_deadline=deadline)
+               for g, (_session, entries) in enumerate(groups) for i, entry in enumerate(entries)]
+    peers, complete = observe()  # incorporate publication arriving during SQL reads
+    bad = entry_conflicts(groups + list(peers))
+    if on_conflicts is not None:
+        on_conflicts(len({g for g, _i in bad}))
+    return tuple("UNAVAILABLE" if not complete or (g, i) in bad else result
+                 for (g, i), result in zip(
+                     ((g, i) for g, (_s, entries) in enumerate(groups) for i in range(len(entries))), results))
+
+
 def reconcile(database, entry, *, batch_deadline=None):
-    """Bounded read-only comparison, never UNKNOWN retry or runtime settlement."""
+    """Bounded read-only single-entry comparison with existing peer evidence."""
     validate_entry(entry)
+    deadline = batch_deadline if batch_deadline is not None else monotonic() + 5
+    try:
+        peers, complete = _database_identity_context(database, deadline)
+        if not complete:
+            return "UNAVAILABLE"
+        if (0, 0) in entry_conflicts([(None, [entry])] + list(peers)):
+            return "CONFLICT"
+        result = _reconcile_validated(database, entry, batch_deadline=deadline)
+        peers, complete = _database_identity_context(database, deadline)
+        if not complete:
+            return "UNAVAILABLE"
+        return "CONFLICT" if (0, 0) in entry_conflicts([(None, [entry])] + list(peers)) else result
+    except Exception:
+        return "UNAVAILABLE"
+
+
+def _reconcile_validated(database, entry, *, batch_deadline=None):
+    """No write/retry authority; called only after correspondence validation."""
     if entry["target"] is None:
         return "UNTARGETED"
     deadline = min(monotonic() + 2, batch_deadline) if batch_deadline is not None else monotonic() + 2

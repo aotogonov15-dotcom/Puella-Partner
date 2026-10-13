@@ -11,6 +11,7 @@ from threading import Event
 from uuid import uuid4
 import pytest
 from PySide6.QtTest import QTest
+from PySide6.QtCore import QEventLoop, QTimer
 from conftest import qapp, stop_receipt_polling_at_teardown
 from test_product_composition import product, select, send, wait_for, CID
 from app.services.emergency_files import EmergencyFiles, reconcile, validate_entry
@@ -22,14 +23,42 @@ def draft(text='synthetic-original'):
     return dict(key='editor:1',kind='editor',target=None,request={'revision':1},user=text,assistant=None,initial=None,terminal=None,state='UNSENT')
 
 
-def saved_entry(env):
-    intent=send(env,'synthetic identity original')
+def wait_for_backup(env, predicate):
+    """Actual Qt idle loop, exact duties; same six-second test watchdog.
+
+    QTest.qWait's busy native loop can starve Python file workers while they
+    validate multiple records. Production app.exec() gives those workers time.
+    """
+    if predicate():
+        return
+    loop, timer = QEventLoop(), QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    def check():
+        if predicate():
+            loop.quit()
+    def wake():
+        QTimer.singleShot(0, loop, check)  # observe outside the owner callback frame
+    env.window.chat_quiescence_changed.connect(wake)
+    try:
+        timer.start(6000)
+        loop.exec()
+    finally:
+        timer.stop()
+        env.window.chat_quiescence_changed.disconnect(wake)
+    assert predicate(), 'product progress did not complete'
+
+
+def saved_entry(env, text='synthetic identity original'):
+    intent=send(env,text)
     wait_for(lambda: intent.receipt.accepted.execution is not None and intent.receipt.accepted.execution.retired)
+    accepted = intent.receipt.accepted
+    ticket = accepted.execution.ticket
     with sqlite3.connect(env.store.storage_location) as db:
-        row=db.execute('SELECT turn_id,accepted_at_us,user_text,user_utf8_bytes,context_policy_version,persona_sha256,terminal_op_id,status,terminal_at_us,reason_code,assistant_text,assistant_utf8_bytes,context_sha256 FROM turns').fetchone()
+        row=db.execute('SELECT turn_id,accepted_at_us,user_text,user_utf8_bytes,context_policy_version,persona_sha256,terminal_op_id,status,terminal_at_us,reason_code,assistant_text,assistant_utf8_bytes,context_sha256 FROM turns WHERE turn_id=?', (ticket.turn_id.value,)).fetchone()
     initial=dict(expected_store_id=env.store.store_id,conversation_id=CID.value,character_id='test',**dict(zip(('turn_id','accepted_at_us','user_text','user_utf8_bytes','context_policy_version','persona_sha256'),row[:6])))
     terminal=dict(expected_store_id=env.store.store_id,conversation_id=CID.value,character_id='test',turn_id=row[0],**dict(zip(('terminal_op_id','terminal_state','terminal_at_us','reason_code','assistant_text','assistant_utf8_bytes','context_sha256'),row[6:])))
-    return dict(key='turn:'+row[0],kind='turn',target=dict(store=env.store.store_id,character='test',conversation=CID.value),request=dict(session=uuid4().hex,ticket=uuid4().hex,turn=row[0],request_id='synthetic-request'),user=row[2],assistant=row[10],initial=initial,terminal=terminal,state='UNKNOWN')
+    return dict(key='turn:'+row[0],kind='turn',target=dict(store=env.store.store_id,character='test',conversation=CID.value),request=dict(session=ticket.orchestration_session_id,ticket=ticket.ticket_id,turn=row[0],request_id=accepted.request.request_id),user=row[2],assistant=row[10],initial=initial,terminal=terminal,state='UNKNOWN')
 
 
 def test_observation_failure_must_not_publish_queued_empty_checkpoint(product,monkeypatch):
@@ -436,22 +465,23 @@ def test_export_notification_return_loss_then_body_switch_does_not_rewrite(produ
 def test_db_comparison_revalidates_each_frozen_snapshot_without_poisoning_valid_copy(product, conflict):
     env = product(); select(env); b = env.p.emergency
     e = saved_entry(env)
+    disputed = saved_entry(env, 'synthetic independent disputed request') if conflict == 'cross_ticket' else e
     files = EmergencyFiles(b._files_root)
     first = files.publish(uuid4().hex, 1, [e])
-    second = files.publish(uuid4().hex, 1, [e])
+    second = files.publish(uuid4().hex, 1, [disputed])
     good, bad = files.read(first), files.read(second)
     if conflict == 'request_turn':
         bad['entries'][0]['request']['turn'] = 'f'*32
     else:
-        other = copy.deepcopy(e); other['request']['ticket'] = uuid4().hex
+        other = copy.deepcopy(disputed); other['request']['ticket'] = uuid4().hex
         bad['entries'].append(other)
         validate_entry(other)
     b.recovery = ((first, good), (second, bad))
     b.show_recovery(); b.compare_recovery()
     good['entries'][0]['request']['turn'] = 'e'*32  # GUI copy changed after enqueue
-    wait_for(lambda: b.settled and b.comparison_results)
+    wait_for_backup(env, lambda: b.settled and b.comparison_results)
     assert b.comparison_results == ('ALREADY_SAVED',) + ('UNAVAILABLE',) * len(bad['entries'])
     assert not b.recovery_ready and not b._db_matches
     assert reconcile(env.store.storage_location, files.read(first)['entries'][0]) == 'ALREADY_SAVED'
     with sqlite3.connect(env.store.storage_location) as db:
-        assert db.execute('SELECT count(*) FROM turns').fetchone() == (1,)
+        assert db.execute('SELECT count(*) FROM turns').fetchone() == (2 if conflict == 'cross_ticket' else 1,)
