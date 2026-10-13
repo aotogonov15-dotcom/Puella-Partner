@@ -134,7 +134,8 @@ def operate(backup, refs, action, *, automatic=False, progress=None, certificati
                     operation = RecoveryAction.INTERRUPT
             if prior is not None and prior["state"] in FINAL:
                 operation = (RecoveryAction.CHECK_INTERRUPTION if prior["state"] == "ABANDONED" and prior["interruption"] is not None else RecoveryAction.CHECK)
-            record = backup.product.core.prepare_recovery(operation, entry, source_entry=source)
+            record = backup.product.core.prepare_recovery(operation, entry, source_entry=source,
+                source_key=state_key(path, source))
             try:
                 backup.product.core.seal_recovery(record, files, path, source)
             except BaseException:

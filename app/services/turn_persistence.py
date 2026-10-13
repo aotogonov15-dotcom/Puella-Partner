@@ -420,7 +420,7 @@ class TurnPersistenceOwner:
                 return dict(order, materialization="CONFIRMED" if record.initial.confirmed else "PROVEN_NONCOMMIT" if noncommit else "UNCONFIRMED")
         return None
 
-    def prepare_recovery(self, action, entry, store=None, *, source_entry=None):
+    def prepare_recovery(self, action, entry, store=None, *, source_entry=None, source_key=None):
         """Register a historical duty without reconstructing a runtime ticket."""
         from app.services.emergency_files import encode, initial_command, terminal_command
         with self._lock:
@@ -442,11 +442,12 @@ class TurnPersistenceOwner:
             from hashlib import sha256
             source_digest = sha256(encode(source_entry or entry)).hexdigest()
             for pending in self._recovery_records.values():
-                if not pending["done"] and pending["submission"].entry_digest == source_digest:
+                if (not pending["done"] and pending["submission"].entry_digest == source_digest
+                        and (source_key is None or pending.get("source_key") == source_key)):
                     if pending["submission"].action is action or action is RecoveryAction.CHECK:
                         return pending
                     raise ValueError("another operation owns this recovery source")
-            key = (action, source_digest)
+            key = (action, source_key or source_digest)
             prior = self._recovery_records.get(key)
             if prior is not None and not prior["done"]:
                 return prior
@@ -463,7 +464,7 @@ class TurnPersistenceOwner:
                     and old.recovery_terminal == (terminal_command(entry["terminal"]) if entry["terminal"] is not None else None)
                     and any(data.ticket is old.ticket and data.initial_command == initial_command(entry["initial"])
                             for recipient in self._data_owners for data in recipient.retained_data()))
-            record = dict(submission=submission, store=store, token=token, live=live, done=False)
+            record = dict(submission=submission, store=store, token=token, live=live, done=False, source_key=source_key)
             self._recovery_records[key] = record
             self._stores.add(store)
             _advance_generation_locked(self)
@@ -482,7 +483,7 @@ class TurnPersistenceOwner:
     def seal_recovery(self, record, files, path, source_entry):
         """Require a fresh, complete source under EmergencyFiles' process lock."""
         from app.services.emergency_files import encode
-        from app.services.emergency_disposition import file_mutex
+        from app.services.emergency_disposition import file_mutex, state_key
         with file_mutex(files):
             actual = files.read(path)
             context = files.identity_context()
@@ -491,9 +492,13 @@ class TurnPersistenceOwner:
                     or encode(source_entry) != record["submission"].source_payload):
                 raise ValueError("recovery source unavailable or changed")
             with self._lock:
+                key = state_key(path, source_entry)
+                if record.get("source_key") not in (None, key):
+                    raise ValueError("recovery source scope changed")
                 if self._shutdown or self._closed:
                     raise PersistenceAdmissionClosed("recovery after AppClose prohibited")
                 record["submission"].source_authorization = record["token"]
+                record["source_key"] = key
                 record["source_session"] = actual["session"]
 
     def submit_recovery(self, record):
@@ -588,7 +593,8 @@ class TurnPersistenceOwner:
                 return None
             result = record["store"].collect_recovery(record["submission"], record["token"])
             proof = record.get("disposition")
-            if proof is None or proof["entry_digest"] != result.entry_digest:
+            if (proof is None or proof["entry_digest"] != result.entry_digest
+                    or proof["key"] != record.get("source_key")):
                 return None
             source = json.loads(record["submission"].source_payload)
             if proof["entry_digest"] != entry_digest(source) or proof["target"] != source["target"]:

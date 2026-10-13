@@ -61,12 +61,16 @@ PENDING不在、通常READY、新しいBinding/Navigation/history、AppClose未�
 操作refsは同意時に固定し、scanの有効projection全体のcoverageと全historical fileのdigest、
 最終disposition世代をcertificateへ対応付ける。旧refsで追加copyを網羅できなければREADYへ昇格せず、
 元の成功結果を保持したまま再scan・CHECKへ進む。追加copyへwrite/断念同意を拡張しない。
+return lossの未完recordもsource file名/entry digestのkeyに固定する。同じpayloadの別revision/copyへ
+旧RESTORE/ABANDON結果を転用せず、durable dispositionのkeyをexact handoffで照合する。
 handoff後とStore OPEN_NORMALで現在性を再検証し、Storeには既存Ownerが封印したinventory capabilityを要する。
 READYの表示は送信permitではない。明示送信はexact InputIntentを保持して非同期確認し、既存file workerが
 共通process mutex内でcertificateを照合する。GUIはEventをnonblockingに読み、同じintentの正式受理・
 Binding/registry/core/Store guard内のpure publicationまでfile workerが排他を保持する。
 受付前のpublicationは再照合で拒否され、受付後のpublicationは次の送信で再照合する。
 scan/action世代変更、AppClose、通知return lossは古いpermitを再利用しない。GUIでfile I/O/排他待ちは行わない。
+非同期受付中も元Navigation/viewのgeneration・revision・selection/activation/historyをpure guardで照合する。
+同じBindingでもviewが更新されれば旧クリックは受理しない。確認objectだけの同世代refreshは更新と区別する。
 この待機中のfile worker、Input receipt/ack、原文は従来のAppClose barrierへ残る。
 「元の会話を開く」は通常Navigationを使い、次の会話contextを保存履歴から組み直す。
 

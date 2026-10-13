@@ -204,7 +204,9 @@ def test_alias_abandon_next_start_allows_real_continuation_and_qt_close(backend,
     assert resumed.p.binding.selection.conversation.conversation_id == CID
     resumed.window.message_input.setText("synthetic continued after interruption")
     resumed.window.send_current_message()
-    wait_for(lambda: len(resumed.provider.calls) == 1 and not resumed.p.adapter.observe_shutdown().progress_pending)
+    wait_for(lambda: len(resumed.provider.calls) == 1 and len(db_turns(resumed)) == 2
+        and db_turns(resumed)[1][2] == "SUCCEEDED" and not resumed.p.core.observe().unresolved_logical_tickets
+        and not resumed.p.adapter.observe_shutdown().progress_pending)
     rows = db_turns(resumed)
     assert len(rows) == 2 and rows[0][1:3] == (1, "INTERRUPTED") and rows[1][1:3] == (2, "SUCCEEDED")
     assert resumed.provider.calls[0].historical_pairs == ()
@@ -264,7 +266,9 @@ def test_send_lease_serializes_peer_publication_until_formal_input_acceptance(ba
         assert child.returncode == 0, error
         assert json.loads(output)["published"]
         assert intent.receipt.disposition is InputDisposition.ACCEPTED
-        wait_for(lambda: len(ui.provider.calls) == 1 and not ui.p.adapter.observe_shutdown().progress_pending)
+        wait_for(lambda: len(ui.provider.calls) == 1 and len(db_turns(ui)) == 2
+            and db_turns(ui)[1][2] == "SUCCEEDED" and not ui.p.core.observe().unresolved_logical_tickets
+            and not ui.p.adapter.observe_shutdown().progress_pending)
         assert len(db_turns(ui)) == 2
         # The next explicit send must see the newly published responsibility.
         ui.window.message_input.setText("synthetic second blocked send")
@@ -278,7 +282,7 @@ def test_send_lease_serializes_peer_publication_until_formal_input_acceptance(ba
         child.communicate(timeout=15)
 
 
-@pytest.mark.parametrize("fence", ["rescan", "close"])
+@pytest.mark.parametrize("fence", ["rescan", "close", "view"])
 def test_admission_ready_notification_cannot_outlive_generation_or_appclose(backend, startup_product, monkeypatch, fence):
     env = backend
     ui = restored_product(env, startup_product)
@@ -299,10 +303,16 @@ def test_admission_ready_notification_cannot_outlive_generation_or_appclose(back
     wait_for(entered.is_set)
     assert intent.receipt is None
     if fence == "rescan": emergency.rescan()
-    else:
+    elif fence == "close":
         ui.window.message_input.clear()
         ui.close.request_close()
         assert not ui.quit_calls and not ui.root.qt_disposed and not emergency.settled
+    else:
+        selected = ui.p.binding.selection
+        old_revision = ui.s._view_revision
+        ui.s.stack.setCurrentWidget(ui.s.panel)
+        ui.s.reconcile_navigation()
+        assert ui.p.binding.selection is selected and ui.s._view_revision != old_revision
     release.set()
     wait_for(lambda: intent.receipt is not None)
     assert intent.receipt.disposition is InputDisposition.REJECTED and not ui.provider.calls
@@ -428,3 +438,57 @@ def test_resolved_copy_prune_retains_frozen_interruption_identity(backend, monke
     assert removed == (Path(refs[0][0]).name,)
     assert snapshot(env) == before and next(iter(interruption_records(env.files).values())) == frozen
     assert env.files.identity_context().observation.complete
+
+
+def test_lost_abandon_result_does_not_authorize_identical_additional_copy(backend, monkeypatch):
+    env = backend
+    env.initial_write()
+    original = publish(env)
+    initialize = EmergencyFiles.__init__
+    lost = []
+    def init(files, *args, **kwargs):
+        initialize(files, *args, **kwargs)
+        def hook(event):
+            if event == "after_disposition_publish" and not lost:
+                lost.append(True)
+                raise OSError("synthetic disposition return loss")
+        files.hook = hook
+    monkeypatch.setattr(EmergencyFiles, "__init__", init)
+    with pytest.raises(OSError): operate(env.backup, original, A.ABANDON)
+    old_record = next(r for r in env.core._recovery_records.values() if not r["done"])
+    assert old_record["submission"].result.code == "ABANDON_AUTHORIZED"
+    added = publish(env, revision=2)  # identical body/target/Turn, different source generation
+    outcomes = operate(env.backup, added, A.CHECK, automatic=True)
+    assert outcomes[0][0] is not old_record and outcomes[0][0]["submission"].action is A.CHECK
+    assert outcomes[0][1].code == "PENDING" and outcomes[0][3] == "NEEDS_REVIEW"
+    assert env.core.finish_recovery(outcomes[0][0], disposition_confirmed=True)
+    states = state_records(env.files)
+    assert states[state_key(Path(original[0][0]), original[0][1])]["state"] == "ABANDON_AUTHORIZED"
+    assert states[state_key(Path(added[0][0]), added[0][1])]["state"] == "NEEDS_REVIEW"
+    assert not old_record["done"]
+    # Only exact old consent recovers the old return. New copy needs a new user action.
+    run(env, original, A.ABANDON)
+    assert old_record["done"]
+    run(env, added, A.ABANDON)
+    assert len(interruption_records(env.files)) == 1
+    restart(env)
+    assert all(s == "ABANDONED" for _, _, s in run(env, original + added, A.CHECK, automatic=True))
+
+
+def test_other_copy_disposition_cannot_finish_original_source_handoff(backend):
+    env = backend
+    env.initial_write()
+    original = publish(env)
+    outcomes = operate(env.backup, original, A.ABANDON)
+    record = outcomes[0][0]
+    old_proof = record["disposition"]
+    added = publish(env, revision=2)
+    other_proof = publish_disposition(env.files, Path(added[0][0]), added[0][1], "ABANDON_AUTHORIZED",
+        expected_generation=0, interruption=old_proof["interruption"], authorized_session=env.backup.session)
+    record["disposition"] = other_proof  # synthetic misrouted durable readback
+    assert not env.core.finish_recovery(record, disposition_confirmed=True)
+    assert not record["done"] and env.core.observe().unresolved_logical_tickets == 1
+    assert record["submission"].source_payload
+    record["disposition"] = old_proof
+    assert env.core.finish_recovery(record, disposition_confirmed=True)
+    assert env.core.observe().unresolved_logical_tickets == 0

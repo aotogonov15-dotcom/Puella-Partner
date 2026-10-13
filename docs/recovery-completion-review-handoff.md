@@ -11,6 +11,10 @@ READYを判定していた。refs coverage・全historical file digest・最終d
 導入し、handoff後/Store OPEN_NORMALで再照合する。明示sendは同じ既存file workerが共通mutex内で
 新照合し、exact InputIntentの正式receipt publicationまでmutexを保持する。GUIはEventを読み、
 Input/Binding/registry/core/Storeの既存pure guardで受理する。追加copyは再scan/CHECKし、旧同意へ含めない。
+未完recordの再取得はsource file/entry digestのkeyへ固定する。旧断念結果のreturn loss後に同じpayloadの
+追加revisionが到着しても、追加copyのCHECKへABANDON結果を合流させない。handoffもdisposition keyを照合する。
+非同期sendには元Navigation/viewのgeneration・revision・selection/activation/historyを保持する。
+同じBindingのまま実Qt viewが更新されても旧クリックを受理せず、unchanged confirmation refreshとは区別する。
 
 原因B: source別dispositionごとにinterruption ID/timeを生成していた。元Store/Character/Conversation/Turnと
 元initial/requestのdigestに結び付けたprivate `.interruptions`へ先に不変commandを保存する。

@@ -740,10 +740,23 @@ class EmergencyBackup(QObject):
 
     def admission_current(self, intent):
         lease = self._admission_lease
-        return bool(lease is not None and lease["intent"] is intent and lease["ready"].is_set()
+        if lease is None: return False
+        startup, view = lease["startup"], lease["view"]
+        current = startup._view_confirmation if startup is not None else None
+        # Pure values only: this runs inside the existing Store admission lock.
+        # An unchanged view may refresh its confirmation object on a progress
+        # tick; generation/revision/history and exact bindings must still match.
+        view_current = startup is None or (view is not None and current is not None
+            and startup._ready and not startup._closing and not startup._effect_depth
+            and startup._generation == view.effect.generation and startup._view_revision == view.view_revision
+            and current.effect.generation == view.effect.generation
+            and current.effect.navigation is view.effect.navigation and current.effect.binding == view.effect.binding
+            and current.view_revision == view.view_revision and current.selection is view.selection
+            and current.activation is view.activation and current.history is view.history)
+        return bool(lease["intent"] is intent and lease["ready"].is_set()
             and lease["valid"] and not lease["done"].is_set() and not self.product.core._shutdown
             and lease["epoch"] == (self._scan_epoch, self._action_epoch)
-            and self.recovery_ready)
+            and self.recovery_ready and view_current)
 
     def request_admission(self, intent):
         """Freeze a user send; approval is consumed by exact Input publication."""
@@ -753,8 +766,12 @@ class EmergencyBackup(QObject):
         if prior is not None and prior["intent"] is intent and not prior["done"].is_set():
             return False if prior["ready"].is_set() else None
         if self._closing() or not self.recovery_ready or prior is not None and not prior["done"].is_set(): return False
+        startup = getattr(self.window, "persistent_startup", None)
+        view = startup.capture_send_view() if startup is not None else None
+        if startup is not None and view is None: return False
         lease = dict(intent=intent, ready=Event(), done=Event(), valid=False,
             refs=self._source_refs(False), certificate=self._certificate,
+            startup=startup, view=view,
             epoch=(self._scan_epoch, self._action_epoch))
         self._admission_lease = lease
         def complete(success, result):
