@@ -72,6 +72,17 @@ scan/action世代変更、AppClose、通知return lossは古いpermitを再利�
 非同期受付中も元Navigation/viewのgeneration・revision・selection/activation/historyをpure guardで照合する。
 同じBindingでもviewが更新されれば旧クリックは受理しない。確認objectだけの同世代refreshは更新と区別する。
 この待機中のfile worker、Input receipt/ack、原文は従来のAppClose barrierへ残る。
+非同期受付leaseの予約と実queueへの登録は別事実である。既存EmergencyBackupがGUI owner threadで
+実jobと登録証拠を公開し、enqueueの戻り値・例外の後にその証拠とexact queueを照合する。
+実jobが登録されなかった場合だけleaseを終結し、InputAdmissionOwnerがcanonical REJECTEDを公開する。
+本文・revision・元selection/activationは維持し、queue解消後の明示送信で新intentを捕捉する。
+受理済みjobのreturn lossでは同じlease/jobを継続し、同期再入で公開済みのInput receiptを上書きしない。
+正式Input receiptがまだない例外/IN_PROGRESSではfile workerのdoneを解放せず、同じintentの確定を待つ。
+receipt確定、workerの実帰還、completion通知の受領を別々に確認する。残るleaseもsettledを閉じ、
+旧completionの再配送は新leaseを解放しない。GUIの排他待ちや物理帰還barrierの緩和は追加しない。
+実workerとexact jobも登録して保持し、結果publicationが失われても実帰還後に同じjobを回収する。
+Thread構築失敗は未起動を証明できるため受付を拒否できる。start結果不明は同じThread/jobを保持し、
+受付拒否や別workerでの再実行へ読み替えず、late acceptance/実帰還の証拠を待つ。
 「元の会話を開く」は通常Navigationを使い、次の会話contextを保存履歴から組み直す。
 
 StartResult.failureはTRANSIENT/PERMISSION/CAPACITY/CORRUPT/SCHEMA/MISSING_DATABASE/VERSION/
@@ -107,6 +118,10 @@ v1はpublisher寿命証拠がなく、自動prune対象にしない。v2でもpu
 最終exact HEADの全件結果とcommitはタスク最終報告に記録する。
 [P1回帰](../tests/test_recovery_p1.py)はpeer publicationから実send admissionまでの競合、
 alias/revision/processのinterruption一意性、return loss、次回起動の実送信・保存とQt終了を固定する。
+[非同期受付queue回帰](../tests/test_admission_queue_rejection.py)は実MainWindowのexport待機と
+8件のprune操作でqueueを満杯にし、canonical拒否/原文保持/明示再送のprovider一回と元Conversationへの
+SUCCEEDED一件、通常AppClose/Qt owner-thread破棄を検証する。enqueue/publication/通知のreturn loss、
+同期再入、旧completionと新lease、cancel/close競合はEventとexact job/receiptで検証する。
 
 審査では特にtransaction guard、source seal、disposition→exact handoff、UNKNOWNのsettlement、
 同一起動の断念gate、Store/Settingsの登録と帰還、prune直前の参照／generation検証を独立に確認する。

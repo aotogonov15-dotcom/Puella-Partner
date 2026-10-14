@@ -4,6 +4,31 @@
 正式な承認範囲は[ADR-0007](decisions/0007-recovery-write-authority.md)、実装契約は[Recovery Completion](recovery-completion.md)。
 最終commitとexact HEAD pytest結果はタスク最終報告を正本とする。
 
+## P2 非同期受付queue拒否 是正 Handoff（2026-10-14）
+
+原因: `request_admission`がleaseを登録してからenqueueの拒否を無視し、実jobがないまま
+未確定intent/leaseを残した。queue fullでもreceiptがなく、editor/通常AppCloseが進まなかった。
+既存EmergencyBackup内のexact job登録証拠をenqueueの戻り値とは分けて保持し、例外時にも実queueを
+照合する。未登録だけを終結してInput ownerのcanonical REJECTEDへ戻し、登録済みreturn lossは
+同じjob/leaseを追跡する。正式Input receiptがない間はdoneを解放せず、workerの実帰還と通知受領を
+別に確認する。同期再入の既存receiptを外側submitが上書きせず、旧completionは新leaseに触れない。
+worker/job登録は結果publication喪失にも残す。Thread構築失敗とstart受理不明を区別し、後者は
+同じreserved Threadのlate acceptance/実帰還まで保持する。別workerへ無条件にretryしない。
+保存責任の移管、新Owner、schema/ADRの緩和、default有効化はない。
+
+未変更のAstra `rereview_probes.py`は修正前、queue fullでreceipt=None/lease残留/quit=falseを再現。
+修正後は他の7件がPASSし、当該ケースは旧症状をassertする183行目で先に失敗する。
+その時点でcanonical REJECTED/leaseなし/providerなしを確認した。外部probeは編集していない。
+新queue full回帰も、修正前HEADの一時Git snapshotでreceipt未確定を検出してFAILした。
+[P2製品回帰](../tests/test_admission_queue_rejection.py)に期待契約を取り込み、拒否後の再scan、明示再送、
+元target/revision/本文、provider一回/SUCCEEDED一件、全責任解消後の正常終了まで検証する。
+callback/return loss/二重クリック/次のlease/cancel/closeは固定sleepやassertion緩和を使わない。
+
+再審査では、lease予約とexact job登録の差、登録途中例外のqueue照合、同期callbackのcanonical receipt、
+receipt未確定時のmutex保持、notification return lossと新leaseの分離、AppCloseの実帰還を確認する。
+P1-Aのprocess publication排他・最新inventoryと実受付、P1-Bの元Turn registryは全面再設計していない。
+P1/Recovery/関連回帰と最終exact HEAD全件の確定結果・SHAはタスク最終報告に記録する。
+
 ## P1×2 是正 Handoff（2026-10-14）
 
 原因A: operateは最新inventoryを読んでも操作refsだけの成功を完了とし、cached recovery集合で

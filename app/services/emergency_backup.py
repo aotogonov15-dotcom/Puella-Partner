@@ -105,6 +105,7 @@ class EmergencyBackup(QObject):
         self._due = 0
         self._jobs = [("scan", None, None)]
         self._worker = None
+        self._worker_job = None
         self._result = None
         self._result_capacity = False
         self._notification = None
@@ -161,7 +162,9 @@ class EmergencyBackup(QObject):
     def settled(self):
         self._thread()
         return (self._worker is None and self._pending is None and not self._jobs
+                and self._worker_job is None
                 and self._notification is None
+                and self._admission_lease is None
                 and not self._launch_uncertain
                 and not self._capture_due
                 and not self.callback_frames and not self._capturing and not self._driving)
@@ -265,6 +268,10 @@ class EmergencyBackup(QObject):
         if self._detached or len(self._jobs) >= 8:
             return False
         self._jobs.append((kind, data, callback))
+        if kind == "admit":
+            # Canonical registration survives dequeue, synchronous callbacks
+            # and loss of this method's return. A lease alone is not a job.
+            data["queued"] = True
         return True
 
     @_operation
@@ -289,9 +296,13 @@ class EmergencyBackup(QObject):
                     except Exception:
                         pass  # exact Input receipt survives caller return loss
                     self.product.editor.recover_acknowledgements()
-                    if not current and not self._closing(): self.rescan()
+                    if lease["intent"].receipt is not None and not current and not self._closing(): self.rescan()
                 finally:
-                    lease["done"].set()
+                    # IN_PROGRESS / an exception before publication still owns
+                    # the same worker and mutex. Retry exact receipt publication,
+                    # never release a permit whose Input result is unknown.
+                    if lease["intent"].receipt is not None:
+                        lease["done"].set()
             if self._capture_due:
                 self.capture(urgent=True)
             if self._worker is not None:
@@ -299,10 +310,15 @@ class EmergencyBackup(QObject):
                     return  # an exception without acceptance evidence is not rejection
                 if self._worker.is_alive():
                     return  # result publication is not physical return evidence
-                kind, data, callback, success, result = self._result or ("unknown", None, None, False, None)
+                kind, data, callback, success, result = self._result or (*self._worker_job, False, None)
                 self._worker = None
+                self._worker_job = None
                 self._launch_uncertain = False
                 self._result = None
+                if kind == "admit" and not data["ready"].is_set():
+                    # The exact worker returned without publishing a permit.
+                    data["valid"] = False
+                    data["ready"].set()
                 if kind == "backup":
                     if isinstance(result, IdentityObservation):
                         self._remember_identity(result)
@@ -385,6 +401,7 @@ class EmergencyBackup(QObject):
             elif self._jobs:
                 job = self._jobs.pop(0)
             if job is not None:
+                self._worker_job = job  # retain exact job through result/return loss
                 kind, data, callback = job
                 def run():
                     success, result = False, None
@@ -489,7 +506,19 @@ class EmergencyBackup(QObject):
                         data["ready"].set()
                         data["done"].wait()
                     self._result = (kind, data, callback, success, result)
-                worker = Thread(target=run, name="puella-emergency-file", daemon=False)
+                try:
+                    worker = Thread(target=run, name="puella-emergency-file", daemon=False)
+                except Exception:
+                    # Construction cannot start a native Thread. Admission can
+                    # reject; other file duties keep their exact unstarted job.
+                    self._worker_job = None
+                    if kind == "admit":
+                        data["valid"] = False
+                        data["ready"].set()
+                        self._notification = (callback, False, None)
+                    else:
+                        self._jobs.insert(0, job)
+                    return
                 self._worker = worker  # exact duty before thread start
                 try:
                     worker.start()
@@ -758,6 +787,7 @@ class EmergencyBackup(QObject):
             and lease["epoch"] == (self._scan_epoch, self._action_epoch)
             and self.recovery_ready and view_current)
 
+    @_operation
     def request_admission(self, intent):
         """Freeze a user send; approval is consumed by exact Input publication."""
         self._thread()
@@ -769,14 +799,29 @@ class EmergencyBackup(QObject):
         startup = getattr(self.window, "persistent_startup", None)
         view = startup.capture_send_view() if startup is not None else None
         if startup is not None and view is None: return False
-        lease = dict(intent=intent, ready=Event(), done=Event(), valid=False,
+        lease = dict(intent=intent, ready=Event(), done=Event(), valid=False, queued=False,
             refs=self._source_refs(False), certificate=self._certificate,
             startup=startup, view=view,
             epoch=(self._scan_epoch, self._action_epoch))
         self._admission_lease = lease
         def complete(success, result):
+            if not lease["done"].is_set():
+                raise RuntimeError("Input admission receipt is not settled")
             if self._admission_lease is lease: self._admission_lease = None
-        self._enqueue("admit", lease, complete)
+        try:
+            self._enqueue("admit", lease, complete)
+        except Exception:
+            pass  # reconcile registration, not the fallible caller return
+        # Enqueue is synchronous on this owner thread. Check the actual queue as
+        # well, covering failure between append and registration publication.
+        if not lease["queued"]:
+            lease["queued"] = any(kind == "admit" and data is lease for kind, data, _ in self._jobs)
+            if self._worker_job is not None and self._worker_job[0] == "admit" and self._worker_job[1] is lease:
+                lease["queued"] = True
+        if not lease["queued"]:
+            lease["done"].set()
+            complete(False, None)
+            return False  # Input owner publishes canonical REJECTED; retain draft
         return None
 
     @_operation

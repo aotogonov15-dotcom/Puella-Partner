@@ -458,6 +458,10 @@ class InputAdmissionOwner:
         if (self._inventory_gate is not None and not draft_only and not self._closed
                 and self._validate(intent) is None and intent.selection is not None and intent.activation is not None):
             ready = self._inventory_gate.request_admission(intent)
+            # Queue publication may synchronously reenter and settle this exact
+            # intent. Never replace its canonical receipt with the outer return.
+            if intent.receipt is not None:
+                return intent.receipt
             if ready is None:
                 return InputReceipt(intent, InputDisposition.IN_PROGRESS)
             if not ready:
