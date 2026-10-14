@@ -34,6 +34,12 @@ Storageのfilesystem/SQLite workとSettings読込は別threadで進む。GUIは�
 `PersistentStartup`はwindowのQObject childで、exact navigation、create command/receipt、
 設定job、履歴read/表示を所有する。入力・Turn・provider・音声のauthorityは従来ownerに残る。
 
+Settingsのexact workerとStorage close guardを保持してから、完成したGUI graphの`start()`で
+threadを一度だけ開始する。開始失敗は送信不可のエラー画面へ進み、開始後のreturn lossでも
+同じworkerの物理帰還を既存AppCloseが待つ。Storage native startの実行後例外も、正のQt
+lifecycle evidenceがある場合は元owner/Futureを維持し、例外をphysical closeに変換しない。
+再現・製品E2E・default切替の残条件は[製品準備状況](product-readiness.md)を参照する。
+
 保存先は既存Qt OS rootの`PuellaPartner/conversations/conversations.sqlite3`。
 user名・drive・checkoutへのfallbackは無い。解決されたpathは読取専用`storage_location`としてUIに表示する。
 不明/非READYなら送信・create・openは閉じ、分類と安全な終了/再起動による再試行を案内する。

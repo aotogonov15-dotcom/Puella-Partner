@@ -1,0 +1,138 @@
+# 製品準備状況と Runtime 安定性
+
+2026-10-14、調査 baseline は `0ac024768799a155a605901915d8d9a761eddc1c`。
+ADR-0001〜0007、[architecture](architecture.md)、[Product Composition](product-composition.md)、
+[Persistent Startup](persistent-startup.md)、[B1/R3](unsaved-data-protection.md)、
+[Emergency Recovery](emergency-recovery.md)、[Recovery Completion](recovery-completion.md) が契約の正本。
+本書は製品の接続状況・今回の検証・次の作業を記す。通常起動の default persistence は変更していない。
+
+## 機能棚卸し
+
+| 機能 | 実装・接続・利用範囲 | 確認範囲と残り |
+|---|---|---|
+| 起動・MainWindow・ChatPanel・立ち絵 | legacy と明示 `--persistent` の両方に接続 | 実 Qt event loop、offscreen と Windows platform で fake smoke。デスクトップ操作の長時間実利用は未検証 |
+| Character 選択 | 設定 JSON の catalogue をメニューから選択。音声/テキストのみを明示選択 | 重複 ID は全候補を無効化。アプリ内 Character 作成/編集 UI は未実装。JSON loader は作成 UI ではない |
+| メイン Conversation | persistent の初回は明示作成。Settings の exact store/Character 対応を使い再開 | 二重 create、UNKNOWN、対応情報欠損を回帰確認。別 Conversation 自動生成/自動 main 昇格をしない |
+| サブ Conversation | 同じ Character の既存 ID を明示指定して開く。Settings の main 対応は変えない | lower-level C1B create は実装済み。サブ作成/一覧 UI は未実装 |
+| LLM・context | legacy は今回の入力と instructions。persistent は initial COMMIT 後の immutable snapshot を `stream_snapshot_with_metrics` へ渡す | original history から recent-pairs-v1、最大12成功 pair を構築。複数往復/別 process 再開は fake provider。実 OpenAI は今回未実行 |
+| Speech/TTS/Playback | legacy は streaming chunk、persistent は canonical final 描画後の final-only Speech。Session/Runtime/source/WAV owner に接続 | real TtsService/QProcess + fake JSONL worker、real AudioPlayer + fake media で保存と再生完了を確認。実 GPU/TTS/音質/音切れは未検証 |
+| LoRA・Session 切替 | Character の zero-or-one LoRA を Runtime に固定。別 Character は既存 retirement と再準備。同一 Character の main/sub は有効 Session/Runtime を維持 | 既存隔離 voice-switch probe で identity/LoRA と旧 callback fence を確認。実 LoRA model の適用結果は未検証 |
+| Windows Storage/Settings | persistent のみ。Local data namespace の検証、単一 Storage owner、QSettings 専用 worker/排他/readback | temporary SQLite/INI、owner 競合、実 SQLite 読取障害、破損/欠損/形式不正、typed permission injection。実ユーザー保存先の ACL 障害は未検証 |
+| 4起動先・画面遷移 | persistent の home（初期値）/前回 Character main/前回 Conversation/Character 選択 | Settings roundtrip、main/sub、未成立/欠損参照、Navigation 再入・late completion・表示確認・再試行を回帰確認。自動再開はテキストのみ |
+| Input Admission/B1/R3 | persistent の editor/receipt/revision、held/draft、元保存先固定、未保存本文の確認/copy/export、close 開始前の継続 | 保存待ち・FAILED・UNKNOWN・再入・終了後 late 入力を隔離確認。export/退避を通常保存成功や退出同意に変換しない |
+| Emergency/Recovery Completion | persistent の private checkpoint、inventory/send lease、限定 SQL、disposition/readback/exact handoff、明示復旧/断念/rescan/C1AX/30日整理 | 既存製品・別 process 回帰を実行。PENDING 断念の同一起動 gate と次回限定 interruption を維持。一般 B1 marker/R5/DB 全体修復は未実装 |
+| AppClose/Qt native lifetime | persistent は Storage/Settings/executor/runtime/file job/callback を barrier に含め、GUI thread で明示 native 破棄後に quit | 実 user closeEvent→app.exec() 帰還、destroyed thread/validity、開始失敗と return loss。永久障害時の必ず終了する policy と終了開始後の再開は提供しない |
+| legacy default | 引数なしは `_compose_application`、保存 owner/startup/recovery を生成しない | 今回も維持。legacy の通常送信は可能だが永続保存は無効。persistent の owner-thread finalizer と同じ保証があるとは扱わない |
+| その他 | R2 削除 UI、main 付替え、一般 B1/R5、長期記憶、Live2D、音声履歴/WAV retention は未実装 | 今回 scope 外。設計記載や primitive の存在を製品 UI の実装済み証明にしない |
+
+## 今回の修正と再現
+
+1. `PersistentStartup` 内の `SettingsWorker` constructor が thread を開始してから例外を返すと、
+   factory が window を返せず、起動エラー UI と通常 AppClose への入口が失われていた。
+   開始前の例外と開始後の return loss の両方を隔離 process で RED にした。
+   `autostart=False` で exact worker と close guard を先に保持し、完成した GUI graph の `start()` で一度だけ開始する。
+   失敗時は送信を閉じて日本語のエラーを表示し、同じ worker の物理帰還を AppClose が待つ。
+   worker を再生成/二重開始しない。従来の単独 constructor は既定で即時開始を維持する。
+2. `ConversationStore.start()` は実 `QThread.start()` 後の例外を未起動と扱い、動作中の
+   thread に `_physical_closed=True` と synthetic 失敗 Future を設定していた。
+   実 thread を discovery gate で保持し、この偽終了を RED にした。
+   native `isRunning`/`isFinished` の正の lifecycle evidence がある場合は exact owner/Future を保持し、
+   既存 Storage run/settlement/close が結果と実帰還を確定する。新しい start を行わない。
+   この観測は SQLite 成功、close、排他解放の証拠には使わない。
+
+今回扱ったのは thread launch の例外。任意の GUI constructor の失敗（例: MainWindow/
+ProductPersistence/SettingsWorker の object allocation 自体）に対する全 graph rollback は未実装。
+Storage start 後の全 composition 境界で owner custody を保証する追加検証は default 切替前の残条件。
+
+## 製品 E2E と視覚確認
+
+[追加回帰](../tests/test_product_readiness.py) と [隔離 probe](../tests/product_readiness_probe.py) は、
+実 MainWindow、実 `app.exec()`、temporary SQLite/INI、fake provider/JSONL TTS/media を使う。
+初回 home で送信不可→Character 選択→可視の明示 main 作成 button→送信 button を3回操作する。
+各回に正しい Conversation、0/1/2 pair の元本文 context、2/4/6行の表示、editor clear、
+Speech/TTS/Playback 完了、SUCCEEDED 保存を確認する。
+実 `window.close()` から通常 AppClose/Qt 破棄/物理帰還を経て別 process を起動し、
+同じ main の6行を表示する。自動再開は provider/TTS を呼ばず、明示音声選択後の続きは3 pair と同じ保存先へ保存する。
+Settings launch の開始前/開始後例外、native Storage start return loss、permission の失敗表示/送信不可/安全終了も確認する。
+
+各 probe は別 Python thread の `gc.collect()` を繰り返し、正常終了後に window/startup/
+Storage QThread/TTS/player/Session/orchestrator/AppClose/root の native validity と destroyed thread を確認する。
+Event の gate、Owner observation、実 widget 可視性を同期条件とし、固定 sleep で成功を作らない。
+watchdog/`os._exit` は隔離診断専用で、製品の退出 policy ではない。
+
+初回作成画面と再開後の4往復表示を PNG で確認した。Windows platform でも synthetic 3往復、
+保存・正常終了を smoke 確認した。offscreen の成功を Windows 実 audio/backend/model の確認とは扱わない。
+ログ・PNG・DB は ignored `outputs/product-readiness/` の専用領域にあり、本文を tracked 文書へ転記しない。
+
+性能の参考値（単発、fake、GC 負荷あり）: offscreen 初期 home 約196ms、送信入口の同期 call
+約0.74〜1.24ms、最大 GUI tick 間隔約138ms。Windows platform は約408ms、約0.73〜1.35ms、
+最大 tick 間隔約220ms。tick 値には強制 GC の GIL 負荷と native 描画を含む。実 API/TTS latency、
+モデル準備時間、通常利用の percentile や性能保証を表す値ではない。
+
+## Qt native abort の評価
+
+過去の `outputs/pytest-full-qt-diagnostic.log` では `Fatal Python error: Aborted` と access violation があり、
+Python stack は GUI の fixture `Future.result()` と Storage thread の queue wait を示す。
+Qt object の native destruction stack/対象 pointer はなく、この stack だけで犯人 owner は決められない。
+[Bridge の寿命調査](ui-speech-bridge.md#qt寿命管理の確認範囲と製品composition) には、旧 close-only fixture の
+循環参照が worker GC で QWidget を破棄する hazard と、owner-thread DeferredDelete の回避結果が残る。
+元 abort の再現・因果関係は未確定と明記されている。
+
+今回の launch failure/return loss は独立した lifecycle regression を再現・修正した。
+修正後の GC/Storage/Settings/QProcess/AppClose overlap で対象 native の GUI thread 破棄を確認した。
+「worker が並行しているだけで必ず abort」「正常閉鎖の対象 object が今回 worker GC で破棄される」
+という仮説はこの条件では支持されなかった。全テスト順序、既存 fixture の残存 native、legacy graph、
+別 timing/Qt backend の native crash はこれだけで排除できない。元 abort の root cause は未確定。
+
+再発時は exact SHA、pytest node/order、Python/PySide6/platform、thread ID、destroyed owner ID と生成 thread、
+body-free worker/callback/close generation を記録する。Windows crash dump と native debugger で abort の
+native stack/対象 QObject/QThread/QProcess を照合し、同じ順序の prefix→個別 subprocess で絞る。
+GC 無効化、assertion 緩和、sleep/timeout 拡大を解決策にしない。
+
+## default persistence 切替の残条件と次 Task
+
+現段階は **PARTIAL**。明示 persistent 経路の正常・回復可能な条件の接続は検証できたが、
+全 composition 例外、元 native abort、実 API/TTS/実ユーザー設定 smoke が残る。default 切替は実施していない。
+
+| 切替対象/条件 | 次 Task の具体的な作業・合格条件 |
+|---|---|
+| 独立審査 | Astra High が launch failure、native evidence と物理帰還、既存 ADR/recovery/send lease を実コードから確認。blocking finding を解消 |
+| factory 途中失敗 | Storage start と MainWindow/ProductPersistence/Startup/worker allocation の各境界へ failure injection。GUI thread で custody を先に保持し、GUI を待たせず同じ owner の settlement/物理帰還を確認。未確定なら送信/quit を閉じる |
+| 起動 route | `app.main.main()` の factory 選択を将来切り替える。初期 home、既存4設定、新規/既存 DB、wrong store/main 欠損/PENDING/corrupt/permission を同一 route で検証。失敗時の legacy fallback/別 Conversation 作成を禁止 |
+| 送信と保存 | ProductPersistence/Input/Binding を唯一の通常送信経路にし、initial/terminal の exact 保存先、READY/view/inventory/admission を維持。既存通常経路が重複実行されないことを CLI integration から確認 |
+| LLM/Speech | 明示経路の original snapshot と final-only Speech を維持。実 API、実 TTS/GPU/LoRA、実 QMediaPlayer は次の明示承認付き smoke。中断/Session 切替/再起動/終了を含める |
+| 復旧と終了 UX | UNKNOWN retry 禁止、限定 SQL、partial file/disposition、明示復旧/断念、次回 interruption、gate 再確認、AppClose 未帰還の可視状態を維持。permanent failure の bounded exit が必要なら別設計判断 |
+| 互換性 | settings-v1 と DB schema-v1 を変更せず、既存 root/registry/Character ID/VoiceProfile/inline voice を検証。legacy のメモリ会話は移行用データではない。対応情報欠損時の自動 main 選定をしない |
+| 段階導入 | 現行 opt-in→承認付き実機 smoke→独立レビュー→別 Task で default route 切替。運用 rollback は次回起動の明示 mode 選択として扱い、失敗した persistent session 中に legacy へ転換しない |
+| 最終判定 | exact HEAD 全件 pytest と Windows platform E2E、保護対象/remote/Usage を記録。skip/known flaky/abort と新規回帰を分ける。実 API/TTS 未実行の結果を実機合格へ昇格しない |
+
+## 検証コマンドと Review Handoff
+
+開始状態は main/HEAD/origin/main/merge-base が baseline に一致し、tracked 差分なし。
+保護対象 `scripts/phase_d_prepare_local_manifest.py` の SHA-256 は
+`CB72D09DFCC8F69AD0EEBD0C559BCDE2BD473AA885E67A631B8B8CB9787F5604`。
+feature branch は `codex/product-readiness-runtime-stability`。既存 pytest cache/ACL は変更していない。
+upstream、実 API/GPU/TTS/LoRA 学習、実ユーザー DB へ書き込まず、merge/push/rebase/branch 削除は行わない。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_product_readiness.py -p no:cacheprovider --basetemp outputs/product-readiness/focused -q
+.\.venv\Scripts\python.exe -X faulthandler -m pytest tests -p no:cacheprovider --basetemp outputs/product-readiness/exact-head -vv -ra
+```
+
+修正前の launch 3ケースは RED。修正後 focused は native 未起動拒否も含む6件 PASS（13.68秒）。
+既存 process baseline は65件 PASS。関連回帰は509 PASS/2 SKIP/1 FAIL（380.13秒）。
+FAIL は fixed Windows root の読取テストで、sandbox の Qt GenericDataLocation が通常 Local ではなく
+`Packages/sandbox/AC` になるため既存 fail-closed 検査が拒否したもの。同じ単独テストは sandbox で再現し、
+通常環境で1件 PASS。production root の検査や assertion は変更していない。
+最終 exact HEAD の全件は通常 Windows 環境で実行し、件数・failure/skip/abort・SHA・終了 Usage を
+最終実行ログとタスク最終報告で記録する。
+既知 Clipboard、TTS の250ms条件、long path、元 abort の assertion/timeout は変更していない。
+
+Astra High への判定依頼: **独立レビュー可、default 切替承認は保留**。
+検証点は deferred Settings launch 前の guard custody、開始後例外の同じ Thread と物理帰還、
+QThread native lifecycle の正の evidence と `_physical_closed`/Future の分離、初回/反復/再開の
+exact context/保存先/描画/Speech、および既存 Navigation/Recovery/AppClose 契約の回帰。
+回帰入口は `test_product_readiness.py`、`test_storage_settings_lifetime.py`、
+`test_persistent_startup*.py`、`test_recovery_completion.py`、`test_recovery_p1.py`、
+`test_product_composition*.py` と全件 pytest。未解決は全 composition failure cleanup と元 native abort、
+実 API/TTS/ユーザー環境 smoke。今回の限定修正が過去 abort の原因修正であるとは判定しないこと。

@@ -101,7 +101,7 @@ class SettingsWorker:
     """Qt objectはworker内で構築・破棄。GUIはFutureとthread帰還を別々に観測する。"""
     KEY = "product/settings-v1"
 
-    def __init__(self, *, ini_path: Path | None = None, store=None):
+    def __init__(self, *, ini_path: Path | None = None, store=None, autostart=True):
         self.ini_path = ini_path
         self.store = store
         self._queue = Queue()
@@ -110,6 +110,16 @@ class SettingsWorker:
         self._stop = Event()
         self._waiting = Event()
         self._thread = Thread(target=self._run, name="PuellaUserSettings", daemon=False)
+        self._start_attempted = False
+        if autostart:
+            self.start()
+
+    def start(self):
+        """起動前に製品ownerへ保持できる。実行後のreturn lossでも同じthreadを残す。"""
+        with self._admission:
+            if self._closed or self._start_attempted:
+                raise RuntimeError("settings worker already started or closed")
+            self._start_attempted = True
         try:
             self._thread.start()
         except BaseException:

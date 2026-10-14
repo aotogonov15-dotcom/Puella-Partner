@@ -126,7 +126,9 @@ class PersistentStartup(QObject):
         self.sessions, self.orchestrator = sessions, orchestrator
         self.store = window.conversation_binding.store
         self.profiles = {profile.character_id: profile for profile in profiles}
-        self.settings_worker = SettingsWorker(ini_path=settings_path, store=self.store)
+        # Retain the exact worker and close guard before its fallible launch.
+        # A launch failure must leave a complete GUI/AppClose graph available.
+        self.settings_worker = SettingsWorker(ini_path=settings_path, store=self.store, autostart=False)
         initial_settings_worker = self.settings_worker
         window.persistence_product.shutdown.register_storage_close_guard(
             self.store, lambda: initial_settings_worker.physically_closed)
@@ -204,6 +206,11 @@ class PersistentStartup(QObject):
         if self._start is None:
             self._start = self.store.start()
         self._settings_started = True
+        try:
+            self.settings_worker.start()
+        except Exception:
+            self._fail("アプリ設定の実行を開始できません。安全に終了してから再起動してください。")
+            return
         self._settings_job("load")
 
     @property

@@ -3628,6 +3628,11 @@ class ConversationStore:
             try:
                 self._thread.start()
             except BaseException:
+                # Native launch may have succeeded before the caller lost its
+                # return. Positive Qt lifecycle evidence keeps the exact owner
+                # and its Future; an exception is not physical-close evidence.
+                if QThread.isRunning(self._thread) or QThread.isFinished(self._thread):
+                    return self._start_future
                 with _active_store_lock:
                     _active_stores.discard(self)
                 self._phase = StoragePhase.FAILED

@@ -93,6 +93,7 @@ uv run pytest
 ## 開発
 
 永続起動・メインチャット作成/再開・4種類の起動先設定は[永続起動製品経路](docs/persistent-startup.md)で利用できます。
+製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.main --persistent
