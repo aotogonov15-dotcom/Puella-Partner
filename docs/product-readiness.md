@@ -97,7 +97,7 @@ startup custody 修正の独立再レビュー、元 native abort、実 API/TTS/
 | 切替対象/条件 | 次 Task の具体的な作業・合格条件 |
 |---|---|
 | 独立審査 | Astra High が launch failure、native evidence と物理帰還、既存 ADR/recovery/send lease を実コードから確認。blocking finding を解消 |
-| factory 途中失敗 | [Startup custody](startup-custody.md) の38境界、partial/full rollback とC1AX帰還を独立再レビュー。未確定なら送信/quitを閉じる |
+| factory 途中失敗 | [Startup custody](startup-custody.md) の41境界、partial/full rollback とC1AX帰還を独立再レビュー。未確定なら送信/quitを閉じる |
 | 起動 route | `app.main.main()` の factory 選択を将来切り替える。初期 home、既存4設定、新規/既存 DB、wrong store/main 欠損/PENDING/corrupt/permission を同一 route で検証。失敗時の legacy fallback/別 Conversation 作成を禁止 |
 | 送信と保存 | ProductPersistence/Input/Binding を唯一の通常送信経路にし、initial/terminal の exact 保存先、READY/view/inventory/admission を維持。既存通常経路が重複実行されないことを CLI integration から確認 |
 | LLM/Speech | 明示経路の original snapshot と final-only Speech を維持。実 API、実 TTS/GPU/LoRA、実 QMediaPlayer は次の明示承認付き smoke。中断/Session 切替/再起動/終了を含める |
@@ -110,7 +110,7 @@ startup custody 修正の独立再レビュー、元 native abort、実 API/TTS/
 
 以下の開始状態・件数は2026-10-14の初回起動修正の記録。
 2026-10-15のP1×2 follow-upはHEAD `fda8ffb`から開始し、main/origin/mainは`0ac0247`を維持した。
-原因、38境界の追加回帰、今回のnative abort follow-upは[Startup custody](startup-custody.md)を参照する。
+原因、41境界の追加回帰、今回のnative abort follow-upは[Startup custody](startup-custody.md)を参照する。
 
 開始状態は main/HEAD/origin/main/merge-base が baseline に一致し、tracked 差分なし。
 保護対象 `scripts/phase_d_prepare_local_manifest.py` の SHA-256 は

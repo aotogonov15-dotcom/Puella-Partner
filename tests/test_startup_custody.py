@@ -22,6 +22,7 @@ def probe(mode, directory):
 
 
 @pytest.mark.parametrize("mode", ["invalid_config", "active_invalid_config", "active_catalogue", "mainwindow_before", "mainwindow_after",
+    "window_factory_after", "active_window_factory_after", "active_retry_during_build",
     "product_before", "product_after", "product_file_after", "close_before", "close_after", "bind_before", "bind_after", "bind_close_reentry",
     "settings_before", "settings_after", "guard_before", "guard_after", "startup_before", "startup_after", "startup_menu",
     "storage_after", "storage_close_reentry", "delete_return_loss", "close_api_return_loss", "prepare_before", "prepare_after",
@@ -33,6 +34,8 @@ def test_factory_boundary_keeps_original_error_and_cleans_exact_native_owners(tm
         assert out["gui_ticks_while_storage_held"] == 5
     if mode == "product_file_after":
         assert out["gui_ticks_while_file_held"] == 5
+    if mode == "active_retry_during_build":
+        assert out["retry_rejected_during_build"]
 
 
 @pytest.mark.parametrize("mode", ["retry_start_before", "retry_start_after", "retry_start_close_reentry", "retry_start_recover", "retry_settings_before", "retry_settings_after",

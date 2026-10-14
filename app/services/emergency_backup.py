@@ -275,7 +275,7 @@ class EmergencyBackup(QObject):
 
     def _enqueue(self, kind, data, callback):
         self._thread()
-        if self._detached or len(self._jobs) >= 8:
+        if not self._started or self._detached or len(self._jobs) >= 8:
             return False
         self._jobs.append((kind, data, callback))
         if kind == "admit":

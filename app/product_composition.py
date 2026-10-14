@@ -33,17 +33,21 @@ class ProductComposition(QObject):
         self.callback_frames = int(self.building)
         self._selecting_conversation = False
 
+    def retain_native(self, native):
+        if not any(owned is native for owned in self._construction_objects):
+            self._construction_objects.append(native)
+
     def construct(self, factory, *args, role=None, **kwargs):
         """Retain QObject before __init__, including constructor return loss."""
         if isinstance(factory, type) and issubclass(factory, QObject):
             native = factory.__new__(factory)
-            self._construction_objects.append(native)
+            self.retain_native(native)
             if role is not None:
                 setattr(self, role, native)
             factory.__init__(native, *args, **kwargs)
         else:
             native = factory(*args, **kwargs)
-            self._construction_objects.append(native)
+            self.retain_native(native)
             if role is not None:
                 setattr(self, role, native)
         if role in ("tts", "player"):
@@ -52,8 +56,7 @@ class ProductComposition(QObject):
 
     def retain_runtime(self, role, native):
         setattr(self, role, native)
-        if not any(owned is native for owned in self._construction_objects):
-            self._construction_objects.append(native)
+        self.retain_native(native)
         self._runtime_ready.add(role)
 
     def finish_factory(self):

@@ -123,6 +123,20 @@ def run(mode, directory):
     if not mode.startswith("player_"):
         retain(player, "player")
     provider = Provider()
+    if mode == "active_retry_during_build":
+        original = ProductPersistence.__init__
+        def early_retry(product, *args, **kwargs):
+            original(product, *args, **kwargs)
+            out["retry_rejected_during_build"] = not product.emergency.retry_storage()
+            raise RuntimeError("synthetic Product failure after early retry callback")
+        ProductPersistence.__init__ = early_retry
+    if mode in ("window_factory_after", "active_window_factory_after"):
+        native_class = main.MainWindow
+        def window_factory(*args, **kwargs):
+            native = native_class(*args, **kwargs)
+            retain(native, "factory-window")
+            raise RuntimeError("synthetic MainWindow factory return loss")
+        main.MainWindow = window_factory
     if mode == "active_catalogue":
         def catalogue(*args):
             raise RuntimeError("synthetic catalogue validation failure after Storage start")
@@ -292,7 +306,7 @@ def run(mode, directory):
         options = {} if mode in ("invalid_config", "active_invalid_config") else dict(chat_service=provider)
         if mode in ("invalid_config", "active_invalid_config"):
             os.environ["OPENAI_REASONING_EFFORT"] = "high"
-        if mode in ("active_invalid_config", "active_catalogue"):
+        if mode in ("active_invalid_config", "active_catalogue", "active_window_factory_after", "active_retry_during_build"):
             assert store.start().result(10).ready
             retain(store._thread, "storage")
             graph = main.compose_application(app, make_profile(voice_enabled=False), persistence_store=store,

@@ -80,8 +80,9 @@ Astra の原資料は `outputs/review-runtime-20261015/retry_custody_probe.py` �
 callback/gate が終了後にしか解除されない原 retry probe の停止条件は、修正後の安全な待機では
 完了しないため、gate 解除と実帰還確認を含む [隔離回帰](../tests/startup_custody_probe.py) へ取り込んだ。
 
-[test_startup_custody.py](../tests/test_startup_custody.py) は38境界を実 Qt event loop/processで検証する。
+[test_startup_custody.py](../tests/test_startup_custody.py) は41境界を実 Qt event loop/processで検証する。
 設定値/catalogueエラー、開始済み Store、MainWindow/Product/close/guard/Startup/bind/wrapper/runtime 構築前後、
+MainWindowを包む関数factoryのreturn loss（prepared/started Store両方）、
 Store start 後の例外、構築中 file worker、close 再入、cleanup return loss、C1AX worker 同一性と全 native validity/
 destroyed thread を確認する。factory 例外の自然 exit は1、正常 AppClose は0。
 Event で worker の run tail を保持し、5回の GUI progress と「帰還前は破棄しない」を確認してから
@@ -101,4 +102,12 @@ shutdown 再入、prepared と started の分離、partial/full rollback の帰�
 今回の関連テスト連続実行でも、既存
 `test_app_close_converges_after_reentrant_nonphysical_runtime_loss_exit` の event wait 中に
 access violation (`0xC0000005`) が一度発生した。単独実行はPASS。
+cfeb8f0の全件2回が既存TTS F7 signal wait中に同コードで停止した。
+独立TTS回帰416件はPASS。native dump/対象pointerの同定は未解決。
 これは設定例外時の `0xC0000409` の直接再現と区別し、全件再実行のPASSで原因解決とはしない。
+
+自己probeでMainWindowを生成後に例外を返す関数factoryからWindow nativeが残る境界も確認した。
+既存root.windowの強参照に加え、MainWindow自身がQt初期化直後に同じRootのcleanup inventoryへ
+登録する。constructorとfactory両方の参照をidentityで合流させ、native回収をGCへ委ねない。
+構築中のC1AXが未開始file actorへretirement jobを受理させるとrollbackが待機し続けた。
+未開始actorはenqueueを拒否し、formal handoff前のuser操作を受付にしない。

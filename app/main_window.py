@@ -119,6 +119,7 @@ class MainWindow(QMainWindow):
         if construction_owner is not None:
             self.product_composition = construction_owner
             construction_owner.window = self
+            construction_owner.retain_native(self)
 
         self.setWindowTitle("Puella Partner")
         self.resize(1100, 720)
