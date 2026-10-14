@@ -1114,6 +1114,7 @@ class TtsService(QObject):
         self._source_crashed_worker: _WorkerGenerationRecord | None = None
         self._source_retired_worker: _WorkerGenerationRecord | None = None
         self._product_speech_start_gate = None
+        self._factory_initialized = True
 
     def install_product_speech_start_gate(self, gate: object) -> None:
         """Attach the coordinator's narrow realization publication domain."""

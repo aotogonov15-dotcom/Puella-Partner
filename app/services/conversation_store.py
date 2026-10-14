@@ -2533,6 +2533,7 @@ class ConversationStore:
         self._lock = Lock()
         self._phase = StoragePhase.NOT_STARTED
         self._thread: _StorageThread | None = None
+        self._thread_construction_failed = False
         self._start_future: Future[StartResult] = Future()
         self._physical_error: BaseException | None = None
         self._physical_closed = False
@@ -2679,6 +2680,8 @@ class ConversationStore:
     def _queue_observation_locked(self) -> tuple[tuple[_StorageJob, ...], _StorageJob | None, int]:
         if self._thread is None:
             return (), None, 0
+        if self._thread_construction_failed and self._phase in (StoragePhase.NOT_STARTED, StoragePhase.CLOSED):
+            return (), None, 0  # no worker or command could have been admitted
         queue = self._thread.commands
         with queue.mutex:
             return tuple(job for job in queue.queue if job is not None), self._thread._active_job, queue.generation
@@ -3615,14 +3618,40 @@ class ConversationStore:
             return tuple(attempt_id for attempt_id, attempt in self._create_attempts.items()
                          if attempt.receipt is not None)
 
+    def prepare_qt_resources(self) -> None:
+        """Allocate the GUI-owned wrapper without starting I/O or admission."""
+        with self._lock:
+            if self._phase is not StoragePhase.NOT_STARTED:
+                raise RuntimeError("storage already started or closed")
+            if self._thread_construction_failed:
+                raise RuntimeError("storage wrapper construction failed")
+            if self._thread is None:
+                self._allocate_thread_locked()
+            elif QThread.currentThread() != self._thread.thread():
+                raise RuntimeError("storage preparation requires its Qt owner thread")
+
+    def _allocate_thread_locked(self):
+        thread = _StorageThread.__new__(_StorageThread)
+        self._thread = thread  # custody precedes even the Qt constructor
+        try:
+            _StorageThread.__init__(thread, self)
+        except BaseException:
+            self._thread_construction_failed = True
+            raise
+
     def start(self, *, recovery=False) -> Future[StartResult]:
         with self._lock:
             self._advance_obligation_generation_locked()
             if self._phase != StoragePhase.NOT_STARTED:
                 raise RuntimeError("storage already started or closed")
+            if self._thread_construction_failed:
+                raise RuntimeError("storage wrapper construction failed")
+            if self._thread is not None and QThread.currentThread() != self._thread.thread():
+                raise RuntimeError("storage start requires its prepared Qt owner thread")
+            if self._thread is None:
+                self._allocate_thread_locked()
             self._phase = StoragePhase.STARTING
             self._recovery_enabled = bool(recovery) and self._inspection_source is None
-            self._thread = _StorageThread(self)
             with _active_store_lock:
                 _active_stores.add(self)
             try:
@@ -4263,6 +4292,8 @@ class ConversationStore:
         if thread is None:
             return True
         if not isValid(thread):
+            if self._thread_construction_failed and self._phase is StoragePhase.CLOSED:
+                return True  # retained constructor never reached a live native
             if not self._qt_dispose_started:
                 raise RuntimeError("storage Qt lifetime evidence unavailable")
             return True
@@ -4292,6 +4323,8 @@ class ConversationStore:
                     return
                 if self._phase == StoragePhase.NOT_STARTED:
                     self._phase = StoragePhase.CLOSED
+                    self._physical_closed = self._thread_returned = True
+                    self._settlement_attempt.set()
                     return
                 self._phase = StoragePhase.CLOSING
                 thread = self._thread

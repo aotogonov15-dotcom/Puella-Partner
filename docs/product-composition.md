@@ -72,6 +72,9 @@ accepted planからsnapshotを渡し、既存Product Speech/Session/source prove
 
 ## Qt寿命とshutdown
 
+factory構築中からのexact QObject/Store/Settings custodyと、例外時のpartial/full rollbackは
+[Startup custody](startup-custody.md)を参照する。構築中は通常送信を閉じ、完成後に既存ownerへ引継ぐ。
+
 GUI threadで生成し、parent/強参照を保持する。会話選択modal callbackの実行frameも
 Chat barrierに数え、dialog中のshutdownで
 Qt ownerを先に破棄しない。shutdown開始時にInput/Bridge/editorのadmissionを

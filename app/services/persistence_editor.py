@@ -131,7 +131,7 @@ class PersistenceEditor(QObject):
 
     def submit(self):
         self._thread()
-        if self._closed:
+        if self._closed or getattr(getattr(self.window, "product_composition", None), "building", False):
             return
         product = getattr(self.window, "persistence_product", None)
         emergency = getattr(product, "emergency", None)

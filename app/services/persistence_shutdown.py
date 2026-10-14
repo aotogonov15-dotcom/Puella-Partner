@@ -134,6 +134,30 @@ class _CloseJob:
                 and not self.thread.is_alive() and self.call.physically_returned)
 
 
+def launch_store_close(job, run_close):
+    """Shared physical launch protocol for AppClose and construction rollback."""
+    if job.thread is not None:
+        return
+    job.thread = Thread(target=run_close, args=(job,), name="persistence-close", daemon=False)
+    job.attempts += 1
+    job.acceptance_uncertain = True
+    try:
+        call_external(job.launch, job.thread.start)
+    finally:
+        if job.thread.ident is not None:
+            job.accepted = True
+            job.acceptance_uncertain = False
+
+
+def retry_store_close(job, launch):
+    if job.physically_returned and job.published and not job.call.succeeded:
+        job.thread = None
+        job.call = ExternalCall(capture=False)
+        job.launch = ExternalCall(capture=False)
+        job.published = job.accepted = False
+        launch(job)
+
+
 class PersistenceShutdownParticipant(QObject):
     """Exact registrations, progress scheduling and close-job ownership only.
 
@@ -345,17 +369,7 @@ class PersistenceShutdownParticipant(QObject):
             pass
 
     def _launch_close(self, job: _CloseJob) -> None:
-        if job.thread is not None:
-            return  # accepted/uncertain is not a resubmission predicate
-        job.thread = Thread(target=self._run_close, args=(job,), name="persistence-close", daemon=False)
-        job.attempts += 1
-        job.acceptance_uncertain = True  # before callback-capable start
-        try:
-            call_external(job.launch, job.thread.start)
-        finally:
-            if job.thread.ident is not None:
-                job.accepted = True
-                job.acceptance_uncertain = False
+        launch_store_close(job, self._run_close)
 
     def _publish_close_result(self, job: _CloseJob) -> None:
         job.published = True
@@ -373,12 +387,7 @@ class PersistenceShutdownParticipant(QObject):
     def _retry_failed_close(self, job: _CloseJob) -> None:
         # A positively failed and physically returned attempt can redrive the
         # same store/job. Success/return loss only redrives publication.
-        if job.physically_returned and job.published and not job.call.succeeded:
-            job.thread = None
-            job.call = ExternalCall(capture=False)
-            job.launch = ExternalCall(capture=False)
-            job.published = job.accepted = False
-            self._launch_close(job)
+        retry_store_close(job, self._launch_close)
 
     def _publish_progress(self) -> None:
         self.progress_changed.emit()

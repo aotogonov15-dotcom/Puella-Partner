@@ -102,6 +102,7 @@ class SettingsWorker:
     KEY = "product/settings-v1"
 
     def __init__(self, *, ini_path: Path | None = None, store=None, autostart=True):
+        self._thread = None
         self.ini_path = ini_path
         self.store = store
         self._queue = Queue()
@@ -155,6 +156,8 @@ class SettingsWorker:
             return future
 
     def close(self):
+        if not hasattr(self, "_admission"):
+            return  # allocation failed before any Thread could be started
         with self._admission:
             self._closed = True
             self._stop.set()
@@ -172,7 +175,8 @@ class SettingsWorker:
 
     @property
     def physically_closed(self):
-        return self._closed and not self._thread.is_alive()
+        thread = getattr(self, "_thread", None)
+        return thread is None or self._closed and not thread.is_alive()
 
     def _run(self):
         # A separate instance for each operation also resets QSettings' sticky

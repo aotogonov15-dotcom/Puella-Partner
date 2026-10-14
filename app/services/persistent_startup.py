@@ -122,16 +122,14 @@ def _action(method):
 class PersistentStartup(QObject):
     def __init__(self, window, close, sessions, orchestrator, profiles, *, settings_path=None, starting=None):
         super().__init__(window)
+        window.product_composition.startup = self
         self.window, self.close = window, close
         self.sessions, self.orchestrator = sessions, orchestrator
         self.store = window.conversation_binding.store
         self.profiles = {profile.character_id: profile for profile in profiles}
         # Retain the exact worker and close guard before its fallible launch.
         # A launch failure must leave a complete GUI/AppClose graph available.
-        self.settings_worker = SettingsWorker(ini_path=settings_path, store=self.store, autostart=False)
-        initial_settings_worker = self.settings_worker
-        window.persistence_product.shutdown.register_storage_close_guard(
-            self.store, lambda: initial_settings_worker.physically_closed)
+        self.settings_worker = window.persistence_product.prepare_settings_worker(self.store, settings_path)
         self.settings = None
         self._thread_id = get_ident()
         self._start = starting
@@ -172,6 +170,7 @@ class PersistentStartup(QObject):
         self._timer.timeout.connect(self.advance)
         self._present("起動準備中", "Storageとアプリ設定を確認しています。")
         self._timer.start()
+        window.product_composition.startup_ready = True
 
     def _thread(self):
         if get_ident() != self._thread_id:
@@ -296,7 +295,7 @@ class PersistentStartup(QObject):
     def settled(self):
         return (self._closing and not self._jobs and not self._unowned_receipts
                 and not self._driving and not self.callback_frames
-                and self.settings_worker.physically_closed)
+                and self.window.persistence_product.settings_physically_closed)
 
     def _current(self, nav):
         return not self._closing and self._navigation is nav
@@ -1222,6 +1221,7 @@ class PersistentStartup(QObject):
             self._resume_action.setEnabled(False)
             self._create_action.setEnabled(False)
             self.settings_worker.close()  # queued writes retain their exact custody
+            self.window.persistence_product.close_settings_workers()
             for button in self.panel.buttons:
                 button.setEnabled(False)
 

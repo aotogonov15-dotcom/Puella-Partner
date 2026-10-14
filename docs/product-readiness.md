@@ -40,9 +40,9 @@ ADR-0001〜0007、[architecture](architecture.md)、[Product Composition](produc
    既存 Storage run/settlement/close が結果と実帰還を確定する。新しい start を行わない。
    この観測は SQLite 成功、close、排他解放の証拠には使わない。
 
-今回扱ったのは thread launch の例外。任意の GUI constructor の失敗（例: MainWindow/
-ProductPersistence/SettingsWorker の object allocation 自体）に対する全 graph rollback は未実装。
-Storage start 後の全 composition 境界で owner custody を保証する追加検証は default 切替前の残条件。
+初回の評価では全 graph rollback が残条件だった。2026-10-15 の独立レビュー P1-A/P1-B を受け、
+C1AX の全 Settings record と構築前からの ProductComposition custody/partial/full rollback を
+[Startup custody](startup-custody.md)に追加した。独立再レビュー前に default 切替へ進めない。
 
 ## 製品 E2E と視覚確認
 
@@ -92,12 +92,12 @@ GC 無効化、assertion 緩和、sleep/timeout 拡大を解決策にしない�
 ## default persistence 切替の残条件と次 Task
 
 現段階は **PARTIAL**。明示 persistent 経路の正常・回復可能な条件の接続は検証できたが、
-全 composition 例外、元 native abort、実 API/TTS/実ユーザー設定 smoke が残る。default 切替は実施していない。
+startup custody 修正の独立再レビュー、元 native abort、実 API/TTS/実ユーザー設定 smoke が残る。default 切替は実施していない。
 
 | 切替対象/条件 | 次 Task の具体的な作業・合格条件 |
 |---|---|
 | 独立審査 | Astra High が launch failure、native evidence と物理帰還、既存 ADR/recovery/send lease を実コードから確認。blocking finding を解消 |
-| factory 途中失敗 | Storage start と MainWindow/ProductPersistence/Startup/worker allocation の各境界へ failure injection。GUI thread で custody を先に保持し、GUI を待たせず同じ owner の settlement/物理帰還を確認。未確定なら送信/quit を閉じる |
+| factory 途中失敗 | [Startup custody](startup-custody.md) の38境界、partial/full rollback とC1AX帰還を独立再レビュー。未確定なら送信/quitを閉じる |
 | 起動 route | `app.main.main()` の factory 選択を将来切り替える。初期 home、既存4設定、新規/既存 DB、wrong store/main 欠損/PENDING/corrupt/permission を同一 route で検証。失敗時の legacy fallback/別 Conversation 作成を禁止 |
 | 送信と保存 | ProductPersistence/Input/Binding を唯一の通常送信経路にし、initial/terminal の exact 保存先、READY/view/inventory/admission を維持。既存通常経路が重複実行されないことを CLI integration から確認 |
 | LLM/Speech | 明示経路の original snapshot と final-only Speech を維持。実 API、実 TTS/GPU/LoRA、実 QMediaPlayer は次の明示承認付き smoke。中断/Session 切替/再起動/終了を含める |
@@ -107,6 +107,10 @@ GC 無効化、assertion 緩和、sleep/timeout 拡大を解決策にしない�
 | 最終判定 | exact HEAD 全件 pytest と Windows platform E2E、保護対象/remote/Usage を記録。skip/known flaky/abort と新規回帰を分ける。実 API/TTS 未実行の結果を実機合格へ昇格しない |
 
 ## 検証コマンドと Review Handoff
+
+以下の開始状態・件数は2026-10-14の初回起動修正の記録。
+2026-10-15のP1×2 follow-upはHEAD `fda8ffb`から開始し、main/origin/mainは`0ac0247`を維持した。
+原因、38境界の追加回帰、今回のnative abort follow-upは[Startup custody](startup-custody.md)を参照する。
 
 開始状態は main/HEAD/origin/main/merge-base が baseline に一致し、tracked 差分なし。
 保護対象 `scripts/phase_d_prepare_local_manifest.py` の SHA-256 は
@@ -134,5 +138,5 @@ QThread native lifecycle の正の evidence と `_physical_closed`/Future の分
 exact context/保存先/描画/Speech、および既存 Navigation/Recovery/AppClose 契約の回帰。
 回帰入口は `test_product_readiness.py`、`test_storage_settings_lifetime.py`、
 `test_persistent_startup*.py`、`test_recovery_completion.py`、`test_recovery_p1.py`、
-`test_product_composition*.py` と全件 pytest。未解決は全 composition failure cleanup と元 native abort、
+`test_product_composition*.py` と全件 pytest。全 composition failure cleanup の追加修正は独立再レビュー待ち。未解決は元 native abort、
 実 API/TTS/ユーザー環境 smoke。今回の限定修正が過去 abort の原因修正であるとは判定しないこと。

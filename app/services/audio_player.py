@@ -181,6 +181,7 @@ class AudioPlayer(QObject):
             self.is_quiescent,
             self.quiescence_changed,
         )
+        self._factory_initialized = True
 
     @property
     def current_playback_id(self) -> str | None:

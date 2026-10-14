@@ -48,16 +48,16 @@ def _configure_shutdown(
         shutdown_options["persistence"] = product.shutdown
     if composition is not None:
         shutdown_options["finalize_qt"] = composition.finalize_qt
-    coordinator = AppCloseCoordinator(
-        app,
-        window,
-        pipeline=window.speech_pipeline,
-        playback_queue=window.audio_playback_queue,
-        audio_player=audio_player,
-        tts_service=tts_service,
-        **shutdown_options,
-        parent=app,
-    )
+    if composition is None:
+        coordinator = AppCloseCoordinator(
+            app, window, pipeline=window.speech_pipeline,
+            playback_queue=window.audio_playback_queue, audio_player=audio_player,
+            tts_service=tts_service, **shutdown_options, parent=app)
+    else:
+        coordinator = composition.construct(AppCloseCoordinator,
+            app, window, pipeline=window.speech_pipeline,
+            playback_queue=window.audio_playback_queue, audio_player=audio_player,
+            tts_service=tts_service, **shutdown_options, parent=app, role="close")
     app.aboutToQuit.connect(coordinator.on_about_to_quit)
     return coordinator
 
@@ -71,39 +71,69 @@ def compose_application(
     tts_service: TtsService | None = None,
     audio_player: AudioPlayer | None = None,
     character_catalogue=None,
+    _composition=None,
 ) -> tuple[
     MainWindow,
     AppCloseCoordinator,
     CharacterSessionManager,
     CharacterActivationOrchestrator,
 ]:
-    """Build the UNBOUND product graph without starting character work."""
+    """Build UNBOUND; retain construction custody until the factory handoff."""
     if QThread.currentThread() != app.thread():
         raise ValueError("application composition requires the Qt GUI owner thread")
-    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
+    for owner in (tts_service, audio_player):
+        if owner is not None and owner.thread() != app.thread():
+            raise ValueError("runtime owners must belong to the Qt GUI thread")
     if persistence_store is not None:
         persistence_store.require_qt_owner_thread()
-    tts_service = tts_service if tts_service is not None else TtsService(parent=app)
-    audio_player = audio_player if audio_player is not None else AudioPlayer(parent=app)
+        from app.services.conversation_store import StoragePhase
+        if _composition is None and persistence_store.phase is StoragePhase.NOT_STARTED:
+            raise ValueError("public composition requires a caller-started Store")
+    composition = _composition
+    if persistence_store is not None and composition is None:
+        from app.product_composition import ProductComposition
+        composition = ProductComposition(app, store=persistence_store)
+    try:
+        graph = _build_application(app, character_profile, persistence_store=persistence_store,
+            chat_service=chat_service, tts_service=tts_service, audio_player=audio_player,
+            character_catalogue=character_catalogue, composition=composition)
+        if composition is not None and _composition is None:
+            composition.finish_factory()
+        return graph
+    except BaseException:
+        if composition is not None and _composition is None:
+            composition.abort_factory()
+        raise
+
+
+def _build_application(app, character_profile, *, persistence_store, chat_service,
+                       tts_service, audio_player, character_catalogue, composition):
+    construct = composition.construct if composition is not None else lambda factory, *a, role=None, **kw: factory(*a, **kw)
+    if composition is not None:
+        if tts_service is not None:
+            composition.retain_runtime("tts", tts_service)
+        if audio_player is not None:
+            composition.retain_runtime("player", audio_player)
+    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
+    tts_service = tts_service if tts_service is not None else construct(TtsService, parent=app, role="tts")
+    audio_player = audio_player if audio_player is not None else construct(AudioPlayer, parent=app, role="player")
     if tts_service.thread() != app.thread() or audio_player.thread() != app.thread():
         raise ValueError("runtime owners must belong to the Qt GUI thread")
 
     window_options = {}
     if chat_service is not None:
         window_options["chat_service"] = chat_service
-    window = MainWindow(
+    if composition is not None:
+        window_options["construction_owner"] = composition
+    window = construct(MainWindow,
         character_profile=character_profile,
         tts_service=tts_service,
         audio_player=audio_player,
         **window_options,
         conversation_store=persistence_store,
         persistence_sending=persistence_store is not None,
+        role="window",
     )
-    composition = None
-    if persistence_store is not None:
-        from app.product_composition import ProductComposition
-        composition = ProductComposition(app, window, tts_service, audio_player)
-        window.product_composition = composition
     close_coordinator = _configure_shutdown(
         app,
         window,
@@ -111,14 +141,15 @@ def compose_application(
         audio_player,
         composition=composition,
     )
-    session_manager = CharacterSessionManager(tts_service, parent=app)
-    activation_orchestrator = CharacterActivationOrchestrator(
+    session_manager = construct(CharacterSessionManager, tts_service, parent=app, role="sessions")
+    activation_orchestrator = construct(CharacterActivationOrchestrator,
         window.activation_coordinator,
         session_manager,
         chat_owner=window,
         speech_owner=window.speech_pipeline,
         playback_queue=window.audio_playback_queue,
         parent=app,
+        role="orchestrator",
     )
     close_coordinator.bind_activation_orchestrator(
         activation_orchestrator, session_manager=session_manager
@@ -150,21 +181,32 @@ def compose_persistent_application(app, character_profile, *, persistence_store=
     for owner in (owners.get("tts_service"), owners.get("audio_player")):
         if owner is not None and owner.thread() != app.thread():
             raise ValueError("runtime owners must belong to the Qt GUI thread")
+    if store._thread is not None:
+        store.require_qt_owner_thread()
     catalogue = _character_catalogue(character_profile)
-    # start() allocates the native owner on GUI, and returns without waiting for
-    # filesystem/SQLite work. Existing composition requires this exact owner.
-    starting = store.start(recovery=True)
-    graph = compose_application(app, character_profile, persistence_store=store,
-                                character_catalogue=catalogue, **owners)
-    window, close, sessions, orchestrator = graph
-    from app.services.persistent_startup import PersistentStartup
-    startup = PersistentStartup(window, close, sessions, orchestrator,
-                                window.character_profiles, settings_path=settings_path,
-                                starting=starting)
-    # Show the native window before initiating asynchronous Storage/Settings work.
-    from PySide6.QtCore import QTimer
-    QTimer.singleShot(0, startup, startup.start)
-    return graph
+    from app.product_composition import ProductComposition
+    composition = ProductComposition(app, store=store, startup_required=True)
+    try:
+        for role, key in (("tts", "tts_service"), ("player", "audio_player")):
+            if owners.get(key) is not None:
+                composition.retain_runtime(role, owners[key])
+        # No filesystem/SQLite worker starts until the full GUI/close graph owns
+        # it. The prepared wrapper grants no READY or write/provider admission.
+        store.prepare_qt_resources()
+        graph = compose_application(app, character_profile, persistence_store=store,
+            character_catalogue=catalogue, _composition=composition, **owners)
+        window, close, sessions, orchestrator = graph
+        from app.services.persistent_startup import PersistentStartup
+        startup = composition.construct(PersistentStartup, window, close, sessions, orchestrator,
+            window.character_profiles, settings_path=settings_path, starting=store._start_future, role="startup")
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, startup, startup.start)
+        store.start(recovery=True)
+        composition.finish_factory()
+        return graph
+    except BaseException:
+        composition.abort_factory()
+        raise
 
 
 def _character_catalogue(startup_profile):
@@ -211,7 +253,7 @@ def _install_character_selection(
         menu.addAction(error).setEnabled(False)
 
     def select(profile: CharacterProfile, *, text_only: bool) -> None:
-        if close_coordinator.is_closing:
+        if close_coordinator.is_closing or getattr(getattr(window, "product_composition", None), "building", False):
             return
         startup = getattr(window, "persistent_startup", None)
         if startup is not None:

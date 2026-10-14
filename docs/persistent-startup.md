@@ -29,7 +29,9 @@ preflight、本文確認・コピーを追加した。起動設定、create/read
 ```
 
 `compose_persistent_application(app, profile, ...)` はGUI threadで専用の未start storeを用意し、
-nonblocking `start()`でnative QThread ownerを確立してから既存compositionへ渡す。
+`prepare_qt_resources()`でnative wrapperだけを確保し、既存composition/Startup/close guardを
+完成させてからnonblocking `start()`でStorageを開始する。構築中のcustodyと失敗時の
+rollbackは既存ProductCompositionが保持する。[Startup custody](startup-custody.md)を参照する。
 Storageのfilesystem/SQLite workとSettings読込は別threadで進む。GUIは短いprogress観測だけを行う。
 `PersistentStartup`はwindowのQObject childで、exact navigation、create command/receipt、
 設定job、履歴read/表示を所有する。入力・Turn・provider・音声のauthorityは従来ownerに残る。

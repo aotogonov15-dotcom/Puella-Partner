@@ -112,6 +112,7 @@ class AppCloseCoordinator(QObject):
         self._final_close_authorized = False
         self._final_window_closed = False
         self._app_quit_invoked = False
+        self._factory_failure_complete = None
         self._blocked_diagnostic_ms = max(1, blocked_diagnostic_ms)
         # Default drives use this QObject context. Opt-in product disposal runs
         # on the app context, outside the native control receiver being deleted.
@@ -946,6 +947,9 @@ class AppCloseCoordinator(QObject):
             self._provisional_close_failed = False
             if self._about_to_quit_observed or self._app_quit_invoked:
                 return
+            if self._factory_failure_complete is not None:
+                self._factory_failure_complete()
+                return  # factory caller retains the original exception/exit code
             self._app_quit_invoked = True
             self._app.quit()
         except Exception:

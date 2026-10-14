@@ -16,6 +16,7 @@ from app.services.turn_persistence import TurnPersistenceOwner
 class ProductPersistence(QObject):
     def __init__(self, window):
         super().__init__(window)
+        self._settings_workers = {}
         self.window = window
         self.binding = window.conversation_binding
         self.store = self.binding.store
@@ -38,7 +39,46 @@ class ProductPersistence(QObject):
         from app.services.unsaved_data_ux import UnsavedDataUX
         self.ux = UnsavedDataUX(self)
         from app.services.emergency_backup import EmergencyBackup
-        self.emergency = EmergencyBackup(self)
+        composition = getattr(window, "product_composition", None)
+        self.emergency = EmergencyBackup(self, automatic_start=composition is None or not composition.building)
+
+    def prepare_settings_worker(self, store, ini_path):
+        """Publish exact custody before constructor, guard registration or launch."""
+        from app.services.user_settings import SettingsWorker
+        entry = self._settings_workers.get(store)
+        if entry is None:
+            worker = SettingsWorker.__new__(SettingsWorker)
+            entry = dict(worker=worker, initialized=False, failed=False)
+            entry["guard"] = lambda: worker.physically_closed
+            self._settings_workers[store] = entry
+            try:
+                SettingsWorker.__init__(worker, ini_path=ini_path, store=store, autostart=False)
+                entry["initialized"] = True
+            except BaseException:
+                entry["failed"] = True
+                worker.close()
+                raise
+        if entry["failed"]:
+            raise RuntimeError("settings construction failed; exact custody retained")
+        guard = entry["guard"]
+        existing = self.shutdown._storage_close_guards.get(store)
+        if existing is not guard:
+            if existing is not None:
+                raise RuntimeError("settings close guard changed")
+            try:
+                self.shutdown.register_storage_close_guard(store, guard)
+            except BaseException:
+                entry["worker"].close()
+                raise
+        return entry["worker"]
+
+    def close_settings_workers(self):
+        for entry in tuple(getattr(self, "_settings_workers", {}).values()):
+            entry["worker"].close()
+
+    @property
+    def settings_physically_closed(self):
+        return all(entry["worker"].physically_closed for entry in getattr(self, "_settings_workers", {}).values())
 
     @staticmethod
     def voice_for_request(request):
@@ -70,10 +110,14 @@ class ProductPersistence(QObject):
         if startup is not None and (not settings.physically_closed or startup._jobs):
             raise RuntimeError("old Settings duties remain")
         if pending is None or pending["replacement"] is not replacement:
-            from app.services.user_settings import SettingsWorker
             pending = dict(original=original, replacement=replacement, old_settings=settings,
-                new_settings=SettingsWorker(ini_path=settings.ini_path, store=replacement) if startup is not None else None, done=False)
+                new_settings=None, done=False)
             self._store_handoff = pending
+        # Keep the same pending record across constructor/guard return loss.
+        with self.core._lock:
+            self.core._stores.add(replacement)
+        if startup is not None and pending["new_settings"] is None:
+            pending["new_settings"] = self.prepare_settings_worker(replacement, settings.ini_path)
         expected = self.binding.navigation_identity
         self.binding.clear(expected=expected)
         with self.binding._lock, self.core._lock:
@@ -87,8 +131,6 @@ class ProductPersistence(QObject):
             startup.store = replacement
             startup.settings_worker = pending["new_settings"]
             worker = startup.settings_worker
-            if replacement not in self.shutdown._storage_close_guards:
-                self.shutdown.register_storage_close_guard(replacement, lambda: worker.physically_closed)
             startup._start = replacement._start_future
             startup._start_result = None
             startup._ready = False
@@ -97,6 +139,11 @@ class ProductPersistence(QObject):
             startup._generation += 1
             startup._navigation = None
             startup.character_selection()
+            if not worker._start_attempted:
+                try:
+                    worker.start()
+                except Exception:
+                    startup._fail("アプリ設定の実行を開始できません。既存workerを保持して安全な終了を待ちます。")
         pending["done"] = True
 
     def detach(self):

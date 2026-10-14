@@ -110,11 +110,15 @@ class MainWindow(QMainWindow):
         *,
         conversation_store: ConversationStore | None = None,
         persistence_sending: bool = False,
+        construction_owner=None,
     ) -> None:
         if persistence_sending and conversation_store is None:
             raise ValueError("opt-in persistence requires an explicitly supplied store")
         super().__init__(parent)
         self.persistence_product = None
+        if construction_owner is not None:
+            self.product_composition = construction_owner
+            construction_owner.window = self
 
         self.setWindowTitle("Puella Partner")
         self.resize(1100, 720)
@@ -197,7 +201,8 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         if persistence_sending:
             from app.services.product_persistence import ProductPersistence
-            self.persistence_product = ProductPersistence(self)
+            self.persistence_product = (construction_owner.construct(ProductPersistence, self, role="persistence")
+                if construction_owner is not None else ProductPersistence(self))
             self._activation_coordinator.register_shutdown_admission_closer(
                 self.persistence_product.latch_shutdown
             )
@@ -223,6 +228,8 @@ class MainWindow(QMainWindow):
             self._on_activation_state_changed
         )
         self._refresh_chat_panel_state()
+        if construction_owner is not None:
+            construction_owner.window_ready = True
 
     def send_current_message(self) -> None:
         self.chat_panel.submit_current_message()
@@ -531,6 +538,7 @@ class MainWindow(QMainWindow):
     def accepts_new_interactions(self) -> bool:
         return (
             self._accepts_new_interactions
+            and not getattr(getattr(self, "product_composition", None), "building", False)
             and not self._is_closing
             and self._chat_request_registry.can_accept(self._chat_activation)
         )

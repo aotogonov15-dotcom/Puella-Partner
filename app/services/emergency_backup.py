@@ -91,7 +91,7 @@ def _operation(method):
 class EmergencyBackup(QObject):
     """Own only file jobs. Readable backups never settle live persistence duties."""
 
-    def __init__(self, product):
+    def __init__(self, product, *, automatic_start=True):
         super().__init__(product)
         self.product, self.window = product, product.window
         self.session = uuid4().hex
@@ -103,7 +103,7 @@ class EmergencyBackup(QObject):
         self._written = None
         self._pending = None
         self._due = 0
-        self._jobs = [("scan", None, None)]
+        self._jobs = []
         self._worker = None
         self._worker_job = None
         self._result = None
@@ -143,6 +143,7 @@ class EmergencyBackup(QObject):
         self._admission_lease = None
         product.admission._inventory_gate = self
         self._prune_requested = False
+        self._storage_retry = None
         self._files_root = product.store.emergency_location
         self._database = self._files_root.parent / "PuellaPartner" / "conversations" / "conversations.sqlite3"
         self.last_file = None
@@ -150,6 +151,15 @@ class EmergencyBackup(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self.advance)
+        self._started = False
+        if automatic_start:
+            self.start()
+
+    def start(self):
+        if self._started:
+            return
+        self._started = True
+        self._jobs.append(("scan", None, None))
         self._timer.start()
         self.capture()
         self.advance()  # start scan immediately; no GUI filesystem wait
@@ -200,7 +210,7 @@ class EmergencyBackup(QObject):
 
     def capture(self, *, urgent=False):
         self._thread()
-        if self._detached:
+        if self._detached or not self._started:
             return
         if self._capturing:
             self._capture_due = True
@@ -281,7 +291,7 @@ class EmergencyBackup(QObject):
 
     def advance(self):
         self._thread()
-        if self._detached or self._driving or self._capturing:
+        if not self._started or self._detached or self._driving or self._capturing:
             return
         self._driving = True
         try:
@@ -826,14 +836,17 @@ class EmergencyBackup(QObject):
 
     @_operation
     def retry_storage(self, continuation=None):
-        if self._closing() or self._worker is not None: return False
+        if self._closing() or self._worker is not None or self._storage_retry is not None: return False
         old = self.product.store
         if old.phase.value in ("STARTING", "NOT_STARTED"): return False
         startup = getattr(self.window, "persistent_startup", None)
         settings = startup.settings_worker if startup is not None else None
         transition = {}
+        self._storage_retry = transition  # before callback-capable enqueue/return
         def complete(success, _result):
-            if not success or self._closing(): return
+            if not success or self._closing():
+                self._storage_retry = None
+                return
             from app.services.conversation_store import ConversationStore
             replacement = transition.get("replacement")
             if replacement is None:
@@ -842,6 +855,9 @@ class EmergencyBackup(QObject):
             # Register every owner before thread start; a fallible start/adoption
             # must never leave a native Store outside AppClose's owner set.
             self.product.replace_closed_store(replacement)
+            if self._closing():
+                self._storage_retry = None
+                return  # every retained replacement duty is already in AppClose
             try:
                 if replacement.phase.value == "NOT_STARTED":
                     if old.store_id is None:
@@ -860,7 +876,19 @@ class EmergencyBackup(QObject):
                         continuation()
                 QTimer.singleShot(0, self, resume)
             self.rescan()
-        return self._enqueue("retire_store", (old, settings), complete)
+            self._storage_retry = None
+        try:
+            accepted = self._enqueue("retire_store", (old, settings), complete)
+        except BaseException:
+            # If publication never happened there is no accepted retirement;
+            # otherwise keep the same transition through notification return loss.
+            if not any(kind == "retire_store" and callback is complete for kind, data, callback in self._jobs):
+                if self._worker_job is None or self._worker_job[2] is not complete:
+                    self._storage_retry = None
+            raise
+        if not accepted:
+            self._storage_retry = None
+        return accepted
 
     @_operation
     def open_original(self):
