@@ -151,9 +151,13 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         audio_player,
         composition=composition,
     )
+    session_options = {}
+    if voice_profile_loader is not None:
+        session_options["voice_profile_loader"] = voice_profile_loader
+    if legacy_project_root is not None:
+        session_options["legacy_project_root"] = legacy_project_root
     session_manager = construct(CharacterSessionManager, tts_service,
-        voice_profile_loader=voice_profile_loader, legacy_project_root=legacy_project_root,
-        parent=app, role="sessions")
+        **session_options, parent=app, role="sessions")
     activation_orchestrator = construct(CharacterActivationOrchestrator,
         window.activation_coordinator,
         session_manager,

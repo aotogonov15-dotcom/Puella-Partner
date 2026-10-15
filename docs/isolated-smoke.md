@@ -57,6 +57,8 @@ CharacterSessionManagerへ渡す。`portrait_path` は既存MainWindowの引数�
 `tts_options` / `audio_options` でfactory内部からruntimeをconstructするため、
 TTS/Playerの部分構築も既存ProductCompositionが保持する。
 Launcherは別のStore保存owner、shutdown participant、独自quit barrierを作らない。
+表示開始・event loop入口の例外も同じProductCompositionの `abort_factory()` へ渡し、
+既存の正式AppCloseとQt owner-threadの回収が終わってからエラーを返す。
 
 ## 通算3送信とAPI controls
 
@@ -115,7 +117,7 @@ GPU model load、推論、環境変更を行っていない。実cache/environme
 
 `tests/test_isolated_smoke.py` はpath/junction/hardlink、asset escape、fallback拒否、
 thread/process競合、予約直後process death、結果不明時の枠保持、fake transportのcontrols、
-部分構築例外cleanupを検証する。`isolated_smoke_probe.py` は実Qt event loopと製品graphで
+部分構築・表示開始・event loop入口の例外cleanupを検証する。`isolated_smoke_probe.py` は実Qt event loopと製品graphで
 2往復→AppClose→別process復元→3送信目→4件目transport前拒否→再起動を行う。
 同じConversationへのSUCCEEDED、履歴snapshot、fake Speech/Playback、GUI tick、
 QObject破棄thread、Storage/Settingsの帰還、QProcess/QThread不在を検証する。

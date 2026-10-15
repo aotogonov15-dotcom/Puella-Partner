@@ -249,17 +249,18 @@ def test_fake_product_multi_process(paths):
     assert resumed["restored_history"] and consumed(paths) == 3
     assert [row[0] for row in resumed["turns"]] == ["SUCCEEDED"] * 3 + ["FAILED"]
     assert all(row[1] == first["conversation"] for row in resumed["turns"])
-    assert all(report["gui_ticks"] > 5 and report["cleanup_owner_thread"] and report["settings_ini"] for report in reports)
+    assert all(report["gui_ticks"] > 5 and report["cleanup_owner_thread"]
+               and report["settings_ini"] and report["settings_returned"] for report in reports)
     assert protected_metadata() == before
 
 
-@pytest.mark.parametrize("stage", ["sessions", "startup"])
+@pytest.mark.parametrize("stage", ["sessions", "startup", "show", "exec"])
 def test_launcher_factory_failure_cleanup(paths, stage):
     code = r'''
 import os, sys
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from app.smoke.paths import SmokePaths
-from scripts.isolated_smoke import configure_environment, compose_smoke
+from scripts.isolated_smoke import configure_environment, compose_smoke, run_smoke
 paths = SmokePaths(sys.argv[1]).prepare()
 configure_environment(paths)
 from PySide6.QtCore import QThread, QProcess
@@ -267,14 +268,25 @@ from PySide6.QtWidgets import QApplication
 from app.services.character_session_manager import CharacterSessionManager
 from app.services.persistent_startup import PersistentStartup
 app = QApplication([])
-target = CharacterSessionManager if sys.argv[2] == "sessions" else PersistentStartup
-initialize = target.__init__
-def fail(self, *args, **kwargs):
-    initialize(self, *args, **kwargs)
-    raise ValueError("synthetic factory failure")
-target.__init__ = fail
+stage = sys.argv[2]
+if stage in ("sessions", "startup"):
+    target = CharacterSessionManager if stage == "sessions" else PersistentStartup
+    initialize = target.__init__
+    def fail(self, *args, **kwargs):
+        initialize(self, *args, **kwargs)
+        raise ValueError("synthetic factory failure")
+    target.__init__ = fail
+else:
+    from app.main_window import MainWindow
+    def fail(*args):
+        raise ValueError("synthetic launch failure")
+    if stage == "show":
+        MainWindow.show = fail
+    else:
+        app.exec = fail
 try:
-    compose_smoke(app, paths, model="gpt-5-mini", max_output_tokens=128)
+    entry = compose_smoke if stage in ("sessions", "startup") else run_smoke
+    entry(app, paths, model="gpt-5-mini", max_output_tokens=128)
 except ValueError:
     pass
 else:
@@ -283,7 +295,10 @@ assert not any(t.isRunning() for t in app.findChildren(QThread))
 assert not any(p.state() != QProcess.ProcessState.NotRunning for p in app.findChildren(QProcess))
 from app.services.conversation_store import _active_stores
 assert not _active_stores
-assert not paths.app.exists()  # No Storage start before full graph handoff.
+if stage in ("sessions", "startup"):
+    assert not paths.app.exists()  # No Storage start before full graph handoff.
+from threading import enumerate as live_threads
+assert not any(t.name == "PuellaUserSettings" for t in live_threads())
 print("cleanup passed")
 '''
     result = subprocess.run([sys.executable, "-B", "-c", code, str(paths.root), stage], cwd=ROOT,

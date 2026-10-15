@@ -44,6 +44,19 @@ def compose_smoke(app, paths, *, model, max_output_tokens):
         audio_options=dict(audio_output=object(), media_player_factory=FakeMediaPlayer))
 
 
+def run_smoke(app, paths, *, model, max_output_tokens):
+    window, *_ = compose_smoke(app, paths, model=model, max_output_tokens=max_output_tokens)
+    composition = window.product_composition
+    try:
+        window.show()
+        return app.exec()
+    except BaseException:
+        if not composition.qt_disposed:
+            # Hand launch failure back to the same custody/AppClose owner.
+            composition.abort_factory()
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True)
@@ -61,9 +74,7 @@ def main(argv=None):
         paths.diagnostic("fake_start")
         from PySide6.QtWidgets import QApplication
         app = QApplication([])
-        window, *_ = compose_smoke(app, paths, model=args.model, max_output_tokens=args.max_output_tokens)
-        window.show()
-        code = app.exec()
+        code = run_smoke(app, paths, model=args.model, max_output_tokens=args.max_output_tokens)
         paths.diagnostic("fake_end")
         return code
     except Exception:

@@ -54,6 +54,7 @@ def run(mode, directory):
     window, close, sessions, orchestrator = compose_smoke(app, paths,
         model="gpt-5-mini", max_output_tokens=128)
     startup = window.persistent_startup
+    settings_worker = startup.settings_worker
     store = window.conversation_binding.store
     assert store.emergency_location.is_relative_to(paths.root)
     product = window.product_composition
@@ -167,6 +168,7 @@ def run(mode, directory):
     timer.stop()
     assert not errors, errors
     assert code == 0 and product.qt_disposed and store.observe().physically_closed
+    assert not settings_worker._thread.is_alive()
     assert all(not isValid(native_object) for native_object in natives)
     assert len(destroyed) == len(natives) and set(destroyed) == {get_ident()}
     assert not any(p.state() != QProcess.ProcessState.NotRunning for p in app.findChildren(QProcess))
@@ -175,7 +177,7 @@ def run(mode, directory):
         result["turns"] = connection.execute("SELECT status, conversation_id FROM turns ORDER BY turn_seq").fetchall()
     result.update(gui_ticks=ticks, voices=len(voice_requests), playback=len(playback),
                   settings_ini=bool(settings_calls), python_access_events=len(accesses),
-                  cleanup_owner_thread=True)
+                  cleanup_owner_thread=True, settings_returned=True)
     print(json.dumps(result))
 
 
