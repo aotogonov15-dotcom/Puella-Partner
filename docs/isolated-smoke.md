@@ -96,8 +96,8 @@ upstreamのCWDを使わず、QProcessの起動・終了・物理帰還は既存T
 
 `worker_launch(..., fake=False, upstream=..., python=...)` は将来用の**実行不能plan**だけを
 作る。`IRODORI_TTS_ROOT` / `IRODORI_TTS_PYTHON` は両方明示必須で、upstream `.venv` への
-fallbackをしない。bootstrapは実worker import前に拒否する。将来の有効化では明示sourceを
-探索pathへ入れてからworkerをimportする必要があり、別承認とレビューを要する。
+fallbackをしない。bootstrapは明示sourceを検証して探索pathへ設定し、実worker import前に
+拒否する。将来のimport有効化には別承認とレビューを要する。
 
 read-only監査したSilentCipher 1.0.4 `server.py:get_model` の既定pathは
 `../Models/44_1_khz/73999_iteration` と同配下の `hparams.yaml`。専用 `root/worker` CWDなら

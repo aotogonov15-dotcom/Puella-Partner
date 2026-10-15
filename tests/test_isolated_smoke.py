@@ -147,6 +147,22 @@ def test_environment_allowlist_and_bootstrap(paths, monkeypatch):
         worker_launch(paths, fake=False)
 
 
+def test_real_worker_plan_prepares_explicit_source_but_never_imports(paths):
+    from app.smoke.worker_launch import worker_launch
+    source = paths.root / "synthetic-upstream"
+    package = source / "irodori_tts"
+    package.mkdir(parents=True)
+    marker = paths.root / "forbidden-import"
+    (package / "local_worker.py").write_text("raise AssertionError('must never import')")
+    plan = worker_launch(paths, fake=False, upstream=source, python=sys.executable)
+    assert plan.environment["IRODORI_TTS_ROOT"] == str(source)
+    assert plan.environment["IRODORI_TTS_PYTHON"] == str(Path(sys.executable))
+    child = subprocess.run([str(plan.python), *plan.arguments], cwd=plan.cwd,
+                           env=plan.environment, capture_output=True, text=True, timeout=10)
+    assert child.returncode != 0 and "real TTS disabled" in child.stderr
+    assert "must never import" not in child.stderr and not marker.exists()
+
+
 def test_cap_threads_and_restart(paths):
     def attempt(_):
         try:

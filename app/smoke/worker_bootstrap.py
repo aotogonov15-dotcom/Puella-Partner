@@ -17,9 +17,14 @@ def main():
         if not Path(os.environ.get(name, "")).is_relative_to(root):
             raise SystemExit("missing isolated cache")
     if mode != "--fake":
-        # Future code must retain cwd/env/-I/-B and insert the explicit source
-        # into sys.path BEFORE run_module('irodori_tts.local_worker'). That
-        # import is deliberately unavailable pending review/separate consent.
+        if mode != "--real-disabled" or len(sys.argv) != 4:
+            raise SystemExit("invalid worker mode")
+        source = Path(sys.argv[3])
+        if not source.is_absolute() or not (source / "irodori_tts" / "local_worker.py").is_file():
+            raise SystemExit("missing explicit worker source")
+        # -I removes ambient cwd/PYTHONPATH; only the explicit source is added.
+        # The actual run_module import stays disabled pending separate consent.
+        sys.path.insert(0, str(source))
         raise SystemExit("real TTS disabled pending independent review and approval")
     runpy.run_path(str(Path(__file__).with_name("fake_worker.py")), run_name="__main__")
 
