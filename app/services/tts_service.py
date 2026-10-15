@@ -1052,7 +1052,7 @@ class TtsService(QObject):
         self._owned_wavs: OwnedWavRegistry | None = None
         self._worker_arguments = worker_arguments or ["-m", "irodori_tts.local_worker"]
         self._worker_environment = None if worker_environment is None else dict(worker_environment)
-        self._worker_cwd = self._tts_root if worker_cwd is None else Path(worker_cwd)
+        self._worker_cwd = None if worker_cwd is None else Path(worker_cwd)
         self._generation_timeout_ms = self._resolve_generation_timeout(
             generation_timeout_ms
         )
@@ -3708,7 +3708,7 @@ class TtsService(QObject):
         process = worker.process
         process.setProgram(str(self._python_executable))
         process.setArguments(self._worker_arguments)
-        process.setWorkingDirectory(str(self._worker_cwd))
+        process.setWorkingDirectory(str(self._tts_root if self._worker_cwd is None else self._worker_cwd))
         if self._worker_environment is not None:
             from PySide6.QtCore import QProcessEnvironment
             environment = QProcessEnvironment()
