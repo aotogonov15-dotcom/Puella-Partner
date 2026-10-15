@@ -152,7 +152,7 @@ def test_protected_mixed_case_still_refused():
         SmokePaths(str(short_path(REPO)).swapcase() + "\\missing\\run")
 
 
-@pytest.mark.parametrize("failure", ["open", "attributes", "identity", "zero_identity", "final", "truncated", "nonlocal", "reparse"])
+@pytest.mark.parametrize("failure", ["open", "attributes", "identity", "zero_identity", "final", "truncated", "nonlocal", "reparse", "ambiguous_final"])
 def test_native_identity_failures_refuse_before_writes(tmp_path, monkeypatch, failure):
     import app.smoke.paths as module
     native = module._kernel32
@@ -180,7 +180,11 @@ def test_native_identity_failures_refuse_before_writes(tmp_path, monkeypatch, fa
         if failure == "nonlocal":
             buffer.value = r"\\?\UNC\server\share\directory"
             return len(buffer.value)
-        return original_final(handle, buffer, size, flags)
+        result = original_final(handle, buffer, size, flags)
+        if failure == "ambiguous_final":
+            buffer.value += "."
+            return len(buffer.value)
+        return result
 
     def close(handle):
         closed.append(handle)

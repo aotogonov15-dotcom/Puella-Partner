@@ -51,6 +51,13 @@ def check_path(path: Path) -> None:
             raise IsolationError("special file refused")
 
 
+def _check_windows_components(path: Path) -> None:
+    for part in path.parts[1:]:
+        if (part.endswith((".", " ")) or ":" in part
+                or re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", part)):
+            raise IsolationError("ambiguous Windows path refused")
+
+
 def normalized_absolute(value: str | Path) -> Path:
     raw = str(value)
     path = Path(raw)
@@ -60,10 +67,7 @@ def normalized_absolute(value: str | Path) -> Path:
             or os.path.normcase(os.path.normpath(raw)) != os.path.normcase(raw)
             or len(path.parts) < 3):
         raise IsolationError("a normalized absolute local path is required")
-    for part in path.parts[1:]:
-        if (part.endswith((".", " ")) or ":" in part
-                or re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", part)):
-            raise IsolationError("ambiguous Windows path refused")
+    _check_windows_components(path)
     check_path(path)
     return path
 
@@ -90,7 +94,10 @@ def _windows_directory(path: Path) -> tuple[Path, tuple[int, bytes]]:
         length = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
         if not 0 < length < len(buffer) or not re.match(r"^\\\\\?\\[A-Za-z]:\\", buffer.value):
             raise IsolationError("normalized local directory path unavailable")
-        return Path(buffer.value[4:]), key
+        canonical = Path(buffer.value[4:])
+        # extended形式でしか扱えない通常名を通常DOS pathとして再使用しない。
+        _check_windows_components(canonical)
+        return canonical, key
     finally:
         _kernel32.CloseHandle(handle)
 

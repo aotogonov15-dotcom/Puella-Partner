@@ -49,6 +49,8 @@ volume/file identityを照合する。その実体表記に未作成suffixを付
 8.3短縮名と通常名が同じ保護directoryを指す場合はともに拒否する。
 `Path.resolve()`だけには依存しない。取得失敗、権限不足、identity不明・不一致、
 非local/取得不能の正規化名は拒否し、OPENED名や文字列比較だけへのfallbackはしない。
+返された通常名にも曖昧component検査を適用し、extended形式を外すと意味が変わる
+末尾ドット/空白・予約名などを通常DOS pathとして使わない。
 APIの仕様は [GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew) /
 [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandleex) を参照。
 空rootだけを初期化し、合成Character/無音WAVと送信枠を作った後に専用markerを公開する。
