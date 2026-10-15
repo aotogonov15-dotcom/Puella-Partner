@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -184,17 +185,55 @@ import sys
 from app.smoke.paths import SmokePaths
 from app.smoke.budget import RequestBudget
 from app.services.openai_chat_service import OpenAIChatServiceError
+import os, time
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / ('ready-' + str(os.getpid()))).touch()
+deadline = time.monotonic() + 20
+while not (root / 'go').exists():
+    assert time.monotonic() < deadline
+    time.sleep(.01)
 try:
     RequestBudget(SmokePaths(sys.argv[1]).prepare()).reserve()
 except OpenAIChatServiceError:
     sys.exit(7)
-import os
 os._exit(0)  # Lost result after durable reservation; never refunded.
 """
     children = [subprocess.Popen([sys.executable, "-B", "-c", code, str(paths.root)], cwd=ROOT,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(12)]
+    deadline = time.monotonic() + 20
+    while len(list(paths.root.glob("ready-*"))) != 12:
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+    (paths.root / "go").touch()
     outputs = [child.communicate(timeout=20) for child in children]
-    assert sorted(child.returncode for child in children) == [0, 0, 0, 7, 7, 7, 7, 7], outputs
+    assert sorted(child.returncode for child in children) == [0] * 3 + [7] * 9, outputs
+    assert consumed(paths) == 3
+
+
+def test_cap_commit_return_loss_is_retained(paths):
+    code = """
+import os, sqlite3, sys
+from app.smoke.paths import SmokePaths
+from app.smoke.budget import RequestBudget
+paths = SmokePaths(sys.argv[1]).prepare()
+connect = sqlite3.connect
+class LostReturn(sqlite3.Connection):
+    def commit(self):
+        super().commit()
+        os._exit(32)  # Actual commit succeeded; caller never receives success.
+sqlite3.connect = lambda *args, **kwargs: connect(*args, **kwargs, factory=LostReturn)
+RequestBudget(paths).reserve()
+raise AssertionError('commit return reached')
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", code, str(paths.root)], cwd=ROOT,
+                            capture_output=True, timeout=20)
+    assert result.returncode == 32, (result.stdout, result.stderr)
+    assert consumed(paths) == 1
+    for _ in range(2):
+        RequestBudget(SmokePaths(paths.root).prepare()).reserve()
+    with pytest.raises(OpenAIChatServiceError):
+        RequestBudget(SmokePaths(paths.root).prepare()).reserve()
     assert consumed(paths) == 3
 
 

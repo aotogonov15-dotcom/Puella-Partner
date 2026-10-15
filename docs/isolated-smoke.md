@@ -40,6 +40,17 @@ rootは正規化した絶対local pathを必須とする。相対path、UNC/devi
 Windows曖昧名、repository、既定upstream/CUDA環境、既定production dataの配下や保護対象の
 祖先を拒否する。既存全祖先と管理treeを `lstat` し、symlink/junction/reparse point、
 通常fileの `st_nlink != 1`、特殊fileを拒否する。アクセス不明時も継続しない。
+入力rootと全保護pathは、未作成suffixを分離し、最も近い既存directory祖先を
+Windowsのread-only `CreateFileW(OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT |
+FILE_FLAG_BACKUP_SEMANTICS)` handleで確認する。`GetFileInformationByHandleEx` の
+属性と128-bit FileIdInfo、および `GetFinalPathNameByHandleW` の
+`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS` を取得し、返された通常名を再openして
+volume/file identityを照合する。その実体表記に未作成suffixを付けて包含判定するため、
+8.3短縮名と通常名が同じ保護directoryを指す場合はともに拒否する。
+`Path.resolve()`だけには依存しない。取得失敗、権限不足、identity不明・不一致、
+非local/取得不能の正規化名は拒否し、OPENED名や文字列比較だけへのfallbackはしない。
+APIの仕様は [GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew) /
+[GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandleex) を参照。
 空rootだけを初期化し、合成Character/無音WAVと送信枠を作った後に専用markerを公開する。
 非空の未登録root、marker不正、送信枠欠落は採用・修復・再作成しない。初期化中crashで
 非空/markerなしになったrootも起動拒否する。既存user dataをcopy/importしない。
@@ -116,7 +127,8 @@ GPU model load、推論、環境変更を行っていない。実cache/environme
 ## 検証範囲と限界
 
 `tests/test_isolated_smoke.py` はpath/junction/hardlink、asset escape、fallback拒否、
-thread/process競合、予約直後process death、結果不明時の枠保持、fake transportのcontrols、
+thread競合、12 process同時予約（3通過・9拒否）、予約直後process death、COMMIT後の
+return喪失と再起動での枠保持、fake transportのcontrols、
 部分構築・表示開始・event loop入口の例外cleanupを検証する。`isolated_smoke_probe.py` は実Qt event loopと製品graphで
 2往復→AppClose→別process復元→3送信目→4件目transport前拒否→再起動を行う。
 同じConversationへのSUCCEEDED、履歴snapshot、fake Speech/Playback、GUI tick、
@@ -129,13 +141,20 @@ QueryInfoKey（value本文は読まない）の前後一致に限る。Qt C++、
 その経路を「全アクセス分離確認済み」とはしない。
 
 path検査は同一Windowsユーザーの全file/registryアクセスをOSで禁止するsandboxではない。
+`tests/test_smoke_path_identity.py` は実保護領域の通常名/8.3名をconstructorだけで拒否検証し、
+書込みを伴う攻撃再現は合成保護directoryに限定する。未作成suffix、短縮名の既存祖先、
+保護path側の短縮名、非保護rootの初期化/再起動、API失敗とidentity不一致も検査する。
+初期化の書込み前にrootを再正規化し、そこで見えるjunction/reparse交換を拒否する。
+ただし検査handleは保持せず、各IOをdirectory handle相対でatomicに行う構造でもない。
+検査と使用の間の交換、同じ名前への通常directoryの置換、検査後のhardlink追加などを
+完全には防がず、identity照合もその観測時点に限る。8.3対策はこのTOCTOU制限を解消しない。
 検査後の敵対的なpath交換・mount変更、外部process、OS backup、悪意ある依存、
 権限を持つユーザーの改変を防止しない。実Smoke承認前に必要なら専用Windows accountや
 OS tracingによる追加検証を行う。既存のACL/cacheを変更して解決しない。
 
 ```powershell
 # 新規の短いtemporary pathを毎回指定。既存診断/pytest cacheは上書きしない。
-.\.venv\Scripts\python.exe -B -m pytest tests/test_isolated_smoke.py `
+.\.venv\Scripts\python.exe -B -m pytest tests/test_smoke_path_identity.py tests/test_isolated_smoke.py `
   -p no:cacheprovider --basetemp <new-absolute-temp-path> -q
 .\.venv\Scripts\python.exe -B -X faulthandler -m pytest tests `
   -p no:cacheprovider --basetemp <another-new-absolute-temp-path> -vv -ra

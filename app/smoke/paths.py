@@ -8,6 +8,29 @@ import stat
 from uuid import uuid4
 import wave
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume", ctypes.c_ulonglong), ("identifier", ctypes.c_ubyte * 16)]
+
+    class _FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                     ctypes.c_void_p, wintypes.DWORD]
+    _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    _kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                                                 wintypes.DWORD, wintypes.DWORD]
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
 
 class IsolationError(ValueError):
     pass
@@ -45,12 +68,67 @@ def normalized_absolute(value: str | Path) -> Path:
     return path
 
 
+def _windows_directory(path: Path) -> tuple[Path, tuple[int, bytes]]:
+    """既存directoryのlong DOS pathと128-bit identityをread-only handleで取得。"""
+    # OPEN_EXISTING, access=0, share read/write/delete. OPEN_REPARSE_POINTは
+    # 最終componentを追跡しない。祖先は呼出し側のlstatでも検査する。
+    handle = _kernel32.CreateFileW(str(path), 0, 7, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise IsolationError("directory identity unavailable")
+    try:
+        attributes, identity = _FileAttributeTagInfo(), _FileIdInfo()
+        for kind, info in ((9, attributes), (18, identity)):  # FileAttributeTagInfo / FileIdInfo
+            if not _kernel32.GetFileInformationByHandleEx(handle, kind, ctypes.byref(info), ctypes.sizeof(info)):
+                raise IsolationError("directory identity unavailable")
+        if attributes.attributes & 0x400 or not attributes.attributes & 0x10:
+            raise IsolationError("alias/reparse or non-directory path refused")
+        key = identity.volume, bytes(identity.identifier)
+        if not key[0] or not any(key[1]):
+            raise IsolationError("unknown directory identity")
+        buffer = ctypes.create_unicode_buffer(32768)
+        # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (=0); OPENED名へのfallback禁止。
+        length = _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+        if not 0 < length < len(buffer) or not re.match(r"^\\\\\?\\[A-Za-z]:\\", buffer.value):
+            raise IsolationError("normalized local directory path unavailable")
+        return Path(buffer.value[4:]), key
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _canonical_directory(path: Path) -> Path:
+    """最も近い既存祖先を実体で確認し、未作成suffixをその後に付ける。"""
+    check_path(path)
+    ancestor, missing = path, []
+    while True:
+        try:
+            info = ancestor.lstat()
+        except FileNotFoundError:
+            if ancestor == ancestor.parent:
+                raise IsolationError("existing directory ancestor unavailable") from None
+            missing.append(ancestor.name)
+            ancestor = ancestor.parent
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise IsolationError("directory ancestor required")
+        break
+    if os.name == "nt":
+        canonical, identity = _windows_directory(ancestor)
+        check_path(canonical)
+        confirmed, confirmed_identity = _windows_directory(canonical)
+        if confirmed != canonical or confirmed_identity != identity:
+            raise IsolationError("directory identity changed")
+    else:
+        canonical = ancestor.resolve(strict=True)
+        check_path(canonical)
+    return canonical.joinpath(*reversed(missing))
+
+
 class SmokePaths:
     MARKER = ".puella-isolated-smoke.json"
 
     def __init__(self, root):
-        self.root = normalized_absolute(root)
-        repo = Path(__file__).resolve().parents[2]
+        self.root = _canonical_directory(normalized_absolute(root))
+        repo = Path(__file__).absolute().parents[2]
         protected = [repo, Path.home()]
         protected.extend([repo.parent / "Irodori-TTS", repo.parent / "Irodori-TTS-cuda-demo"])
         if os.environ.get("IRODORI_TTS_ROOT"):
@@ -58,6 +136,8 @@ class SmokePaths:
         local = os.environ.get("LOCALAPPDATA")
         if local:
             protected.extend(Path(local) / name for name in ("PuellaPartner", "PuellaPartnerEmergency"))
+        protected = [_canonical_directory(normalized_absolute(path)) for path in protected]
+        repo = protected[0]
         for path in protected:
             if self.root == path or path.is_relative_to(self.root):
                 raise IsolationError("protected root or ancestor refused")
@@ -96,6 +176,10 @@ class SmokePaths:
         return path
 
     def prepare(self):
+        # constructorで得た実体表記を使用する。利用前の静的path交換も再検査。
+        # handle相対のatomic IOではなく、この検査後の敵対的交換は防げない。
+        if _canonical_directory(self.root) != self.root:
+            raise IsolationError("Smoke root directory changed")
         if self.root.exists() and any(self.root.iterdir()):
             self.validate()
             marker = json.loads((self.root / self.MARKER).read_text(encoding="utf-8"))
