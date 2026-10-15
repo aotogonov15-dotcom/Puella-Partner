@@ -68,6 +68,9 @@ class OpenAIChatService:
         timeout: float = 30.0,
         timer: Callable[[], float] = perf_counter,
         reasoning_effort: str | None = None,
+        store: bool | None = None,
+        max_output_tokens: int | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
         self._api_key = api_key
@@ -77,6 +80,16 @@ class OpenAIChatService:
         self.instructions = instructions
         self.reasoning_effort = self._resolve_reasoning_effort(reasoning_effort)
         self._accepts_new_requests = True
+        if store is not None and type(store) is not bool:
+            raise ValueError("store must be boolean")
+        if max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens <= 0):
+            raise ValueError("max_output_tokens must be positive")
+        self._response_controls = {}
+        if store is not None:
+            self._response_controls["store"] = store
+        if max_output_tokens is not None:
+            self._response_controls["max_output_tokens"] = max_output_tokens
+        self._before_send = before_send
 
     @property
     def accepts_new_requests(self) -> bool:
@@ -112,6 +125,9 @@ class OpenAIChatService:
         log_chat_timing("api_start")
         api_started_at = self._timer()
         try:
+            if self._before_send is not None:
+                client = client.with_options(max_retries=0)
+                self._before_send()
             response = client.responses.create(
                 **self._build_response_create_kwargs(user_text, selected_instructions)
             )
@@ -195,6 +211,8 @@ class OpenAIChatService:
         try:
             self._raise_if_cancelled(cancellation_requested)
             streaming_client = client.with_options(max_retries=0)
+            if self._before_send is not None:
+                self._before_send()
             stream_manager = streaming_client.responses.stream(
                 **(self._build_snapshot_create_kwargs(snapshot) if snapshot is not None
                    else self._build_response_create_kwargs(user_text, selected_instructions))
@@ -291,6 +309,7 @@ class OpenAIChatService:
             messages.append({"role": "assistant", "content": pair.assistant_text})
         messages.append({"role": "user", "content": snapshot.current_user_text})
         kwargs = {"model": self.model_name, "instructions": snapshot.instructions, "input": messages}
+        kwargs.update(self._response_controls)
         if self.reasoning_effort == "minimal":
             kwargs["reasoning"] = {"effort": "minimal"}
         return kwargs
@@ -360,6 +379,7 @@ class OpenAIChatService:
             "instructions": instructions,
             "input": self._build_text_input(user_text),
         }
+        kwargs.update(self._response_controls)
         if self.reasoning_effort == "minimal":
             kwargs["reasoning"] = {"effort": "minimal"}
         return kwargs

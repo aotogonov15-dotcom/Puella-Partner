@@ -71,6 +71,11 @@ def compose_application(
     tts_service: TtsService | None = None,
     audio_player: AudioPlayer | None = None,
     character_catalogue=None,
+    voice_profile_loader=None,
+    legacy_project_root=None,
+    tts_options=None,
+    audio_options=None,
+    portrait_path=None,
     _composition=None,
 ) -> tuple[
     MainWindow,
@@ -96,7 +101,9 @@ def compose_application(
     try:
         graph = _build_application(app, character_profile, persistence_store=persistence_store,
             chat_service=chat_service, tts_service=tts_service, audio_player=audio_player,
-            character_catalogue=character_catalogue, composition=composition)
+            character_catalogue=character_catalogue, voice_profile_loader=voice_profile_loader,
+            legacy_project_root=legacy_project_root, tts_options=tts_options,
+            audio_options=audio_options, portrait_path=portrait_path, composition=composition)
         if composition is not None and _composition is None:
             composition.finish_factory()
         return graph
@@ -107,7 +114,8 @@ def compose_application(
 
 
 def _build_application(app, character_profile, *, persistence_store, chat_service,
-                       tts_service, audio_player, character_catalogue, composition):
+                       tts_service, audio_player, character_catalogue, voice_profile_loader,
+                       legacy_project_root, tts_options, audio_options, portrait_path, composition):
     construct = composition.construct if composition is not None else lambda factory, *a, role=None, **kw: factory(*a, **kw)
     if composition is not None:
         if tts_service is not None:
@@ -115,12 +123,14 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         if audio_player is not None:
             composition.retain_runtime("player", audio_player)
     catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
-    tts_service = tts_service if tts_service is not None else construct(TtsService, parent=app, role="tts")
-    audio_player = audio_player if audio_player is not None else construct(AudioPlayer, parent=app, role="player")
+    tts_service = tts_service if tts_service is not None else construct(TtsService, **(tts_options or {}), parent=app, role="tts")
+    audio_player = audio_player if audio_player is not None else construct(AudioPlayer, **(audio_options or {}), parent=app, role="player")
     if tts_service.thread() != app.thread() or audio_player.thread() != app.thread():
         raise ValueError("runtime owners must belong to the Qt GUI thread")
 
     window_options = {}
+    if portrait_path is not None:
+        window_options["portrait_path"] = portrait_path
     if chat_service is not None:
         window_options["chat_service"] = chat_service
     if composition is not None:
@@ -141,7 +151,9 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         audio_player,
         composition=composition,
     )
-    session_manager = construct(CharacterSessionManager, tts_service, parent=app, role="sessions")
+    session_manager = construct(CharacterSessionManager, tts_service,
+        voice_profile_loader=voice_profile_loader, legacy_project_root=legacy_project_root,
+        parent=app, role="sessions")
     activation_orchestrator = construct(CharacterActivationOrchestrator,
         window.activation_coordinator,
         session_manager,
@@ -170,7 +182,7 @@ _compose_application = compose_application
 
 
 def compose_persistent_application(app, character_profile, *, persistence_store=None,
-                                   settings_path=None, **owners):
+                                   settings_path=None, character_catalogue=None, **owners):
     """Explicit persistent startup; the default composition remains legacy."""
     store = persistence_store if persistence_store is not None else ConversationStore()
     from app.services.conversation_store import StoragePhase
@@ -183,7 +195,7 @@ def compose_persistent_application(app, character_profile, *, persistence_store=
             raise ValueError("runtime owners must belong to the Qt GUI thread")
     if store._thread is not None:
         store.require_qt_owner_thread()
-    catalogue = _character_catalogue(character_profile)
+    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
     from app.product_composition import ProductComposition
     composition = ProductComposition(app, store=store, startup_required=True)
     try:

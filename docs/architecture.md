@@ -13,6 +13,10 @@
 
 ## 実装状況と依存境界
 
+[隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
+compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
+Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
+
 Emergency Recovery & Safe Shutdownの追加保護は[実装契約](emergency-recovery.md)を参照する。
 通常DBと独立したprivate fileへの自動退避・再起動後の非変更照合・原文書出しを実装した。
 これはB1 abandonment markerやlive ticketの解決ではなく、既存B1/R3/R5、UNKNOWN write禁止、
