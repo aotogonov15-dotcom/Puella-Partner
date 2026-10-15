@@ -8,13 +8,12 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QObject, QSettings, QTimer
+from PySide6.QtCore import QCoreApplication, QLockFile, QObject, QSettings, QTimer, Qt
 from shiboken6 import isValid
 
 from app.main import compose_persistent_application
 from app.models.conversation import ConversationId
 from app.models.conversation_create import CreateConversationCommand
-from app.services.app_close_coordinator import AppCloseState
 from app.services.audio_player import AudioPlayer
 from app.services.conversation_store import ConversationStore, StoragePhase
 from app.services.tts_service import TtsService
@@ -37,6 +36,58 @@ def wait_for(predicate, timeout=15):
     assert predicate(), "product progress did not complete"
 
 
+def track_startup_product(env):
+    """生成済みnativeの寿命とdestroyed実行threadをfixtureが観測する。"""
+    if not hasattr(env, "cleanup_natives"):
+        env.cleanup_natives = {}
+        env.cleanup_destroyed = []
+        env.cleanup_physical = []
+    natives = [env.root, env.window, env.orchestrator, env.sessions, env.tts, env.player,
+               env.window.activation_coordinator, env.close]
+    for store in env.p.core.storage_owners():
+        if store._thread is not None:
+            natives.append(store._thread)
+    physical_targets = tuple(natives)
+    for native in tuple(natives):
+        if isValid(native):
+            natives.extend(native.findChildren(QObject))
+    for native in natives:
+        if id(native) not in env.cleanup_natives and isValid(native):
+            assert native.thread() == QCoreApplication.instance().thread()
+            env.cleanup_natives[id(native)] = native
+            def destroyed(*_args, require_closed=any(native is target for target in physical_targets)):
+                env.cleanup_destroyed.append(get_ident())
+                # Replaceable UI children may be deleted during normal use.
+                # The graph roots and Store QThread must outlive all workers.
+                if require_closed:
+                    env.cleanup_physical.append((env.p.settings_physically_closed,
+                        all(store.observe().physically_closed for store in env.p.core.storage_owners()),
+                        all(job.physically_returned for job in env.p.shutdown._jobs.values()),
+                        env.p.emergency.settled, env.p.adapter.observe_shutdown().settled))
+            native.destroyed.connect(destroyed, Qt.ConnectionType.DirectConnection)
+
+
+def close_startup_product(env):
+    """Fixtureも正式AppCloseに終了責任を渡す。論理完了でnativeを削除しない。"""
+    track_startup_product(env)
+    if not env.root.qt_disposed:
+        # qapp.quit is shared by all graphs. Bind this graph's observation even
+        # when a test created two simultaneously live product instances.
+        env.app.quit = lambda: env.quit_calls.append(env.root.qt_disposed)
+        env.close.request_close()
+        wait_for(lambda: env.root.qt_disposed and bool(env.quit_calls))
+    assert env.quit_calls == [True]
+    assert env.s.settled and env.p.settings_physically_closed
+    assert env.p.emergency.settled and env.p.shutdown.observe().settled
+    for store in env.p.core.storage_owners():
+        assert store.observe().physically_closed
+    assert all(job.physically_returned for job in env.p.shutdown._jobs.values())
+    assert all(not isValid(native) for native in env.cleanup_natives.values())
+    assert len(env.cleanup_destroyed) == len(env.cleanup_natives)
+    assert set(env.cleanup_destroyed) == {get_ident()}
+    assert env.cleanup_physical and all(all(facts) for facts in env.cleanup_physical)
+
+
 @pytest.fixture
 def startup_product(qapp, tmp_path, monkeypatch):
     made = []
@@ -47,7 +98,9 @@ def startup_product(qapp, tmp_path, monkeypatch):
         store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
         provider = provider or Provider()
         tts = TtsService(output_dir=directory / "wav", parent=qapp)
-        player = AudioPlayer(audio_output=QObject(), parent=qapp)
+        output = QObject()
+        player = AudioPlayer(audio_output=output, parent=qapp)
+        output.setParent(player)  # injected fake native is owned by this graph too
         window, close, sessions, orchestrator = compose_persistent_application(
             qapp, make_profile(voice_enabled=False), persistence_store=store,
             settings_path=directory / "settings.ini", chat_service=provider,
@@ -55,11 +108,12 @@ def startup_product(qapp, tmp_path, monkeypatch):
         s = window.persistent_startup
         quit_calls = []
         monkeypatch.setattr(qapp, "quit", lambda: quit_calls.append(window.product_composition.qt_disposed))
-        env = SimpleNamespace(window=window, close=close, s=s, store=store,
+        env = SimpleNamespace(app=qapp, window=window, close=close, s=s, store=store,
             provider=provider, tts=tts, player=player, sessions=sessions,
             orchestrator=orchestrator, root=window.product_composition,
             p=window.persistence_product, quit_calls=quit_calls, directory=directory)
         made.append(env)
+        track_startup_product(env)
         window.show()
         try:
             wait_for(lambda: s.settings is not None and s._start_result is not None)
@@ -69,27 +123,8 @@ def startup_product(qapp, tmp_path, monkeypatch):
         return env
 
     yield make
-    for env in made:
-        if not isValid(env.window):
-            continue
-        env.s.begin_shutdown()
-        wait_for(lambda: not env.s._jobs and env.s.settings_worker.physically_closed)
-        env.p.bridge.begin_shutdown()
-        env.tts.shutdown()
-        env.player.shutdown()
-        wait_for(lambda: env.p.adapter.observe_shutdown().settled)
-        env.p.bridge.use_shutdown_progress()
-        env.p.editor._timer.stop()
-        env.s._timer.stop()
-        env.store.close()
-        if isValid(env.close):
-            qapp.aboutToQuit.disconnect(env.close.on_about_to_quit)
-        for native in (env.window, env.orchestrator, env.sessions, env.tts, env.player,
-                       env.window.activation_coordinator, env.close, env.root):
-            if isValid(native):
-                native.deleteLater()
-                QCoreApplication.sendPostedEvents(native, QEvent.Type.DeferredDelete)
-        env.close._state = AppCloseState.QUIT_REQUESTED
+    for env in reversed(made):
+        close_startup_product(env)
 
 
 def create_main(env):
@@ -190,6 +225,9 @@ def test_double_create_navigation_warning_and_input_preservation(startup_product
     assert env.window.chat_panel.input_revision == revision and not env.provider.calls
     assert rows(env, "SELECT count(*) FROM conversations") == [(1,)]
     assert env.window.message_input.text() == "synthetic retained editor"
+    # Assertions above cover retention. An explicit edit ends this synthetic
+    # unsent value before the fixture requests the real AppClose barrier.
+    env.window.message_input.clear()
 
 
 @pytest.mark.parametrize("shape", ["absent", "wrong_character", "wrong_store", "unknown_character"])
@@ -607,6 +645,11 @@ def test_initial_commit_wait_retains_draft_and_prevents_provider(startup_product
     wait_for(lambda: env.p.admission.draft is not None)
     assert env.window.chat_panel.input_revision == revision
     assert env.p.admission.draft.submission.user_text == "synthetic latest draft"
+    # Explicitly send the owned draft after its predecessor has settled;
+    # teardown itself must never promote, discard or acknowledge test input.
+    wait_for(lambda: not env.p.adapter.observe_shutdown().progress_pending)
+    env.window.send_current_message()
+    wait_for(lambda: env.p.admission.draft is None and not env.p.ux.snapshot().needs_attention)
 
 
 def test_history_render_reentry_warns_on_navigation_and_keeps_new_input(startup_product, monkeypatch):
@@ -630,6 +673,7 @@ def test_history_render_reentry_warns_on_navigation_and_keeps_new_input(startup_
     assert env.s.sending_ready and not env.provider.calls
     assert env.window.message_input.text() == "synthetic newer editor"
     assert env.s.settings.main_for(env.store.store_id, "test").conversation_id == main
+    env.window.message_input.clear()
 
 
 def test_create_return_loss_collects_exact_receipt_without_resubmission(startup_product, monkeypatch):
