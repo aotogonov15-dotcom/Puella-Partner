@@ -132,6 +132,9 @@ def test_peer_publication_never_reuses_old_inventory_through_actual_send(backend
     wait_for(lambda: emergency.settled)
     assert_unsent(ui)
     assert db_turns(ui)[0][2] == "SUCCEEDED"
+    # Retention is verified above. Explicitly edit this synthetic unsent value
+    # before fixture AppClose; recovery copies keep their original disposition.
+    ui.window.message_input.clear()
 
 
 @pytest.mark.parametrize("revisions", [False, True])
@@ -277,6 +280,7 @@ def test_send_lease_serializes_peer_publication_until_formal_input_acceptance(ba
         wait_for(lambda: next_intent.receipt is not None and emergency.settled)
         assert next_intent.receipt.disposition is InputDisposition.REJECTED
         assert not emergency.recovery_ready and len(ui.provider.calls) == 1 and len(db_turns(ui)) == 2
+        ui.window.message_input.clear()
     finally:
         release.set()
         child.communicate(timeout=15)
@@ -323,6 +327,7 @@ def test_admission_ready_notification_cannot_outlive_generation_or_appclose(back
     else:
         wait_for(lambda: emergency.recovery_ready and emergency.settled)
         assert ui.window.message_input.text() == "synthetic frozen send"
+        ui.window.message_input.clear()
 
 
 def test_isolated_abandon_contenders_share_one_turn_interruption(backend):

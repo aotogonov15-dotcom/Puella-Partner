@@ -41,6 +41,9 @@ worker 内で生成・破棄する QSettings 等の寿命は既存 worker の責
 未送信 editor を保持する二つのテストは、元の保持 assertion の後に明示的に入力欄を編集する。
 draft 保持テストは、元の assertion の後に predecessor の終了を待ち、明示的に draft を送信する。
 fixture 自身は本文破棄、draft の自動送信、ack の代行、UNKNOWN の書換えを行わない。
+同じ fixture を共有する Recovery P1 の7ケースも、保持 assertion の後に明示編集で
+未送信 editor を終了する。復旧copyの disposition／同意は変更しない。
+共有利用先の Admission Queue／Recovery Completion／Recovery P1 も回帰対象に含める。
 
 ## 回帰と再現
 
