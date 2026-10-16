@@ -101,6 +101,10 @@ blind retry、新たな再送・復旧権限は作らない。
 
 ## TTS bootstrapと未検証部分
 
+2026-10-16の[Stage B準備](stage-b-model-load.md)は、この製品Launcherとは独立したfake診断。
+公開3系統cacheを準備し、Sony checkpointを明示除外する。以下の製品bootstrapと
+`--real-disabled`、既存ownerの責任は維持し、実workerの許可へ読み替えない。
+
 TtsServiceに任意の `worker_environment` と `worker_cwd` を追加し、全generationの
 QProcess開始前に設定する。未指定の製品動作は従来どおり。
 fake workerはPartner Pythonの `-I -B` と絶対bootstrap scriptで起動する。

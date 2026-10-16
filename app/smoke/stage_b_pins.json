@@ -1,0 +1,22 @@
+{
+  "ffmpeg": {
+    "avcodec-62.dll": [90946048, "4ade0f04e7fb5cba09aae427f8a34d0a2fb1298bf8ad518e6c3647b88c904886"],
+    "avdevice-62.dll": [4947456, "a8dd974e66fc411af97726e4393ec8c2b0e0228a31e71c00e84b1714c948ad0e"],
+    "avfilter-11.dll": [31557632, "4e3f18359275066d753a22a134f97385847a18c070f6d20e4b43c4f7e1bf7f3c"],
+    "avformat-62.dll": [22728192, "413c812c370905ae61bfc620c650331fd3597d2e860faccc78396c740bb76b62"],
+    "avutil-60.dll": [3014144, "e85f28ab9628ea39f8c138424782dd4ca25228336517e68640c0572d37e28f47"],
+    "ffmpeg.exe": [540672, "ec46a241dc3ecea61977535ac3fff4c62934534a98697cf171a16a97ad9afad0"],
+    "swresample-6.dll": [734720, "cc7a9be964a76f3241afc9c146085c7b78357f3760b48b022ef3cbe72e690c5b"],
+    "swscale-9.dll": [12900864, "64cc7fd8b3963be2aca0e2236321da41bf15e5bc86bdb6603d17cc5ef3ae36de"]
+  },
+  "python": {
+    "Scripts/python.exe": [45568, "ff6848838acc16af226d64c6ad1da41ceb95f8f0809cb7ecc7615be8b4c2fe04"],
+    "pyvenv.cfg": [200, "2ea14d6dbaecd5bd4e01b8c64c616b985edf6d6dcd55b9a5bcfb3009862cc107"]
+  },
+  "upstream": {
+    "irodori_tts/model.py": [79149, "89df03ef626a48653c7c94338504c78ed014467d0b9edf1997c680cf2547bfcb"],
+    "irodori_tts/config.py": [8911, "e0696e29ce2ca05c0d01e5a966bf979c217407f2d8cf44386d87af008b771ecb"],
+    "irodori_tts/codec.py": [11185, "a4edb4060ce9ea3c9c0564461dc4fffb2ab0d1fc80a51ef15b890dc30373a3c7"],
+    "irodori_tts/tokenizer.py": [5337, "d2d997585a9aa5bff28a5f362db984ce07dd689ccbb0cebe71123e08835a8691"]
+  }
+}
