@@ -117,9 +117,11 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
 
 
 def failure_kind(error, torch=None):
-    if torch is not None and isinstance(error, torch.cuda.OutOfMemoryError):
+    # Check the actual class without consulting an exception's __class__ property.
+    cls = type(error)
+    if torch is not None and issubclass(cls, torch.cuda.OutOfMemoryError):
         return "cuda_oom"
-    return "dependency" if isinstance(error, (ImportError, OSError)) else "load_exception"
+    return "dependency" if issubclass(cls, (ImportError, OSError)) else "load_exception"
 
 
 def write_report(paths, name, report, code):
@@ -127,56 +129,96 @@ def write_report(paths, name, report, code):
     report["run_id"] = name.removesuffix(".json")
     target = paths.inside(paths.logs / name)
     pending = paths.inside(paths.logs / (name + ".pending"))
-    with pending.open("x", encoding="utf-8") as file:
-        json.dump(report, file)
+    created = False
     try:
+        with pending.open("x", encoding="utf-8") as file:
+            created = True
+            json.dump(report, file)
         os.replace(pending, target)
-    except OSError:
-        # Windowsの一時的sharing違反でも次の同一run publicationを塞がない。
-        paths.inside(pending).unlink()
+    except BaseException:
+        # Only remove this attempt's own pending file. Serialization/open/replace
+        # failure must leave the previous witness intact and permit fallback.
+        if created:
+            try:
+                paths.inside(pending).unlink()
+            except BaseException:
+                pass
         raise
     return code
+
+
+def publish_safely(build, fallback, publish, code):
+    """構築からpublicationまでを保護。帰還値は公開を試みたrecordの種類。"""
+    try:
+        publish(build(), code)
+        return "primary"
+    except BaseException:
+        pass
+    try:
+        publish(fallback(), 1 if code == 0 else code)
+        return "fallback"
+    except BaseException:
+        return "unavailable"  # Neither report is success/physical-return evidence.
 
 
 def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_files=6):
     """子の診断経路を合成APIでも検証。cleanup前の原因を同じrunへ保持する。"""
     from app.smoke.stage_b import LoadProgress, load_only
-    from app.smoke.stage_b_diagnostics import FailureDiagnostics
+    from app.smoke.stage_b_diagnostics import FailureDiagnostics, best_effort, unavailable_diagnostic
     progress = LoadProgress()
     diagnostics = FailureDiagnostics()
     measurements.diagnostics = diagnostics
+    measurements.binder_cleanup_failed = False
     resources = SimpleNamespace(loader=None, native_scope=None, gpu=None, diagnostics=diagnostics)
     report = dict(status="running", watermark="disabled", silentcipher_checkpoint_loaded=False,
                   real_model_load=False if plan.backend == "fake" else "UNKNOWN",
                   synthetic=plan.synthetic, offline_files=offline_files, failure_kind=None,
                   measurements_valid=True, scope_cleanup_status="not_started")
+    construction_unavailable = False
 
     def remember(error):
         if report["failure_kind"] is not None:
             return
         report["status"] = "failed"
-        diagnostics.remember(error)
-        if isinstance(error, SystemExit):
+        # Classification precedes all optional diagnostic property reads.
+        if issubclass(type(error), SystemExit):
             report["failure_kind"] = "python_exit"
-            report["python_exit"] = error.code if type(error.code) is int and 0 < error.code < 256 else 2
-        elif isinstance(error, Exception):
+            try:
+                code = error.code
+            except BaseException:
+                code = None
+            report["python_exit"] = code if type(code) is int and 0 < code < 256 else 2
+        elif issubclass(type(error), Exception):
             report["failure_kind"] = failure_kind(error, measurements.torch)
         else:
             report["failure_kind"] = "UNKNOWN"
+        best_effort(diagnostics.remember, error)
         checkpoint()  # 元原因をcleanup開始前に同じrunへ保存する。
 
+    def build_report():
+        if construction_unavailable:
+            raise ValueError("report observation unavailable")
+        return dict(report, **asdict(progress), measurements_valid=measurements.valid,
+            failure_diagnostics=diagnostics.report(),
+            report_status=dict(record="primary", operation_status=report["status"]))
+
+    def fallback_report():
+        # Only owned workflow facts and fixed enums/scalars. Do not inspect any
+        # exception, retry a property, or invoke asdict/diagnostics.report here.
+        return dict(report, status="failed", failure_kind=report["failure_kind"] or "diagnostic_failure",
+            attempted=progress.attempted.copy(), loaded=progress.loaded.copy(), failure_stage=progress.failure_stage,
+            cleanup_required=progress.cleanup_required.copy(), cleanup_attempted=progress.cleanup_attempted.copy(),
+            closed=progress.closed.copy(), cleanup_failed=progress.cleanup_failed.copy(), cleanup_status=progress.cleanup_status,
+            measurements_valid=False, failure_diagnostics=dict(version=1, primary=unavailable_diagnostic(), cleanup=[]),
+            report_status=dict(record="fallback", operation_status=report["status"]))
+
     def checkpoint():
-        value = dict(report, **asdict(progress), measurements_valid=measurements.valid,
-                     failure_diagnostics=diagnostics.report())
-        try:
-            publish(value, None)  # 未完了。終了codeの証拠にはしない。
-        except BaseException:
-            pass  # 診断I/O失敗で元例外・必須cleanupを中断しない。
+        publish_safely(build_report, fallback_report, publish, None)
 
     diagnostics.on_failure, diagnostics.on_progress = remember, checkpoint
     try:
         make_loader(resources)
-        diagnostics.enter("load_validation")
+        best_effort(diagnostics.enter, "load_validation")
         load_only(plan, resources.loader, _child_paths=paths, observe=measurements, progress=progress,
                   on_failure=remember, on_progress=checkpoint, diagnostics=diagnostics)
         report["real_model_load"] = plan.backend == "real"
@@ -186,29 +228,30 @@ def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_fi
             report.update(status="failed", failure_kind="cleanup_failure")
         else:
             remember(error)
-        measurements("failure")
+        best_effort(measurements, "failure")
     finally:
         report["scope_cleanup_status"] = "pending"
         checkpoint()
-        failed = any(item["boundary"] == "binder_cleanup" for item in diagnostics.cleanup)
+        failed = measurements.binder_cleanup_failed
         for boundary, scope in (("native_scope_cleanup", resources.native_scope), ("gpu_cleanup", resources.gpu)):
             if scope is not None:
                 try:
                     scope.close()
                 except BaseException as error:
                     failed = True
-                    diagnostics.cleanup_failure(boundary, error)
+                    best_effort(diagnostics.cleanup_failure, boundary, error)
                     checkpoint()
         report["scope_cleanup_status"] = "failed" if failed else "complete"
         if failed:
             report.update(status="failed", failure_kind=report["failure_kind"] or "cleanup_failure")
-    report.update(asdict(progress), measurements_valid=measurements.valid,
-                  failure_diagnostics=diagnostics.report())
-    if not measurements.valid:
-        report.update(status="failed", failure_kind=report["failure_kind"] or "measurement_failure")
+    try:
+        if not measurements.valid:
+            report.update(status="failed", failure_kind=report["failure_kind"] or "measurement_failure")
+    except BaseException:
+        construction_unavailable = True
     code = report.get("python_exit", 0 if report["status"] == "ok" else 1)
-    publish(report, code)
-    return code
+    publication = publish_safely(build_report, fallback_report, publish, code)
+    return 1 if code == 0 and publication != "primary" else code
 
 
 def main():
@@ -262,9 +305,15 @@ def main():
             offline_files += 1
     except Exception as error:
         preflight_diagnostics.remember(error)
-        return write_report(paths, result_name, dict(status="refused", failure_kind="preflight_refused",
-            watermark="disabled", silentcipher_checkpoint_loaded=False, real_model_load=False,
-            failure_diagnostics=preflight_diagnostics.report()), 2)
+        from app.smoke.stage_b_diagnostics import unavailable_diagnostic
+        def refusal(diagnostic, record):
+            return dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
+                silentcipher_checkpoint_loaded=False, real_model_load=False, failure_diagnostics=diagnostic,
+                report_status=dict(record=record, operation_status="refused"))
+        publish_safely(lambda: refusal(preflight_diagnostics.report(), "primary"),
+            lambda: refusal(dict(version=1, primary=unavailable_diagnostic(), cleanup=[]), "fallback"),
+            lambda report, code: write_report(paths, result_name, report, code), 2)
+        return 2
     from app.smoke.stage_b_measurements import Measurements, NvmlReader
     measurements = Measurements(device=plan.device, mode=plan.backend,
         journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)

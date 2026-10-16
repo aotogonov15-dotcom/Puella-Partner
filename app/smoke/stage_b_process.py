@@ -513,7 +513,8 @@ class FakeLoadRun:
                     failure_kind=None, measurements_valid=True, python_exit=0, run_id=name[:-5],
                     attempted=list(STAGES), failure_stage=None, cleanup_required=list(reversed(STAGES)),
                     cleanup_attempted=list(reversed(STAGES)), cleanup_failed=[], cleanup_status="complete",
-                    scope_cleanup_status="complete", failure_diagnostics=dict(version=1, primary=None, cleanup=[]))
+                    scope_cleanup_status="complete", failure_diagnostics=dict(version=1, primary=None, cleanup=[]),
+                    report_status=dict(record="primary", operation_status="ok"))
                 report["child_report"] = child == expected and valid_child_report(
                     child, backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
                 if report["child_report"]:
@@ -563,20 +564,26 @@ def valid_child_report(child, *, backend, synthetic, run_id):
         return False
     refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
                    silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=run_id)
+    reporting = child.get("report_status")
+    if reporting is not None and (type(reporting) is not dict or set(reporting) != {"record", "operation_status"}
+            or reporting["record"] not in ("primary", "fallback")
+            or reporting["operation_status"] not in ("running", "ok", "failed", "refused")):
+        return False
     if child.get("status") == "refused":
         # Historical body-free refusals remain classifiable; new reports carry
         # the same strict sanitized diagnostic schema as load failures.
         extra = set(child) - set(refusal)
-        return (extra in (set(), {"failure_diagnostics"})
+        return (extra in (set(), {"failure_diagnostics"}, {"failure_diagnostics", "report_status"})
             and all(child.get(k) == v and type(child.get(k)) is type(v) for k, v in refusal.items())
-            and (not extra or valid_diagnostics(child["failure_diagnostics"])))
+            and (not extra or valid_diagnostics(child["failure_diagnostics"]))
+            and ("report_status" not in extra or reporting is not None and reporting["operation_status"] == "refused"))
     keys = {"status", "failure_kind", "watermark", "silentcipher_checkpoint_loaded", "real_model_load",
             "python_exit", "synthetic", "loaded", "closed", "offline_files", "measurements_valid", "run_id",
             "attempted", "failure_stage", "cleanup_required", "cleanup_attempted", "cleanup_failed",
-            "cleanup_status", "scope_cleanup_status", "failure_diagnostics"}
+            "cleanup_status", "scope_cleanup_status", "failure_diagnostics", "report_status"}
     if set(child) != keys:
         return False
-    if not valid_diagnostics(child["failure_diagnostics"]):
+    if not valid_diagnostics(child["failure_diagnostics"]) or reporting is None:
         return False
     real_load = child["real_model_load"]
     real_load_valid = real_load is False or backend == "real" and (real_load is True or real_load == "UNKNOWN")
@@ -595,9 +602,13 @@ def valid_child_report(child, *, backend, synthetic, run_id):
         return False
     stage, kind = child["failure_stage"], child["failure_kind"]
     if (stage is not None and (not attempted or stage != attempted[-1] or kind is None)
-            or kind not in (None, "python_exit", "cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure", "UNKNOWN")):
+            or kind not in (None, "python_exit", "cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure", "diagnostic_failure", "UNKNOWN")):
         return False
     status, code = child["status"], child["python_exit"]
+    if (reporting["record"] == "primary" and reporting["operation_status"] != status
+            or reporting["record"] == "fallback" and (status != "failed" or code == 0)
+            or kind == "diagnostic_failure" and reporting["record"] != "fallback"):
+        return False
     if (status not in ("running", "ok", "failed") or code is not None and type(code) is not int
             or status == "running" and (kind is not None or code is not None)
             or status == "failed" and kind is None or status == "ok" and kind is not None):
@@ -649,7 +660,7 @@ def classify_failure(outcome, code, child, native_exceptions, *, backend, synthe
         return "preflight_refused"
     kind = child["failure_kind"]
     if child["status"] == "failed" and ((kind == "python_exit" and 0 < code < 256)
-            or (kind in {"cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure"} and code == 1)):
+            or (kind in {"cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure", "diagnostic_failure"} and code == 1)):
         return kind
     if (outcome == "ok" and code == 0 and child["status"] == "ok" and kind is None
             and child["loaded"] == list(STAGES) and child["measurements_valid"]):

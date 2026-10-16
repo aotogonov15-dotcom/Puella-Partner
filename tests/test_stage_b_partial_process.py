@@ -118,3 +118,22 @@ def test_shutdown_reentry_while_partial_cleanup_pending(plan, monkeypatch):
     owner.shutdown()
     with pytest.raises(IsolationError, match="shutdown"):
         owner.run(plan)
+
+
+@pytest.mark.parametrize("fault", ["diagnostic_failure", "report_failure", "publication_failure"])
+def test_p1_diagnostic_failures_preserve_exact_tree_return_and_parent_refusal(plan, monkeypatch, fault):
+    inject(monkeypatch, "codec", "oom", fault)
+    owner = FakeLoadRun()
+    report = owner.run(plan)
+    assert report["physical_return"] and owner.process is owner.job is None
+    assert report["verified_processes"] >= 2 and report["native_exceptions"] == []
+    assert report["native_exit"] == 1 and report["status"] == "failed" and not report["child_report"]
+    if fault == "publication_failure":
+        assert report["failure_kind"] == "UNKNOWN" and report["load_diagnostics"] is None
+    else:
+        assert report["failure_kind"] == "cuda_oom"
+        child = report["load_diagnostics"]
+        assert child["cleanup_attempted"] == ["codec", "tokenizer", "base"]
+        assert child["closed"] == (["tokenizer", "base"] if fault == "diagnostic_failure" else ["codec", "tokenizer", "base"])
+        assert child["report_status"]["record"] == ("primary" if fault == "diagnostic_failure" else "fallback")
+    assert "synthetic-secret" not in json.dumps(report)

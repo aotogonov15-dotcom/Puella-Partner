@@ -438,3 +438,54 @@ Astra High Review Handoff: 原audit引数/mode/flagsの限定、device表記の�
 秘匿schema、binder内cleanup前publicationとsecondary原因分離を重点審査する。
 Stage B全回帰、exact child/descendant return、Isolated Smoke、最終exact HEAD全件pytestの
 結果はタスク最終報告と新規ignored logに記録する。既存TOCTOU/native IO限界は残る。
+
+### 診断失敗の例外安全性（Astra P1是正）
+
+`b1472d2`の診断は、例外propertyの取得失敗がbinderのcloseより前やcleanup loop中に
+伝播する問題を持っていた。`errno` getterがRuntimeErrorになる合成例外で、元import原因の
+置換、ExitStack未close、Codec失敗後のTokenizer/Base未close、native scope失敗後の
+GPU reader未closeを再現した。checkpointの`asdict`もpublication保護のtry外だった。
+
+診断の詳細生成はno-throw境界を通し、生成前に固定fallbackを保持する。
+fallbackは`exception_type=UNKNOWN`、nullのmodule/code/audit、`chain_truncated=true`とし、
+boundaryも固定allowlistの識別子だけを使う。例外や新しい診断例外のpropertyを再読せず、
+message/str/repr/path/traceback/localsを使わない。正常な診断のschemaと詳細は維持する。
+詳細のUNKNOWNと、report自体のprimary/fallback publication状態は独立して扱う。
+
+元の分類とSystemExit codeは診断より先に確定する。binderでは診断通知をbest-effortにし、
+finallyで失敗経路のExitStackを一回だけcloseする。成功時のscope handoffは従来どおり。
+binder close失敗の事実は診断detailとは独立したflagへ先に保持する。
+componentのcleanup_failedとnative scope/GPU readerの失敗も先に確定し、診断や
+progress callbackが失敗しても残りのcloseを同じ逆順で試行する。close未帰還/未確認を
+closedへ追加しない。元原因とcleanup二次例外の区別、cleanup-only分類を維持する。
+
+checkpointと最終reportは構築からpublicationまでを保護し、失敗時は別のfallbackを試す。
+report fallbackは固定のUNKNOWN診断と、例外objectを含まない既存ownerのstage/cleanup事実を
+直接構築する。失敗したasdict/detail generatorを再呼出ししない。
+`report_status.record`は`primary`/`fallback`、`operation_status`はreporting前の
+`running`/`ok`/`failed`（preflightでは`refused`）を表す。公開済みrecordを読むことで
+どちらのpublicationが成立したか分かる。元の処理失敗がある場合はそのkind/codeを保持し、
+処理が成功して最終reportだけ失敗した場合は`diagnostic_failure`・exit 1とする。
+両publicationが失敗しても必須cleanupを終え、元の非zero code（処理成功なら1）を返す。
+report不在/途中checkpoint/code不一致は親でUNKNOWNとなり、成功証拠にしない。
+
+atomic publicationはserialization失敗も含めて自身が作成したpending fileだけを除去し、
+前のwitnessを維持してfallbackを試行可能にする。除去失敗も元原因を置換しない。
+永続化できない場合に必ずreportを残せる保証はない。report状態はOS物理帰還とは独立し、
+既存Job custody、exact handle/kernel signaled、AppClose/default persistence契約を変更しない。
+
+`test_stage_b_diagnostic_safety.py`はAstraの4ケース（Codecは元load失敗の有無も）を
+修正前に再現し、複数close失敗、property再読なし、OOM/dependency/SystemExit、構築と
+publicationのfallback、両publication失敗、pending除去、親の拒否を検証する。
+`test_stage_b_partial_process.py`は診断property/構築/両publication失敗を実Windows Jobの
+Fake子でも注入し、元OOMの保持またはUNKNOWN、残りcleanup、exact tree帰還を確認する。
+
+未解決事項: Astraが指摘したdrive-relative device表記`C:CON`/`C:PRN`の受理リスクは
+今回のP1とは別件として残す。NULのexact限定許可とguard本体は変更していない。
+全device表記の拒否、TOCTOU/native IO完全隔離の解消は主張しない。
+実GPUモデルロード、実TTS/API、merge/push/branch削除は今回の実施範囲に含めない。
+
+Astra re-review handoff: 診断propertyやbuilderの例外がcleanup/元分類へ伝播しないこと、
+固定fallbackの秘匿性、binder一回closeと独立close失敗flag、最終publicationのfail-closed、
+既存exact process帰還とNUL限定許可の維持を重点確認する。4ケースの修正前後と
+focused/関連/最終exact HEAD全件の結果・Windows codeはタスク報告/ignored logに記録する。

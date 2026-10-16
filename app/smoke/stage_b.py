@@ -10,6 +10,7 @@ import time
 from app.smoke.paths import IsolationError, SmokePaths, _canonical_directory, normalized_absolute
 from app.smoke.stage_b_assets import hub, validate_assets
 from app.smoke.stage_b_dependencies import check_dependency, check_nvml, dependency_path
+from app.smoke.stage_b_diagnostics import best_effort
 
 
 PINS = json.loads(Path(__file__).with_name("stage_b_pins.json").read_text(encoding="utf-8"))
@@ -181,35 +182,35 @@ def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
         for slot in slots:
             current_stage = slot.stage
             if diagnostics is not None:
-                diagnostics.enter(slot.stage + "_load")
+                best_effort(diagnostics.enter, slot.stage + "_load")
             observe("before_" + slot.stage + "_load")
             progress.attempted.append(slot.stage)
-            on_progress()
+            best_effort(on_progress)
             loader.load(slot, assets[slot.stage], device=plan.device, dtype=plan.dtype)
             progress.loaded.append(slot.stage)
             observe("after_" + slot.stage + "_load")
         current_stage = None
         if diagnostics is not None:
-            diagnostics.enter("ready")
+            best_effort(diagnostics.enter, "ready")
         observe("ready")
         return dict(watermark="disabled", silentcipher_checkpoint_loaded=False,
                     stages=list(STAGES), synthetic=plan.synthetic)
     except BaseException as error:
         failure = error
         progress.failure_stage = current_stage
-        on_failure(error)
+        best_effort(on_failure, error)
         raise
     finally:
-        observe("before_cleanup")
+        best_effort(observe, "before_cleanup")
         # Every slot is registered before entry. A partial loader can publish its
         # allocation here before an exception; the same exact slot is recovered.
         progress.cleanup_required = [slot.stage for slot in reversed(slots) if slot.resource is not None]
         progress.cleanup_status = "pending"
-        on_progress()
+        best_effort(on_progress)
         for slot in reversed(slots):
             if slot.resource is not None:
                 progress.cleanup_attempted.append(slot.stage)
-                on_progress()
+                best_effort(on_progress)
                 try:
                     loader.close(slot)
                     if slot.resource is not None:
@@ -218,11 +219,11 @@ def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
                 except BaseException as error:
                     progress.cleanup_failed.append(slot.stage)
                     if diagnostics is not None:
-                        diagnostics.cleanup_failure(slot.stage + "_cleanup", error)
-                on_progress()
+                        best_effort(diagnostics.cleanup_failure, slot.stage + "_cleanup", error)
+                best_effort(on_progress)
         progress.cleanup_status = "failed" if progress.cleanup_failed else "complete"
-        on_progress()
-        observe("after_cleanup")
+        best_effort(on_progress)
+        best_effort(observe, "after_cleanup")
         if progress.cleanup_failed and failure is None:
             raise IsolationError("load resource cleanup failed") from None
 

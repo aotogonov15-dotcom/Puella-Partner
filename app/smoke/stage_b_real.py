@@ -10,6 +10,7 @@ import zipfile
 
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b_components import ComponentLoader, checkpoint_config
+from app.smoke.stage_b_diagnostics import best_effort
 
 
 def validate_codec_archive(path):
@@ -87,7 +88,7 @@ def bind_component_api(upstream, torch, observe, *, importer=import_module):
     diagnostics = getattr(observe, "diagnostics", None)
     for name in ("config", "model", "tokenizer", "codec"):
         if diagnostics is not None:
-            diagnostics.enter("component_binding", "irodori_tts." + name)
+            best_effort(diagnostics.enter, "component_binding", "irodori_tts." + name)
         module = importer("irodori_tts." + name)
         if Path(module.__file__).resolve() != upstream / "irodori_tts" / (name + ".py"):
             raise IsolationError("upstream module identity mismatch")
@@ -95,13 +96,13 @@ def bind_component_api(upstream, torch, observe, *, importer=import_module):
     # Import the installed package now. Failure propagates; upstream's ../dacvae
     # ImportError fallback is never adopted. The guard also excludes that clone.
     if diagnostics is not None:
-        diagnostics.enter("component_binding", "dacvae")
+        best_effort(diagnostics.enter, "component_binding", "dacvae")
     dacvae = importer("dacvae")
     if not Path(dacvae.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve()):
         raise IsolationError("installed codec package required")
     codec = CodecObservation(modules["codec"].DACVAECodec, observe, upstream / "irodori_tts" / "codec.py")
     if diagnostics is not None:
-        diagnostics.enter("component_binding", "safetensors.torch")
+        best_effort(diagnostics.enter, "component_binding", "safetensors.torch")
     return SimpleNamespace(ModelConfig=modules["config"].ModelConfig,
         Model=modules["model"].TextToLatentRFDiT, Tokenizer=modules["tokenizer"].PretrainedTextTokenizer,
         Codec=codec, load_weights=importer("safetensors.torch").load_file,
@@ -116,7 +117,7 @@ def bind_real_loader(plan, measurements):
     diagnostics = getattr(measurements, "diagnostics", None)
     def enter(boundary, dependency=None):
         if diagnostics is not None:
-            diagnostics.enter(boundary, dependency)
+            best_effort(diagnostics.enter, boundary, dependency)
     try:
         enter("dll_scope", "ffmpeg")
         stack.enter_context(os.add_dll_directory(plan.ffmpeg))
@@ -141,13 +142,17 @@ def bind_real_loader(plan, measurements):
         return loader, stack
     except BaseException as error:
         # Preserve the import/load failure before any fallible scope disposal.
-        if diagnostics is not None:
-            diagnostics.remember(error)
-            diagnostics.on_failure(error)
         try:
-            stack.close()
-        except BaseException as cleanup_error:
             if diagnostics is not None:
-                diagnostics.cleanup_failure("binder_cleanup", cleanup_error)
-                diagnostics.on_progress()
+                best_effort(diagnostics.on_failure, error)
+                best_effort(diagnostics.remember, error)
+        finally:
+            try:
+                stack.close()
+            except BaseException as cleanup_error:
+                # This outcome is independent of diagnostic detail generation.
+                measurements.binder_cleanup_failed = True
+                if diagnostics is not None:
+                    best_effort(diagnostics.cleanup_failure, "binder_cleanup", cleanup_error)
+                    best_effort(diagnostics.on_progress)
         raise

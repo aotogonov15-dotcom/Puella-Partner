@@ -14,10 +14,16 @@ class FakeOOM(Exception):
     pass
 
 
+class PoisonClose(RuntimeError):
+    @property
+    def errno(self):
+        raise RuntimeError("synthetic-secret")
+
+
 def main():
     stage, kind, cleanup, config, name, scenario = sys.argv[1:]
     assert stage in stage_b.STAGES and kind in {"python", "oom", "exit2"}
-    assert cleanup in {"complete", "failed", "hang"} and scenario == "success"
+    assert cleanup in {"complete", "failed", "hang", "diagnostic_failure", "report_failure", "publication_failure"} and scenario == "success"
     import json
     selected = json.loads(Path(config).read_text())
     assert selected["backend"] == "fake" and selected["synthetic"] is True
@@ -56,6 +62,8 @@ def main():
             if slot.stage == stage:
                 if cleanup == "failed":
                     raise OSError("synthetic-secret")
+                if cleanup == "diagnostic_failure":
+                    raise PoisonClose("synthetic-secret")
                 if cleanup == "hang":
                     (Path(config).parent / "diagnostics" / (name + ".cleanup-entered")).write_text("ready")
                 while cleanup == "hang":
@@ -69,6 +77,12 @@ def main():
             self.torch = SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=FakeOOM, is_initialized=lambda: False))
     stage_b.FakeLoader = factory
     stage_b_measurements.Measurements = Measurements
+    def broken(*args):
+        raise RuntimeError("synthetic-secret")
+    if cleanup == "report_failure":
+        stage_b_child.asdict = broken
+    elif cleanup == "publication_failure":
+        stage_b_child.write_report = broken
     sys.argv = [sys.argv[0], config, name, scenario]
     return stage_b_child.main()
 

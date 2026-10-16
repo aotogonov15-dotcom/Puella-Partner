@@ -4,7 +4,7 @@ import builtins
 
 
 BOUNDARIES = frozenset({
-    "preflight", "offline_resolution", "make_loader", "dll_scope", "dependency_import",
+    "UNKNOWN", "preflight", "offline_resolution", "make_loader", "dll_scope", "dependency_import",
     "cuda_init", "cuda_device", "codec_binding", "component_binding", "load_validation",
     "base_load", "tokenizer_load", "codec_load", "ready", "measurement",
     "base_cleanup", "tokenizer_cleanup", "codec_cleanup", "binder_cleanup",
@@ -27,7 +27,7 @@ TYPE_NAMES = ("BaseException", "Exception", "SystemExit", "KeyboardInterrupt", "
     "NotADirectoryError", "IsADirectoryError", "TimeoutError", "NotImplementedError", "EOFError",
     "AttributeError", "KeyError", "IndexError", "StopIteration", "UnicodeError", "UnicodeDecodeError")
 TYPES = {getattr(builtins, name): name for name in TYPE_NAMES}
-EXCEPTION_TYPES = frozenset((*TYPE_NAMES, "GuardRefusal", "OutOfMemoryError", "OTHER"))
+EXCEPTION_TYPES = frozenset((*TYPE_NAMES, "GuardRefusal", "OutOfMemoryError", "OTHER", "UNKNOWN"))
 MAX_CHAIN = 8
 MAX_CLEANUP = 8
 
@@ -51,7 +51,31 @@ def _dependency(value):
     return None
 
 
+def best_effort(callback, *args):
+    """診断callbackは処理結果・残りのcleanupを制御しない。"""
+    try:
+        callback(*args)
+    except BaseException:
+        pass
+
+
+def unavailable_diagnostic(boundary="UNKNOWN"):
+    """例外には触れない固定fallback。境界も固定allowlistの値だけ。"""
+    return dict(boundary=boundary if type(boundary) is str and boundary in BOUNDARIES else "UNKNOWN",
+        dependency=None, exceptions=[dict(relation="root", parent=None, exception_type="UNKNOWN",
+            module=None, origin_module=None, errno=None, winerror=None, audit_guard=None,
+            context_suppressed=False)], chain_truncated=True)
+
+
 def exception_diagnostic(error, boundary, dependency=None):
+    try:
+        return _exception_diagnostic(error, boundary, dependency)
+    except BaseException:
+        # Do not retry properties, stringify the error, or inspect the new error.
+        return unavailable_diagnostic(boundary)
+
+
+def _exception_diagnostic(error, boundary, dependency=None):
     nodes, seen = [], set()
     truncated = False
 
@@ -108,11 +132,20 @@ class FailureDiagnostics:
 
     def remember(self, error):
         if self.primary is None:
-            self.primary = exception_diagnostic(error, self.boundary, self.dependency)
+            self.primary = unavailable_diagnostic(self.boundary)
+            try:
+                self.primary = exception_diagnostic(error, self.boundary, self.dependency)
+            except BaseException:
+                pass  # The fixed fallback is already retained, including on reentry.
 
     def cleanup_failure(self, boundary, error):
         if len(self.cleanup) < MAX_CLEANUP:
-            self.cleanup.append(exception_diagnostic(error, boundary))
+            index = len(self.cleanup)
+            self.cleanup.append(unavailable_diagnostic(boundary))
+            try:
+                self.cleanup[index] = exception_diagnostic(error, boundary)
+            except BaseException:
+                pass
 
     def report(self):
         return dict(version=1, primary=self.primary, cleanup=self.cleanup.copy())
