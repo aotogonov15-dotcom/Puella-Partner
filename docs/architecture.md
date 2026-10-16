@@ -17,9 +17,9 @@
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
 
-[Stage B準備](stage-b-model-load.md)は製品graph外の独立fake-only診断と固定公開cacheを提供する。
+[Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
-実backendの有効化とGPUモデルロードは別の独立レビューとユーザー承認を要する。
+明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。
 
 Emergency Recovery & Safe Shutdownの追加保護は[実装契約](emergency-recovery.md)を参照する。
 通常DBと独立したprivate fileへの自動退避・再起動後の非変更照合・原文書出しを実装した。

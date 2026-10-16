@@ -18,5 +18,24 @@
     "irodori_tts/config.py": [8911, "e0696e29ce2ca05c0d01e5a966bf979c217407f2d8cf44386d87af008b771ecb"],
     "irodori_tts/codec.py": [11185, "a4edb4060ce9ea3c9c0564461dc4fffb2ab0d1fc80a51ef15b890dc30373a3c7"],
     "irodori_tts/tokenizer.py": [5337, "d2d997585a9aa5bff28a5f362db984ce07dd689ccbb0cebe71123e08835a8691"]
+  },
+  "real_upstream": {
+    "irodori_tts/__init__.py": [472, "e3098953dfd35afd2c07a5630ac6ffa80a3fd8fb1f64c6f18fb8f8f9d2d742fc"],
+    "irodori_tts/lora.py": [30341, "e822c92b7bf10e9712ba4f6f34d2c09063ea472b3f3ca56ae6c80fb93cfa5632"],
+    "irodori_tts/speaker_inversion.py": [6761, "33b7d4e69786ae98658a9e2e91c3b68a8197fd0f185d490f618da1f829b17ad4"],
+    "irodori_tts/inference_runtime.py": [79588, "6c2843e62982fc622790f3a33027bb2d5822eb8e81a1ffc5774b0cdd96ec9d28"]
+  },
+  "real_site": {
+    "dacvae/__init__.py": [358, "2ff5cc8eb32a91201b513ac801e965610befaab5cf25c12f26d26f27627fd4d2"],
+    "dacvae/model/__init__.py": [192, "7e4f8642c4c8b5e401466f16e5832ab3c221bef2c3fc0b432a066be53ddda9ee"],
+    "dacvae/model/dacvae.py": [24189, "45a0c2223742702f86274123aed29e58ac285371ed5eb639c216d3b9f9479ea8"],
+    "dacvae/model/base.py": [9783, "e18e15b9e1dedc321a8979a4be0e1aa7ac76d640b8913a5ec7dcd626d433a482"],
+    "dacvae/nn/__init__.py": [170, "584a1a364ae45fe745fb298d5f8cc1c2c8c2bd9c2f4259a5099aa2d0aa993e5c"],
+    "dacvae/nn/layers.py": [6981, "aa2217a701d9ec60753d97824d8593d63435618153ad38a53fb67dc17fded83b"],
+    "dacvae/nn/bottleneck.py": [1407, "fd06e50f35f839e03e4fdc1f08e4685f284a47e1dbe8380e2fd6f88ddb05480d"],
+    "dacvae/nn/quantize.py": [9369, "35b715f91ed727d38f4b424729878b9d3bfc8ba5fe93110f8ab6671062e8d9bb"],
+    "dacvae/nn/loss.py": [12488, "9092aeef35932520704c16240723869427ff415d140ac2a9dc7e42d5fa522240"],
+    "audiotools/ml/layers/base.py": [11104, "a4404a7445824c23531b5998f46b61edcf24a0386b2ab8d0437bcb8b65238137"],
+    "torchcodec/_core/ops.py": [21549, "91025f5766abf8158e66396c57ac48426422071d01e1ae55bda82598a741617d"]
   }
 }

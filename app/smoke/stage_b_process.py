@@ -352,7 +352,7 @@ class DiagnosticJob:
 
 
 class FakeLoadRun:
-    """同期CLI専用。同じ作成threadで全exact handleの物理帰還まで保持する。"""
+    """既存診断owner（歴史的名称）。Fake/real共に同じexact帰還契約。同期CLI専用。"""
     def __init__(self):
         self.process = None
         self.job = None
@@ -406,6 +406,9 @@ class FakeLoadRun:
     def run(self, plan, *, scenario="success", timeout=30, _after_start=None):
         if scenario not in {"success", "failure", "hang", "abnormal"} or not 0 < timeout <= 120:
             raise IsolationError("invalid fake diagnostic options")
+        plan.validate_selection()
+        if plan.backend == "real" and scenario != "success":
+            raise IsolationError("synthetic fault options require fake backend")
         if not self._lock.acquire(blocking=False):
             raise IsolationError("diagnostic already active")
         try:
@@ -414,10 +417,11 @@ class FakeLoadRun:
             self.returned_processes = ()
             paths = plan.validate()
             environment = plan.environment(paths)
-            configuration = paths.inside(paths.root / "stage-b-plan.json")
+            configuration = paths.inside(paths.root / ("stage-b-real-plan.json" if plan.backend == "real" else "stage-b-plan.json"))
             # A previous plan can be reused only with exact explicit inputs.
             if configuration.exists():
-                if json.loads(configuration.read_text(encoding="utf-8")) != asdict(plan):
+                from app.smoke.stage_b import LoadPlan
+                if asdict(LoadPlan(**json.loads(configuration.read_text(encoding="utf-8")))) != asdict(plan):
                     raise IsolationError("different dedicated load plan")
             else:
                 with configuration.open("x", encoding="utf-8") as file:
@@ -464,18 +468,45 @@ class FakeLoadRun:
                 if process is not None and process.returncode is not None:
                     native_exit = process.returncode
             report = dict(status=outcome, native_exit=native_exit, physical_return=True,
-                          watermark="disabled", real_model_load=False, synthetic=plan.synthetic,
+                          watermark="disabled", real_model_load=False if plan.backend == "fake" else "UNKNOWN", synthetic=plan.synthetic,
                           silentcipher_checkpoint_loaded=False, child_report=False,
                           pid=getattr(process, "pid", None), job_active_after=0,
                           verified_processes=len(self.returned_processes),
                           windows_exit_hex=None if native_exit is None else f"0x{native_exit & 0xffffffff:08X}")
+            report.update(backend=plan.backend, failure_kind={"timeout": "timeout", "abnormal": "native_crash",
+                "start_failed": "start_failed", "shutdown": "shutdown"}.get(outcome))
             if result_file.exists():
                 child = json.loads(result_file.read_text(encoding="utf-8"))
                 expected = dict(status="ok", watermark="disabled", silentcipher_checkpoint_loaded=False,
-                    real_model_load=False, synthetic=plan.synthetic, loaded=list(STAGES), closed=list(reversed(STAGES)),
-                    offline_files=6)
+                    real_model_load=plan.backend == "real", synthetic=plan.synthetic,
+                    loaded=list(STAGES), closed=list(reversed(STAGES)), offline_files=6,
+                    failure_kind=None, measurements_valid=True)
                 report["child_report"] = child == expected
-            if outcome == "ok" and not report["child_report"]:
+                if report["child_report"]:
+                    report["real_model_load"] = child["real_model_load"]
+                if child.get("failure_kind") in {"cuda_oom", "dependency", "load_exception"}:
+                    report["failure_kind"] = child["failure_kind"]
+            from app.smoke.stage_b_measurements import EVENTS, Measurements, NvmlReader, read_measurements
+            journal = paths.inside(paths.logs / (name + ".metrics.jsonl"))
+            records = read_measurements(journal)
+            measurements_complete = ([r["event"] for r in records] == list(EVENTS[:17]) and
+                all(r["mode"] == plan.backend and r["cuda_device"] == plan.device and r["dtype"] == plan.dtype for r in records))
+            gpu = None
+            try:
+                if plan.backend == "real":
+                    try:
+                        gpu = NvmlReader(plan.nvml, int(plan.device.split(":")[1]))
+                    except Exception:
+                        pass
+                final = Measurements(device=plan.device, mode=plan.backend, gpu=gpu, dtype=plan.dtype)
+                final("physical_return")  # Only after all exact handles have returned.
+                records.extend(final.records)
+            finally:
+                if gpu is not None:
+                    gpu.close()
+            report["measurements"] = records
+            report["measurements_complete"] = measurements_complete
+            if outcome == "ok" and (not report["child_report"] or not measurements_complete):
                 report["status"] = "failed"
             return report
         finally:

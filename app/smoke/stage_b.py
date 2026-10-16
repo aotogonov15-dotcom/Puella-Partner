@@ -1,4 +1,4 @@
-"""Stage B 専用のload-only計画とfake pipeline。製品Runtimeを構築しない。"""
+"""Stage B 専用の明示load-only計画。製品Runtimeを構築しない。"""
 
 from dataclasses import dataclass, field
 import json
@@ -25,8 +25,28 @@ class LoadPlan:
     dtype: str
     watermark: str  # Deliberately no default: omission must fail closed.
     synthetic: bool = False
+    backend: str = "fake"
+    acknowledge_gpu_compute: bool = False
+    nvml: str | None = None
+
+    def validate_selection(self):
+        if self.backend not in {"fake", "real"} or type(self.acknowledge_gpu_compute) is not bool:
+            raise IsolationError("invalid load backend selection")
+        if self.backend == "real":
+            if self.synthetic or not self.acknowledge_gpu_compute or not self.nvml:
+                raise IsolationError("real load requires public assets, explicit GPU acknowledgement and NVML")
+            native = normalized_absolute(self.nvml)
+            if str(native) != self.nvml or native.name.lower() != "nvml.dll":
+                raise IsolationError("explicit canonical NVML DLL required")
+            from app.smoke.paths import check_path
+            check_path(native)
+            if not native.is_file():
+                raise IsolationError("NVML DLL missing")
+        elif self.acknowledge_gpu_compute or self.nvml is not None:
+            raise IsolationError("real options require explicit real backend")
 
     def validate(self, *, _child_paths=None):
+        self.validate_selection()
         if (self.watermark != "disabled" or self.dtype not in {"bf16", "fp32"}
                 or re.fullmatch(r"cuda:[0-9]+", self.device) is None):
             raise IsolationError("explicit device/dtype and disabled watermark required")
@@ -47,6 +67,13 @@ class LoadPlan:
         if not executable.samefile(executable.parent.parent / "Scripts" / "python.exe"):
             raise IsolationError("interpreter identity mismatch")
         paths._stage_b_assets = validate_assets(paths, synthetic=self.synthetic)
+        if self.backend == "real":
+            for relative, (size, sha256) in PINS["real_upstream"].items():
+                check_file(Path(self.upstream) / relative, size, sha256)
+            for relative, (size, sha256) in PINS["real_site"].items():
+                check_file(Path(self.python).parent.parent / "Lib" / "site-packages" / relative, size, sha256)
+            from app.smoke.stage_b_real import validate_codec_archive
+            validate_codec_archive(paths._stage_b_assets["codec"][0])
         return paths
 
     def environment(self, paths):
@@ -84,11 +111,15 @@ class FakeLoader:
     scenario: str = "success"
     loaded: list = field(default_factory=list)
     closed: list = field(default_factory=list)
+    observe: object = lambda event: None
 
     def load(self, slot, files, *, device, dtype):
         # No input text, reference audio, Runtime, LoRA or watermarker API exists here.
         slot.resource = object()
         self.loaded.append(slot.stage)
+        if slot.stage == "base":
+            for event in ("before_base_transfer", "after_base_transfer", "before_dtype_conversion", "after_dtype_conversion"):
+                self.observe(event)
         if self.scenario == "failure" and slot.stage == "codec":
             raise RuntimeError("synthetic load failure")
         if self.scenario == "hang" and slot.stage == "base":
@@ -96,23 +127,30 @@ class FakeLoader:
                 time.sleep(0.05)
         if self.scenario == "abnormal" and slot.stage == "base":
             os._exit(93)
+        if slot.stage == "codec":
+            self.observe("before_codec_dummy_encode")
+            self.observe("after_codec_dummy_encode")
 
     def close(self, slot):
         slot.resource = None
         self.closed.append(slot.stage)
 
 
-def load_only(plan, loader, *, _child_paths=None):
+def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None):
     """明示注入backendで3段だけ実行。cleanupは成功/例外/return loss共通。"""
     paths = plan.validate(_child_paths=_child_paths)
     assets = paths._stage_b_assets
     slots = [LoadSlot(stage) for stage in STAGES]
     try:
         for slot in slots:
+            observe("before_" + slot.stage + "_load")
             loader.load(slot, assets[slot.stage], device=plan.device, dtype=plan.dtype)
+            observe("after_" + slot.stage + "_load")
+        observe("ready")
         return dict(watermark="disabled", silentcipher_checkpoint_loaded=False,
                     stages=list(STAGES), synthetic=plan.synthetic)
     finally:
+        observe("before_cleanup")
         # Every slot is registered before entry. A partial loader can publish its
         # allocation here before an exception; the same exact slot is recovered.
         failed = False
@@ -124,8 +162,17 @@ def load_only(plan, loader, *, _child_paths=None):
                     failed = True
         if failed:
             raise IsolationError("load resource cleanup failed") from None
+        observe("after_cleanup")
 
 
-def real_loader():
-    # No flag/environment variable can enable real loading in this revision.
-    raise IsolationError("real model load disabled pending review and separate approval")
+def real_loader(plan=None, *, paths=None, measurements=None):
+    # Only the isolated child's explicit validated plan may bind native APIs.
+    if plan is None or paths is None or measurements is None or plan.backend != "real":
+        raise IsolationError("real model load disabled without explicit isolated selection")
+    import sys
+    if (not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+            or Path.cwd() != paths.cwd or not any(getattr(finder, "stage_b_real", False) for finder in sys.meta_path)):
+        raise IsolationError("real loader requires the guarded isolated child")
+    plan.validate(_child_paths=paths)
+    from app.smoke.stage_b_real import bind_real_loader
+    return bind_real_loader(plan, measurements)

@@ -1,4 +1,4 @@
-"""低水準component APIへのadapter。実APIのimport/自動選択は提供しない。"""
+"""低水準component APIへのadapter。明示binding以外は自動選択しない。"""
 
 import json
 import struct
@@ -31,18 +31,20 @@ def checkpoint_config(path):
 
 
 class ComponentLoader:
-    """将来の実APIも注入できる同期adapter。現在のCLIは実APIへ結線しない。
+    """Fake/実APIを明示注入する同期adapter。
 
     api requires ModelConfig, Model, Tokenizer, Codec, load_weights, dtypes and
-    read_config. The reviewed bindings are upstream ModelConfig/TextToLatentRFDiT,
+    read_config and move_dtype. The reviewed bindings are upstream ModelConfig/TextToLatentRFDiT,
     PretrainedTextTokenizer/DACVAECodec and safetensors.torch.load_file.
     No VoiceEngine, InferenceRuntime, watermarker, generation or LoRA binding.
     """
-    def __init__(self, api, *, watermark):
+    def __init__(self, api, *, watermark, observe=lambda event: None):
         if watermark != "disabled":
             raise IsolationError("component watermark must be explicitly disabled")
         self.api = api
         self.config = None
+        self.observe = observe
+        self.loaded, self.closed = [], []
 
     def load(self, slot, files, *, device, dtype):
         # Publish the resource holder before any factory/file/native call.
@@ -61,7 +63,12 @@ class ComponentLoader:
             held["model"] = model
             model.__init__(self.config)
             model.load_state_dict(held["weights"], strict=True)
-            model.to(device=device, dtype=self.api.dtypes[dtype])
+            self.observe("before_base_transfer")
+            model.to(device=device)
+            self.observe("after_base_transfer")
+            self.observe("before_dtype_conversion")
+            self.api.move_dtype(model, device=device, dtype=self.api.dtypes[dtype])
+            self.observe("after_dtype_conversion")
             model.eval()
             held.pop("weights")
         elif slot.stage == "tokenizer":
@@ -74,14 +81,15 @@ class ComponentLoader:
         elif slot.stage == "codec":
             if self.config is None or len(files) != 1:
                 raise IsolationError("base configuration and one codec required")
-            # The real DACVAECodec.load includes GPU dummy encode. This binding
-            # MUST remain unconnected until that computation is separately approved.
+            # The real binding preserves DACVAECodec.load's dummy encode. Only an
+            # explicitly acknowledged isolated real run may reach this call.
             held["codec"] = self.api.Codec.load(repo_id=str(files[0]), device=device,
                 dtype=self.api.dtypes[dtype], deterministic_encode=True, deterministic_decode=True)
             if held["codec"].latent_dim != self.config.latent_dim:
                 raise IsolationError("codec latent dimension mismatch")
         else:
             raise IsolationError("unknown load-only stage")
+        self.loaded.append(slot.stage)
 
     def close(self, slot):
         # GPU allocator reserved memory may remain until the diagnostic process
@@ -90,3 +98,4 @@ class ComponentLoader:
         slot.resource = None
         if slot.stage == "base":
             self.config = None
+        self.closed.append(slot.stage)

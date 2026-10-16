@@ -96,8 +96,9 @@ uv run pytest
 [隔離Smoke Launcher](docs/isolated-smoke.md)を追加した。`--fake`、`--root`、
 `--model`、`--max-output-tokens`を明示する。実Smokeは独立レビューと別承認まで無効。
 
-[Stage B モデルロード準備](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
-公開cacheの実体copyと独立load-only/fake診断です。実モデル/GPUロードは有効化しません。
+[Stage B モデルロード接続](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
+公開cacheと独立load-only診断です。既定はFake。実backendの接続/計測はFake検証済みとし、
+実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。
 
 永続起動・メインチャット作成/再開・4種類の起動先設定は[永続起動製品経路](docs/persistent-startup.md)で利用できます。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。

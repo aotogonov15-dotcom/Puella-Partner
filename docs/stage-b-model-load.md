@@ -1,9 +1,9 @@
-# Stage B モデルロード準備（SilentCipher checkpoint 除外）
+# Stage B モデルロード接続（SilentCipher checkpoint 除外）
 
-2026-10-16 の限定scope改訂。公開3系統の専用cache、load-only pipeline、fake子processを準備する。
-**このrevisionには実loaderを有効化するflagがない。** `real_loader()` は常に拒否する。
-実モデルロード、Codec dummy encode、GPU tensor計算、実worker、生成、Playback、LoRA、
-実APIは別の独立レビューとユーザー承認まで実行しない。
+2026-10-16 の Real Load Integration。公開3系統の専用cacheと既存load-only pipelineへ実APIを接続した。
+**既定はFake。今回の検証はFakeのみで、実選択経路を実行していない。**
+実モデルロード、Codec dummy encode、GPU tensor計算は独立レビューとユーザーの別承認後だけに実行する。
+生成、prepare_voice、Playback、LoRA、実OpenAI APIはこのharnessの対象外。
 
 ## SilentCipher の除外境界
 
@@ -12,17 +12,30 @@ backendが `silentcipher.get_model` を呼ぶ。引数未指定で無効には�
 Stage Bは `VoiceEngine.load` / `InferenceRuntime.from_key` / Runtime constructor を呼ばず、
 Base・Tokenizer・Codecだけの独立component pipelineとする。
 将来の実backendは既存の `TextToLatentRFDiT` / `PretrainedTextTokenizer` / `DACVAECodec` の
-低水準APIを使う方針であり、upstreamのpatch/monkeypatchは不要。今回のbackendはFakeLoaderのみ。
+低水準APIを再利用し、upstreamのpatch/monkeypatchは不要。
 [ComponentLoader](../app/smoke/stage_b_components.py) が低水準APIへのadapterを提供する。
 必須apiをfakeで注入してcall順・local path・dtype・部分構築のslotを検証し、
-実API import/自動選択は提供しない。実API結線・有効化と実組合せの検証は次の承認済みTaskに残る。
+[実binding](../app/smoke/stage_b_real.py) は明示real childだけがimportする。
+Baseはsafetensors CPU読み込み → strict state適用 → CUDA転送 → 指定dtype変換 → eval、
+Tokenizerは固定snapshotの絶対pathとlocal_files_only=True（upstream内部はtrust_remote_code=False）、
+Codecは固定weights.pthの絶対pathをDACVAECodec.loadへ渡す。caption/別Tokenizerは拒否する。
+installed DACVAEのimport失敗を伝播させ、upstreamの隣接clone fallbackを採用しない。
+dtype変換はhash固定inference_runtime.pyの既存 `_move_inference_module` 関数だけをASTで抽出して再利用する。
+moduleのimports/constructorは実行しない。floating値だけをcastし、complex RoPE bufferを保持する
+upstreamの動作を維持する。単純なModule.to(dtype)によるcomplex bufferの情報喪失を避ける。
 
 `LoadPlan.watermark` は必須で、`disabled` だけを受ける。成功/失敗/timeoutでも
-`watermark=disabled` / `silentcipher_checkpoint_loaded=false` / `real_model_load=false` を記録する。
+`watermark=disabled` / `silentcipher_checkpoint_loaded=false` を記録する。
+Fakeはreal_model_load=false。real失敗でロード到達を証明できなければUNKNOWNとし、成功時だけtrue。
 専用HF treeは固定6fileと3refだけを許し、Sony cache、LoRA、未知file/空directoryを拒否する。
 既定cacheにcheckpointがあっても、sourceの固定6path以外を探索・コピーしない。
-子のauditはsilentcipher/irodori_tts/torch/torchaudio/torchcodec/transformersのimport、
-network/process/registry操作を拒否する。fake loaderには本文/参照音声/watermarkのAPIがない。
+Fakeはモデル関連importを拒否する。realでもImportBoundaryとauditがsilentcipher、VoiceEngine、
+InferenceRuntime、watermark、openaiのimportを拒否する。固定6file以外のcheckpoint拡張子、
+silentcipherを含むpath、専用HF tree/license bundleへのPython書込みを拒否する。
+両経路ともnetwork/process/registry操作を拒否する。harnessに本文/参照音声/watermark APIはない。
+公開Codec archiveのentry名をstdlibだけで検査し、torch.packageのembedded code等を拒否する。
+固定public archiveはstate-dict形式でembedded Pythonがないことをread-only確認した。
+これらは実装境界と固定入力への保証であり、native IOや敵対的な依存をOSで完全隔離する保証ではない。
 
 [Sony公式repository Issue #9](https://github.com/sony/silentcipher/issues/9) の未解決事項は継続する。
 コードのMITを重みに拡張せず、watermark無効化を商用・出力・再配布の権利確認完了としない。
@@ -100,6 +113,18 @@ Base/Codecの固定card全文（MITとBaseのethical restrictions/attribution）
 MITのcopyへの表示保持、Apache-2.0のlicense/attribution/NOTICE条件を区別し、
 元にないNOTICEや重みの著作権表示を創作しない。SilentCipher checkpointは引き続き対象外。
 
+### Meta公式maintainerの一次証拠（follow-up）
+
+2026-10-16 JSTに[公式discussion #1](https://huggingface.co/facebook/dacvae-watermarked/discussions/1)を確認した。
+2025-12-19、AI at Meta org表示の `lematt1991` は、モデル重みのlicenseへの質問に
+「Yes, also apache-2.0. Updated the model card」と回答している。
+確認済み事実は、重みについてのこの明示回答とmetadataのApache-2.0表記である。
+一方、保存済みrevision `8680102d141858a21bd533543966a2eb2e569f92` の本文はSAM Licenseのまま。
+[同revisionのcommit](https://huggingface.co/facebook/dacvae-watermarked/commit/8680102d141858a21bd533543966a2eb2e569f92)
+でもmetadata追加と本文のSAM表記の併存を確認できる。回答で保存bundleを書き換えたり、矛盾を消したりしない。
+この補足は一次証拠の記録であり、全面的な権利保証、派生資産の全条件確定、将来の商用利用・
+同梱・再配布の包括承認ではない。既存bundleのmanifest/hash/sizeは変更していない。
+
 ## Harness・環境・終了責任
 
 [LoadPlan/load_only](../app/smoke/stage_b.py) は明示注入loaderでBase → Tokenizer → Codecを制御する。
@@ -121,6 +146,12 @@ return loss/例外でも同じslotを逆順に回収する。cleanup例外は他
 ```
 
 `--scenario failure|hang|abnormal` は合成fault。実実行へは切り替わらない。
+`--fake`省略時もFake。環境変数からの自動real選択はない。
+将来の別承認後だけ、同じ明示引数に `--real-load --acknowledge-gpu-compute --nvml <canonical-nvml.dll-path>`
+を指定する。realはsynthetic資産と合成faultを拒否し、CUDA Python/FFmpeg/source pin、公開6fileと
+3ref、notice bundle、Codec archiveをprocess生成前とchild側で再検証する。
+親のfake planはstage-b-plan.json、real planはstage-b-real-plan.jsonへ別保存し、既存fake planを変更しない。
+同じbackendの異なる明示planは拒否する。real_loaderは-I/-B/-S、専用CWD、real import guardも要求する。
 `--timeout` は0より大きく120秒以下。timeoutは成功や破棄同意ではない。
 `stage_b_pins.json` はStage A FFmpegの7 DLL/ffmpeg.exe、Python/pyvenv.cfgと
 upstream参照source4個をhash/size検証する。venv全依存pinや実ABI再検証ではない。
@@ -129,13 +160,15 @@ upstream参照source4個をhash/size検証する。venv全依存pinや実ABI再�
 Transformers/Torch/Numba/CUDA/Triton/Inductor/XDG等から構築する。
 FFmpeg binとSystem32だけを子PATHへ追加し、global PATH/venvへのDLL copyは行わない。
 NVML用の非秘密ProgramFilesとexact ComSpecを明示する。fakeはNVML/FFmpeg/native処理を呼ばない。
-将来の実native順序はStage Aのtorch → TorchCodec core/custom/pybind8 + FFmpeg8を維持し、
-process-local DLL directory handleの寿命も実ロード終了まで保持する必要がある。
+実native順序はStage Aのtorch → TorchCodec core/custom/pybind8 + FFmpeg8を維持し、
+FFmpeg8が選択されたことも確認する。process-local DLL directory handleをcleanupまで保持する。
+追加pinはupstreamのpackage入口/lora定義/speaker_inversion/dtype helper参照sourceとinstalled DACVAE主要source、
+AudioTools BaseModel、TorchCodec ops。全venv/driver/native DLLの完全な供給網監査ではない。
 
 子Pythonは `-I -B -S`、CWDはroot/worker。site/.pthを実行せず、明示CUDA venvの
 site-packagesだけを追加し、HF `try_to_load_from_cache` で6fileの固定revisionとmainの解決先を照合する。
 networkはauditで拒否し、TRANSFORMERS_CACHE/HF_HUB_CACHEを同じ専用treeに固定する。
-Transformers/AutoTokenizer実import・生成は今回行わず、実backendでの組合せ検証は残る。
+Transformers/AutoTokenizer実import・生成は今回行っておらず、実ABI/実資産との動作確認は残る。
 
 子はCREATE_SUSPENDED + DEBUG_PROCESSで生成し、KILL_ON_JOB_CLOSEの専用Windows Jobへ
 所属させてから、保持したprimary thread handleのResumeThreadで再開する。
@@ -178,16 +211,40 @@ redirect後のHOMEをproduction homeとしてroot初期化しない。このpriv
 
 handle相対atomic IOではなく、TOCTOU/検査後の敵対的交換/native C++ IOの完全隔離は保証しない。
 同じユーザーによるconfig/marker/実装改変を防ぐOS sandboxではない。
-実SDK/native依存/Codecのpickle/package処理の監査は実backend承認前に必要。
+Codecはinstalled DACVAE → AudioTools BaseModel.loadのpackage試行/torch.loadを再利用する。
+固定hashとarchive形状を事前確認し、checkpointへのPython openも6fileに制限するが、
+pickle/native処理の完全な隔離を主張しない。実ABIと依存全体の監査は実行承認前の残条件である。
 
-実Stage Bはcache再hash、全runtime依存/ロード経路監査、実backend実装の独立レビューと
-ユーザー承認後だけに進む。VoiceEngine/InferenceRuntimeを経由しない。
+実Stage Bはcache再hash、残る依存/ロード経路監査、本実装の独立レビューと
+ユーザーの別承認後だけに進む。VoiceEngine/InferenceRuntimeを経由しない。
 CodecのDACVAECodec.loadは2048 sampleのdummy encodeを含み、次回の承認範囲に明示が必要。
 生成・prepare_voice・Playbackは別範囲。
 VRAMはCUDA前、初期化後、Base後、Tokenizer後、Codec/dummy後、解放後の子生存中、物理終了後に観測する。
 PyTorch allocated/reserved/peak bytesと、NVMLのGPU全体total/free/usedを分け、WDDM制約も記録する。
 OOM/非対応dtype/不整合/欠落は失敗とし、CPUや別モデルへfallbackしない。
 成功条件は3componentと整合検査、watermark無効の記録、終了/回収。6GiBへの収容・音声品質・権利確認をfakeから推測しない。
+
+### 計測と障害診断
+
+[Measurements](../app/smoke/stage_b_measurements.py)はCUDA初期化前後、Baseロード/転送/dtype変換前後、
+Tokenizer前後、Codecロード前後、dummy作成前とencode後、READY、cleanup前後、failureを記録する。
+dtype=bf16/fp32を記録し、bf16変換の前後を識別できる。各行を専用diagnosticsのUUID journalへ
+flush/fsyncし、native crashでも完了済み行を残す。親はschema/値/sizeを検査し、成功には全境界の順序一致を要求する。
+最後のphysical_returnは既存ownerが全exact handleのsignaled/Job件数を確認した後だけ追加する。
+この時点のPyTorch値はUNKNOWN。終了したprocessのallocator値を0と推測しない。
+
+NVMLは明示DLLのindexに対するGPU全体値。CUDA device ordinalとの対応は未照合なので
+device_mapping=UNKNOWNと明記し、両者の値を同一process/GPUの使用量と混同しない。
+CUDA未初期化、WDDM/依存エラー等で取得不能な値はUNKNOWN。Fakeのnative値はすべてUNKNOWN。
+計測はallocator照会のみで、tensor、synchronize、peak reset、empty_cacheを追加しない。
+非同期kernelの完了時刻や6GiB適合を保証しない。
+
+Codec内はhash固定のDACVAECodec.loadのexact code frameだけをsys.settraceで観測する。
+dummy割当て行の前と、encode成功後のreturn行で取得し、関数/locals/tensor/引数/戻り値を変更しない。
+既存traceがあれば拒否し、例外でもtraceを解除する。実測前後の時間にはPython観測のoverheadがある。
+CUDA OOMはtyped cuda_oom、ImportError/OSErrorはdependency、他例外はload_exception。
+crash/timeout/shutdownは親のnative exitと固定failure_kindで記録し、raw例外/環境/標準出力を保存しない。
+失敗時も既存ownerが同じJob/保持handleを回収する。cleanup不明なら成功せずcustodyを保持する。
 
 ## 検証・Astra High Review Handoff
 
@@ -207,4 +264,19 @@ Job総数照合、cleanup失敗の再入禁止、診断schema。ADR-0001〜0007/
 二重closeを確認する。FakeLoader resourceのcloseを本物のprocess帰還の代用にしない。
 `tests/test_stage_b_components.py` はadapterの既存APIへの引数、constructor前slot、
 LoRA拒否、vocab/latent不一致、JSON headerのみの構成抽出をfakeで検証する。
-実API結線は未有効化。実ロード承認は本Taskに含まない。
+`tests/test_stage_b_real_integration.py` は既定Fake、明示real設定の静的検証、実bindingへのFake配線、
+real import/checkpoint guard、固定upstream Codec.loadのFake計算、計測順序/UNKNOWN/途中journal、
+正常/例外/crash/timeoutと全exact帰還を確認する。実選択経路/torch/native modelは実行しない。
+dtype helperもFake parameter/bufferでcomplex保持を検証する。
+実ロード承認は本Taskに含まない。
+
+### Sol → Astra High Review Handoff
+
+実装完了、Fake検証対象。判定対象は実ロード接続コードであり、GPUへの収容や実ABIの承認ではない。
+重点はreal選択の二重指定/guard、固定6file/notice/archive、Runtimeをimportしないdtype helperの
+限定AST再利用とcomplex保持、固定Codec frameの観測、exact帰還後だけの最終計測。
+既存FakeLoadRunのP1終了責任、Startup/Storage/Settings/AppClose/default persistence契約を維持した。
+回帰はStage B focused/native process、Isolated Smoke/API3、alias、Startup/Storage/Settings、TTS/AppClose、
+legacy/persistentと最終exact HEADの全件pytestを確認する。
+未解決は実ABI/実GPU動作、NVMLとCUDA ordinalの対応、依存全体の監査、README license矛盾、
+従来のTOCTOU/native IO制限。実GPU/生成/APIはレビューとユーザー別承認まで実行しない。

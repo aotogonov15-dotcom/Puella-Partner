@@ -39,7 +39,8 @@ def api():
         return {"model.weight": object()}
     return SimpleNamespace(ModelConfig=lambda **values: SimpleNamespace(**values), Model=Model,
         Tokenizer=Tokenizer, Codec=Codec, load_weights=weights, dtypes={"bf16": "fake-bf16"},
-        read_config=lambda _: dict(latent_dim=32, text_add_bos=True, text_vocab_size=99574), calls=calls)
+        read_config=lambda _: dict(latent_dim=32, text_add_bos=True, text_vocab_size=99574), calls=calls,
+        move_dtype=lambda model, *, device, dtype: model.to(dtype=dtype))
 
 
 def test_component_api_uses_only_local_files(api, tmp_path):
@@ -47,12 +48,13 @@ def test_component_api_uses_only_local_files(api, tmp_path):
     slots = [LoadSlot(stage) for stage in ("base", "tokenizer", "codec")]
     for slot in slots:
         loader.load(slot, [tmp_path / slot.stage / "pinned-file"], device="cuda:0", dtype="bf16")
-    assert [call[0] for call in api.calls] == ["weights", "model", "state", "to", "eval", "tokenizer", "codec"]
+    assert [call[0] for call in api.calls] == ["weights", "model", "state", "to", "to", "eval", "tokenizer", "codec"]
     assert api.calls[0][2] == {"device": "cpu"}
     assert api.calls[2][1] == {"strict": True}
-    assert api.calls[3][1] == {"device": "cuda:0", "dtype": "fake-bf16"}
-    assert api.calls[5][1:] == (str(tmp_path / "tokenizer"), {"add_bos": True, "local_files_only": True})
-    assert api.calls[6][1] == dict(repo_id=str(tmp_path / "codec" / "pinned-file"), device="cuda:0",
+    assert api.calls[3][1] == {"device": "cuda:0"}
+    assert api.calls[4][1] == {"dtype": "fake-bf16"}
+    assert api.calls[6][1:] == (str(tmp_path / "tokenizer"), {"add_bos": True, "local_files_only": True})
+    assert api.calls[7][1] == dict(repo_id=str(tmp_path / "codec" / "pinned-file"), device="cuda:0",
         dtype="fake-bf16", deterministic_encode=True, deterministic_decode=True)
     for slot in reversed(slots):
         loader.close(slot)
