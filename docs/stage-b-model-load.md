@@ -13,7 +13,9 @@ Stage Bは `VoiceEngine.load` / `InferenceRuntime.from_key` / Runtime constructo
 Base・Tokenizer・Codecだけの独立component pipelineとする。
 将来の実backendは既存の `TextToLatentRFDiT` / `PretrainedTextTokenizer` / `DACVAECodec` の
 低水準APIを使う方針であり、upstreamのpatch/monkeypatchは不要。今回のbackendはFakeLoaderのみ。
-実backendの実装・有効化と実Runtimeと同じロード結果の検証は次の承認済みTaskに残る。
+[ComponentLoader](../app/smoke/stage_b_components.py) が低水準APIへのadapterを提供する。
+必須apiをfakeで注入してcall順・local path・dtype・部分構築のslotを検証し、
+実API import/自動選択は提供しない。実API結線・有効化と実組合せの検証は次の承認済みTaskに残る。
 
 `LoadPlan.watermark` は必須で、`disabled` だけを受ける。成功/失敗/timeoutでも
 `watermark=disabled` / `silentcipher_checkpoint_loaded=false` / `real_model_load=false` を記録する。
@@ -156,4 +158,6 @@ legacy/persistent回帰と最終exact HEAD全件pytestの実結果はTask報告�
 Astra重点: Sony暗黙参照不在、snapshot/refs実体一致、未知時拒否、redirect前admission、
 -S/明示site、suspended→Job→resume、constructor前slot、return loss後wait/active=0/handle close、
 cleanup失敗の再入禁止、診断schema。ADR-0001〜0007/default persistence/既存ownerの維持を確認する。
-実backendは未実装・未有効化。実ロード承認は本Taskに含まない。
+`tests/test_stage_b_components.py` はadapterの既存APIへの引数、constructor前slot、
+LoRA拒否、vocab/latent不一致、JSON headerのみの構成抽出をfakeで検証する。
+実API結線は未有効化。実ロード承認は本Taskに含まない。
