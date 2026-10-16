@@ -126,7 +126,8 @@ def main():
         journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)
     loader, native_scope, gpu = None, None, None
     report = dict(status="failed", watermark="disabled", silentcipher_checkpoint_loaded=False,
-                  real_model_load=False, synthetic=plan.synthetic, loaded=[], closed=[], offline_files=0,
+                  real_model_load=False if plan.backend == "fake" else "UNKNOWN",
+                  synthetic=plan.synthetic, loaded=[], closed=[], offline_files=0,
                   failure_kind=None, measurements_valid=True)
     try:
         plan.validate(_child_paths=paths)
