@@ -18,6 +18,7 @@ def main(argv=None):
     backend.add_argument("--real-load", action="store_true")
     parser.add_argument("--acknowledge-gpu-compute", action="store_true")
     parser.add_argument("--nvml")
+    parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--scenario", choices=["success", "failure", "hang", "abnormal"], default="success")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args(argv)
@@ -27,7 +28,13 @@ def main(argv=None):
         from dataclasses import replace
         plan = replace(plan, backend="real" if args.real_load else "fake",
             acknowledge_gpu_compute=args.acknowledge_gpu_compute, nvml=args.nvml)
-        report = run.run(plan, scenario=args.scenario, timeout=args.timeout)
+        if args.preflight_only:
+            from app.smoke.paths import IsolationError
+            if args.scenario != "success":
+                raise IsolationError("preflight does not execute fault scenarios")
+            report = plan.preflight()
+        else:
+            report = run.run(plan, scenario=args.scenario, timeout=args.timeout)
     except BaseException:
         run.shutdown()
         # No successful/physical-return claim or CLI exit while cleanup is unknown.
@@ -40,7 +47,7 @@ def main(argv=None):
                 time.sleep(0.05)
         parser.exit(2, "Stage B load refused or cleanup failed.\n")
     print(json.dumps(report))
-    return 0 if report["status"] == "ok" else 1
+    return 0 if report["status"] in {"ok", "preflight_ok"} else 1
 
 
 if __name__ == "__main__":

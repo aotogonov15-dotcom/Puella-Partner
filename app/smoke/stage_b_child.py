@@ -90,6 +90,13 @@ def failure_kind(error, torch=None):
     return "dependency" if isinstance(error, (ImportError, OSError)) else "load_exception"
 
 
+def write_report(paths, name, report, code):
+    report["python_exit"] = code
+    with paths.inside(paths.logs / name).open("x", encoding="utf-8") as file:
+        json.dump(report, file)
+    return code
+
+
 def main():
     if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
         return 2
@@ -99,46 +106,54 @@ def main():
     from app.smoke.stage_b import FakeLoader, LoadPlan, load_only, real_loader
     config, result_name, scenario = sys.argv[1:]
     if re.fullmatch(r"[0-9a-f]{32}\.json", result_name) is None or scenario not in {
-            "success", "failure", "hang", "abnormal"}:
+            "success", "failure", "hang", "abnormal", "exit2", "native_exception"}:
         return 2
-    # Only the parent's dedicated config is read. No .env/user configuration.
-    plan = LoadPlan(**json.loads(Path(config).read_text(encoding="utf-8")))
-    plan.validate_selection()
-    if plan.backend == "real" and scenario != "success":
+    # Establish a safe report destination independently of mutable plan fields.
+    # A refusal before this admission has no Python witness: parent uses UNKNOWN.
+    paths = child_paths(Path(config).parent)
+    if Path(config).name not in {"stage-b-real-plan.json", "stage-b-plan.json"} or Path.cwd() != paths.cwd:
         return 2
-    paths = child_paths(plan.root)
-    filename = "stage-b-real-plan.json" if plan.backend == "real" else "stage-b-plan.json"
-    if Path(config) != paths.root / filename or Path.cwd() != paths.cwd:
-        return 2
-    expected = plan.environment(paths)
-    if (any(os.environ.get(key) != value for key, value in expected.items())
-            or {k.upper() for k in os.environ} - {k.upper() for k in expected}):
-        return 2
-    from app.smoke.stage_b_assets import catalogue, hub
-    install_guard(paths.root, [paths.root, repo / "app" / "smoke", Path(sys.base_prefix),
-                              Path(plan.python).parent.parent, Path(plan.upstream), Path(plan.ffmpeg)],
-                  real=plan.backend == "real", model_files=[hub(paths) / a.relative for a in catalogue(plan.synthetic)])
-    # -S bypasses site and every .pth. Only this explicitly selected installation
-    # supplies the pure cache lookup; no model/tokenizer package is imported.
-    sys.path.insert(0, str(Path(plan.python).parent.parent / "Lib" / "site-packages"))
-    from app.smoke.stage_b_measurements import Measurements, NvmlReader
-    measurements = Measurements(device=plan.device, mode=plan.backend,
-        journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)
-    loader, native_scope, gpu = None, None, None
-    report = dict(status="failed", watermark="disabled", silentcipher_checkpoint_loaded=False,
-                  real_model_load=False if plan.backend == "fake" else "UNKNOWN",
-                  synthetic=plan.synthetic, loaded=[], closed=[], offline_files=0,
-                  failure_kind=None, measurements_valid=True)
     try:
+        # Only the parent's dedicated config is read. No .env/user configuration.
+        plan = LoadPlan(**json.loads(Path(config).read_text(encoding="utf-8")))
+        plan.validate_selection()
+        filename = "stage-b-real-plan.json" if plan.backend == "real" else "stage-b-plan.json"
+        if Path(plan.root) != paths.root or Path(config) != paths.root / filename:
+            raise ValueError("dedicated plan identity mismatch")
+        if plan.backend == "real" and scenario != "success":
+            raise ValueError("real fault scenario refused")
+        expected = plan.environment(paths)
+        if (any(os.environ.get(key) != value for key, value in expected.items())
+                or {k.upper() for k in os.environ} - {k.upper() for k in expected}):
+            raise ValueError("child environment refused")
+        from app.smoke.stage_b_assets import catalogue, hub
+        install_guard(paths.root, [paths.root, repo / "app" / "smoke", Path(sys.base_prefix),
+                                  Path(plan.python).parent.parent, Path(plan.upstream), Path(plan.ffmpeg)],
+                      real=plan.backend == "real", model_files=[hub(paths) / a.relative for a in catalogue(plan.synthetic)])
+        # -S bypasses site and every .pth. Only the explicit site root is added.
+        sys.path.insert(0, str(Path(plan.python).parent.parent / "Lib" / "site-packages"))
         plan.validate(_child_paths=paths)
         from huggingface_hub import try_to_load_from_cache
+        offline_files = 0
         for asset in catalogue(plan.synthetic):
             expected_file = hub(paths) / asset.relative
             for revision in (asset.revision, "main"):
                 found = try_to_load_from_cache(asset.repo, asset.filename, cache_dir=str(hub(paths)), revision=revision)
                 if not isinstance(found, str) or Path(found) != expected_file:
                     raise ValueError("offline resolution refused")
-            report["offline_files"] += 1
+            offline_files += 1
+    except Exception:
+        return write_report(paths, result_name, dict(status="refused", failure_kind="preflight_refused",
+            watermark="disabled", silentcipher_checkpoint_loaded=False, real_model_load=False), 2)
+    from app.smoke.stage_b_measurements import Measurements, NvmlReader
+    measurements = Measurements(device=plan.device, mode=plan.backend,
+        journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)
+    loader, native_scope, gpu = None, None, None
+    report = dict(status="failed", watermark="disabled", silentcipher_checkpoint_loaded=False,
+                  real_model_load=False if plan.backend == "fake" else "UNKNOWN",
+                  synthetic=plan.synthetic, loaded=[], closed=[], offline_files=offline_files,
+                  failure_kind=None, measurements_valid=True)
+    try:
         if plan.backend == "real":
             try:
                 gpu = NvmlReader(plan.nvml, int(plan.device.split(":")[1]))
@@ -157,6 +172,10 @@ def main():
         report["failure_kind"] = failure_kind(error, measurements.torch)
         measurements("failure")
         # Never serialize exception messages, paths, input, or environment values.
+    except SystemExit as error:
+        report["failure_kind"] = "python_exit"
+        report["python_exit"] = error.code if type(error.code) is int and 0 < error.code < 256 else 2
+        measurements("failure")
     finally:
         if native_scope is not None:
             native_scope.close()
@@ -167,9 +186,9 @@ def main():
     report["measurements_valid"] = measurements.valid
     if not measurements.valid:
         report["status"] = "failed"
-    with paths.inside(paths.logs / result_name).open("x", encoding="utf-8") as file:
-        json.dump(report, file)
-    return 0 if report["status"] == "ok" else 1
+        report["failure_kind"] = report["failure_kind"] or "measurement_failure"
+    return write_report(paths, result_name, report,
+        report.get("python_exit", 0 if report["status"] == "ok" else 1))
 
 
 if __name__ == "__main__":

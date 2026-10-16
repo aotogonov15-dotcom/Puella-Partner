@@ -25,6 +25,11 @@
     "irodori_tts/speaker_inversion.py": [6761, "33b7d4e69786ae98658a9e2e91c3b68a8197fd0f185d490f618da1f829b17ad4"],
     "irodori_tts/inference_runtime.py": [79588, "6c2843e62982fc622790f3a33027bb2d5822eb8e81a1ffc5774b0cdd96ec9d28"]
   },
+  "nvml": {
+    "size": 1408232,
+    "sha256": "0ab7aee5def2d0e51f6566c768d91c57ef268e21c7ba1b221d20bfbb4f09585b",
+    "publisher": "NVIDIA Corporation"
+  },
   "real_site": {
     "dacvae/__init__.py": [358, "2ff5cc8eb32a91201b513ac801e965610befaab5cf25c12f26d26f27627fd4d2"],
     "dacvae/model/__init__.py": [192, "7e4f8642c4c8b5e401466f16e5832ab3c221bef2c3fc0b432a066be53ddda9ee"],

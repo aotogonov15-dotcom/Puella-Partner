@@ -68,7 +68,7 @@ def test_fake_measurement_journal_and_exact_return(plan, scenario):
         assert names[-4:] == ["before_cleanup", "after_cleanup", "failure", "physical_return"]
         assert result["failure_kind"] == "load_exception"
     elif scenario == "abnormal":
-        assert result["failure_kind"] == "native_crash" and result["native_exit"] == 93
+        assert result["failure_kind"] == "UNKNOWN" and result["native_exit"] == 93
     else:
         assert result["failure_kind"] == "timeout" and result["status"] == "timeout"
     assert all(v == UNKNOWN for row in result["measurements"] for key in

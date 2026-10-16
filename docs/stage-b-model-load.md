@@ -270,6 +270,57 @@ real import/checkpoint guard、固定upstream Codec.loadのFake計算、計測�
 dtype helperもFake parameter/bufferでcomplex保持を検証する。
 実ロード承認は本Taskに含まない。
 
+### P1/P2 review修正: read-only依存と終了原因
+
+外部依存の検証は `stage_b_dependencies.py` へ限定する。固定catalogueに記載した
+Python/upstream/FFmpeg/real siteファイルだけはleafのhardlink数が複数でも許容する。
+canonical long path、全祖先の非reparse、固定size/SHA-256、volume＋128-bit file identityを確認する。
+GENERIC_READ / FILE_SHARE_READのみのhandleを保持して同じ実体をhashし、検査後のidentity/size/mtime/link数と
+名前から再openした実体を照合する。identity不明、8.3 alias、junction、変化、不一致は拒否する。
+これは外部依存の読み取り検査だけであり、SmokePaths/check_file/asset/noticeの規則は変更しない。
+専用rootのモデルcopy、DB/Settings、cache/temp/WAV、診断、license bundleは引き続きhardlinkを拒否する。
+
+NVMLは環境変数でなくGetSystemDirectoryWから取得したSystem32のnvml.dllに限定し、固定size/hashに加え、
+同じread handleをWinVerifyTrustへ渡して信頼chainと署名者organization=`NVIDIA Corporation`を確認する。
+対象NVMLをLoadLibraryして検査しない。Windowsのwintrust/crypt32だけをOS system directoryから利用する。
+[WTD_CACHE_ONLY_URL_RETRIEVAL](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-wintrust_data)
+を指定し、UI/オンライン取得を禁止し、stateは成功/失敗ともcloseする。
+offline検証は最新の失効状態を保証しない。Driver更新時のpin変更は再検証・レビューを必要とする。
+handle解放から後のimport/LoadLibraryまでのTOCTOU、native I/O、依存全体の監査は残る。
+
+`--preflight-only` はplanの検査までで終了し、モデルimport、binder、process生成、NVML読込み、
+CUDA初期化、tensor/dummy encodeへ接続しない。real選択の二重指定、public asset、watermark disabledの
+要件はこの経路でも維持する。指定環境は30依存（hardlink12件）と6公開資産で検証する。
+実行例（独立preflightの成功はGPU実行の許可を意味しない）:
+
+```powershell
+./.venv/Scripts/python.exe -B -m scripts.stage_b_load_only `
+  --root C:/onseiAi/Puella-Smoke/stage-b/notices-02 `
+  --python C:/onseiAi/Irodori-TTS-cuda-demo/Scripts/python.exe `
+  --upstream C:/onseiAi/Irodori-TTS `
+  --ffmpeg C:/onseiAi/Puella-Smoke/dependencies/ffmpeg/btbn-n8.1.3-18-20261015-lgpl-shared/extracted/ffmpeg-n8.1.3-18-g46d899d7a0-win64-lgpl-shared-8.1/bin `
+  --device cuda:0 --dtype bf16 --watermark disabled `
+  --real-load --acknowledge-gpu-compute --nvml C:\Windows\System32\nvml.dll --preflight-only
+```
+
+終了原因は物理帰還とは別に判定する。safe report destinationを確定できた子はpreflight拒否を
+`preflight_refused` / Python exit 2で報告する。load中のSystemExitは`python_exit`、Python例外は
+既存の`load_exception`/`dependency`/`cuda_oom`、計測失敗は`measurement_failure`とする。
+親は定型schemaと実OS exitの一致を要求する。reportがない/不整合ならexit 2や93でもUNKNOWN。
+Windowsらしい終了コードだけでもnative crashとはしない。
+native_crashは保持済みexact process recordのsecond-chance例外と同じrecordのEXIT event code、
+全tree帰還後に同じhandleから取得したkernel exit codeの一致でのみ確定する。
+first-chance例外は証拠にしない。timeout/shutdown/start_failedは別分類を維持する。
+Job件数、全EXIT/Continue、全exact handleのsignaled、return loss時のcustodyは従来通り必須。
+
+`test_stage_b_dependency_trust.py` はread-only hardlinkと拒否条件、実11依存/link数4と
+System32 NVML/link数2、write対象保護、cold processでのreal preflightを検証する。
+cold probeはモデルimport/NVML dlopen/process生成/network/registryを拒否して実行する。
+`test_stage_b_failure_classification.py` はPython preflight/exit2/例外/証拠なしexit93、
+隔離Fake子のRaiseFailFastException、first/second-chanceとkernel exit不一致を確認する。
+実GPU/TTS/APIは実行しない。従来のStartup停止の原因解明・修正は本変更の範囲外。
+NVMLとCUDA ordinalの同一性はUNKNOWN、VRAM準備はPARTIAL、実ABI/GPU動作は未検証のままとする。
+
 ### Sol → Astra High Review Handoff
 
 実装完了、Fake検証対象。判定対象は実ロード接続コードであり、GPUへの収容や実ABIの承認ではない。

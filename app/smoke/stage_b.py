@@ -8,7 +8,8 @@ import re
 import time
 
 from app.smoke.paths import IsolationError, SmokePaths, _canonical_directory, normalized_absolute
-from app.smoke.stage_b_assets import check_file, hub, validate_assets
+from app.smoke.stage_b_assets import hub, validate_assets
+from app.smoke.stage_b_dependencies import check_dependency, check_nvml, dependency_path
 
 
 PINS = json.loads(Path(__file__).with_name("stage_b_pins.json").read_text(encoding="utf-8"))
@@ -35,13 +36,9 @@ class LoadPlan:
         if self.backend == "real":
             if self.synthetic or not self.acknowledge_gpu_compute or not self.nvml:
                 raise IsolationError("real load requires public assets, explicit GPU acknowledgement and NVML")
-            native = normalized_absolute(self.nvml)
+            native = dependency_path(self.nvml)
             if str(native) != self.nvml or native.name.lower() != "nvml.dll":
                 raise IsolationError("explicit canonical NVML DLL required")
-            from app.smoke.paths import check_path
-            check_path(native)
-            if not native.is_file():
-                raise IsolationError("NVML DLL missing")
         elif self.acknowledge_gpu_compute or self.nvml is not None:
             raise IsolationError("real options require explicit real backend")
 
@@ -50,6 +47,9 @@ class LoadPlan:
         if (self.watermark != "disabled" or self.dtype not in {"bf16", "fp32"}
                 or re.fullmatch(r"cuda:[0-9]+", self.device) is None):
             raise IsolationError("explicit device/dtype and disabled watermark required")
+        dependencies = {}
+        if self.backend == "real":
+            dependencies["nvml"] = check_nvml(self.nvml, PINS["nvml"])
         paths = SmokePaths(self.root).prepare() if _child_paths is None else _child_paths
         if Path(self.root) != paths.root:
             raise IsolationError("Stage B requires the canonical dedicated root")
@@ -59,8 +59,8 @@ class LoadPlan:
             if (base == paths.root or base.is_relative_to(paths.root) or paths.root.is_relative_to(base)):
                 raise IsolationError("read-only dependency overlaps dedicated root")
             for relative, (size, sha256) in PINS[name].items():
-                check_file(base / relative, size, sha256)
-        executable = normalized_absolute(self.python)
+                dependencies[name + "/" + relative] = check_dependency(self, PINS, name, relative)
+        executable = dependency_path(self.python)
         if executable.name.lower() != "python.exe" or executable.parent.name.lower() != "scripts":
             raise IsolationError("explicit CUDA venv Python required")
         # A different executable beside the pinned one must not be launched.
@@ -69,12 +69,22 @@ class LoadPlan:
         paths._stage_b_assets = validate_assets(paths, synthetic=self.synthetic)
         if self.backend == "real":
             for relative, (size, sha256) in PINS["real_upstream"].items():
-                check_file(Path(self.upstream) / relative, size, sha256)
+                dependencies["real_upstream/" + relative] = check_dependency(self, PINS, "real_upstream", relative)
             for relative, (size, sha256) in PINS["real_site"].items():
-                check_file(Path(self.python).parent.parent / "Lib" / "site-packages" / relative, size, sha256)
+                dependencies["real_site/" + relative] = check_dependency(self, PINS, "real_site", relative)
             from app.smoke.stage_b_real import validate_codec_archive
             validate_codec_archive(paths._stage_b_assets["codec"][0])
+        paths._stage_b_dependencies = dependencies
         return paths
+
+    def preflight(self):
+        """モデルimport/Native binder/process生成へ接続しない独立admission。"""
+        paths = self.validate()
+        return dict(status="preflight_ok", backend=self.backend, real_model_load=False,
+            cuda_initialized=False, silentcipher_checkpoint_loaded=False, watermark="disabled",
+            assets=sum(map(len, paths._stage_b_assets.values())),
+            dependency_files=len(paths._stage_b_dependencies),
+            hardlinked_dependency_files=sum(d["links"] > 1 for d in paths._stage_b_dependencies.values()))
 
     def environment(self, paths):
         environment = paths.environment()
@@ -127,6 +137,15 @@ class FakeLoader:
                 time.sleep(0.05)
         if self.scenario == "abnormal" and slot.stage == "base":
             os._exit(93)
+        if self.scenario == "exit2" and slot.stage == "base":
+            raise SystemExit(2)
+        if self.scenario == "native_exception" and slot.stage == "base":
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.SetErrorMode(0x8003)  # No WER/dialog; this isolated Fake tree only.
+            kernel.RaiseFailFastException.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            kernel.RaiseFailFastException.restype = None
+            kernel.RaiseFailFastException(None, None, 0)
         if slot.stage == "codec":
             self.observe("before_codec_dummy_encode")
             self.observe("after_codec_dummy_encode")

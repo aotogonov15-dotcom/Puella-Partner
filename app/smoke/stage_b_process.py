@@ -51,7 +51,8 @@ class _CreateInfo(ctypes.Structure):
 
 
 class _DebugUnion(ctypes.Union):
-    _fields_ = [("create", _CreateInfo), ("exception", _ExceptionInfo), ("file", w.HANDLE)]
+    _fields_ = [("create", _CreateInfo), ("exception", _ExceptionInfo), ("file", w.HANDLE),
+                ("exit_code", w.DWORD)]
 
 
 class _DebugEvent(ctypes.Structure):
@@ -67,6 +68,8 @@ class _ProcessRecord:
         self.identity_known = False
         self.initial_breakpoint = False
         self.exit_seen = False
+        self.exit_code = None
+        self.second_chance = set()
 
 
 class _ProcessInfo(ctypes.Structure):
@@ -292,10 +295,15 @@ class DiagnosticJob:
                 event.data.file = None
             elif event.code == 5:  # EXIT_PROCESS is logical; duplicate may still WAIT_TIMEOUT.
                 self.records[event.pid].exit_seen = True
+                self.records[event.pid].exit_code = event.data.exit_code
             self._continue_status = 0x00010002  # DBG_CONTINUE
             if event.code == 1:
                 record = self.records[event.pid]
-                if event.data.exception.record.code == 0x80000003 and not record.initial_breakpoint:
+                code = event.data.exception.record.code
+                if not event.data.exception.first_chance:
+                    record.second_chance.add(code)
+                if (event.data.exception.first_chance and code == 0x80000003
+                        and not record.initial_breakpoint):
                     record.initial_breakpoint = True
                 else:
                     self._continue_status = 0x80010001  # DBG_EXCEPTION_NOT_HANDLED
@@ -337,6 +345,19 @@ class DiagnosticJob:
         if not self.kernel.TerminateJobObject(self.handle, 124):
             raise IsolationError("diagnostic termination not confirmed")
 
+    def exception_evidence(self):
+        if not self.verified:
+            raise IsolationError("diagnostic physical return unconfirmed")
+        evidence = []
+        for record in self.records.values():
+            if record.exit_code in record.second_chance:
+                code = w.DWORD()
+                if (self.kernel.GetExitCodeProcess(record.handle, ctypes.byref(code))
+                        and code.value == record.exit_code):
+                    evidence.append((record.pid, (record.created.dwHighDateTime << 32) |
+                                     record.created.dwLowDateTime, code.value))
+        return tuple(evidence)
+
     def close(self):
         if not self.verified:
             raise IsolationError("diagnostic physical return unconfirmed")
@@ -359,6 +380,7 @@ class FakeLoadRun:
         self._lock = threading.Lock()
         self._shutdown = threading.Event()
         self.returned_processes = ()
+        self.returned_exceptions = ()
 
     def shutdown(self):
         # Idempotent latch. The running frame retains termination/wait custody.
@@ -395,6 +417,7 @@ class FakeLoadRun:
                     job.pump(20)
                 self.returned_processes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
                     r.created.dwLowDateTime) for r in job.records.values())
+                self.returned_exceptions = job.exception_evidence()
             job.close()
         if created:
             process.wait(timeout=0)
@@ -404,7 +427,7 @@ class FakeLoadRun:
         self.process = self.job = None
 
     def run(self, plan, *, scenario="success", timeout=30, _after_start=None):
-        if scenario not in {"success", "failure", "hang", "abnormal"} or not 0 < timeout <= 120:
+        if scenario not in {"success", "failure", "hang", "abnormal", "exit2", "native_exception"} or not 0 < timeout <= 120:
             raise IsolationError("invalid fake diagnostic options")
         plan.validate_selection()
         if plan.backend == "real" and scenario != "success":
@@ -415,6 +438,7 @@ class FakeLoadRun:
             if self._shutdown.is_set() or self.process is not None or self.job is not None:
                 raise IsolationError("diagnostic shutdown or cleanup pending")
             self.returned_processes = ()
+            self.returned_exceptions = ()
             paths = plan.validate()
             environment = plan.environment(paths)
             configuration = paths.inside(paths.root / ("stage-b-real-plan.json" if plan.backend == "real" else "stage-b-plan.json"))
@@ -473,19 +497,26 @@ class FakeLoadRun:
                           pid=getattr(process, "pid", None), job_active_after=0,
                           verified_processes=len(self.returned_processes),
                           windows_exit_hex=None if native_exit is None else f"0x{native_exit & 0xffffffff:08X}")
-            report.update(backend=plan.backend, failure_kind={"timeout": "timeout", "abnormal": "native_crash",
-                "start_failed": "start_failed", "shutdown": "shutdown"}.get(outcome))
+            report.update(backend=plan.backend, failure_kind="UNKNOWN", native_exceptions=[
+                dict(pid=pid, creation_time=created, code=f"0x{code:08X}")
+                for pid, created, code in self.returned_exceptions])
+            child = None
             if result_file.exists():
-                child = json.loads(result_file.read_text(encoding="utf-8"))
+                try:
+                    child = json.loads(result_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass  # An absent/unreadable witness never proves a cause.
                 expected = dict(status="ok", watermark="disabled", silentcipher_checkpoint_loaded=False,
                     real_model_load=plan.backend == "real", synthetic=plan.synthetic,
                     loaded=list(STAGES), closed=list(reversed(STAGES)), offline_files=6,
-                    failure_kind=None, measurements_valid=True)
+                    failure_kind=None, measurements_valid=True, python_exit=0)
                 report["child_report"] = child == expected
                 if report["child_report"]:
                     report["real_model_load"] = child["real_model_load"]
-                if child.get("failure_kind") in {"cuda_oom", "dependency", "load_exception"}:
-                    report["failure_kind"] = child["failure_kind"]
+            report["failure_kind"] = classify_failure(outcome, native_exit, child, self.returned_exceptions,
+                                                       backend=plan.backend, synthetic=plan.synthetic)
+            if report["failure_kind"] == "native_crash":
+                report["status"] = "abnormal"
             from app.smoke.stage_b_measurements import EVENTS, Measurements, NvmlReader, read_measurements
             journal = paths.inside(paths.logs / (name + ".metrics.jsonl"))
             records = read_measurements(journal)
@@ -506,8 +537,46 @@ class FakeLoadRun:
                     gpu.close()
             report["measurements"] = records
             report["measurements_complete"] = measurements_complete
-            if outcome == "ok" and (not report["child_report"] or not measurements_complete):
+            if report["status"] == "ok" and (not report["child_report"] or not measurements_complete):
                 report["status"] = "failed"
+                if report["failure_kind"] is None:
+                    report["failure_kind"] = "UNKNOWN"
             return report
         finally:
             self._lock.release()
+
+
+def classify_failure(outcome, code, child, native_exceptions, *, backend, synthetic):
+    """帰還の証明とは独立。exit codeの形からnative原因を推測しない。"""
+    if outcome in {"timeout", "shutdown", "start_failed"}:
+        return outcome
+    if native_exceptions:
+        return "native_crash"  # Collected only after exact tree physical return.
+    if not isinstance(child, dict) or type(code) is not int or type(child.get("python_exit")) is not int:
+        return "UNKNOWN"
+    if child["python_exit"] != code:
+        return "UNKNOWN"
+    refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
+                   silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2)
+    if code == 2 and child == refusal:
+        return "preflight_refused"
+    keys = {"status", "failure_kind", "watermark", "silentcipher_checkpoint_loaded", "real_model_load",
+            "python_exit", "synthetic", "loaded", "closed", "offline_files", "measurements_valid"}
+    if (set(child) != keys or child["watermark"] != "disabled" or child["silentcipher_checkpoint_loaded"] is not False
+            or child["synthetic"] is not synthetic or type(child["offline_files"]) is not int or child["offline_files"] != 6
+            or type(child["measurements_valid"]) is not bool
+            or child["real_model_load"] not in ((False,) if backend == "fake" else (False, True, "UNKNOWN"))
+            or not isinstance(child["loaded"], list) or not isinstance(child["closed"], list)
+            or child["loaded"] not in [list(STAGES[:i]) for i in range(4)]
+            or child["closed"] != list(reversed(child["loaded"]))):
+        return "UNKNOWN"
+    kind = child["failure_kind"]
+    if kind is not None and not isinstance(kind, str):
+        return "UNKNOWN"
+    if child["status"] == "failed" and ((kind == "python_exit" and 0 < code < 256)
+            or (kind in {"cuda_oom", "dependency", "load_exception", "measurement_failure"} and code == 1)):
+        return kind
+    if (outcome == "ok" and code == 0 and child["status"] == "ok" and kind is None
+            and child["loaded"] == list(STAGES) and child["measurements_valid"]):
+        return None
+    return "UNKNOWN"
