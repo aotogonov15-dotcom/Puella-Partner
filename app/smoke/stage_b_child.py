@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 import re
 import sys
@@ -92,8 +93,79 @@ def failure_kind(error, torch=None):
 
 def write_report(paths, name, report, code):
     report["python_exit"] = code
-    with paths.inside(paths.logs / name).open("x", encoding="utf-8") as file:
+    report["run_id"] = name.removesuffix(".json")
+    target = paths.inside(paths.logs / name)
+    pending = paths.inside(paths.logs / (name + ".pending"))
+    with pending.open("x", encoding="utf-8") as file:
         json.dump(report, file)
+    try:
+        os.replace(pending, target)
+    except OSError:
+        # Windowsの一時的sharing違反でも次の同一run publicationを塞がない。
+        paths.inside(pending).unlink()
+        raise
+    return code
+
+
+def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_files=6):
+    """子の診断経路を合成APIでも検証。cleanup前の原因を同じrunへ保持する。"""
+    from app.smoke.stage_b import LoadProgress, load_only
+    progress = LoadProgress()
+    resources = SimpleNamespace(loader=None, native_scope=None, gpu=None)
+    report = dict(status="running", watermark="disabled", silentcipher_checkpoint_loaded=False,
+                  real_model_load=False if plan.backend == "fake" else "UNKNOWN",
+                  synthetic=plan.synthetic, offline_files=offline_files, failure_kind=None,
+                  measurements_valid=True, scope_cleanup_status="not_started")
+
+    def remember(error):
+        if report["failure_kind"] is not None:
+            return
+        report["status"] = "failed"
+        if isinstance(error, SystemExit):
+            report["failure_kind"] = "python_exit"
+            report["python_exit"] = error.code if type(error.code) is int and 0 < error.code < 256 else 2
+        elif isinstance(error, Exception):
+            report["failure_kind"] = failure_kind(error, measurements.torch)
+        else:
+            report["failure_kind"] = "UNKNOWN"
+
+    def checkpoint():
+        value = dict(report, **asdict(progress), measurements_valid=measurements.valid)
+        try:
+            publish(value, None)  # 未完了。終了codeの証拠にはしない。
+        except (OSError, ValueError):
+            pass  # 診断I/O失敗で元例外・必須cleanupを中断しない。
+
+    try:
+        make_loader(resources)
+        load_only(plan, resources.loader, _child_paths=paths, observe=measurements, progress=progress,
+                  on_failure=remember, on_progress=checkpoint)
+        report["real_model_load"] = plan.backend == "real"
+        report["status"] = "ok"
+    except BaseException as error:
+        if progress.cleanup_failed and report["failure_kind"] is None:
+            report.update(status="failed", failure_kind="cleanup_failure")
+        else:
+            remember(error)
+        measurements("failure")
+    finally:
+        report["scope_cleanup_status"] = "pending"
+        checkpoint()
+        failed = False
+        for scope in (resources.native_scope, resources.gpu):
+            if scope is not None:
+                try:
+                    scope.close()
+                except BaseException:
+                    failed = True
+        report["scope_cleanup_status"] = "failed" if failed else "complete"
+        if failed:
+            report.update(status="failed", failure_kind=report["failure_kind"] or "cleanup_failure")
+    report.update(asdict(progress), measurements_valid=measurements.valid)
+    if not measurements.valid:
+        report.update(status="failed", failure_kind=report["failure_kind"] or "measurement_failure")
+    code = report.get("python_exit", 0 if report["status"] == "ok" else 1)
+    publish(report, code)
     return code
 
 
@@ -103,7 +175,7 @@ def main():
     # This fixed repository source path is the only additional Python search path.
     repo = Path(__file__).absolute().parents[2]
     sys.path.insert(0, str(repo))
-    from app.smoke.stage_b import FakeLoader, LoadPlan, load_only, real_loader
+    from app.smoke.stage_b import FakeLoader, LoadPlan, real_loader
     config, result_name, scenario = sys.argv[1:]
     if re.fullmatch(r"[0-9a-f]{32}\.json", result_name) is None or scenario not in {
             "success", "failure", "hang", "abnormal", "exit2", "native_exception"}:
@@ -148,47 +220,20 @@ def main():
     from app.smoke.stage_b_measurements import Measurements, NvmlReader
     measurements = Measurements(device=plan.device, mode=plan.backend,
         journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)
-    loader, native_scope, gpu = None, None, None
-    report = dict(status="failed", watermark="disabled", silentcipher_checkpoint_loaded=False,
-                  real_model_load=False if plan.backend == "fake" else "UNKNOWN",
-                  synthetic=plan.synthetic, loaded=[], closed=[], offline_files=offline_files,
-                  failure_kind=None, measurements_valid=True)
-    try:
+    def make_loader(resources):
         if plan.backend == "real":
             try:
-                gpu = NvmlReader(plan.nvml, int(plan.device.split(":")[1]))
-                measurements.gpu = gpu
+                resources.gpu = NvmlReader(plan.nvml, int(plan.device.split(":")[1]))
+                measurements.gpu = resources.gpu
             except Exception:
                 pass  # Missing NVML observations remain UNKNOWN, never inferred.
-            loader, native_scope = real_loader(plan, paths=paths, measurements=measurements)
+            resources.loader, resources.native_scope = real_loader(plan, paths=paths, measurements=measurements)
         else:
             measurements("before_cuda_init")
             measurements("after_cuda_init")
-            loader = FakeLoader(scenario, observe=measurements)
-        load_only(plan, loader, _child_paths=paths, observe=measurements)
-        report["real_model_load"] = plan.backend == "real"
-        report["status"] = "ok"
-    except Exception as error:
-        report["failure_kind"] = failure_kind(error, measurements.torch)
-        measurements("failure")
-        # Never serialize exception messages, paths, input, or environment values.
-    except SystemExit as error:
-        report["failure_kind"] = "python_exit"
-        report["python_exit"] = error.code if type(error.code) is int and 0 < error.code < 256 else 2
-        measurements("failure")
-    finally:
-        if native_scope is not None:
-            native_scope.close()
-        if gpu is not None:
-            gpu.close()
-    if loader is not None:
-        report.update(loaded=loader.loaded, closed=loader.closed)
-    report["measurements_valid"] = measurements.valid
-    if not measurements.valid:
-        report["status"] = "failed"
-        report["failure_kind"] = report["failure_kind"] or "measurement_failure"
-    return write_report(paths, result_name, report,
-        report.get("python_exit", 0 if report["status"] == "ok" else 1))
+            resources.loader = FakeLoader(scenario, observe=measurements)
+    return diagnose_load(plan, paths, measurements, make_loader,
+                         lambda report, code: write_report(paths, result_name, report, code), offline_files=offline_files)
 
 
 if __name__ == "__main__":

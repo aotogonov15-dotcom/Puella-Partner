@@ -13,6 +13,8 @@ from app.smoke.stage_b_process import (DiagnosticJob, FakeLoadRun, _DebugEvent,
                                        _ProcessRecord, classify_failure)
 from test_stage_b_preparation import cache, paths, plan
 
+RUN_ID = "a" * 32
+
 
 def test_python_preflight_refusal(plan):
     def invalidate(owner):
@@ -47,18 +49,18 @@ def test_fake_exit_evidence_and_physical_return(plan, scenario, kind, code):
 
 @pytest.mark.parametrize("code", [0, 1, 2, 93, 0xC0000005, 0xC0000409])
 def test_exit_code_without_witness_is_unknown(code):
-    assert classify_failure("abnormal", code, None, (), backend="fake", synthetic=True) == "UNKNOWN"
+    assert classify_failure("abnormal", code, None, (), backend="fake", synthetic=True, run_id=RUN_ID) == "UNKNOWN"
 
 
 def test_python_witness_must_match_exit_and_schema():
     child = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
-                 silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2)
-    classify = lambda code, value: classify_failure("abnormal", code, value, (), backend="fake", synthetic=True)
+                 silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=RUN_ID)
+    classify = lambda code, value: classify_failure("abnormal", code, value, (), backend="fake", synthetic=True, run_id=RUN_ID)
     assert classify(2, child) == "preflight_refused"
     assert classify(93, child) == "UNKNOWN"
     assert classify(2, dict(child, python_exit=True)) == "UNKNOWN"
     assert classify(2, dict(child, unexpected=True)) == "UNKNOWN"
-    assert classify_failure("timeout", 124, child, ((1, 2, 3),), backend="fake", synthetic=True) == "timeout"
+    assert classify_failure("timeout", 124, child, ((1, 2, 3),), backend="fake", synthetic=True, run_id=RUN_ID) == "timeout"
 
 
 @pytest.mark.parametrize("first_chance,code", [(1, 0xC0000005), (0, 0xC0000005),

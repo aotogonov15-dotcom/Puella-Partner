@@ -117,6 +117,19 @@ class LoadSlot:
 
 
 @dataclass
+class LoadProgress:
+    """成功prefixと部分構築の回収を区別する、本文なしの診断事実。"""
+    attempted: list = field(default_factory=list)
+    loaded: list = field(default_factory=list)
+    failure_stage: str | None = None
+    cleanup_required: list = field(default_factory=list)
+    cleanup_attempted: list = field(default_factory=list)
+    closed: list = field(default_factory=list)
+    cleanup_failed: list = field(default_factory=list)
+    cleanup_status: str = "not_started"
+
+
+@dataclass
 class FakeLoader:
     scenario: str = "success"
     loaded: list = field(default_factory=list)
@@ -155,33 +168,57 @@ class FakeLoader:
         self.closed.append(slot.stage)
 
 
-def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None):
+def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
+              progress=None, on_failure=lambda error: None, on_progress=lambda: None):
     """明示注入backendで3段だけ実行。cleanupは成功/例外/return loss共通。"""
     paths = plan.validate(_child_paths=_child_paths)
     assets = paths._stage_b_assets
     slots = [LoadSlot(stage) for stage in STAGES]
+    progress = LoadProgress() if progress is None else progress
+    failure = None
+    current_stage = None
     try:
         for slot in slots:
+            current_stage = slot.stage
             observe("before_" + slot.stage + "_load")
+            progress.attempted.append(slot.stage)
+            on_progress()
             loader.load(slot, assets[slot.stage], device=plan.device, dtype=plan.dtype)
+            progress.loaded.append(slot.stage)
             observe("after_" + slot.stage + "_load")
+        current_stage = None
         observe("ready")
         return dict(watermark="disabled", silentcipher_checkpoint_loaded=False,
                     stages=list(STAGES), synthetic=plan.synthetic)
+    except BaseException as error:
+        failure = error
+        progress.failure_stage = current_stage
+        on_failure(error)
+        raise
     finally:
         observe("before_cleanup")
         # Every slot is registered before entry. A partial loader can publish its
         # allocation here before an exception; the same exact slot is recovered.
-        failed = False
+        progress.cleanup_required = [slot.stage for slot in reversed(slots) if slot.resource is not None]
+        progress.cleanup_status = "pending"
+        on_progress()
         for slot in reversed(slots):
             if slot.resource is not None:
+                progress.cleanup_attempted.append(slot.stage)
+                on_progress()
                 try:
                     loader.close(slot)
-                except Exception:
-                    failed = True
-        if failed:
-            raise IsolationError("load resource cleanup failed") from None
+                    if slot.resource is not None:
+                        raise IsolationError("load resource cleanup unconfirmed")
+                    progress.closed.append(slot.stage)
+                except BaseException:
+                    progress.cleanup_failed.append(slot.stage)
+                on_progress()
+        progress.cleanup_status = "failed" if progress.cleanup_failed else "complete"
+        on_progress()
         observe("after_cleanup")
+        if progress.cleanup_failed and failure is None:
+            raise IsolationError("load resource cleanup failed") from None
 
 
 def real_loader(plan=None, *, paths=None, measurements=None):

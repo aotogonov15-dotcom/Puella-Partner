@@ -331,3 +331,57 @@ NVMLとCUDA ordinalの同一性はUNKNOWN、VRAM準備はPARTIAL、実ABI/GPU動
 legacy/persistentと最終exact HEADの全件pytestを確認する。
 未解決は実ABI/実GPU動作、NVMLとCUDA ordinalの対応、依存全体の監査、README license矛盾、
 従来のTOCTOU/native IO制限。実GPU/生成/APIはレビューとユーザー別承認まで実行しない。
+
+### 部分stage失敗の診断契約（P2 follow-up）
+
+実ComponentLoaderは資源holderを先にslotへ公開し、成功したstageだけを`loaded`へ追加する。
+Base transfer、Tokenizer factory、Codec factoryの途中で例外になると、失敗stageの部分資源も
+cleanup対象となる。このため`closed == reversed(loaded)`を必須とする旧schemaは正しい
+`load_exception` / `cuda_oom` / `python_exit`をUNKNOWNへ捨てていた。
+
+既存load-only harness内の`LoadProgress`で、loaderの戻り値とは独立に次を観測する。
+
+- `attempted`: load呼出しを開始したBase → Tokenizer → Codecのprefix。
+- `loaded`: load呼出しが正常帰還したprefix。未実行/途中失敗stageを追加しない。
+- `failure_stage`: 元の失敗が起きたstage。binding段階等なら`null`。
+- `cleanup_required`: cleanup開始時に実際に資源を持つslotの逆順。
+- `cleanup_attempted` / `closed` / `cleanup_failed`: close呼出し開始、正常帰還かつslot解放確認、
+  例外または解放未確認を別々に記録する。close後のreturn lossは`closed`へ推測追加しない。
+- `cleanup_status`: `not_started` / `pending` / `complete` / `failed`。
+  native scopeとNVML readerのcloseは`scope_cleanup_status`で別記する。
+
+cleanup例外/SystemExitは他slotの回収を妨げず、元のstage例外/SystemExitを置き換えない。
+元のload失敗がなくcleanupだけが失敗した場合は`cleanup_failure`、計測だけなら従来の
+`measurement_failure`となり、成功へ変換しない。cleanup成功も元の失敗を取り消さない。
+
+子は同じrunの診断をstage入口とcleanup進行時にatomic置換で更新する。親が生成した
+結果ファイル名のUUIDと`run_id`を一致確認し、他runの遅延/旧結果は受理しない。
+進行中checkpointの`python_exit=null`は終了結果ではない。cleanupが停止/未確定でも
+その時点までのstage原因を`load_diagnostics`へ保持できる。
+親の`failure_kind`はtimeout/shutdown、exact native exception evidence、最終Python witnessと
+OS exit一致の順に判定するため、timeoutと既知のstage失敗を同時に表せる。
+証拠なし異常終了、最終code不一致、schema/identity不正はUNKNOWNのまま。
+
+親はstage順序、prefix、cleanup対象/試行順、成功/失敗集合と状態をstrictに検証する。
+許可されたstage名・固定分類・状態・数値以外の例外本文/stack/path/会話/音声を記録しない。
+更新失敗は元の原因や必須cleanupを中断せず、次の同一run publicationを試行可能にする。
+検査後交換のTOCTOU/native IO完全隔離の限界は従来どおり残る。
+
+この記録はPython内の補助事実でありOS物理帰還証拠ではない。`FakeLoadRun`の既存Job、
+redirector/conhost/子孫のexact handle、EXIT/Continue、kernel signaled確認とcustodyを維持する。
+stage cleanup未完でも全OS processの実終了を別途確認でき、逆にcleanup完了だけから
+`physical_return=true`とはしない。製品Startup/AppClose/default persistence契約は変更しない。
+
+`test_stage_b_partial_diagnostics.py`はAstraの3stage × Python例外/OOM/SystemExit2の9反例、
+cleanup例外/遅延/return loss、計測・publication loss、不正schemaを合成APIで検証する。
+`test_stage_b_partial_process.py`は実ComponentLoaderへ合成APIだけを注入し、既存の隔離子経路と
+Windows Job上で同じ9反例、cleanup失敗/停止、旧run拒否、shutdown再入を検証する。
+9反例ではclose直前に独立複製した全process handleのsignaledも確認する。
+実モデル/実CUDA/OOM/Codec計算/NVML device identityの確認とは扱わない。
+
+Astra High Review Handoff: 部分stage原因とcleanup状態、未完了checkpointの非terminal性、
+exact run相関、不正witnessの拒否を重点確認する。元の9反例の修正前後、focused、関連回帰、
+最終exact HEAD全件pytestとWindows終了codeはTask報告/ignored成果物に記録する。
+実GPUモデルロード・実Codec dummy encode・API/TTS/Playbackは未実施、別承認を要する。
+既存の実ABI、VRAM、CUDA/NVML物理device同一性、依存全体監査、license表記、
+TOCTOU/native IO、散発的Qt native abort/Startup/Navigationの未解決条件を維持する。

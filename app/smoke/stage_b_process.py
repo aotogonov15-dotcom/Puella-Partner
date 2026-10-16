@@ -509,12 +509,20 @@ class FakeLoadRun:
                 expected = dict(status="ok", watermark="disabled", silentcipher_checkpoint_loaded=False,
                     real_model_load=plan.backend == "real", synthetic=plan.synthetic,
                     loaded=list(STAGES), closed=list(reversed(STAGES)), offline_files=6,
-                    failure_kind=None, measurements_valid=True, python_exit=0)
-                report["child_report"] = child == expected
+                    failure_kind=None, measurements_valid=True, python_exit=0, run_id=name[:-5],
+                    attempted=list(STAGES), failure_stage=None, cleanup_required=list(reversed(STAGES)),
+                    cleanup_attempted=list(reversed(STAGES)), cleanup_failed=[], cleanup_status="complete",
+                    scope_cleanup_status="complete")
+                report["child_report"] = child == expected and valid_child_report(
+                    child, backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
                 if report["child_report"]:
                     report["real_model_load"] = child["real_model_load"]
             report["failure_kind"] = classify_failure(outcome, native_exit, child, self.returned_exceptions,
-                                                       backend=plan.backend, synthetic=plan.synthetic)
+                backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
+            # 未完了checkpointも原因とcleanupの補助事実としてのみ保持する。
+            # python_exit=NoneをOS帰還/成功の証拠へ変換しない。
+            valid = valid_child_report(child, backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
+            report["load_diagnostics"] = child if valid else None
             if report["failure_kind"] == "native_crash":
                 report["status"] = "abnormal"
             from app.smoke.stage_b_measurements import EVENTS, Measurements, NvmlReader, read_measurements
@@ -546,35 +554,96 @@ class FakeLoadRun:
             self._lock.release()
 
 
-def classify_failure(outcome, code, child, native_exceptions, *, backend, synthetic):
+def valid_child_report(child, *, backend, synthetic, run_id):
+    """exact run、成功prefix、部分構築、独立cleanup証拠のstrict schema。"""
+    if not isinstance(child, dict) or child.get("run_id") != run_id:
+        return False
+    if not isinstance(run_id, str) or len(run_id) != 32 or any(c not in "0123456789abcdef" for c in run_id):
+        return False
+    refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
+                   silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=run_id)
+    if child.get("status") == "refused":
+        return child == refusal and all(type(child[k]) is type(v) for k, v in refusal.items())
+    keys = {"status", "failure_kind", "watermark", "silentcipher_checkpoint_loaded", "real_model_load",
+            "python_exit", "synthetic", "loaded", "closed", "offline_files", "measurements_valid", "run_id",
+            "attempted", "failure_stage", "cleanup_required", "cleanup_attempted", "cleanup_failed",
+            "cleanup_status", "scope_cleanup_status"}
+    if set(child) != keys:
+        return False
+    real_load = child["real_model_load"]
+    real_load_valid = real_load is False or backend == "real" and (real_load is True or real_load == "UNKNOWN")
+    if (child["watermark"] != "disabled" or child["silentcipher_checkpoint_loaded"] is not False
+            or child["synthetic"] is not synthetic or type(child["offline_files"]) is not int or child["offline_files"] != 6
+            or type(child["measurements_valid"]) is not bool
+            or not real_load_valid):
+        return False
+    for key in ("attempted", "loaded", "cleanup_required", "cleanup_attempted", "closed", "cleanup_failed"):
+        value = child[key]
+        if not isinstance(value, list) or any(type(s) is not str or s not in STAGES for s in value) or len(set(value)) != len(value):
+            return False
+    attempted, loaded = child["attempted"], child["loaded"]
+    prefixes = [list(STAGES[:i]) for i in range(4)]
+    if attempted not in prefixes or loaded not in prefixes or loaded != attempted[:len(loaded)] or len(attempted) - len(loaded) not in (0, 1):
+        return False
+    stage, kind = child["failure_stage"], child["failure_kind"]
+    if (stage is not None and (not attempted or stage != attempted[-1] or kind is None)
+            or kind not in (None, "python_exit", "cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure", "UNKNOWN")):
+        return False
+    status, code = child["status"], child["python_exit"]
+    if (status not in ("running", "ok", "failed") or code is not None and type(code) is not int
+            or status == "running" and (kind is not None or code is not None)
+            or status == "failed" and kind is None or status == "ok" and kind is not None):
+        return False
+    required, closing = child["cleanup_required"], child["cleanup_attempted"]
+    closed, failed = child["closed"], child["cleanup_failed"]
+    cleanup = child["cleanup_status"]
+    if cleanup == "not_started":
+        if any((required, closing, closed, failed)):
+            return False
+    elif cleanup in ("pending", "complete", "failed"):
+        if required not in (list(reversed(loaded)), list(reversed(attempted))) or closing != required[:len(closing)]:
+            return False
+        if (closed != [s for s in closing if s in closed] or failed != [s for s in closing if s in failed]
+                or set(closed) & set(failed)):
+            return False
+        resolved = set(closed) | set(failed)
+        # 進行中のclose一件だけは未確定。それ以前のcloseは結果が必須。
+        if not set(closing[:-1]).issubset(resolved) or not resolved.issubset(closing):
+            return False
+        if cleanup != "pending" and (closing != required or resolved != set(required)
+                or (cleanup == "complete") != (not failed)):
+            return False
+    else:
+        return False
+    if child["scope_cleanup_status"] not in ("not_started", "pending", "complete", "failed"):
+        return False
+    if code is not None:
+        if (status == "running" or cleanup == "pending" or child["scope_cleanup_status"] not in ("complete", "failed")
+                or len(attempted) != len(loaded) and stage is None):
+            return False
+        if status == "ok" and (loaded != list(STAGES) or stage is not None or cleanup != "complete"
+                or child["scope_cleanup_status"] != "complete" or not child["measurements_valid"]):
+            return False
+    return True
+
+
+def classify_failure(outcome, code, child, native_exceptions, *, backend, synthetic, run_id):
     """帰還の証明とは独立。exit codeの形からnative原因を推測しない。"""
     if outcome in {"timeout", "shutdown", "start_failed"}:
         return outcome
     if native_exceptions:
         return "native_crash"  # Collected only after exact tree physical return.
-    if not isinstance(child, dict) or type(code) is not int or type(child.get("python_exit")) is not int:
+    if not valid_child_report(child, backend=backend, synthetic=synthetic, run_id=run_id) or type(code) is not int:
         return "UNKNOWN"
-    if child["python_exit"] != code:
+    if type(child["python_exit"]) is not int or child["python_exit"] != code:
         return "UNKNOWN"
     refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
-                   silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2)
+                   silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=run_id)
     if code == 2 and child == refusal:
         return "preflight_refused"
-    keys = {"status", "failure_kind", "watermark", "silentcipher_checkpoint_loaded", "real_model_load",
-            "python_exit", "synthetic", "loaded", "closed", "offline_files", "measurements_valid"}
-    if (set(child) != keys or child["watermark"] != "disabled" or child["silentcipher_checkpoint_loaded"] is not False
-            or child["synthetic"] is not synthetic or type(child["offline_files"]) is not int or child["offline_files"] != 6
-            or type(child["measurements_valid"]) is not bool
-            or child["real_model_load"] not in ((False,) if backend == "fake" else (False, True, "UNKNOWN"))
-            or not isinstance(child["loaded"], list) or not isinstance(child["closed"], list)
-            or child["loaded"] not in [list(STAGES[:i]) for i in range(4)]
-            or child["closed"] != list(reversed(child["loaded"]))):
-        return "UNKNOWN"
     kind = child["failure_kind"]
-    if kind is not None and not isinstance(kind, str):
-        return "UNKNOWN"
     if child["status"] == "failed" and ((kind == "python_exit" and 0 < code < 256)
-            or (kind in {"cuda_oom", "dependency", "load_exception", "measurement_failure"} and code == 1)):
+            or (kind in {"cuda_oom", "dependency", "load_exception", "measurement_failure", "cleanup_failure"} and code == 1)):
         return kind
     if (outcome == "ok" and code == 0 and child["status"] == "ok" and kind is None
             and child["loaded"] == list(STAGES) and child["measurements_valid"]):
