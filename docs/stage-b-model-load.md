@@ -58,12 +58,13 @@ use_caption_condition=false、latent_dim=32を確認した。tensor本文はロ�
 
 配置は `root/cache/hf/hub/models--<owner>--<name>/snapshots/<revision>/<file>`。
 `refs/main` は固定revisionを持つ通常file。blobs/symlink/hardlinkを作らない。
-今回の配置先は `C:\onseiAi\Puella-Smoke\stage-b\without-sony-01`。
+notice修正後の配置先は `C:\onseiAi\Puella-Smoke\stage-b\notices-02`。
+旧 `without-sony-01` と既存HF cacheは保持し、in-place migration/修復をしない。
 rootは毎回明示必須で、このpathへのソフトウェアfallbackはない。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m scripts.stage_b_prepare `
-  --root C:\onseiAi\Puella-Smoke\stage-b\without-sony-01 `
+  --root C:\onseiAi\Puella-Smoke\stage-b\notices-02 `
   --source-cache C:\Users\aotog\.cache\huggingface\hub
 ```
 
@@ -72,6 +73,32 @@ flush/fsync後にsource/destinationを再hash、markerを最後に公開する�
 不完全な非空cache、marker不正、欠落・破損は採用/修復しない。再実行は同じassetの検証だけ。
 Windows destinationが250文字以上なら短いrootを要求し、long-path registryは変更しない。
 hashは既存cacheの固定・コピー一致であり、配布者署名/独立した供給網監査ではない。
+
+### 固定license / copyright / notice bundle
+
+公開6資産＋3refのHF allowlistは維持し、noticeは別の
+`root/licenses/stage-b-v1` へ通常fileとして独立copyする。
+[bundle manifest](../app/smoke/stage_b_notices/manifest.json) は各資産のrole/repo/revision、
+宣言license、必要fileの対応、公式取得URL/source revision、size/SHA-256を保持する。
+manifest自体のsize/hashを実装へ固定し、asset marker v2からも参照する。
+bundleの10 fileとmanifestの欠落・改変・未知entry・revision不一致をcopy時/再利用時とも拒否する。
+source bundleの検証は最初の資産copy前、destination検証はmarker公開前と毎回のload admissionで行う。
+旧v1資産領域を自動採用しない。Gitではbundleを `-text` とし、checkout時の改行変換を防ぐ。
+
+Base/Codecの固定card全文（MITとBaseのethical restrictions/attribution）、Tokenizerの固定card全文
+（Apache-2.0）を無改変で保存する。固定HF treeには別LICENSE/NOTICE/COPYRIGHT fileはない。
+次の公式参照元も原文で保存し、未記載の著作権者や年は補わない。
+
+- Irodori-TTS `aba0a1d28077c199ac3ab1c8af2c4592f1d0f5de` のMIT全文と `Copyright (c) 2026 Aratako`。
+- Tokenizer cardが参照するv3.0b2 / `c693f9d89cfd25060c872096809c83756ba58eb0` のREADME、Apache-2.0全文と `Copyright 2023 LLM-jp`。Apache公式英語本文も保存。
+- Codec cardの参照するDACVAEのcode `414c20785fc3a28373073ea8ef7a1316eeeaca6e` のApache-2.0全文とMeta Platformsの公式source copyright表示。
+- 重み派生元 `facebook/dacvae-watermarked` / `8680102d141858a21bd533543966a2eb2e569f92` のcard全文。
+
+最後のcardはmetadataのApache-2.0と本文のSAM Licenseが食い違い、リンク先LICENSEは同treeにない。
+この矛盾をbundle内にも明記し、code licenseで重みの許諾を推定しない。
+これは既存copy/fake準備のnotice保存であり、実利用・生成・同梱・再配布の権利確認完了ではない。
+MITのcopyへの表示保持、Apache-2.0のlicense/attribution/NOTICE条件を区別し、
+元にないNOTICEや重みの著作権表示を創作しない。SilentCipher checkpointは引き続き対象外。
 
 ## Harness・環境・終了責任
 
@@ -86,7 +113,7 @@ return loss/例外でも同じslotを逆順に回収する。cleanup例外は他
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m scripts.stage_b_load_only `
-  --root C:\onseiAi\Puella-Smoke\stage-b\without-sony-01 `
+  --root C:\onseiAi\Puella-Smoke\stage-b\notices-02 `
   --python C:\onseiAi\Irodori-TTS-cuda-demo\Scripts\python.exe `
   --upstream C:\onseiAi\Irodori-TTS `
   --ffmpeg C:\onseiAi\Puella-Smoke\dependencies\ffmpeg\btbn-n8.1.3-18-20261015-lgpl-shared\extracted\ffmpeg-n8.1.3-18-g46d899d7a0-win64-lgpl-shared-8.1\bin `
@@ -110,11 +137,28 @@ site-packagesだけを追加し、HF `try_to_load_from_cache` で6fileの固定r
 networkはauditで拒否し、TRANSFORMERS_CACHE/HF_HUB_CACHEを同じ専用treeに固定する。
 Transformers/AutoTokenizer実import・生成は今回行わず、実backendでの組合せ検証は残る。
 
-子はCREATE_SUSPENDEDで生成し、KILL_ON_JOB_CLOSEの専用Windows Jobへ所属させてから
-NtResumeProcessで再開する。venv redirectorが所属前に子を作るraceを避ける。
-Job/Popen wrapperをconstructor/start前に保持し、開始後return lossでも失わない。
-失敗/timeout/shutdownは診断process treeだけを停止し、waitとJob active=0を確認して
-process/Job handleを明示closeする。stdout/stderrはDEVNULLでreader threadを作らない。
+子はCREATE_SUSPENDED + DEBUG_PROCESSで生成し、KILL_ON_JOB_CLOSEの専用Windows Jobへ
+所属させてから、保持したprimary thread handleのResumeThreadで再開する。
+venv redirectorが所属前に子を作るraceを避ける。CreateProcessWの出力構造体はOS呼出し前から
+既存FakeLoadRunのprocess slotが保持する。API直後の例外/return lossでもhandle/PIDを失わない。
+継承handle listは専用NULだけに限定し、stdin/stdout/stderrをNULへ向ける。reader threadはない。
+
+診断Jobがtreeの所属と停止を担い、同じowner内のprocess recordが各exact handleの実終了を証明する。
+CREATE_PROCESS_DEBUG_EVENTは子孫のuser-mode開始前に届くため、OSが渡すhandleを複製し、
+PID＋作成時刻を保持してからContinueDebugEventする。PIDから再openせず、保持handleがPID再利用も防ぐ。
+EXIT_PROCESS_DEBUG_EVENTやJob active=0だけでは物理帰還としない。
+EXIT eventをContinueした後も複製handleを残し、すべてのWaitForSingleObject(handle, 0)が
+WAIT_OBJECT_0のときだけ帰還とする。WAIT_TIMEOUT(258)は未帰還、WAIT_FAILEDは不明として拒否する。
+Job active=0、TotalProcessesと保持record総数の一致、全EXIT event処理、direct processを含む
+全handleのsignaled確認後にだけprocess/Job handleをcloseし、slotを解放する。
+DEBUG_PROCESSを継承しない未知の子孫等で件数が不一致なら、Job custodyを保持して拒否する。
+job/recordを先に解放して親終了から子孫終了を推定しない。
+
+失敗/timeout/shutdownは同じ診断treeだけを停止する。cleanupの10秒budgetが尽きた場合は
+`physical_return=false; cleanup pending` の固定errorとし、成功reportを出さない。
+OS終了要求済みでも未signaledなら同じrecordでevent/waitを進め、終了要求の再入だけで帰還としない。
+debug eventのAPIは作成threadに結び付くため、cleanup再駆動も同じCLI threadで行う。
+shutdown latchだけは別threadから要求できる。GUI event loopへ同期waitを接続しない。
 終了責任不明ならslotを保持して再入を拒否し、cleanupの再観測だけを許す。
 CLIも同じwrapperを保持し、cleanupが不明なら再送せず回収だけを再駆動する。
 永続的なOS観測失敗でbounded exitは保証しない。
@@ -148,16 +192,19 @@ OOM/非対応dtype/不整合/欠落は失敗とし、CPUや別モデルへfallba
 ## 検証・Astra High Review Handoff
 
 `tests/test_stage_b_preparation.py` は合成asset setを明示し、copy独立性、未知cache拒否、
-容量/長path、設定/秘密非継承、slot回収、例外/timeout/native exit、Popen開始後return loss、
+容量/長path、設定/秘密非継承、slot回収、例外/timeout/native exit、CreateProcess開始後return loss、
 Job所属失敗、shutdown/再入/late callback、別process同一rootを検証する。
 合成assetはsynthetic=trueで、public準備成功と混同しない。
 process検証はStage A固定Windows環境を使うが、HFのoffline照会とfakeだけを実行する。
 未設置環境では該当integrationをskipする。既存8.3/IsolatedSmoke/API3/Startup/TTS/AppClose/
 legacy/persistent回帰と最終exact HEAD全件pytestの実結果はTask報告に記す。
 
-Astra重点: Sony暗黙参照不在、snapshot/refs実体一致、未知時拒否、redirect前admission、
--S/明示site、suspended→Job→resume、constructor前slot、return loss後wait/active=0/handle close、
-cleanup失敗の再入禁止、診断schema。ADR-0001〜0007/default persistence/既存ownerの維持を確認する。
+Astra重点: Sony暗黙参照不在、snapshot/refs/notice実体一致、未知時拒否、redirect前admission、
+-S/明示site、suspended→Job→resume、OS出力前slot、CREATE event前のrecord、EXIT後の全exact handle wait、
+Job総数照合、cleanup失敗の再入禁止、診断schema。ADR-0001〜0007/default persistence/既存ownerの維持を確認する。
+`tests/test_stage_b_process_return.py` は別process内のnative probeで正常/遅延/論理EXIT直後258、
+親先行終了の子孫、短命な子孫、timeout/WAIT_FAILED、開始直後の例外/return loss、登録return loss、
+二重closeを確認する。FakeLoader resourceのcloseを本物のprocess帰還の代用にしない。
 `tests/test_stage_b_components.py` はadapterの既存APIへの引数、constructor前slot、
 LoRA拒否、vocab/latent不一致、JSON headerのみの構成抽出をfakeで検証する。
 実API結線は未有効化。実ロード承認は本Taskに含まない。

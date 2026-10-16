@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 
 import pytest
 
 from app.smoke.paths import IsolationError, SmokePaths
 from app.smoke import stage_b_assets as assets
 from app.smoke.stage_b import FakeLoader, LoadPlan, load_only, real_loader
-from app.smoke.stage_b_process import DiagnosticJob, FakeLoadRun
+from app.smoke.stage_b_process import DiagnosticJob, FakeLoadRun, _DiagnosticProcess
 
 
 CUDA = Path(r"C:\onseiAi\Irodori-TTS-cuda-demo\Scripts\python.exe")
@@ -87,6 +88,73 @@ def test_missing_source_no_copy(tmp_path, cache):
     with pytest.raises(IsolationError):
         assets.prepare_assets(paths, cache, synthetic=True)
     assert not assets.hub(paths).exists()
+
+
+def test_notices_preserved_and_bound(paths):
+    root = assets.notice_root(paths)
+    bundle = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+    assert {(a['role'], a['repo'], a['revision']) for a in bundle['assets']} == {
+        (a.role, a.repo, a.revision) for a in assets.PUBLIC_ASSETS}
+    assert {a['role']: a['declared_license'] for a in bundle['assets']} == {
+        'base': 'MIT', 'codec': 'MIT', 'tokenizer': 'Apache-2.0'}
+    for item in bundle['files']:
+        source, target = assets.NOTICE_SOURCE / item['filename'], root / item['filename']
+        assert target.read_bytes() == source.read_bytes()
+        assert target.stat().st_nlink == 1 and not target.samefile(source)
+    assert 'Copyright (c) 2026 Aratako' in (root / 'irodori-LICENSE.txt').read_text()
+    assert 'Copyright 2023 LLM-jp' in (root / 'tokenizer-upstream-LICENSE.txt').read_text()
+    assert 'Copyright (c) Meta Platforms' in (root / 'dacvae-copyright-source.txt').read_text()
+
+
+@pytest.mark.parametrize('damage', ['missing', 'modified', 'revision', 'manifest', 'extra', 'hardlink'])
+def test_notice_damage_refuses_copy_and_reuse(paths, cache, tmp_path, damage):
+    root = assets.notice_root(paths)
+    file = root / 'irodori-LICENSE.txt'
+    if damage == 'missing':
+        file.unlink()
+    elif damage == 'modified':
+        data = file.read_bytes()
+        file.write_bytes(data.replace(b'Aratako', b'XXXXXXX'))  # same size, hash must detect it.
+    elif damage == 'revision':
+        file = root / 'manifest.json'
+        file.write_bytes(file.read_bytes().replace(assets.PUBLIC_ASSETS[0].revision.encode(), b'0'*40))
+    elif damage == 'manifest':
+        (paths.root / assets.MARKER).write_text('{}')
+    elif damage == 'extra':
+        (root / 'foreign.txt').write_text('unrecognized')
+    else:
+        os.link(file, tmp_path / 'notice-alias')
+    for check in (lambda: assets.validate_assets(paths, synthetic=True),
+                  lambda: assets.prepare_assets(paths, cache, synthetic=True)):
+        with pytest.raises((IsolationError, OSError)):
+            check()
+
+
+@pytest.mark.parametrize('damage', ['missing', 'modified', 'revision'])
+def test_source_notice_refused_before_any_copy(tmp_path, cache, monkeypatch, damage):
+    source = tmp_path / 'notice-source'
+    shutil.copytree(assets.NOTICE_SOURCE, source)
+    monkeypatch.setattr(assets, 'NOTICE_SOURCE', source)
+    file = source / ('manifest.json' if damage == 'revision' else 'tokenizer-upstream-LICENSE.txt')
+    if damage == 'missing':
+        file.unlink()
+    else:
+        data = file.read_bytes()
+        file.write_bytes((b'0' if data[:1] != b'0' else b'1') + data[1:])
+    paths = SmokePaths(tmp_path / 'r').prepare()
+    with pytest.raises((IsolationError, OSError)):
+        assets.prepare_assets(paths, cache, synthetic=True)
+    assert not assets.hub(paths).exists() and not (paths.root / 'licenses').exists()
+
+
+def test_v1_cache_never_migrated_in_place(paths, cache):
+    marker = paths.root / assets.MARKER
+    marker.rename(paths.root / '.stage-b-assets-v1.json')
+    before = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in paths.root.rglob('*') if p.is_file()}
+    with pytest.raises(IsolationError, match='new dedicated root'):
+        assets.prepare_assets(paths, cache, synthetic=True)
+    assert before == {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in before}
+    assert not marker.exists()
 
 
 def test_sony_ignored_on_first_copy(tmp_path, cache):
@@ -240,13 +308,13 @@ def test_native_fake_return(plan, scenario, expected, code):
 
 
 def test_start_return_loss(plan, monkeypatch):
-    original = subprocess.Popen.__init__
+    original = _DiagnosticProcess.start
     def loss(process, *args, **kwargs):
         original(process, *args, **kwargs)
         raise RuntimeError("synthetic-secret-start-return-loss")
     run = FakeLoadRun()
     with monkeypatch.context() as patch:
-        patch.setattr(subprocess.Popen, "__init__", loss)
+        patch.setattr(_DiagnosticProcess, "start", loss)
         report = run.run(plan)
     assert report["status"] == "start_failed" and report["physical_return"]
     assert run.process is run.job is None
@@ -327,7 +395,7 @@ def test_cache_missing_before_spawn(plan, paths, monkeypatch):
     (assets.hub(paths) / assets.PUBLIC_ASSETS[0].relative).unlink()
     def no_spawn(*args, **kwargs):
         pytest.fail("must refuse before process allocation")
-    monkeypatch.setattr(subprocess.Popen, "__init__", no_spawn)
+    monkeypatch.setattr(_DiagnosticProcess, "start", no_spawn)
     with pytest.raises(IsolationError):
         FakeLoadRun().run(plan)
 

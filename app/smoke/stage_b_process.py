@@ -35,11 +35,164 @@ class _Accounting(ctypes.Structure):
     _fields_ += [(name, w.DWORD) for name in ("faults", "total", "active", "terminated")]
 
 
+class _ExceptionRecord(ctypes.Structure):
+    _fields_ = [("code", w.DWORD), ("flags", w.DWORD), ("record", w.LPVOID),
+               ("address", w.LPVOID), ("count", w.DWORD), ("parameters", ctypes.c_size_t * 15)]
+
+
+class _ExceptionInfo(ctypes.Structure):
+    _fields_ = [("record", _ExceptionRecord), ("first_chance", w.DWORD)]
+
+
+class _CreateInfo(ctypes.Structure):
+    _fields_ = [("file", w.HANDLE), ("process", w.HANDLE), ("thread", w.HANDLE),
+               ("base", w.LPVOID), ("offset", w.DWORD), ("size", w.DWORD),
+               ("local", w.LPVOID), ("start", w.LPVOID), ("image", w.LPVOID), ("unicode", w.WORD)]
+
+
+class _DebugUnion(ctypes.Union):
+    _fields_ = [("create", _CreateInfo), ("exception", _ExceptionInfo), ("file", w.HANDLE)]
+
+
+class _DebugEvent(ctypes.Structure):
+    _fields_ = [("code", w.DWORD), ("pid", w.DWORD), ("tid", w.DWORD), ("data", _DebugUnion)]
+
+
+class _ProcessRecord:
+    def __init__(self, pid):
+        self.pid = pid
+        # Output storage belongs to the owner BEFORE DuplicateHandle is called.
+        self.handle = w.HANDLE()
+        self.created = w.FILETIME()
+        self.identity_known = False
+        self.initial_breakpoint = False
+        self.exit_seen = False
+
+
+class _ProcessInfo(ctypes.Structure):
+    _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [("cb", w.DWORD), ("reserved", w.LPWSTR), ("desktop", w.LPWSTR), ("title", w.LPWSTR)]
+    _fields_ += [(name, w.DWORD) for name in ("x", "y", "width", "height", "columns", "rows", "fill", "flags")]
+    _fields_ += [("show", w.WORD), ("reserved_size", w.WORD), ("reserved_data", w.LPVOID)]
+    _fields_ += [(name, w.HANDLE) for name in ("stdin", "stdout", "stderr")]
+
+
+class _StartupEx(ctypes.Structure):
+    _fields_ = [("info", _StartupInfo), ("attributes", w.LPVOID)]
+
+
+class _DiagnosticProcess:
+    """FakeLoadRunの資源slot。CreateProcessの出力をOS呼出し前に保持する。"""
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.info = _ProcessInfo()
+        self.returncode = None
+        self._stdio = None
+        self._attributes = None
+        self._attributes_initialized = False
+        self._termination_requested = False
+
+    @property
+    def _child_created(self):
+        return bool(self.info.process)
+
+    @property
+    def _handle(self):
+        return self.info.process
+
+    @property
+    def pid(self):
+        return self.info.pid or None
+
+    def start(self, args, cwd, environment):
+        import msvcrt
+        startup = _StartupEx()
+        startup.info.cb = ctypes.sizeof(startup)
+        startup.info.flags = 0x100  # STARTF_USESTDHANDLES, all three go to private NUL.
+        self._stdio = open(os.devnull, 'r+b', buffering=0)
+        handle = msvcrt.get_osfhandle(self._stdio.fileno())
+        os.set_handle_inheritable(handle, True)
+        startup.info.stdin = startup.info.stdout = startup.info.stderr = handle
+        size = ctypes.c_size_t()
+        self.kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        self._attributes = ctypes.create_string_buffer(size.value)
+        if not self.kernel.InitializeProcThreadAttributeList(self._attributes, 1, 0, ctypes.byref(size)):
+            raise IsolationError("diagnostic handle list unavailable")
+        self._attributes_initialized = True
+        inherited = w.HANDLE(handle)
+        if not self.kernel.UpdateProcThreadAttribute(self._attributes, 0, 0x20002,
+                ctypes.byref(inherited), ctypes.sizeof(inherited), None, None):
+            raise IsolationError("diagnostic handle inheritance refused")
+        startup.attributes = ctypes.cast(self._attributes, w.LPVOID)
+        command = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
+        env = ctypes.create_unicode_buffer('\0'.join(f'{k}={v}' for k, v in sorted(environment.items())) + '\0\0')
+        # SUSPENDED + DEBUG_PROCESS + NO_WINDOW + UNICODE_ENVIRONMENT + EXTENDED_STARTUPINFO.
+        # No Python tuple/local handoff between OS creation and owner registration.
+        if not self.kernel.CreateProcessW(None, command, None, None, True,
+                0x4 | 0x1 | 0x08000000 | 0x400 | 0x80000, env, str(cwd),
+                ctypes.byref(startup), ctypes.byref(self.info)):
+            raise IsolationError("diagnostic creation failed")
+        self.close_auxiliary()
+
+    def close_auxiliary(self):
+        if self._attributes_initialized:
+            self.kernel.DeleteProcThreadAttributeList(self._attributes)
+            self._attributes_initialized = False
+        self._attributes = None
+        if self._stdio is not None:
+            self._stdio.close()
+            self._stdio = None
+
+    def poll(self):
+        result = self.kernel.WaitForSingleObject(self._handle, 0)
+        if result == 258:
+            return None
+        if result != 0:
+            raise IsolationError("diagnostic direct handle wait unknown")
+        code = w.DWORD()
+        if not self.kernel.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            raise IsolationError("diagnostic exit code unknown")
+        self.returncode = code.value
+        return self.returncode
+
+    def kill(self):
+        if not self._termination_requested and self.poll() is None:
+            # A repeated TerminateProcess can return ACCESS_DENIED while kernel
+            # return still waits for EXIT/Continue. Keep pumping the same record.
+            self._termination_requested = True
+            if not self.kernel.TerminateProcess(self._handle, 124):
+                raise IsolationError("diagnostic direct termination pending")
+
+    def wait(self, timeout=0):
+        if self.poll() is None:
+            raise IsolationError("diagnostic direct physical return pending")
+        return self.returncode
+
+    def close(self):
+        self.close_auxiliary()
+        for name in ('thread', 'process'):
+            handle = getattr(self.info, name)
+            if handle:
+                if not self.kernel.CloseHandle(handle):
+                    raise IsolationError("diagnostic direct handle close pending")
+                setattr(self.info, name, None)
+
+
 class DiagnosticJob:
     def __init__(self):
         if os.name != "nt":
             raise IsolationError("Windows diagnostic Job required")
         self.handle = None
+        self.records = {}
+        self._event = None
+        self._event_processed = False
+        self._continue_status = 0x00010002
+        self._thread = threading.get_ident()
+        self.verified = False
+        self.assigned = False
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         signatures = {
             "CreateJobObjectW": ([ctypes.c_void_p, w.LPCWSTR], w.HANDLE),
@@ -48,6 +201,21 @@ class DiagnosticJob:
             "QueryInformationJobObject": ([w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p], w.BOOL),
             "TerminateJobObject": ([w.HANDLE, w.UINT], w.BOOL),
             "CloseHandle": ([w.HANDLE], w.BOOL),
+            "WaitForSingleObject": ([w.HANDLE, w.DWORD], w.DWORD),
+            "WaitForDebugEvent": ([ctypes.POINTER(_DebugEvent), w.DWORD], w.BOOL),
+            "ContinueDebugEvent": ([w.DWORD, w.DWORD, w.DWORD], w.BOOL),
+            "GetCurrentProcess": ([], w.HANDLE),
+            "DuplicateHandle": ([w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD], w.BOOL),
+            "GetProcessTimes": ([w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4, w.BOOL),
+            "IsProcessInJob": ([w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)], w.BOOL),
+            "CreateProcessW": ([w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID, w.BOOL, w.DWORD,
+                w.LPVOID, w.LPCWSTR, ctypes.POINTER(_StartupEx), ctypes.POINTER(_ProcessInfo)], w.BOOL),
+            "InitializeProcThreadAttributeList": ([w.LPVOID, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.c_size_t)], w.BOOL),
+            "UpdateProcThreadAttribute": ([w.LPVOID, w.DWORD, ctypes.c_size_t, w.LPVOID, ctypes.c_size_t, w.LPVOID, w.LPVOID], w.BOOL),
+            "DeleteProcThreadAttributeList": ([w.LPVOID], None),
+            "ResumeThread": ([w.HANDLE], w.DWORD),
+            "TerminateProcess": ([w.HANDLE, w.UINT], w.BOOL),
+            "GetExitCodeProcess": ([w.HANDLE, ctypes.POINTER(w.DWORD)], w.BOOL),
         }
         for name, (args, result) in signatures.items():
             function = getattr(self.kernel, name)
@@ -65,39 +233,132 @@ class DiagnosticJob:
     def assign_and_resume(self, process):
         if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
             raise IsolationError("diagnostic Job assignment failed")
-        # Popen closes its primary thread handle. Resume the suspended process,
-        # after Job membership, so the venv redirector cannot escape beforehand.
-        native = ctypes.WinDLL("ntdll")
-        native.NtResumeProcess.argtypes = [w.HANDLE]
-        native.NtResumeProcess.restype = ctypes.c_long
-        if native.NtResumeProcess(int(process._handle)) < 0:
+        self.assigned = True
+        if self.kernel.ResumeThread(process.info.thread) == 0xffffffff:
             raise IsolationError("diagnostic process resume failed")
 
-    def active(self):
+    def accounting(self):
         value = _Accounting()
         if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(value), ctypes.sizeof(value), None):
             raise IsolationError("diagnostic process return unknown")
-        return value.active
+        return value
+
+    def active(self):
+        return self.accounting().active
+
+    def pump(self, timeout=0):
+        """Creation event blocks user entry: retain exact handle before Continue.
+
+        Debug event handles are OS-owned and close on EXIT/Continue. Our duplicate
+        stays open through kernel shutdown. No PID-based reopen/absence inference.
+        This CLI's creating thread alone may service this diagnostic debug tree.
+        """
+        if threading.get_ident() != self._thread:
+            raise IsolationError("diagnostic cleanup requires creating thread")
+        if self._event is None:
+            self._event = _DebugEvent()
+            self._event_processed = False
+            if not self.kernel.WaitForDebugEvent(ctypes.byref(self._event), timeout):
+                self._event = None
+                if ctypes.get_last_error() == 121:  # ERROR_SEM_TIMEOUT, no event.
+                    return False
+                raise IsolationError("diagnostic event observation unknown")
+        event = self._event
+        if not self._event_processed:
+            if event.code == 3:  # CREATE_PROCESS_DEBUG_EVENT
+                record = self.records.setdefault(event.pid, _ProcessRecord(event.pid))
+                if not record.handle.value:
+                    current = self.kernel.GetCurrentProcess()
+                    if not self.kernel.DuplicateHandle(current, event.data.create.process, current,
+                            ctypes.byref(record.handle), 0, False, 2):  # DUPLICATE_SAME_ACCESS
+                        raise IsolationError("diagnostic exact handle pending")
+                if not record.identity_known:
+                    exit_time, kernel_time, user_time = w.FILETIME(), w.FILETIME(), w.FILETIME()
+                    if not self.kernel.GetProcessTimes(record.handle, ctypes.byref(record.created),
+                            ctypes.byref(exit_time), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                        raise IsolationError("diagnostic process identity unknown")
+                    record.identity_known = True
+                if self.assigned:
+                    member = w.BOOL()
+                    if not self.kernel.IsProcessInJob(record.handle, self.handle, ctypes.byref(member)) or not member:
+                        raise IsolationError("diagnostic descendant membership unknown")
+                if event.data.create.file:
+                    if not self.kernel.CloseHandle(event.data.create.file):
+                        raise IsolationError("diagnostic image handle pending")
+                    event.data.create.file = None
+            elif event.code == 6 and event.data.file:  # LOAD_DLL_DEBUG_EVENT
+                if not self.kernel.CloseHandle(event.data.file):
+                    raise IsolationError("diagnostic image handle pending")
+                event.data.file = None
+            elif event.code == 5:  # EXIT_PROCESS is logical; duplicate may still WAIT_TIMEOUT.
+                self.records[event.pid].exit_seen = True
+            self._continue_status = 0x00010002  # DBG_CONTINUE
+            if event.code == 1:
+                record = self.records[event.pid]
+                if event.data.exception.record.code == 0x80000003 and not record.initial_breakpoint:
+                    record.initial_breakpoint = True
+                else:
+                    self._continue_status = 0x80010001  # DBG_EXCEPTION_NOT_HANDLED
+            self._event_processed = True
+        if not self.kernel.ContinueDebugEvent(event.pid, event.tid, self._continue_status):
+            raise IsolationError("diagnostic event continuation pending")
+        self._event = None
+        return True
+
+    def physical_return(self, process):
+        """Job membership covers the tree; exact handles prove kernel return."""
+        if self._event is not None:
+            return False
+        accounting = self.accounting()
+        expected = len(self.records) if self.assigned else 0
+        if accounting.active or accounting.total != expected:
+            return False  # Missed/non-inherited debug child: fail closed, keep custody.
+        if getattr(process, "_child_created", False):
+            result = self.kernel.WaitForSingleObject(int(process._handle), 0)
+            if result == 258:
+                return False
+            if result != 0:
+                raise IsolationError("diagnostic direct handle wait unknown")
+            if process.pid not in self.records:
+                return False
+        for record in self.records.values():
+            if not record.identity_known or not record.exit_seen:
+                return False
+            result = self.kernel.WaitForSingleObject(record.handle, 0)
+            if result == 258:
+                return False
+            if result != 0:
+                raise IsolationError("diagnostic descendant handle wait unknown")
+        # No active members can create new children; no external Job assignment is exposed.
+        self.verified = True
+        return True
 
     def terminate(self):
         if not self.kernel.TerminateJobObject(self.handle, 124):
             raise IsolationError("diagnostic termination not confirmed")
 
     def close(self):
-        if self.active():
-            raise IsolationError("diagnostic descendants still active")
-        if not self.kernel.CloseHandle(self.handle):
-            raise IsolationError("diagnostic Job close unconfirmed")
-        self.handle = None
+        if not self.verified:
+            raise IsolationError("diagnostic physical return unconfirmed")
+        for record in self.records.values():
+            if record.handle.value:
+                if not self.kernel.CloseHandle(record.handle):
+                    raise IsolationError("diagnostic process handle close unconfirmed")
+                record.handle.value = None
+        if self.handle:
+            if not self.kernel.CloseHandle(self.handle):
+                raise IsolationError("diagnostic Job close unconfirmed")
+            self.handle = None
 
 
 class FakeLoadRun:
-    """同期CLI専用。通知に依存せずwait/Job active=0までexact slotを保持する。"""
+    """同期CLI専用。同じ作成threadで全exact handleの物理帰還まで保持する。"""
     def __init__(self):
         self.process = None
         self.job = None
         self._lock = threading.Lock()
         self._shutdown = threading.Event()
+        self.returned_processes = ()
 
     def shutdown(self):
         # Idempotent latch. The running frame retains termination/wait custody.
@@ -113,23 +374,33 @@ class FakeLoadRun:
 
     def _cleanup_owned(self):
         process, job = self.process, self.job
-        if process is not None and getattr(process, "_child_created", False):
+        created = process is not None and getattr(process, "_child_created", False)
+        if created:
+            if job is not None and getattr(job, "handle", None) and not job.assigned:
+                member = w.BOOL()
+                if not job.kernel.IsProcessInJob(process._handle, job.handle, ctypes.byref(member)):
+                    raise IsolationError("diagnostic direct membership unknown")
+                job.assigned = bool(member)
             if process.poll() is None:
                 # Includes the suspended, not-yet-assigned start-failure case.
                 process.kill()
-            process.wait(timeout=10)
         if job is not None and getattr(job, "handle", None):
-            if job.active():
-                job.terminate()
-            deadline = time.monotonic() + 10
-            while job.active():
-                if time.monotonic() >= deadline:
-                    raise IsolationError("diagnostic physical return pending")
-                time.sleep(0.02)
+            if not job.verified:
+                if job.active():
+                    job.terminate()
+                deadline = time.monotonic() + 10
+                while not job.physical_return(process):
+                    if time.monotonic() >= deadline:
+                        raise IsolationError("diagnostic physical_return=false; cleanup pending")
+                    job.pump(20)
+                self.returned_processes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
+                    r.created.dwLowDateTime) for r in job.records.values())
             job.close()
-        if process is not None and getattr(process, "_child_created", False):
-            # CPython Popen normally releases this on GC. Here we own it explicitly.
-            process._handle.Close()
+        if created:
+            process.wait(timeout=0)
+            process.close()
+        elif process is not None:
+            process.close_auxiliary()
         self.process = self.job = None
 
     def run(self, plan, *, scenario="success", timeout=30, _after_start=None):
@@ -140,6 +411,7 @@ class FakeLoadRun:
         try:
             if self._shutdown.is_set() or self.process is not None or self.job is not None:
                 raise IsolationError("diagnostic shutdown or cleanup pending")
+            self.returned_processes = ()
             paths = plan.validate()
             environment = plan.environment(paths)
             configuration = paths.inside(paths.root / "stage-b-plan.json")
@@ -158,17 +430,21 @@ class FakeLoadRun:
                 # Retain both wrappers BEFORE their constructors/start calls.
                 self.job = DiagnosticJob.__new__(DiagnosticJob)
                 self.job.__init__()
-                self.process = subprocess.Popen.__new__(subprocess.Popen)
-                self.process.__init__([plan.python, "-I", "-B", "-S",
+                self.process = _DiagnosticProcess(self.job.kernel)
+                self.process.start([plan.python, "-I", "-B", "-S",
                     str(Path(__file__).with_name("stage_b_child.py")), str(configuration), name, scenario],
-                    cwd=paths.cwd, env=environment, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=0x00000004 | subprocess.CREATE_NO_WINDOW)  # CREATE_SUSPENDED
+                    paths.cwd, environment)
                 self.job.assign_and_resume(self.process)
                 outcome = "failed"
+                # Stage A's fixed venv redirector creates the actual Python child.
+                # Service creation events before the observation hook can wait on it.
+                deadline = time.monotonic() + timeout
+                while len(self.job.records) < 2 and self.process.poll() is None:
+                    self.job.pump(20)
+                    if self._shutdown.is_set() or time.monotonic() >= deadline:
+                        break
                 if _after_start is not None:
                     _after_start(self)
-                deadline = time.monotonic() + timeout
                 while self.process.poll() is None:
                     if self._shutdown.is_set():
                         outcome = "shutdown"
@@ -176,7 +452,7 @@ class FakeLoadRun:
                     if time.monotonic() >= deadline:
                         outcome = "timeout"
                         break
-                    time.sleep(0.02)
+                    self.job.pump(20)
                 else:
                     native_exit = self.process.wait()
                     outcome = "ok" if native_exit == 0 else "failed" if native_exit == 1 else "abnormal"
@@ -185,12 +461,13 @@ class FakeLoadRun:
             finally:
                 process = self.process
                 self._cleanup_owned()  # Failure retains exact slots; reentry stays closed.
-                if process is not None and getattr(process, "_child_created", False):
+                if process is not None and process.returncode is not None:
                     native_exit = process.returncode
             report = dict(status=outcome, native_exit=native_exit, physical_return=True,
                           watermark="disabled", real_model_load=False, synthetic=plan.synthetic,
                           silentcipher_checkpoint_loaded=False, child_report=False,
                           pid=getattr(process, "pid", None), job_active_after=0,
+                          verified_processes=len(self.returned_processes),
                           windows_exit_hex=None if native_exit is None else f"0x{native_exit & 0xffffffff:08X}")
             if result_file.exists():
                 child = json.loads(result_file.read_text(encoding="utf-8"))

@@ -1,0 +1,190 @@
+{
+  "assets": [
+    {
+      "declared_license": "MIT",
+      "files": [
+        "Apache-2.0.txt",
+        "base-README.md",
+        "dacvae-README.md",
+        "dacvae-code-LICENSE.txt",
+        "dacvae-copyright-source.txt",
+        "irodori-LICENSE.txt",
+        "tokenizer-README.md",
+        "tokenizer-upstream-LICENSE.txt",
+        "tokenizer-upstream-README.md"
+      ],
+      "repo": "Aratako/Irodori-TTS-500M-v3",
+      "revision": "236c1e56591279fc24e3c1bf6609fc06e48dde28",
+      "role": "base"
+    },
+    {
+      "declared_license": "MIT",
+      "files": [
+        "Apache-2.0.txt",
+        "codec-README.md",
+        "dacvae-README.md",
+        "dacvae-code-LICENSE.txt",
+        "dacvae-copyright-source.txt",
+        "irodori-LICENSE.txt"
+      ],
+      "repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+      "revision": "47376ee24834d7a05a48ebabfe3cde29b3c5e214",
+      "role": "codec"
+    },
+    {
+      "declared_license": "Apache-2.0",
+      "files": [
+        "Apache-2.0.txt",
+        "tokenizer-README.md",
+        "tokenizer-upstream-LICENSE.txt",
+        "tokenizer-upstream-README.md"
+      ],
+      "repo": "llm-jp/llm-jp-3-150m",
+      "revision": "b112feef602fff752e4dac4c30af6a2c2fa41c7a",
+      "role": "tokenizer"
+    }
+  ],
+  "checked_date": "2026-10-16",
+  "files": [
+    {
+      "filename": "base-README.md",
+      "scope": "asset model card: exact bytes, all attribution/conditions retained",
+      "sha256": "2c425c12fb6bc4a6bd84e4d95f1bc21a014d7c7b6da6d91ea4355e8383526204",
+      "size": 9405,
+      "source_revision": "236c1e56591279fc24e3c1bf6609fc06e48dde28",
+      "source_url": "https://huggingface.co/Aratako/Irodori-TTS-500M-v3/raw/236c1e56591279fc24e3c1bf6609fc06e48dde28/README.md"
+    },
+    {
+      "filename": "codec-README.md",
+      "scope": "asset model card: exact bytes, all attribution/conditions retained",
+      "sha256": "105a6541b90e1c7817f2c5012f431ad107fed066aaa35d5b501c6d09d31f99ec",
+      "size": 5128,
+      "source_revision": "47376ee24834d7a05a48ebabfe3cde29b3c5e214",
+      "source_url": "https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim/raw/47376ee24834d7a05a48ebabfe3cde29b3c5e214/README.md"
+    },
+    {
+      "filename": "tokenizer-README.md",
+      "scope": "asset model card: exact bytes, all attribution/conditions retained",
+      "sha256": "2c31f8da51874f87cdd758239538dacfc2a604ec509f96785b7436533de85f04",
+      "size": 4831,
+      "source_revision": "b112feef602fff752e4dac4c30af6a2c2fa41c7a",
+      "source_url": "https://huggingface.co/llm-jp/llm-jp-3-150m/raw/b112feef602fff752e4dac4c30af6a2c2fa41c7a/README.md"
+    },
+    {
+      "filename": "irodori-LICENSE.txt",
+      "scope": "official linked implementation MIT permission + Copyright (c) 2026 Aratako; not a new weight copyright assertion",
+      "sha256": "dfd47cc99fd79cced8e0cab04ed81f70b3d4f2f475a75746b341671bd3991c00",
+      "size": 1064,
+      "source_revision": "aba0a1d28077c199ac3ab1c8af2c4592f1d0f5de",
+      "source_url": "https://raw.githubusercontent.com/Aratako/Irodori-TTS/aba0a1d28077c199ac3ab1c8af2c4592f1d0f5de/LICENSE"
+    },
+    {
+      "filename": "tokenizer-upstream-LICENSE.txt",
+      "scope": "model card vocabulary provenance v3.0b2; Apache-2.0 + Copyright 2023 LLM-jp",
+      "sha256": "8198fdaea7582b717b715a1eb6e38f726f526815681cc1af8f9dd3a7f172d0fd",
+      "size": 11337,
+      "source_revision": "c693f9d89cfd25060c872096809c83756ba58eb0",
+      "source_url": "https://raw.githubusercontent.com/llm-jp/llm-jp-tokenizer/c693f9d89cfd25060c872096809c83756ba58eb0/LICENSE"
+    },
+    {
+      "filename": "tokenizer-upstream-README.md",
+      "scope": "model card vocabulary provenance v3.0b2; original attribution retained",
+      "sha256": "1715aa0170da224d69dc72bde67a5e14b07fb54bcc33f687da89ee35a0d1d6a4",
+      "size": 2819,
+      "source_revision": "c693f9d89cfd25060c872096809c83756ba58eb0",
+      "source_url": "https://raw.githubusercontent.com/llm-jp/llm-jp-tokenizer/c693f9d89cfd25060c872096809c83756ba58eb0/README.md"
+    },
+    {
+      "filename": "dacvae-README.md",
+      "scope": "codec declared weight ancestor; apache-2.0 metadata / SAM License body conflict retained unresolved",
+      "sha256": "243c9a29eae6c741d5a63779786ab7aba4030d6f486eb3a30f39c653cf5b91d8",
+      "size": 1715,
+      "source_revision": "8680102d141858a21bd533543966a2eb2e569f92",
+      "source_url": "https://huggingface.co/facebook/dacvae-watermarked/raw/8680102d141858a21bd533543966a2eb2e569f92/README.md"
+    },
+    {
+      "filename": "dacvae-code-LICENSE.txt",
+      "scope": "codec card linked implementation Apache-2.0; does not resolve weight ancestor license conflict",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size": 11358,
+      "source_revision": "414c20785fc3a28373073ea8ef7a1316eeeaca6e",
+      "source_url": "https://raw.githubusercontent.com/facebookresearch/dacvae/414c20785fc3a28373073ea8ef7a1316eeeaca6e/LICENSE"
+    },
+    {
+      "filename": "dacvae-copyright-source.txt",
+      "scope": "official source, includes Meta Platforms copyright verbatim; not executed",
+      "sha256": "50504a3ac8ee43692da8147a41d8b4b212bddb55f4ca7466a8016d32ecf82e4e",
+      "size": 342,
+      "source_revision": "414c20785fc3a28373073ea8ef7a1316eeeaca6e",
+      "source_url": "https://raw.githubusercontent.com/facebookresearch/dacvae/414c20785fc3a28373073ea8ef7a1316eeeaca6e/dacvae/__init__.py"
+    },
+    {
+      "filename": "Apache-2.0.txt",
+      "scope": "authoritative English license text linked by tokenizer card",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size": 11358,
+      "source_revision": "Apache-2.0 January 2004",
+      "source_url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  ],
+  "format": "puella-stage-b-notices-v1",
+  "inventory": [
+    {
+      "evidence": "https://huggingface.co/api/models/Aratako/Irodori-TTS-500M-v3/tree/236c1e56591279fc24e3c1bf6609fc06e48dde28?recursive=true",
+      "license_files": [],
+      "notice_files": [],
+      "repo": "Aratako/Irodori-TTS-500M-v3",
+      "revision": "236c1e56591279fc24e3c1bf6609fc06e48dde28"
+    },
+    {
+      "evidence": "https://huggingface.co/api/models/Aratako/Semantic-DACVAE-Japanese-32dim/tree/47376ee24834d7a05a48ebabfe3cde29b3c5e214?recursive=true",
+      "license_files": [],
+      "notice_files": [],
+      "repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+      "revision": "47376ee24834d7a05a48ebabfe3cde29b3c5e214"
+    },
+    {
+      "evidence": "https://huggingface.co/api/models/llm-jp/llm-jp-3-150m/tree/b112feef602fff752e4dac4c30af6a2c2fa41c7a?recursive=true",
+      "license_files": [],
+      "notice_files": [],
+      "repo": "llm-jp/llm-jp-3-150m",
+      "revision": "b112feef602fff752e4dac4c30af6a2c2fa41c7a"
+    }
+  ],
+  "limitations": [
+    "元HF固定treeに別LICENSE/NOTICE/COPYRIGHT fileはない。model card全文を無改変で保持する。著作権者/年を推測で補わない。",
+    "AratakoとLLM-jp/Metaの公式上流表示も保存する。コードlicenseをモデル重みの追加許諾と解釈しない。",
+    "Codecの祖先cardはApache-2.0 metadataとSAM License本文が矛盾し、リンク先LICENSEはtreeに存在しない。未解決を維持し実利用/再配布前に別途確認する。",
+    "今回の内部copy/fake検証に限定。実ロード/生成/配布の権利確認完了を示さない。",
+    "SilentCipher checkpointはcopy/load/use対象外のまま。bundle中cardの言及は利用許可ではない。"
+  ],
+  "upstream_inventory": [
+    {
+      "evidence": "https://api.github.com/repos/Aratako/Irodori-TTS/git/trees/aba0a1d28077c199ac3ab1c8af2c4592f1d0f5de?recursive=1",
+      "license_files": [
+        "LICENSE"
+      ],
+      "notice_files": [],
+      "repo": "Aratako/Irodori-TTS",
+      "revision": "aba0a1d28077c199ac3ab1c8af2c4592f1d0f5de"
+    },
+    {
+      "evidence": "https://api.github.com/repos/llm-jp/llm-jp-tokenizer/git/trees/c693f9d89cfd25060c872096809c83756ba58eb0?recursive=1",
+      "license_files": [
+        "LICENSE"
+      ],
+      "notice_files": [],
+      "repo": "llm-jp/llm-jp-tokenizer",
+      "revision": "c693f9d89cfd25060c872096809c83756ba58eb0"
+    },
+    {
+      "evidence": "https://api.github.com/repos/facebookresearch/dacvae/git/trees/414c20785fc3a28373073ea8ef7a1316eeeaca6e?recursive=1",
+      "license_files": [
+        "LICENSE"
+      ],
+      "notice_files": [],
+      "repo": "facebookresearch/dacvae",
+      "revision": "414c20785fc3a28373073ea8ef7a1316eeeaca6e"
+    }
+  ]
+}
