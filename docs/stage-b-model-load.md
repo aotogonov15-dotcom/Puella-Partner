@@ -168,7 +168,8 @@ AudioTools BaseModel、TorchCodec ops。全venv/driver/native DLLの完全な供
 子Pythonは `-I -B -S`、CWDはroot/worker。site/.pthを実行せず、明示CUDA venvの
 site-packagesだけを追加し、HF `try_to_load_from_cache` で6fileの固定revisionとmainの解決先を照合する。
 networkはauditで拒否し、TRANSFORMERS_CACHE/HF_HUB_CACHEを同じ専用treeに固定する。
-Transformers/AutoTokenizer実import・生成は今回行っておらず、実ABI/実資産との動作確認は残る。
+Transformers/AutoTokenizerのGPU-free import検証は後述のtokenizer境界是正を参照する。
+実ロード経路の実ABI/実資産との動作確認は残る。
 
 子はCREATE_SUSPENDED + DEBUG_PROCESSで生成し、KILL_ON_JOB_CLOSEの専用Windows Jobへ
 所属させてから、保持したprimary thread handleのResumeThreadで再開する。
@@ -489,3 +490,64 @@ Astra re-review handoff: 診断propertyやbuilderの例外がcleanup/元分類�
 固定fallbackの秘匿性、binder一回closeと独立close失敗flag、最終publicationのfail-closed、
 既存exact process帰還とNUL限定許可の維持を重点確認する。4ケースの修正前後と
 focused/関連/最終exact HEAD全件の結果・Windows codeはタスク報告/ignored logに記録する。
+
+### Tokenizer optional dependency境界の是正（2026-10-17）
+
+修正前guardを使ったGPU-free隔離childで、`find_spec("openai")`とinstalled Transformers
+4.57.6の初期化が、ともに`ImportBoundary.find_spec`の`openai`拒否へ到達した。
+後者は`transformers.utils.import_utils._is_package_available`のoptional dependency照会であり、
+OpenAI SDKは実行していない。機構の根因はCONFIRMED。過去の実Stage B reportは拒否名を
+保存していないため、そのrunの歴史的原因はPARTIALであり、今回の再現から確定しない。
+
+比較した修正方法:
+
+| 案 | 評価 |
+|---|---|
+| meta_pathで`None`を返す | 後続finderが探索を続けるので実import拒否を保証しない。採用しない |
+| 拒否loader付きspecを全照会に返す | 未installedでも存在すると伝え、optional providerを有効にしてしまう。採用しない |
+| Transformersのcall stackへ依存する例外 | private helperや呼出し形状へ依存する。finderだけではnegative結果の終端にもできない |
+| stdlibのavailability helperを固定1名だけ限定 | 採用。実import機構を維持し、利用不可のproviderだけを非実行で隠す |
+
+[stage_b_imports](../app/smoke/stage_b_imports.py)はreal Stage Bのguard設置時だけ、
+process-localな`importlib.util.find_spec`へexact str `openai`の固定policyを入れる。
+installed/absentとも`None`を返す。これはdisk上の未installedを主張せず、
+「このchildでは利用不可」を意味する。他の名、submodule、relative名とpackage引数は
+元のhelperへそのまま渡す。依存source、`_is_package_available`、meta_path、loaderを
+書き換えず、他のoptional依存を一括無効化しない。Fake childは従来の拒否を維持する。
+
+CPythonのimport文と`importlib.import_module`はこのutil helperを経由しない。
+auditとmeta_pathの元の完全一致/子module拒否を残し、SDKの実コードを読む前に拒否する。
+事前captureした古いhelperにも拒否が残る。`sys.modules`内に禁止名がある場合は設置を拒否する。
+helperの戻り値を実import許可として扱わない。これは既存の協調的Python境界の限定であり、
+任意loaderの直接実行、依存の悪意ある改変、native IO完全隔離の保証を追加しない。
+
+`failure_diagnostics.version=2`では既存の`audit_guard`へ次の固定項目を追加する。
+
+- `denylist_id`: `OPENAI` / `SILENTCIPHER` / `VOICE_ENGINE` / `INFERENCE_RUNTIME` / `WATERMARK`。
+  Fake専用は`FAKE_TORCH` / `FAKE_TORCHAUDIO` / `FAKE_TORCHCODEC` /
+  `FAKE_TRANSFORMERS` / `FAKE_IRODORI_TTS`。未知は`UNKNOWN`。
+- `match`: `exact` / `submodule` / `UNKNOWN`。private suffixは保存しない。
+- `source`: `meta_path` / `audit` / `guard_installation` / `UNKNOWN`。
+
+event/reason/target、primary例外分類、stage boundary、親発行run_idは既存契約を維持する。
+生module名/path、message、traceback、localsは追加しない。親はversion別の固定schemaで
+検証する。旧version 1は3項目の旧guard schemaだけを受理し、新旧項目の混在を拒否する。
+元分類を先に確定し、診断詳細のproperty取得や構築が失敗した場合はUNKNOWN fallbackへ落とす。
+report構築/publication、cleanup二次例外の分離、全resourceの回収継続とexactly-once責任、
+exact process physical returnは従来のownerを使う。
+
+[import回帰](../tests/test_stage_b_import_boundary.py)のcold childは`-I -B -S`、専用CWD/temp、
+HOME/cache、offline設定と既存DiagnosticJobで管理する。GPU backendを無効にする環境設定に加え、
+backendの実探索を拒否する追加finderを置く。修正後はinstalled Transformers 4.57.6と
+`AutoTokenizer`のclass importまで成功する。`from_pretrained`、checkpoint、upstream Tokenizer、
+実torch/CUDA、Base/Codec、binderは呼ばない。実Stage Bで先にtorchをロードする経路や
+Tokenizer checkpointの初期化、6 GiBへの収容を検証したものではない。
+installed/absentの合成package、実import/子module拒否、類似名、設置拒否、固定ID秘匿、
+新しいguard property失敗のfallbackとcleanup継続、child→parentの同一run schemaも確認する。
+OSの全process帰還とPython report成功は独立に判定する。
+
+Astra High Review Handoff: 固定1名のavailability限定がactual importを許可しないこと、
+未知名/private suffixの非保存、v1/v2のstrict受理、診断失敗時の元分類とcleanup継続を重点確認する。
+focused、Stage B/Isolated Smoke/API3/保存先分離、最終HEAD全件pytestの結果はTask報告に記録する。
+実GPUロード/API/TTSは今回0回。default persistenceはdisabledのまま。歴史的原因、実ABI/VRAM、
+CUDA/NVML対応、既存`C:CON`/`C:PRN`リスク、TOCTOU/native IOは未解決の別件として維持する。

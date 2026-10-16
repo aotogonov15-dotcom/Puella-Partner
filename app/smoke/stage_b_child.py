@@ -36,6 +36,8 @@ def child_paths(root):
 def install_guard(root, read_roots, *, real=False, model_files=()):
     """Python auditの補助境界。native全syscall/TOCTOUの隔離ではない。"""
     from app.smoke.stage_b_diagnostics import GuardRefusal
+    if real:
+        from app.smoke.stage_b_imports import mask_openai_availability
     windows = os.name == "nt"
     null_token = os.devnull if windows and os.devnull == "nul" else None
 
@@ -65,10 +67,11 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
         stage_b_real = real
         def find_spec(self, fullname, path=None, target=None):
             if denied(fullname):
-                raise GuardRefusal("import", "import", "module")
+                raise GuardRefusal("import", "import", "module", module=fullname, source="meta_path")
 
-    if any(denied(name) for name in sys.modules):
-        raise GuardRefusal("import", "import", "module")
+    for name in sys.modules:
+        if denied(name):
+            raise GuardRefusal("import", "import", "module", module=name, source="guard_installation")
     sys.meta_path.insert(0, ImportBoundary())
     readonly = [root / "cache" / "hf" / "hub", root / "licenses"]
     model_files = set(model_files)
@@ -85,35 +88,37 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
 
     def audit(event, args):
         if event == "import" and denied(str(args[0])):
-            raise GuardRefusal("import", "import", "module")
+            raise GuardRefusal("import", "import", "module", module=args[0], source="audit")
         if event == "open" and not isinstance(args[0], int):
             if null_token is not None and type(args[0]) is str and args[0] == null_token:
                 if (args[1] is None or type(args[1]) is str) and type(args[2]) is int and (args[1], args[2]) in null_opens:
                     return
-                raise GuardRefusal("open", "devnull_mode", "os.devnull")
+                raise GuardRefusal("open", "devnull_mode", "os.devnull", source="audit")
             if device_path(args[0]):
-                raise GuardRefusal("open", "device_path", "device_path")
+                raise GuardRefusal("open", "device_path", "device_path", source="audit")
             writing = bool(args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
             if not inside(args[0], [root] if writing else read_roots):
-                raise GuardRefusal("open", "file_boundary", "file")
+                raise GuardRefusal("open", "file_boundary", "file", source="audit")
             path = Path(os.path.abspath(os.fsdecode(args[0])))
             if "silentcipher" in str(path).lower() or (real and not writing and
                     path.suffix.lower() in {".pth", ".pt", ".bin", ".ckpt", ".safetensors"} and path not in model_files):
-                raise GuardRefusal("open", "checkpoint", "file")
+                raise GuardRefusal("open", "checkpoint", "file", source="audit")
             if writing and inside(path, readonly):
-                raise GuardRefusal("open", "asset_mutation", "file")
+                raise GuardRefusal("open", "asset_mutation", "file", source="audit")
         elif event in {"os.listdir", "os.scandir"} and args[0] is not None and not isinstance(args[0], int):
             if not inside(args[0], read_roots):
-                raise GuardRefusal(event, "directory_boundary", "directory")
+                raise GuardRefusal(event, "directory_boundary", "directory", source="audit")
         elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime", "os.rename", "os.link", "os.symlink", "os.truncate"}:
             for index in ((0, 1) if event in {"os.rename", "os.link", "os.symlink"} else (0,)):
                 if not inside(args[index], [root]) or inside(args[index], readonly):
-                    raise GuardRefusal(event, "mutation_boundary", "file")
+                    raise GuardRefusal(event, "mutation_boundary", "file", source="audit")
         elif (event.startswith(("socket.", "winreg.", "os.exec", "os.spawn"))
               or event in {"subprocess.Popen", "os.system", "os.startfile", "os.posix_spawn"}):
             category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"
-            raise GuardRefusal(category, "external_effect", "external")
+            raise GuardRefusal(category, "external_effect", "external", source="audit")
     sys.addaudithook(audit)
+    if real:
+        mask_openai_availability()
 
 
 def failure_kind(error, torch=None):
@@ -164,7 +169,7 @@ def publish_safely(build, fallback, publish, code):
 def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_files=6):
     """子の診断経路を合成APIでも検証。cleanup前の原因を同じrunへ保持する。"""
     from app.smoke.stage_b import LoadProgress, load_only
-    from app.smoke.stage_b_diagnostics import FailureDiagnostics, best_effort, unavailable_diagnostic
+    from app.smoke.stage_b_diagnostics import DIAGNOSTICS_VERSION, FailureDiagnostics, best_effort, unavailable_diagnostic
     progress = LoadProgress()
     diagnostics = FailureDiagnostics()
     measurements.diagnostics = diagnostics
@@ -209,7 +214,7 @@ def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_fi
             attempted=progress.attempted.copy(), loaded=progress.loaded.copy(), failure_stage=progress.failure_stage,
             cleanup_required=progress.cleanup_required.copy(), cleanup_attempted=progress.cleanup_attempted.copy(),
             closed=progress.closed.copy(), cleanup_failed=progress.cleanup_failed.copy(), cleanup_status=progress.cleanup_status,
-            measurements_valid=False, failure_diagnostics=dict(version=1, primary=unavailable_diagnostic(), cleanup=[]),
+            measurements_valid=False, failure_diagnostics=dict(version=DIAGNOSTICS_VERSION, primary=unavailable_diagnostic(), cleanup=[]),
             report_status=dict(record="fallback", operation_status=report["status"]))
 
     def checkpoint():
@@ -270,7 +275,7 @@ def main():
     paths = child_paths(Path(config).parent)
     if Path(config).name not in {"stage-b-real-plan.json", "stage-b-plan.json"} or Path.cwd() != paths.cwd:
         return 2
-    from app.smoke.stage_b_diagnostics import FailureDiagnostics
+    from app.smoke.stage_b_diagnostics import DIAGNOSTICS_VERSION, FailureDiagnostics
     preflight_diagnostics = FailureDiagnostics()
     preflight_diagnostics.enter("preflight")
     try:
@@ -311,7 +316,7 @@ def main():
                 silentcipher_checkpoint_loaded=False, real_model_load=False, failure_diagnostics=diagnostic,
                 report_status=dict(record=record, operation_status="refused"))
         publish_safely(lambda: refusal(preflight_diagnostics.report(), "primary"),
-            lambda: refusal(dict(version=1, primary=unavailable_diagnostic(), cleanup=[]), "fallback"),
+            lambda: refusal(dict(version=DIAGNOSTICS_VERSION, primary=unavailable_diagnostic(), cleanup=[]), "fallback"),
             lambda report, code: write_report(paths, result_name, report, code), 2)
         return 2
     from app.smoke.stage_b_measurements import Measurements, NvmlReader

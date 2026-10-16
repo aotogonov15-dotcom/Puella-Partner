@@ -51,7 +51,7 @@ def test_cold_dill_import_and_exact_devnull_guard(tmp_path, backend):
     child = result["report"]
     assert valid_child_report(child, backend="fake", synthetic=True, run_id="d" * 32)
     assert child["status"] == "ok" and child["loaded"] == ["base", "tokenizer", "codec"]
-    assert child["failure_diagnostics"] == dict(version=1, primary=None, cleanup=[])
+    assert child["failure_diagnostics"] == dict(version=2, primary=None, cleanup=[])
     assert not result["model_imports"] and result["actual_gpu_load_attempts"] == 0
     assert "torch" not in sys.modules
 
@@ -107,7 +107,8 @@ def test_actual_guard_refusal_chain_is_safe_and_survives_scope_cleanup(api):
     diagnostic = records[-1]["failure_diagnostics"]
     primary = diagnostic["primary"]
     assert primary["boundary"] == "dependency_import" and primary["dependency"] == "torch"
-    assert primary["exceptions"][1]["audit_guard"] == dict(event="open", reason="file_boundary", target="file")
+    assert primary["exceptions"][1]["audit_guard"] == dict(event="open", reason="file_boundary", target="file",
+        denylist_id="UNKNOWN", match="UNKNOWN", source="UNKNOWN")
     assert primary["exceptions"][1]["relation"] == "cause" and primary["exceptions"][1]["parent"] == 0
     assert diagnostic["cleanup"][0]["boundary"] == "native_scope_cleanup"
     assert all(valid(row) for row in records) and SECRET not in json.dumps(records)
@@ -152,7 +153,8 @@ def test_context_codes_cycles_and_unknown_identifiers_are_bounded_and_redacted()
     node = exception_diagnostic(error, "make_loader")["exceptions"][0]
     assert node["errno"] == 5 and node["winerror"] == 123
     guard = exception_diagnostic(GuardRefusal(SECRET, SECRET, SECRET), "make_loader")
-    assert guard["exceptions"][0]["audit_guard"] == dict(event="UNKNOWN", reason="UNKNOWN", target="UNKNOWN")
+    assert guard["exceptions"][0]["audit_guard"] == dict(event="UNKNOWN", reason="UNKNOWN", target="UNKNOWN",
+        denylist_id="UNKNOWN", match="UNKNOWN", source="UNKNOWN")
     assert SECRET not in json.dumps(guard)
 
 

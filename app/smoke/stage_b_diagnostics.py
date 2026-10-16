@@ -30,13 +30,36 @@ TYPES = {getattr(builtins, name): name for name in TYPE_NAMES}
 EXCEPTION_TYPES = frozenset((*TYPE_NAMES, "GuardRefusal", "OutOfMemoryError", "OTHER", "UNKNOWN"))
 MAX_CHAIN = 8
 MAX_CLEANUP = 8
+DIAGNOSTICS_VERSION = 2
+IMPORT_DENYLIST = {
+    "OPENAI": "openai", "SILENTCIPHER": "silentcipher",
+    "VOICE_ENGINE": "irodori_tts.voice_engine", "INFERENCE_RUNTIME": "irodori_tts.inference_runtime",
+    "WATERMARK": "irodori_tts.watermark", "FAKE_TORCH": "torch", "FAKE_TORCHAUDIO": "torchaudio",
+    "FAKE_TORCHCODEC": "torchcodec", "FAKE_TRANSFORMERS": "transformers", "FAKE_IRODORI_TTS": "irodori_tts",
+}
+DENYLIST_IDS = frozenset({"UNKNOWN", *IMPORT_DENYLIST})
+IMPORT_MATCHES = frozenset({"UNKNOWN", "exact", "submodule"})
+GUARD_SOURCES = frozenset({"UNKNOWN", "meta_path", "audit", "guard_installation"})
+
+
+def import_identity(module):
+    """固定IDへの射影だけを返す。未知名やprivate suffixを保持しない。"""
+    if type(module) is str:
+        matches = [(identifier, name) for identifier, name in IMPORT_DENYLIST.items()
+                   if module == name or module.startswith(name + ".")]
+        if matches:
+            identifier, name = max(matches, key=lambda item: len(item[1]))
+            return identifier, "exact" if module == name else "submodule"
+    return "UNKNOWN", "UNKNOWN"
 
 
 class GuardRefusal(PermissionError):
-    """Audit hookが自ら拒否した事実だけ。拒否対象の生pathは保持しない。"""
-    def __init__(self, event, reason, target):
+    """固定拒否識別子だけ。生module名・pathを例外へ保持しない。"""
+    def __init__(self, event, reason, target, *, module=None, source="UNKNOWN"):
         super().__init__("Stage B audit guard refused")
         self.guard_event, self.guard_reason, self.guard_target = event, reason, target
+        self.guard_denylist_id, self.guard_match = import_identity(module) if event == "import" else ("UNKNOWN", "UNKNOWN")
+        self.guard_source = source if type(source) is str and source in GUARD_SOURCES else "UNKNOWN"
 
 
 def _code(value):
@@ -103,6 +126,9 @@ def _exception_diagnostic(error, boundary, dependency=None):
             guard = {key: value if type(value) is str and value in choices else "UNKNOWN"
                 for key, value, choices in (("event", current.guard_event, EVENTS),
                     ("reason", current.guard_reason, REASONS), ("target", current.guard_target, TARGETS))}
+            guard.update({key: value if type(value) is str and value in choices else "UNKNOWN"
+                for key, value, choices in (("denylist_id", current.guard_denylist_id, DENYLIST_IDS),
+                    ("match", current.guard_match, IMPORT_MATCHES), ("source", current.guard_source, GUARD_SOURCES))})
         index = len(nodes)
         nodes.append(dict(relation=relation, parent=parent, exception_type=name,
             module=module, origin_module=origin, errno=_code(getattr(current, "errno", None)),
@@ -148,10 +174,10 @@ class FailureDiagnostics:
                 pass
 
     def report(self):
-        return dict(version=1, primary=self.primary, cleanup=self.cleanup.copy())
+        return dict(version=DIAGNOSTICS_VERSION, primary=self.primary, cleanup=self.cleanup.copy())
 
 
-def valid_exception_diagnostic(value):
+def valid_exception_diagnostic(value, *, version=DIAGNOSTICS_VERSION):
     if type(value) is not dict or set(value) != {"boundary", "dependency", "exceptions", "chain_truncated"}:
         return False
     if (value["boundary"] not in BOUNDARIES or value["dependency"] not in (None, *DEPENDENCIES)
@@ -177,10 +203,18 @@ def valid_exception_diagnostic(value):
                 return False
         guard = node["audit_guard"]
         if guard is not None:
-            if (type(guard) is not dict or set(guard) != {"event", "reason", "target"}
+            keys = {"event", "reason", "target"} | ({"denylist_id", "match", "source"} if version == 2 else set())
+            if (type(guard) is not dict or set(guard) != keys
                     or guard["event"] not in EVENTS or guard["reason"] not in REASONS or guard["target"] not in TARGETS
                     or node["exception_type"] != "GuardRefusal"):
                 return False
+            if version == 2:
+                if (guard["denylist_id"] not in DENYLIST_IDS or guard["match"] not in IMPORT_MATCHES
+                        or guard["source"] not in GUARD_SOURCES
+                        or (guard["denylist_id"] == "UNKNOWN") != (guard["match"] == "UNKNOWN")):
+                    return False
+                if guard["denylist_id"] != "UNKNOWN" and (guard["event"], guard["reason"], guard["target"]) != ("import", "import", "module"):
+                    return False
         elif node["exception_type"] == "GuardRefusal":
             return False
     return True
@@ -189,9 +223,9 @@ def valid_exception_diagnostic(value):
 def valid_diagnostics(value):
     try:
         return (type(value) is dict and set(value) == {"version", "primary", "cleanup"}
-            and type(value["version"]) is int and value["version"] == 1
-            and (value["primary"] is None or valid_exception_diagnostic(value["primary"]))
+            and type(value["version"]) is int and value["version"] in (1, DIAGNOSTICS_VERSION)
+            and (value["primary"] is None or valid_exception_diagnostic(value["primary"], version=value["version"]))
             and type(value["cleanup"]) is list and len(value["cleanup"]) <= MAX_CLEANUP
-            and all(valid_exception_diagnostic(item) and item["boundary"].endswith("_cleanup") for item in value["cleanup"]))
+            and all(valid_exception_diagnostic(item, version=value["version"]) and item["boundary"].endswith("_cleanup") for item in value["cleanup"]))
     except (TypeError, ValueError):
         return False

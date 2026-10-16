@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b import STAGES
-from app.smoke.stage_b_diagnostics import valid_diagnostics
+from app.smoke.stage_b_diagnostics import DIAGNOSTICS_VERSION, valid_diagnostics
 
 
 class _Basic(ctypes.Structure):
@@ -513,7 +513,7 @@ class FakeLoadRun:
                     failure_kind=None, measurements_valid=True, python_exit=0, run_id=name[:-5],
                     attempted=list(STAGES), failure_stage=None, cleanup_required=list(reversed(STAGES)),
                     cleanup_attempted=list(reversed(STAGES)), cleanup_failed=[], cleanup_status="complete",
-                    scope_cleanup_status="complete", failure_diagnostics=dict(version=1, primary=None, cleanup=[]),
+                    scope_cleanup_status="complete", failure_diagnostics=dict(version=DIAGNOSTICS_VERSION, primary=None, cleanup=[]),
                     report_status=dict(record="primary", operation_status="ok"))
                 report["child_report"] = child == expected and valid_child_report(
                     child, backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
