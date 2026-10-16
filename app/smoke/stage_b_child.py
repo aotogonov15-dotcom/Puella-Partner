@@ -35,7 +35,21 @@ def child_paths(root):
 
 def install_guard(root, read_roots, *, real=False, model_files=()):
     """Python auditの補助境界。native全syscall/TOCTOUの隔離ではない。"""
+    from app.smoke.stage_b_diagnostics import GuardRefusal
+    windows = os.name == "nt"
+    null_token = os.devnull if windows and os.devnull == "nul" else None
+
+    def device_path(value):
+        if not windows:
+            return False
+        raw = os.fsdecode(value).replace("/", "\\")
+        return raw.startswith("\\\\") or any(re.fullmatch(
+            r"(?i)(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])",
+            part.split(".", 1)[0].split(":", 1)[0].rstrip(" ")) for part in raw.split("\\"))
+
     def inside(value, roots):
+        if device_path(value):
+            return False
         path = Path(os.path.abspath(os.fsdecode(value)))
         return any(path == base or path.is_relative_to(base) for base in roots)
 
@@ -51,37 +65,54 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
         stage_b_real = real
         def find_spec(self, fullname, path=None, target=None):
             if denied(fullname):
-                raise PermissionError("model/runtime import refused")
+                raise GuardRefusal("import", "import", "module")
 
     if any(denied(name) for name in sys.modules):
-        raise PermissionError("model/runtime already imported")
+        raise GuardRefusal("import", "import", "module")
     sys.meta_path.insert(0, ImportBoundary())
     readonly = [root / "cache" / "hf" / "hub", root / "licenses"]
     model_files = set(model_files)
+    # Observed dill 0.4.0 FileIO/TextIO/_pyio type discovery on Windows.
+    # Compare the ORIGINAL audit path, before abspath/normalization. Only the
+    # exact os.devnull token is exempt; no alias, suffix or device namespace.
+    null_flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    null_reads = null_flags | os.O_RDONLY
+    null_updates = null_flags | os.O_RDWR
+    null_writes = null_flags | os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    null_opens = {(mode, flags) for mode, flags in (
+        ("r", null_reads), ("r+", null_updates), ("w", null_writes),
+        (None, null_reads), (None, null_updates), (None, null_writes))}
 
     def audit(event, args):
         if event == "import" and denied(str(args[0])):
-            raise PermissionError("native/model imports disabled")
+            raise GuardRefusal("import", "import", "module")
         if event == "open" and not isinstance(args[0], int):
+            if null_token is not None and type(args[0]) is str and args[0] == null_token:
+                if (args[1] is None or type(args[1]) is str) and type(args[2]) is int and (args[1], args[2]) in null_opens:
+                    return
+                raise GuardRefusal("open", "devnull_mode", "os.devnull")
+            if device_path(args[0]):
+                raise GuardRefusal("open", "device_path", "device_path")
             writing = bool(args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
             if not inside(args[0], [root] if writing else read_roots):
-                raise PermissionError("file boundary refused")
+                raise GuardRefusal("open", "file_boundary", "file")
             path = Path(os.path.abspath(os.fsdecode(args[0])))
             if "silentcipher" in str(path).lower() or (real and not writing and
                     path.suffix.lower() in {".pth", ".pt", ".bin", ".ckpt", ".safetensors"} and path not in model_files):
-                raise PermissionError("unprepared checkpoint refused")
+                raise GuardRefusal("open", "checkpoint", "file")
             if writing and inside(path, readonly):
-                raise PermissionError("asset mutation refused")
+                raise GuardRefusal("open", "asset_mutation", "file")
         elif event in {"os.listdir", "os.scandir"} and args[0] is not None and not isinstance(args[0], int):
             if not inside(args[0], read_roots):
-                raise PermissionError("directory boundary refused")
+                raise GuardRefusal(event, "directory_boundary", "directory")
         elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime", "os.rename", "os.link", "os.symlink", "os.truncate"}:
             for index in ((0, 1) if event in {"os.rename", "os.link", "os.symlink"} else (0,)):
                 if not inside(args[index], [root]) or inside(args[index], readonly):
-                    raise PermissionError("mutation boundary refused")
+                    raise GuardRefusal(event, "mutation_boundary", "file")
         elif (event.startswith(("socket.", "winreg.", "os.exec", "os.spawn"))
               or event in {"subprocess.Popen", "os.system", "os.startfile", "os.posix_spawn"}):
-            raise PermissionError("network/process/registry disabled")
+            category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"
+            raise GuardRefusal(category, "external_effect", "external")
     sys.addaudithook(audit)
 
 
@@ -110,8 +141,11 @@ def write_report(paths, name, report, code):
 def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_files=6):
     """子の診断経路を合成APIでも検証。cleanup前の原因を同じrunへ保持する。"""
     from app.smoke.stage_b import LoadProgress, load_only
+    from app.smoke.stage_b_diagnostics import FailureDiagnostics
     progress = LoadProgress()
-    resources = SimpleNamespace(loader=None, native_scope=None, gpu=None)
+    diagnostics = FailureDiagnostics()
+    measurements.diagnostics = diagnostics
+    resources = SimpleNamespace(loader=None, native_scope=None, gpu=None, diagnostics=diagnostics)
     report = dict(status="running", watermark="disabled", silentcipher_checkpoint_loaded=False,
                   real_model_load=False if plan.backend == "fake" else "UNKNOWN",
                   synthetic=plan.synthetic, offline_files=offline_files, failure_kind=None,
@@ -121,6 +155,7 @@ def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_fi
         if report["failure_kind"] is not None:
             return
         report["status"] = "failed"
+        diagnostics.remember(error)
         if isinstance(error, SystemExit):
             report["failure_kind"] = "python_exit"
             report["python_exit"] = error.code if type(error.code) is int and 0 < error.code < 256 else 2
@@ -128,18 +163,22 @@ def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_fi
             report["failure_kind"] = failure_kind(error, measurements.torch)
         else:
             report["failure_kind"] = "UNKNOWN"
+        checkpoint()  # 元原因をcleanup開始前に同じrunへ保存する。
 
     def checkpoint():
-        value = dict(report, **asdict(progress), measurements_valid=measurements.valid)
+        value = dict(report, **asdict(progress), measurements_valid=measurements.valid,
+                     failure_diagnostics=diagnostics.report())
         try:
             publish(value, None)  # 未完了。終了codeの証拠にはしない。
-        except (OSError, ValueError):
+        except BaseException:
             pass  # 診断I/O失敗で元例外・必須cleanupを中断しない。
 
+    diagnostics.on_failure, diagnostics.on_progress = remember, checkpoint
     try:
         make_loader(resources)
+        diagnostics.enter("load_validation")
         load_only(plan, resources.loader, _child_paths=paths, observe=measurements, progress=progress,
-                  on_failure=remember, on_progress=checkpoint)
+                  on_failure=remember, on_progress=checkpoint, diagnostics=diagnostics)
         report["real_model_load"] = plan.backend == "real"
         report["status"] = "ok"
     except BaseException as error:
@@ -151,17 +190,20 @@ def diagnose_load(plan, paths, measurements, make_loader, publish, *, offline_fi
     finally:
         report["scope_cleanup_status"] = "pending"
         checkpoint()
-        failed = False
-        for scope in (resources.native_scope, resources.gpu):
+        failed = any(item["boundary"] == "binder_cleanup" for item in diagnostics.cleanup)
+        for boundary, scope in (("native_scope_cleanup", resources.native_scope), ("gpu_cleanup", resources.gpu)):
             if scope is not None:
                 try:
                     scope.close()
-                except BaseException:
+                except BaseException as error:
                     failed = True
+                    diagnostics.cleanup_failure(boundary, error)
+                    checkpoint()
         report["scope_cleanup_status"] = "failed" if failed else "complete"
         if failed:
             report.update(status="failed", failure_kind=report["failure_kind"] or "cleanup_failure")
-    report.update(asdict(progress), measurements_valid=measurements.valid)
+    report.update(asdict(progress), measurements_valid=measurements.valid,
+                  failure_diagnostics=diagnostics.report())
     if not measurements.valid:
         report.update(status="failed", failure_kind=report["failure_kind"] or "measurement_failure")
     code = report.get("python_exit", 0 if report["status"] == "ok" else 1)
@@ -185,6 +227,9 @@ def main():
     paths = child_paths(Path(config).parent)
     if Path(config).name not in {"stage-b-real-plan.json", "stage-b-plan.json"} or Path.cwd() != paths.cwd:
         return 2
+    from app.smoke.stage_b_diagnostics import FailureDiagnostics
+    preflight_diagnostics = FailureDiagnostics()
+    preflight_diagnostics.enter("preflight")
     try:
         # Only the parent's dedicated config is read. No .env/user configuration.
         plan = LoadPlan(**json.loads(Path(config).read_text(encoding="utf-8")))
@@ -205,6 +250,7 @@ def main():
         # -S bypasses site and every .pth. Only the explicit site root is added.
         sys.path.insert(0, str(Path(plan.python).parent.parent / "Lib" / "site-packages"))
         plan.validate(_child_paths=paths)
+        preflight_diagnostics.enter("offline_resolution", "huggingface_hub")
         from huggingface_hub import try_to_load_from_cache
         offline_files = 0
         for asset in catalogue(plan.synthetic):
@@ -214,9 +260,11 @@ def main():
                 if not isinstance(found, str) or Path(found) != expected_file:
                     raise ValueError("offline resolution refused")
             offline_files += 1
-    except Exception:
+    except Exception as error:
+        preflight_diagnostics.remember(error)
         return write_report(paths, result_name, dict(status="refused", failure_kind="preflight_refused",
-            watermark="disabled", silentcipher_checkpoint_loaded=False, real_model_load=False), 2)
+            watermark="disabled", silentcipher_checkpoint_loaded=False, real_model_load=False,
+            failure_diagnostics=preflight_diagnostics.report()), 2)
     from app.smoke.stage_b_measurements import Measurements, NvmlReader
     measurements = Measurements(device=plan.device, mode=plan.backend,
         journal=paths.inside(paths.logs / (result_name + ".metrics.jsonl")), dtype=plan.dtype)

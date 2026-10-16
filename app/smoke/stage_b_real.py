@@ -84,17 +84,24 @@ class CodecObservation:
 def bind_component_api(upstream, torch, observe, *, importer=import_module):
     """実bindingと同じ配線をFake moduleでも検証できる。Runtimeはimportしない。"""
     modules = {}
+    diagnostics = getattr(observe, "diagnostics", None)
     for name in ("config", "model", "tokenizer", "codec"):
+        if diagnostics is not None:
+            diagnostics.enter("component_binding", "irodori_tts." + name)
         module = importer("irodori_tts." + name)
         if Path(module.__file__).resolve() != upstream / "irodori_tts" / (name + ".py"):
             raise IsolationError("upstream module identity mismatch")
         modules[name] = module
     # Import the installed package now. Failure propagates; upstream's ../dacvae
     # ImportError fallback is never adopted. The guard also excludes that clone.
+    if diagnostics is not None:
+        diagnostics.enter("component_binding", "dacvae")
     dacvae = importer("dacvae")
     if not Path(dacvae.__file__).resolve().is_relative_to(Path(sys.path[0]).resolve()):
         raise IsolationError("installed codec package required")
     codec = CodecObservation(modules["codec"].DACVAECodec, observe, upstream / "irodori_tts" / "codec.py")
+    if diagnostics is not None:
+        diagnostics.enter("component_binding", "safetensors.torch")
     return SimpleNamespace(ModelConfig=modules["config"].ModelConfig,
         Model=modules["model"].TextToLatentRFDiT, Tokenizer=modules["tokenizer"].PretrainedTextTokenizer,
         Codec=codec, load_weights=importer("safetensors.torch").load_file,
@@ -106,14 +113,23 @@ def bind_real_loader(plan, measurements):
     # Entry is deliberately only used by real_loader after isolated admission.
     import os
     stack = ExitStack()
+    diagnostics = getattr(measurements, "diagnostics", None)
+    def enter(boundary, dependency=None):
+        if diagnostics is not None:
+            diagnostics.enter(boundary, dependency)
     try:
+        enter("dll_scope", "ffmpeg")
         stack.enter_context(os.add_dll_directory(plan.ffmpeg))
+        enter("dependency_import", "torch")
         torch = import_module("torch")
         measurements.torch = torch
         measurements("before_cuda_init")
+        enter("cuda_init", "torch")
         torch.cuda.init()
+        enter("cuda_device", "torch")
         torch.cuda.set_device(plan.device)
         measurements("after_cuda_init")
+        enter("codec_binding", "torchcodec._core.ops")
         core = import_module("torchcodec._core.ops")
         if core.ffmpeg_major_version != 8:
             raise IsolationError("Stage A FFmpeg 8 binding required")
@@ -123,6 +139,15 @@ def bind_real_loader(plan, measurements):
         api = bind_component_api(Path(plan.upstream), torch, measurements)
         loader = ComponentLoader(api, watermark=plan.watermark, observe=measurements)
         return loader, stack
-    except BaseException:
-        stack.close()
+    except BaseException as error:
+        # Preserve the import/load failure before any fallible scope disposal.
+        if diagnostics is not None:
+            diagnostics.remember(error)
+            diagnostics.on_failure(error)
+        try:
+            stack.close()
+        except BaseException as cleanup_error:
+            if diagnostics is not None:
+                diagnostics.cleanup_failure("binder_cleanup", cleanup_error)
+                diagnostics.on_progress()
         raise

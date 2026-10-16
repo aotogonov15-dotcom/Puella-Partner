@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b import STAGES
+from app.smoke.stage_b_diagnostics import valid_diagnostics
 
 
 class _Basic(ctypes.Structure):
@@ -512,7 +513,7 @@ class FakeLoadRun:
                     failure_kind=None, measurements_valid=True, python_exit=0, run_id=name[:-5],
                     attempted=list(STAGES), failure_stage=None, cleanup_required=list(reversed(STAGES)),
                     cleanup_attempted=list(reversed(STAGES)), cleanup_failed=[], cleanup_status="complete",
-                    scope_cleanup_status="complete")
+                    scope_cleanup_status="complete", failure_diagnostics=dict(version=1, primary=None, cleanup=[]))
                 report["child_report"] = child == expected and valid_child_report(
                     child, backend=plan.backend, synthetic=plan.synthetic, run_id=name[:-5])
                 if report["child_report"]:
@@ -563,12 +564,19 @@ def valid_child_report(child, *, backend, synthetic, run_id):
     refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
                    silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=run_id)
     if child.get("status") == "refused":
-        return child == refusal and all(type(child[k]) is type(v) for k, v in refusal.items())
+        # Historical body-free refusals remain classifiable; new reports carry
+        # the same strict sanitized diagnostic schema as load failures.
+        extra = set(child) - set(refusal)
+        return (extra in (set(), {"failure_diagnostics"})
+            and all(child.get(k) == v and type(child.get(k)) is type(v) for k, v in refusal.items())
+            and (not extra or valid_diagnostics(child["failure_diagnostics"])))
     keys = {"status", "failure_kind", "watermark", "silentcipher_checkpoint_loaded", "real_model_load",
             "python_exit", "synthetic", "loaded", "closed", "offline_files", "measurements_valid", "run_id",
             "attempted", "failure_stage", "cleanup_required", "cleanup_attempted", "cleanup_failed",
-            "cleanup_status", "scope_cleanup_status"}
+            "cleanup_status", "scope_cleanup_status", "failure_diagnostics"}
     if set(child) != keys:
+        return False
+    if not valid_diagnostics(child["failure_diagnostics"]):
         return False
     real_load = child["real_model_load"]
     real_load_valid = real_load is False or backend == "real" and (real_load is True or real_load == "UNKNOWN")
@@ -637,9 +645,7 @@ def classify_failure(outcome, code, child, native_exceptions, *, backend, synthe
         return "UNKNOWN"
     if type(child["python_exit"]) is not int or child["python_exit"] != code:
         return "UNKNOWN"
-    refusal = dict(status="refused", failure_kind="preflight_refused", watermark="disabled",
-                   silentcipher_checkpoint_loaded=False, real_model_load=False, python_exit=2, run_id=run_id)
-    if code == 2 and child == refusal:
+    if code == 2 and child["status"] == "refused":
         return "preflight_refused"
     kind = child["failure_kind"]
     if child["status"] == "failed" and ((kind == "python_exit" and 0 < code < 256)

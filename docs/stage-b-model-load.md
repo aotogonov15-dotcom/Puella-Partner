@@ -385,3 +385,56 @@ exact run相関、不正witnessの拒否を重点確認する。元の9反例の
 実GPUモデルロード・実Codec dummy encode・API/TTS/Playbackは未実施、別承認を要する。
 既存の実ABI、VRAM、CUDA/NVML物理device同一性、依存全体監査、license表記、
 TOCTOU/native IO、散発的Qt native abort/Startup/Navigationの未解決条件を維持する。
+
+### 依存境界のNUL許可と例外診断
+
+2026-10-16のGPUなし隔離再現で、修正前guardは`dill 0.4.0`のimport時に
+`open(os.devnull, 'rb')`を拒否し、`PermissionError`になることを確認した。
+audit eventは`open`、Windowsの元tokenは`nul`、modeは`r`、flagsは32896。
+固定環境のtorch sourceとStage Aの記録もtorch → data → dill → devnullに一致する。
+今回torchをimportしていない。前回Stage Bの実例外は未保存なので、拒否機構は
+CONFIRMED、前回実行の歴史的根因はPARTIALのままとする。
+
+例外はWindowsで元のaudit引数がexactな`os.devnull`のstrである`open`だけに適用する。
+abspath、case folding、basename比較で別表記を許可しない。観測した組は次の6種類。
+
+| audit mode | flags | 用途 |
+|---|---:|---|
+| `r` / `null` | 32896 | read（binary + no-inherit） |
+| `r+` / `null` | 32898 | read/write（binary + no-inherit） |
+| `w` / `null` | 33665 | write/create/truncate（binary + no-inherit） |
+
+`null` modeは`_pyio`からの`os.open`に対応する。標準IOと`_pyio`の計9回の
+type discoveryが成功する。append、exclusive、余分なflags等は拒否する。
+`NUL`別表記、path付きNUL、拡張子/末尾空白、device namespace、CON/PRN/AUX/COM/LPT等は
+例外に含めず、root内の予約device名も拒否する。他eventへのNUL例外はない。
+通常fileのroot/read-only境界、reparse/8.3/hardlink、固定checkpoint/license検査は維持する。
+
+子reportの`failure_diagnostics`はversion 1で、`primary`と`cleanup`を分ける。
+元失敗はmake_loader、DLL scope、依存import、CUDA/binding、各stageの固定boundaryと
+許可済み依存/module識別子、例外型、numeric errno/winerror、audit拒否のevent/reason/targetを持つ。
+`__cause__`/`__context__`は関係・親index・context抑制の事実を最大8件まで保持し、
+循環/再参照/上限による省略を`chain_truncated`で示す。未知の型/名前はOTHER/nullとする。
+message、args、filename、raw path、source行、locals、会話、key、音声内容は出力しない。
+任意の依存名や例外class名を正規表現だけで安全とみなさず、固定allowlistへ射影する。
+
+元原因はcleanup開始前にメモリへ捕捉し、同一runのcheckpoint publicationを試みる。
+binder内のExitStack、各component、native scope/GPU観測readerのcleanup二次例外は
+独立リスト（最大8件、現行cleanup境界は最大6件）へ記録し、元原因を上書きしない。
+publication失敗時も捕捉済み原因を維持して必須cleanupを続ける。書込み不能やprocess deathで
+durable診断が得られる保証はない。元例外objectやtraceback object自体は診断へ保持しない。
+各診断は既存reportの`run_id`/stage事実に結び付け、親も固定schemaを検証する。
+旧形式のpreflight拒否は分類を維持する。codeだけからnative crashを推定しない。
+
+`test_stage_b_dependency_diagnostics.py`はcold dill-only import、Fake make_loader、実guardの
+device/mode/外部file拒否、binder cleanup前checkpoint、各stage部分失敗、原因chainの
+秘匿とschema拒否を検証する。probeは追加のmodel import/DLL境界でtorch/GPUを拒否し、
+既存DiagnosticJobとexact handleによる全processの物理帰還後に結果を読む。
+Fake成功を実GPUモデルロード成功の証明へ昇格しない。既存Process Ownership、
+API3制限、保存先分離、SilentCipher除外、default persistence disabledは変更しない。
+実Stage Bモデルロード再試行は別承認を要する。
+
+Astra High Review Handoff: 原audit引数/mode/flagsの限定、device表記の拒否、producerと親双方の
+秘匿schema、binder内cleanup前publicationとsecondary原因分離を重点審査する。
+Stage B全回帰、exact child/descendant return、Isolated Smoke、最終exact HEAD全件pytestの
+結果はタスク最終報告と新規ignored logに記録する。既存TOCTOU/native IO限界は残る。

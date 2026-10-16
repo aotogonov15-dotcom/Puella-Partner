@@ -169,7 +169,7 @@ class FakeLoader:
 
 
 def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
-              progress=None, on_failure=lambda error: None, on_progress=lambda: None):
+              progress=None, on_failure=lambda error: None, on_progress=lambda: None, diagnostics=None):
     """明示注入backendで3段だけ実行。cleanupは成功/例外/return loss共通。"""
     paths = plan.validate(_child_paths=_child_paths)
     assets = paths._stage_b_assets
@@ -180,6 +180,8 @@ def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
     try:
         for slot in slots:
             current_stage = slot.stage
+            if diagnostics is not None:
+                diagnostics.enter(slot.stage + "_load")
             observe("before_" + slot.stage + "_load")
             progress.attempted.append(slot.stage)
             on_progress()
@@ -187,6 +189,8 @@ def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
             progress.loaded.append(slot.stage)
             observe("after_" + slot.stage + "_load")
         current_stage = None
+        if diagnostics is not None:
+            diagnostics.enter("ready")
         observe("ready")
         return dict(watermark="disabled", silentcipher_checkpoint_loaded=False,
                     stages=list(STAGES), synthetic=plan.synthetic)
@@ -211,8 +215,10 @@ def load_only(plan, loader, *, _child_paths=None, observe=lambda event: None,
                     if slot.resource is not None:
                         raise IsolationError("load resource cleanup unconfirmed")
                     progress.closed.append(slot.stage)
-                except BaseException:
+                except BaseException as error:
                     progress.cleanup_failed.append(slot.stage)
+                    if diagnostics is not None:
+                        diagnostics.cleanup_failure(slot.stage + "_cleanup", error)
                 on_progress()
         progress.cleanup_status = "failed" if progress.cleanup_failed else "complete"
         on_progress()

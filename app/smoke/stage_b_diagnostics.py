@@ -1,0 +1,164 @@
+"""Stage Bの本文なし例外証拠。文字列化・file名・locals・traceback出力をしない。"""
+
+import builtins
+
+
+BOUNDARIES = frozenset({
+    "preflight", "offline_resolution", "make_loader", "dll_scope", "dependency_import",
+    "cuda_init", "cuda_device", "codec_binding", "component_binding", "load_validation",
+    "base_load", "tokenizer_load", "codec_load", "ready", "measurement",
+    "base_cleanup", "tokenizer_cleanup", "codec_cleanup", "binder_cleanup",
+    "native_scope_cleanup", "gpu_cleanup",
+})
+DEPENDENCIES = frozenset({"torch", "dill", "torchcodec", "huggingface_hub", "irodori_tts",
+    "dacvae", "safetensors", "transformers", "tokenizers", "torchaudio", "ffmpeg", "nvml",
+    "dill._dill", "torch.utils.data", "torch.utils.data.datapipes.datapipe", "torch.utils._import_utils",
+    "torchcodec._core.ops", "safetensors.torch", "irodori_tts.config", "irodori_tts.model",
+    "irodori_tts.tokenizer", "irodori_tts.codec"})
+EVENTS = frozenset({"UNKNOWN", "open", "import", "os.listdir", "os.scandir", "os.mkdir", "os.remove",
+    "os.rmdir", "os.chmod", "os.utime", "os.rename", "os.link", "os.symlink", "os.truncate",
+    "network", "process", "registry"})
+REASONS = frozenset({"UNKNOWN", "import", "file_boundary", "checkpoint", "asset_mutation", "directory_boundary",
+                     "mutation_boundary", "external_effect", "device_path", "devnull_mode"})
+TARGETS = frozenset({"UNKNOWN", "os.devnull", "device_path", "file", "directory", "module", "external"})
+TYPE_NAMES = ("BaseException", "Exception", "SystemExit", "KeyboardInterrupt", "GeneratorExit",
+    "RuntimeError", "ValueError", "TypeError", "AssertionError", "MemoryError", "ImportError",
+    "ModuleNotFoundError", "OSError", "PermissionError", "FileNotFoundError", "FileExistsError",
+    "NotADirectoryError", "IsADirectoryError", "TimeoutError", "NotImplementedError", "EOFError",
+    "AttributeError", "KeyError", "IndexError", "StopIteration", "UnicodeError", "UnicodeDecodeError")
+TYPES = {getattr(builtins, name): name for name in TYPE_NAMES}
+EXCEPTION_TYPES = frozenset((*TYPE_NAMES, "GuardRefusal", "OutOfMemoryError", "OTHER"))
+MAX_CHAIN = 8
+MAX_CLEANUP = 8
+
+
+class GuardRefusal(PermissionError):
+    """Audit hookが自ら拒否した事実だけ。拒否対象の生pathは保持しない。"""
+    def __init__(self, event, reason, target):
+        super().__init__("Stage B audit guard refused")
+        self.guard_event, self.guard_reason, self.guard_target = event, reason, target
+
+
+def _code(value):
+    return value if type(value) is int and -(2**31) <= value <= 0xffffffff else None
+
+
+def _dependency(value):
+    if type(value) is str:
+        matches = [name for name in DEPENDENCIES if value == name or value.startswith(name + ".")]
+        if matches:
+            return max(matches, key=len)
+    return None
+
+
+def exception_diagnostic(error, boundary, dependency=None):
+    nodes, seen = [], set()
+    truncated = False
+
+    def visit(current, relation, parent):
+        nonlocal truncated
+        if id(current) in seen or len(nodes) == MAX_CHAIN:
+            truncated = True
+            return
+        seen.add(id(current))
+        cls = type(current)
+        name = TYPES.get(cls, "OTHER")
+        if cls is GuardRefusal:
+            name = "GuardRefusal"
+        elif (cls.__module__, cls.__name__) == ("torch", "OutOfMemoryError"):
+            name = "OutOfMemoryError"
+        origin = None
+        tb = current.__traceback__
+        # Only fixed dependency identifiers are copied. No path, line text or locals.
+        while tb is not None:
+            origin = _dependency(tb.tb_frame.f_globals.get("__name__")) or origin
+            tb = tb.tb_next
+        module = _dependency(getattr(current, "name", None)) if isinstance(current, ImportError) else None
+        guard = None
+        if cls is GuardRefusal:
+            guard = {key: value if type(value) is str and value in choices else "UNKNOWN"
+                for key, value, choices in (("event", current.guard_event, EVENTS),
+                    ("reason", current.guard_reason, REASONS), ("target", current.guard_target, TARGETS))}
+        index = len(nodes)
+        nodes.append(dict(relation=relation, parent=parent, exception_type=name,
+            module=module, origin_module=origin, errno=_code(getattr(current, "errno", None)),
+            winerror=_code(getattr(current, "winerror", None)), audit_guard=guard,
+            context_suppressed=bool(current.__suppress_context__)))
+        for key in ("cause", "context"):
+            linked = getattr(current, "__" + key + "__")
+            if linked is not None:
+                visit(linked, key, index)
+
+    visit(error, "root", None)
+    return dict(boundary=boundary, dependency=dependency, exceptions=nodes, chain_truncated=truncated)
+
+
+class FailureDiagnostics:
+    def __init__(self):
+        self.boundary, self.dependency = "make_loader", None
+        self.primary = None
+        self.cleanup = []
+        self.on_failure = lambda error: None
+        self.on_progress = lambda: None
+
+    def enter(self, boundary, dependency=None):
+        if boundary not in BOUNDARIES or dependency is not None and dependency not in DEPENDENCIES:
+            raise ValueError("unknown diagnostic boundary")
+        self.boundary, self.dependency = boundary, dependency
+
+    def remember(self, error):
+        if self.primary is None:
+            self.primary = exception_diagnostic(error, self.boundary, self.dependency)
+
+    def cleanup_failure(self, boundary, error):
+        if len(self.cleanup) < MAX_CLEANUP:
+            self.cleanup.append(exception_diagnostic(error, boundary))
+
+    def report(self):
+        return dict(version=1, primary=self.primary, cleanup=self.cleanup.copy())
+
+
+def valid_exception_diagnostic(value):
+    if type(value) is not dict or set(value) != {"boundary", "dependency", "exceptions", "chain_truncated"}:
+        return False
+    if (value["boundary"] not in BOUNDARIES or value["dependency"] not in (None, *DEPENDENCIES)
+            or type(value["chain_truncated"]) is not bool):
+        return False
+    nodes = value["exceptions"]
+    if type(nodes) is not list or not 1 <= len(nodes) <= MAX_CHAIN:
+        return False
+    for index, node in enumerate(nodes):
+        if type(node) is not dict or set(node) != {"relation", "parent", "exception_type", "module",
+                "origin_module", "errno", "winerror", "audit_guard", "context_suppressed"}:
+            return False
+        if (node["relation"] not in (("root",) if index == 0 else ("cause", "context"))
+                or (node["parent"] is not None if index == 0 else
+                    type(node["parent"]) is not int or not 0 <= node["parent"] < index)
+                or node["exception_type"] not in EXCEPTION_TYPES
+                or node["module"] not in (None, *DEPENDENCIES) or node["origin_module"] not in (None, *DEPENDENCIES)
+                or type(node["context_suppressed"]) is not bool):
+            return False
+        for key in ("errno", "winerror"):
+            code = node[key]
+            if code is not None and (type(code) is not int or _code(code) is None):
+                return False
+        guard = node["audit_guard"]
+        if guard is not None:
+            if (type(guard) is not dict or set(guard) != {"event", "reason", "target"}
+                    or guard["event"] not in EVENTS or guard["reason"] not in REASONS or guard["target"] not in TARGETS
+                    or node["exception_type"] != "GuardRefusal"):
+                return False
+        elif node["exception_type"] == "GuardRefusal":
+            return False
+    return True
+
+
+def valid_diagnostics(value):
+    try:
+        return (type(value) is dict and set(value) == {"version", "primary", "cleanup"}
+            and type(value["version"]) is int and value["version"] == 1
+            and (value["primary"] is None or valid_exception_diagnostic(value["primary"]))
+            and type(value["cleanup"]) is list and len(value["cleanup"]) <= MAX_CLEANUP
+            and all(valid_exception_diagnostic(item) and item["boundary"].endswith("_cleanup") for item in value["cleanup"]))
+    except (TypeError, ValueError):
+        return False
