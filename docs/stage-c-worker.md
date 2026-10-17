@@ -63,8 +63,23 @@ stderrはbounded readで捨て、本文をlog/reportへ残さない。
 異なり得る。`eof_before_return`はEOF時に直接processが生存していた観測である。
 
 process cleanupは既存10秒上限、帰還後pipe drainは2秒上限を維持する。
-回収不明なら例外を返し、Job/process/pipe/artifactの未完slotを保持する。
+回収不明なら`WorkerCleanupError`（`IsolationError`の派生）を返し、未完slotだけを保持する。
+`primary_status`と元の`primary_exception`をcleanupより先に保持し、close・drain・診断の失敗で
+置き換えない。個別失敗の履歴は`cleanup_errors`、現在の義務は`pending_resources`で区別する。
+raw例外はprivateな調査用であり、文字列化・log/reportへのserializeはしない。
+reportのcleanup診断は固定operation IDだけである。
 creating threadで`cleanup()`を再実行できる。回収不能を成功reportへ変換しない。
+各pipeの作成済み状態を追跡し、未作成streamをEOFとみなさない（`pipe_created`と`pipe_eof`は別）。
+個別closeが失敗しても残りのFDと既存Job ownerの停止・exact帰還を進める。
+閉じられない親writerはEOFの根拠にせず、そのpairを次回cleanupへ保持する。
+診断生成に失敗しても残りcleanupを進め、必要な帰還evidence/診断slotを保持して再試行する。
+Stage C専用`_WorkerJob`は`captured_exceptions=None`（未取得）とtuple（空でも取得済み）を
+OSの`verified`と別に保持する。共有ownerのclose入口で未取得なら同一Jobの有効なhandleから
+再取得し、取得成功までnative handleを解放しない。成功後はsnapshotを再利用する。
+`_capture_return()`はこのsnapshotがなければ`return_evidence`をpendingに保つ。
+証拠取得後のhandle close/metadata生成失敗でsnapshotを失わず、未取得として取り直さない。
+Job構築がnative custody取得前に失敗した場合だけは、存在しないJobの証拠を要求しない。
+Stage B共有owner/Job sourceと停止・exact帰還条件は変更しない。
 物理帰還・EOF後に、このrunが排他的に予約したUUIDの合成WAVだけを削除する。
 既存artifact、Session registry、製品source/WAV所有権、保存ticketには触れない。
 

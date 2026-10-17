@@ -49,7 +49,9 @@ def test_backup_failure_or_close_race_keeps_canonical_bodies(tmp_path, mode):
 
 def test_normal_close_waits_file_worker_and_qt_owner_cleanup(tmp_path):
     out = probe(tmp_path, "normal")
-    assert out["safe_quit"] and out["owner_thread_cleanup"] and out["empty_checkpoint"]
+    assert out["safe_quit"], "ER_NORMAL_SAFE_QUIT"
+    assert out["owner_thread_cleanup"], "ER_NORMAL_OWNER_THREAD_CLEANUP"
+    assert out["empty_checkpoint"], "ER_NORMAL_EMPTY_CHECKPOINT"
 
 
 def test_immutable_revision_integrity_and_no_overwrite(tmp_path):

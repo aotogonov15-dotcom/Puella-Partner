@@ -96,8 +96,13 @@ def run(mode, directory):
     real_quit = app.quit
     def quit_app():
         out["quit_called"] = True
-        out["safe_quit"] = root.qt_disposed and store.observe().physically_closed and emergency.settled
+        out["qt_disposed"] = root.qt_disposed
+        out["storage_physically_closed"] = store.observe().physically_closed
+        out["emergency_settled"] = emergency.settled
+        out["safe_quit"] = out["qt_disposed"] and out["storage_physically_closed"] and out["emergency_settled"]
         out["owner_thread_cleanup"] = bool(destroyed) and set(destroyed) == {main_thread}
+        out["destroyed_count"] = len(destroyed)
+        out["destroyed_off_owner_count"] = sum(thread != main_thread for thread in destroyed)
         real_quit()
     app.quit = quit_app
     stage = "start"

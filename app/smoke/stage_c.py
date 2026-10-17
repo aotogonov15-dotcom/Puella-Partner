@@ -45,6 +45,7 @@ class _Pipes:
     def __init__(self, kernel):
         self.kernel = kernel
         self.fds = {}
+        self.created = set()
         self.eof = {"stdout": False, "stderr": False}
         self.bytes_read = {"stdout": 0, "stderr": 0}
         kernel.PeekNamedPipe.argtypes = [w.HANDLE, w.LPVOID, w.DWORD,
@@ -57,14 +58,14 @@ class _Pipes:
             read, write = os.pipe()
             self.fds[name + "_read"] = read
             self.fds[name + "_write"] = write
+            self.created.add(name)
             child = read if name == "stdin" else write
             os.set_inheritable(child, True)
         return tuple(msvcrt.get_osfhandle(self.fds[name + suffix]) for name, suffix in
                      (("stdin", "_read"), ("stdout", "_write"), ("stderr", "_write")))
 
-    def close_child_ends(self):
-        for name in ("stdin_read", "stdout_write", "stderr_write"):
-            self.close_fd(name)
+    def close_child_ends(self, *, skip=()):
+        return self.close(names=("stdin_read", "stdout_write", "stderr_write"), skip=skip)
 
     def close_fd(self, name):
         if name in self.fds:
@@ -81,6 +82,8 @@ class _Pipes:
 
     def read(self, name):
         import msvcrt
+        if name not in self.created:
+            return b""  # No reader/writer existed; this is not an EOF witness.
         if self.eof[name]:
             return b""
         available = w.DWORD()
@@ -96,9 +99,49 @@ class _Pipes:
         self.bytes_read[name] += len(data)
         return data
 
+    def drained(self):
+        return all(name not in self.created or self.eof[name] for name in self.eof)
+
+    def close(self, *, names=None, skip=()):
+        failures = {}
+        for name in tuple(self.fds) if names is None else names:
+            if name not in skip:
+                try:
+                    self.close_fd(name)
+                except BaseException as error:
+                    failures[name] = error
+        return failures
+
+
+class WorkerCleanupError(IsolationError):
+    """本文なしの失敗通知。primary例外と個別cleanup例外は文字列化せず保持する。"""
+
+    def __init__(self, owner):
+        super().__init__(f"Stage C cleanup pending or unknown; primary={owner.primary_status}")
+        self.primary_status = owner.primary_status
+        self.primary_exception = owner.primary_exception
+        self.cleanup_complete = owner.cleanup_status == "complete"
+        self.pending_resources = owner.pending_resources
+
+
+class _WorkerJob(DiagnosticJob):
+    """Stage Cだけの解放gate。OS帰還と証拠取得は独立し、空tupleも取得済み。"""
+
+    def __init__(self):
+        self.captured_exceptions = None
+        super().__init__()
+
+    def exception_evidence(self):
+        if self.captured_exceptions is None:
+            # Publish only after successful acquisition, while native handles live.
+            self.captured_exceptions = super().exception_evidence()
+        return self.captured_exceptions
+
     def close(self):
-        for name in tuple(self.fds):
-            self.close_fd(name)
+        # The shared owner can reach close with verified=True after an earlier
+        # acquisition failure (or graceful return). Never release before capture.
+        self.exception_evidence()
+        super().close()
 
 
 class IsolatedWorkerRun(FakeLoadRun):
@@ -116,9 +159,19 @@ class IsolatedWorkerRun(FakeLoadRun):
         self._thread = None
         self.physical_return = False
         self.pipe_eof = {"stdout": False, "stderr": False}
+        self.pipe_created = {"stdin": False, "stdout": False, "stderr": False}
         self._buffer = b""
         self.returned_exit_codes = ()
         self.eof_before_return = False
+        self.primary_status = None
+        self.primary_exception = None
+        self.cleanup_status = "not_started"
+        self.cleanup_errors = {}
+        self.cleanup_diagnostics = []
+        self.pending_resources = ()
+        self._startup_close_errors = {}
+        self._evidence_job = None
+        self._diagnostic_error = None
 
     def _on_thread(self):
         if self._thread is not None and self._thread != threading.get_ident():
@@ -167,40 +220,100 @@ class IsolatedWorkerRun(FakeLoadRun):
 
     def _cleanup_owned(self):
         self._on_thread()
+        errors = {}
+        pipe_errors, self._startup_close_errors = self._startup_close_errors, {}
         if self.pipes is not None:
-            self.pipes.close_child_ends()
-            self.pipes.close_fd("stdin_write")
-        # A graceful wait may already have verified the Job before cleanup entry.
-        if self.job is not None and getattr(self.job, "verified", False):
-            self.returned_processes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
-                r.created.dwLowDateTime) for r in self.job.records.values())
-            self.returned_exceptions = self.job.exception_evidence()
-        # Pumps debug events through exact OS return, including partial creation.
+            self.pipe_created = {name: name in self.pipes.created for name in self.pipe_created}
+            pipe_errors.update(self.pipes.close_child_ends(skip=pipe_errors))
+            pipe_errors.update(self.pipes.close(names=("stdin_write",), skip=pipe_errors))
+        # A pipe close failure must never prevent the existing exact tree owner
+        # from issuing stop and observing OS return. Stage B itself is unchanged.
         job = self.job
-        super()._cleanup_owned()
-        if job is not None:
-            self.returned_exit_codes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
-                r.created.dwLowDateTime, r.exit_code) for r in job.records.values())
-        self.physical_return = True
-        if self.pipes is not None:
+        try:
+            super()._cleanup_owned()
+            self.physical_return = True
+        except BaseException as error:
+            errors["process_cleanup"] = error
+            # verified is an exact OS witness, even if later evidence/handle
+            # cleanup failed. Remaining process/Job slots still block completion.
+            self.physical_return |= bool(job is not None and getattr(job, "verified", False))
+        if job is not None and self.physical_return:
+            self._evidence_job = job
+        if self._evidence_job is not None:
+            try:
+                self._capture_return(self._evidence_job)
+                self._evidence_job = None
+            except BaseException as error:
+                errors["process_evidence"] = error
+        drained = self.pipes is None
+        if self.pipes is not None and self.physical_return:
             deadline = time.monotonic() + 2
-            while not all(self.pipes.eof.values()):
-                # Drain after physical return. Bytes cannot be attributed to a new request.
-                for name in ("stdout", "stderr"):
-                    self.pipes.read(name)
-                self.pipe_eof = dict(self.pipes.eof)
-                if time.monotonic() >= deadline:
-                    raise IsolationError("Stage C pipe cleanup pending")
-            self.pipes.close()
-            self.pipes = None
-        if self.output is not None:
+            for name in ("stdout", "stderr"):
+                # A failed parent writer close prevents EOF. Keep that exact pair
+                # for retry; continue draining and closing the other resources.
+                if name + "_write" in self.pipes.fds:
+                    continue
+                try:
+                    while name in self.pipes.created and not self.pipes.eof[name]:
+                        self.pipes.read(name)
+                        if time.monotonic() >= deadline:
+                            raise IsolationError("Stage C pipe cleanup pending")
+                except BaseException as error:
+                    errors["pipe_drain." + name] = error
+            self.pipe_eof = dict(self.pipes.eof)
+            drained = self.pipes.drained()
+            eligible = [name for name in self.pipes.fds if not name.endswith("_read")
+                        or name == "stdin_read" or self.pipes.eof[name[:-5]]]
+            pipe_errors.update(self.pipes.close(names=eligible, skip=pipe_errors))
+            if not self.pipes.fds and drained:
+                self.pipes = None
+        errors.update(("pipe_close." + name, error) for name, error in pipe_errors.items())
+        if self.output is not None and self.physical_return and drained:
             # Only this run's exclusively reserved synthetic artifact; no registry handoff.
             from app.smoke.paths import check_path
-            if self._output_reserved:
-                check_path(self.output)
-                self.output.unlink(missing_ok=True)
-            self.output = None
-            self._output_reserved = False
+            try:
+                if self._output_reserved:
+                    check_path(self.output)
+                    self.output.unlink(missing_ok=True)
+                self.output = None
+                self._output_reserved = False
+            except BaseException as error:
+                errors["artifact_unlink"] = error
+        self.cleanup_errors.update(errors)
+        # Diagnostics happen only after all independently possible cleanup.
+        try:
+            self.cleanup_diagnostics = self._cleanup_summary()
+            self._diagnostic_error = None
+        except BaseException as error:
+            self._diagnostic_error = error
+            self.cleanup_errors["cleanup_diagnostics"] = error
+            errors["cleanup_diagnostics"] = error
+        pending = [name for name, item in (("process", self.process), ("job", self.job),
+            ("output", self.output), ("return_evidence", self._evidence_job),
+            ("cleanup_diagnostics", self._diagnostic_error)) if item is not None]
+        if self.pipes is not None:
+            pending.extend("pipe." + name for name in self.pipes.fds)
+            if not self.pipes.drained():
+                pending.append("pipe_eof")
+        self.pending_resources = tuple(pending)
+        self.cleanup_status = "pending" if self.pending_resources else "complete"
+        if errors or self.pending_resources:
+            raise WorkerCleanupError(self) from None
+
+    def _capture_return(self, job):
+        evidence = job.captured_exceptions
+        if evidence is None:
+            if job.verified or job.handle or job.records:
+                raise IsolationError("Stage C exception evidence pending")
+            evidence = ()  # Job construction failed before any native custody.
+        self.returned_exceptions = evidence
+        self.returned_processes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
+            r.created.dwLowDateTime) for r in job.records.values())
+        self.returned_exit_codes = tuple((r.pid, (r.created.dwHighDateTime << 32) |
+            r.created.dwLowDateTime, r.exit_code) for r in job.records.values())
+
+    def _cleanup_summary(self):
+        return sorted(self.cleanup_errors)  # Fixed operation IDs, never exception text.
 
     def run(self, plan, *, scenario="success", timeout=10, _after_start=None):
         if scenario not in SCENARIOS or type(timeout) not in (int, float) or not 0 < timeout <= 30:
@@ -209,17 +322,24 @@ class IsolatedWorkerRun(FakeLoadRun):
         if not self._lock.acquire(blocking=False):
             raise IsolationError("Stage C already active")
         try:
-            if self._shutdown.is_set() or any(x is not None for x in (self.process, self.job, self.pipes, self.output)):
+            if self._shutdown.is_set() or any(x is not None for x in (self.process, self.job, self.pipes,
+                    self.output, self._evidence_job, self._diagnostic_error)):
                 raise IsolationError("Stage C shutdown or cleanup pending")
             paths = plan.validate()
             environment = paths.environment()
             self._thread = threading.get_ident()
             self.physical_return = False
             self.pipe_eof = {"stdout": False, "stderr": False}
+            self.pipe_created = {"stdin": False, "stdout": False, "stderr": False}
             self.returned_processes = self.returned_exceptions = ()
             self.returned_exit_codes = ()
             self.eof_before_return = False
             self._buffer = b""
+            self.primary_status, self.primary_exception = None, None
+            self.cleanup_status = "not_started"
+            self.cleanup_errors = {}
+            self.cleanup_diagnostics = []
+            self.pending_resources = ()
             run_id, session = uuid4().hex, uuid4().hex
             status, code = "start_failed", None
             completed = []
@@ -228,7 +348,7 @@ class IsolatedWorkerRun(FakeLoadRun):
                 self.output = paths.inside(paths.wav / (run_id + ".wav"))
                 with self.output.open("xb"):
                     self._output_reserved = True
-                self.job = DiagnosticJob.__new__(DiagnosticJob)
+                self.job = _WorkerJob.__new__(_WorkerJob)
                 self.job.__init__()
                 self.pipes = _Pipes(self.job.kernel)
                 handles = self.pipes.prepare()
@@ -236,7 +356,9 @@ class IsolatedWorkerRun(FakeLoadRun):
                 self.process.start([plan.python, "-I", "-B", "-S", plan.entrypoint,
                     "--stage-c-fake", str(paths.root), scenario], paths.cwd, environment,
                     stdio_handles=handles)
-                self.pipes.close_child_ends()
+                self._startup_close_errors = self.pipes.close_child_ends()
+                if self._startup_close_errors:
+                    raise next(iter(self._startup_close_errors.values()))
                 self.job.assign_and_resume(self.process)
                 if _after_start is not None:
                     _after_start(self)
@@ -294,16 +416,26 @@ class IsolatedWorkerRun(FakeLoadRun):
                 status = "ok" if code == 0 and not unexpected_output else "protocol_error"
             except _Stopped as error:
                 status = error.status
-            except Exception:
-                pass  # Fixed outcome only. No request, raw exception, stdout/stderr persistence.
+                self.primary_exception = error
+            except Exception as error:
+                self.primary_exception = error  # Retained privately, never stringified/logged.
+            except BaseException as error:
+                status = "interrupted"
+                self.primary_exception = error
+                raise
             finally:
+                self.primary_status = status
                 process = self.process
                 pipes = self.pipes
                 self._cleanup_owned()  # Failure escapes; exact slots stay owned for retry.
                 if process is not None:
                     code = process.returncode
             return dict(status=status, native_exit=code, completed=completed,
+                primary_status=self.primary_status, cleanup_status=self.cleanup_status,
+                cleanup_errors=self.cleanup_diagnostics,
+                pending_resources=self.pending_resources,
                 physical_return=self.physical_return, pipe_eof=dict(self.pipe_eof),
+                pipe_created=dict(self.pipe_created),
                 verified_processes=len(self.returned_processes), returned_processes=self.returned_processes,
                 process_exits=self.returned_exit_codes, eof_before_return=self.eof_before_return,
                 stderr_bytes=0 if pipes is None else pipes.bytes_read["stderr"],

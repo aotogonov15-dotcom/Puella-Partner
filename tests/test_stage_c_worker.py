@@ -13,7 +13,7 @@ import pytest
 
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b_process import DiagnosticJob, _DiagnosticProcess
-from app.smoke.stage_c import ENTRYPOINT, IsolatedWorkerRun, WorkerPlan, _Pipes
+from app.smoke.stage_c import ENTRYPOINT, IsolatedWorkerRun, WorkerPlan, WorkerCleanupError, _Pipes
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows exact process/Job contract")
@@ -186,8 +186,10 @@ def test_failed_artifact_cleanup_retains_only_exact_output(plan, monkeypatch):
         return unlink(path, *args, **kwargs)
     monkeypatch.setattr(Path, "unlink", fail)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(WorkerCleanupError) as caught:
             owner.run(plan)
+        assert caught.value.primary_status == "ok"
+        assert isinstance(owner.cleanup_errors["artifact_unlink"], PermissionError)
         assert owner.physical_return and all(owner.pipe_eof.values())
         assert owner.process is owner.job is owner.pipes is None
         assert owner.output is not None and owner.output.exists()
