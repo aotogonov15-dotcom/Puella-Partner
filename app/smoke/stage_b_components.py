@@ -35,7 +35,8 @@ class ComponentLoader:
 
     api requires ModelConfig, Model, Tokenizer, Codec, load_weights, dtypes and
     read_config and move_dtype. The reviewed bindings are upstream ModelConfig/TextToLatentRFDiT,
-    PretrainedTextTokenizer/DACVAECodec and safetensors.torch.load_file.
+    PretrainedTextTokenizer constructor/DACVAECodec and safetensors.torch.load_file.
+    The Stage B tokenizer binding uses the pinned public fast-tokenizer class.
     No VoiceEngine, InferenceRuntime, watermarker, generation or LoRA binding.
     """
     def __init__(self, api, *, watermark, observe=lambda event: None):

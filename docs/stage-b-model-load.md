@@ -17,7 +17,10 @@ Base・Tokenizer・Codecだけの独立component pipelineとする。
 必須apiをfakeで注入してcall順・local path・dtype・部分構築のslotを検証し、
 [実binding](../app/smoke/stage_b_real.py) は明示real childだけがimportする。
 Baseはsafetensors CPU読み込み → strict state適用 → CUDA転送 → 指定dtype変換 → eval、
-Tokenizerは固定snapshotの絶対pathとlocal_files_only=True（upstream内部はtrust_remote_code=False）、
+Tokenizerは固定snapshotの絶対pathを公開`PreTrainedTokenizerFast.from_pretrained`へ渡し、
+local_files_only=True / trust_remote_code=False / token=Falseを固定する。
+既存`PretrainedTextTokenizer` constructorでBOS/pad/right-paddingを維持する。
+classの根拠、Registry依存経路、代替案と検証は[Tokenizer依存解決](stage-b-tokenizer-resolution.md)を参照。
 Codecは固定weights.pthの絶対pathをDACVAECodec.loadへ渡す。caption/別Tokenizerは拒否する。
 installed DACVAEのimport失敗を伝播させ、upstreamの隣接clone fallbackを採用しない。
 dtype変換はhash固定inference_runtime.pyの既存 `_move_inference_module` 関数だけをASTで抽出して再利用する。

@@ -238,7 +238,9 @@ def test_real_binding_imports_only_reviewed_low_level_modules(tmp_path, monkeypa
     monkeypatch.setattr("app.smoke.stage_b_real.inference_dtype_mover", lambda source, torch: object())
     api = bind_component_api(root, SimpleNamespace(bfloat16="bf16", float32="fp32"), lambda _: None, importer=importer)
     assert seen == ["irodori_tts.config", "irodori_tts.model", "irodori_tts.tokenizer", "irodori_tts.codec", "dacvae", "safetensors.torch"]
-    assert api.Tokenizer is modules["irodori_tts.tokenizer"].PretrainedTextTokenizer
+    from app.smoke.stage_b_tokenizer import LocalFastTokenizer
+    assert isinstance(api.Tokenizer, LocalFastTokenizer)
+    assert api.Tokenizer.wrapper is modules["irodori_tts.tokenizer"].PretrainedTextTokenizer
     assert api.load_weights is modules["safetensors.torch"].load_file
 
 

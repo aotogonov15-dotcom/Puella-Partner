@@ -11,6 +11,7 @@ import zipfile
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b_components import ComponentLoader, checkpoint_config
 from app.smoke.stage_b_diagnostics import best_effort
+from app.smoke.stage_b_tokenizer import LocalFastTokenizer
 
 
 def validate_codec_archive(path):
@@ -104,7 +105,8 @@ def bind_component_api(upstream, torch, observe, *, importer=import_module):
     if diagnostics is not None:
         best_effort(diagnostics.enter, "component_binding", "safetensors.torch")
     return SimpleNamespace(ModelConfig=modules["config"].ModelConfig,
-        Model=modules["model"].TextToLatentRFDiT, Tokenizer=modules["tokenizer"].PretrainedTextTokenizer,
+        Model=modules["model"].TextToLatentRFDiT,
+        Tokenizer=LocalFastTokenizer(modules["tokenizer"].PretrainedTextTokenizer, importer=importer),
         Codec=codec, load_weights=importer("safetensors.torch").load_file,
         dtypes={"bf16": torch.bfloat16, "fp32": torch.float32}, read_config=checkpoint_config,
         move_dtype=inference_dtype_mover(upstream / "irodori_tts" / "inference_runtime.py", torch))
