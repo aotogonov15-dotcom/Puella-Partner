@@ -21,6 +21,10 @@ Startup/AppClose authorityを変更しない。通常起動/default persistence�
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。
 
+[Stage C隔離worker基盤](stage-c-worker.md)はStage Bのexact process帰還ownerと
+専用root/guard、既存Fake protocolを再利用し、同期JSONL診断とpipe EOFを追加する。
+製品Session READYを公開せず、実workerはfail closed。通常製品経路と保存契約は変更しない。
+
 Emergency Recovery & Safe Shutdownの追加保護は[実装契約](emergency-recovery.md)を参照する。
 通常DBと独立したprivate fileへの自動退避・再起動後の非変更照合・原文書出しを実装した。
 これはB1 abandonment markerやlive ticketの解決ではなく、既存B1/R3/R5、UNKNOWN write禁止、

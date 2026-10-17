@@ -111,22 +111,24 @@ class _DiagnosticProcess:
     def pid(self):
         return self.info.pid or None
 
-    def start(self, args, cwd, environment):
+    def start(self, args, cwd, environment, *, stdio_handles=None):
         import msvcrt
         startup = _StartupEx()
         startup.info.cb = ctypes.sizeof(startup)
         startup.info.flags = 0x100  # STARTF_USESTDHANDLES, all three go to private NUL.
-        self._stdio = open(os.devnull, 'r+b', buffering=0)
-        handle = msvcrt.get_osfhandle(self._stdio.fileno())
-        os.set_handle_inheritable(handle, True)
-        startup.info.stdin = startup.info.stdout = startup.info.stderr = handle
+        if stdio_handles is None:
+            self._stdio = open(os.devnull, 'r+b', buffering=0)
+            handle = msvcrt.get_osfhandle(self._stdio.fileno())
+            os.set_handle_inheritable(handle, True)
+            stdio_handles = (handle, handle, handle)
+        startup.info.stdin, startup.info.stdout, startup.info.stderr = stdio_handles
         size = ctypes.c_size_t()
         self.kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
         self._attributes = ctypes.create_string_buffer(size.value)
         if not self.kernel.InitializeProcThreadAttributeList(self._attributes, 1, 0, ctypes.byref(size)):
             raise IsolationError("diagnostic handle list unavailable")
         self._attributes_initialized = True
-        inherited = w.HANDLE(handle)
+        inherited = (w.HANDLE * len(set(stdio_handles)))(*dict.fromkeys(stdio_handles))
         if not self.kernel.UpdateProcThreadAttribute(self._attributes, 0, 0x20002,
                 ctypes.byref(inherited), ctypes.sizeof(inherited), None, None):
             raise IsolationError("diagnostic handle inheritance refused")
@@ -135,7 +137,7 @@ class _DiagnosticProcess:
         env = ctypes.create_unicode_buffer('\0'.join(f'{k}={v}' for k, v in sorted(environment.items())) + '\0\0')
         # SUSPENDED + DEBUG_PROCESS + NO_WINDOW + UNICODE_ENVIRONMENT + EXTENDED_STARTUPINFO.
         # No Python tuple/local handoff between OS creation and owner registration.
-        if not self.kernel.CreateProcessW(None, command, None, None, True,
+        if not self.kernel.CreateProcessW(str(args[0]), command, None, None, True,
                 0x4 | 0x1 | 0x08000000 | 0x400 | 0x80000, env, str(cwd),
                 ctypes.byref(startup), ctypes.byref(self.info)):
             raise IsolationError("diagnostic creation failed")

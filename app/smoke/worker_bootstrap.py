@@ -9,6 +9,14 @@ import sys
 def main():
     mode, root = sys.argv[1:3]
     root = Path(root)
+    if mode == "--stage-c-fake":
+        # Dedicated -S path: no site hooks, upstream, model or product graph.
+        if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
+            raise SystemExit("invalid Stage C interpreter flags")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from app.smoke.stage_c_child import main as stage_c_main
+        stage_c_main(root, sys.argv[3:])
+        return
     if Path.cwd() != root / "worker" or not sys.dont_write_bytecode:
         raise SystemExit("invalid isolated bootstrap")
     # -I ignores PYTHON* environment, so enforce interpreter state directly.

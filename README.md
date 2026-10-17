@@ -92,6 +92,10 @@ uv run pytest
 
 ## 開発
 
+[Stage C隔離worker基盤](docs/stage-c-worker.md)は明示Python/entrypoint/rootを使う
+Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・外部APIは有効化しません。
+通常起動/default persistenceは変更しません。
+
 実API/TTSを使わずに専用rootで保存・再起動・音声・通算3送信制限を確認する
 [隔離Smoke Launcher](docs/isolated-smoke.md)を追加した。`--fake`、`--root`、
 `--model`、`--max-output-tokens`を明示する。実Smokeは独立レビューと別承認まで無効。
