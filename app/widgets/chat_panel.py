@@ -33,7 +33,7 @@ class ChatPanel(QWidget):
     """A reusable chat panel that emits submitted user messages."""
 
     message_submitted = Signal(object, object)
-    stop_requested = Signal()
+    stop_requested = Signal(object)
     older_history_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -46,6 +46,7 @@ class ChatPanel(QWidget):
         self.stop_button.setEnabled(False)
         self._stop_dispatch_active = False
         self._stop_available = False
+        self._stop_target_capture: Callable[[], object | None] | None = None
         self._is_submitting = False
         self._accepts_messages = True
         self._accepting_messages_apply_active = False
@@ -261,14 +262,21 @@ class ChatPanel(QWidget):
         )
         self.stop_button.setEnabled(available and not self._stop_dispatch_active)
 
+    def set_stop_target_capture(self, capture: Callable[[], object | None]) -> None:
+        """Read the owner's exact accepted identity before native UI callbacks."""
+        self._stop_target_capture = capture
+
     def _request_stop(self) -> None:
         if self._stop_dispatch_active or not self.stop_button.isEnabled():
             return
         # Frame guard only. Canonical stop facts remain with Chat/Input/Speech.
         self._stop_dispatch_active = True
-        self.stop_button.setEnabled(False)
         try:
-            self.stop_requested.emit()
+            target = self._stop_target_capture() if self._stop_target_capture is not None else None
+            if target is None:
+                return
+            self.stop_button.setEnabled(False)
+            self.stop_requested.emit(target)
         finally:
             self._stop_dispatch_active = False
             self.stop_button.setEnabled(self._stop_available)

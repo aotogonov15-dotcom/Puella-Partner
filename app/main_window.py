@@ -525,12 +525,25 @@ class MainWindow(QMainWindow):
     @tracks_quiescence
     def request_chat_stop(self) -> bool:
         """Request cooperative stop for the current logical chat, if any."""
+        return self._request_exact_chat_stop(self._capture_chat_stop_target())
+
+    def _capture_chat_stop_target(self) -> object | None:
+        """Observation only; capture before any callback-capable UI mutation."""
         if not self.accepts_new_interactions:
+            return None
+        if self.persistence_product is not None:
+            return self.persistence_product.admission.current_accepted(self._chat_activation)
+        return self._chat_interaction_ownership
+
+    @tracks_quiescence
+    def _request_exact_chat_stop(self, target: object | None) -> bool:
+        """Revalidate the captured identity; never retarget a stale UI action."""
+        if target is None or not self.accepts_new_interactions:
             return False
         product = self.persistence_product
         if product is not None:
             accepted = product.admission.current_accepted(self._chat_activation)
-            if (accepted is None or accepted.stop_cause is not None or accepted.interrupted
+            if (accepted is not target or accepted.stop_cause is not None or accepted.interrupted
                     or not product.binding.is_current(accepted.binding)):
                 return False
             try:
@@ -538,9 +551,11 @@ class MainWindow(QMainWindow):
             finally:
                 self._refresh_chat_panel_state()
             return True
+        if target is not self._chat_interaction_ownership:
+            return False
         record = self._current_chat_record()
         if record is None or record.result_collected:
-            request = self._chat_interaction_ownership
+            request = target
             speech = self._speech_pipeline
             if not self._current_speech_stoppable(request):
                 return False
@@ -549,7 +564,7 @@ class MainWindow(QMainWindow):
             finally:
                 self._refresh_chat_panel_state()
             return True
-        if not self._owns_current_ui(record):
+        if record.ownership is not target or not self._owns_current_ui(record):
             return False
         if record.logical_terminal is not None:
             return record.cancel_reason == "user_cancelled"
@@ -647,6 +662,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
     def _connect_signals(self) -> None:
+        self.chat_panel.set_stop_target_capture(self._capture_chat_stop_target)
         self.chat_panel.stop_requested.connect(self._on_chat_stop_requested)
         if self._speech_pipeline is not None:
             self._speech_pipeline.quiescence_changed.connect(self._refresh_chat_panel_state)
@@ -658,10 +674,10 @@ class MainWindow(QMainWindow):
                 self._on_speech_completed
             )
 
-    @Slot()
-    def _on_chat_stop_requested(self) -> None:
+    @Slot(object)
+    def _on_chat_stop_requested(self, target: object) -> None:
         try:
-            self.request_chat_stop()
+            self._request_exact_chat_stop(target)
         except Exception:
             # Existing owners retain mechanical stop/cleanup duties. Do not
             # retry a UI action or print a provider exception from a Qt slot.

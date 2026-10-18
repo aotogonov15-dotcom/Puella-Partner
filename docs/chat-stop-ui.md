@@ -6,13 +6,23 @@ ChatPanelの「停止」buttonは、現在のaccepted interactionだけを停止
 
 ## 接続と責任
 
+- UI: `MainWindow._capture_chat_stop_target()`が既存ownerのexact accepted identityを
+  読み取り、ChatPanelはnative UI変更より前にそのobjectを局所変数へ固定する。
+  `stop_requested(object)` → `_on_chat_stop_requested(target)` →
+  `_request_exact_chat_stop(target)`まで同じobjectを配送する。
+  配送時のcurrent参照は`is`による現在性の検証だけに使い、失効したtargetを最新requestへ
+  置き換えない。公開の引数なし`request_chat_stop()`もcaptureと同じexact配送へ合流する。
 - legacy: `MainWindow.request_chat_stop()` → 既存`_cancel_chat_record()`。
+  identityはcanonical `ActivationOwnedChatRequest` object。現在ownershipとの同一性、
+  recordのownershipと既存UI authorityを再確認する。Chat record回収後のSpeech停止も同じ
+  request objectを使う。
   Chat terminal回収後も現在のexact requestがSpeechを所有していれば、既存pipelineの
   `cancel_interaction()`へ接続する。成功済み本文は変更しない。
 - persistent: `InputAdmissionOwner.current_accepted(activation)`が、現在のexact selectionと
   activationに属するcanonical accepted inputを読み取りで返す。新しいheldを優先し、
   stopped recordを理由に古いrequestへ戻らない。draftは候補に含めない。
   MainWindowは現在性を再確認し、既存`PersistenceChatBridge.cancel(accepted)`へ渡す。
+  identityはcanonical `AcceptedInput` objectで、既存request/selection/fence bindingを保持する。
   Bridgeはexact Speech fence → Input stop → exact Speech cleanupの既存順序を維持する。
   最新acceptedへの参照はInput ownerの正式受理leafで更新し、元recordのretirement/
   未保存handoffで解放する。新応答が完了して旧providerだけが未帰還でも、旧requestへ戻らない。
@@ -126,3 +136,73 @@ legacy/persistent active TTS停止、initial/terminal保存待ち停止、UNKNOW
 別PID再開E2E。必要なら同じ専用TEMPと既存Windows verification Jobで再実行する。
 未解決は既知Qt native abortの根因、環境依存の3 SKIP、通し全件未実施と実backend未検証。
 実GPU/TTS/OpenAI requestは0/0/0、実Playbackも未使用。default persistenceはOFF、real worker拒否を維持した。
+
+## P1 再入修正（2026-10-19）
+
+原因は、停止buttonの`setEnabled(False)`で同期`EnabledChange`を配送した後に、
+引数なしsignalの受信側で最新requestを取り直していたこと。イベント中にBが正式受理されると、
+AへのクリックでBを停止していた。Astraの元probeと`stop-review-20261019`系ログは変更しない。
+
+修正はUI変更前のcapture、object付きsignal、配送時のexact現在性検証に限定した。
+失効したAへの操作はno-opになり、Bを停止しない。既存Chat/Input/Bridge/Core/Speechの
+semantic winner、保存責任、exact Speech fence → Input stop → Speech cleanup、
+WAV/source/Playback回収、Navigation/AppClose barrierは変更していない。
+default persistence OFF、実worker拒否とNative Worker保留branchも維持する。
+
+開始時のrepository/branch/HEADは指定どおり、tracked差分なし。
+base main/origin/mainは`2bba875431d71a0a612e8fb5cdebfd298c3afd7a`、
+開始HEADは`5856de1aa07bdeabec80f6c0c21e22c63e9fbc3d`。
+保護untrackedは`scripts/phase_d_prepare_local_manifest.py`だけで、SHA-256は
+`CB72D09DFCC8F69AD0EEBD0C559BCDE2BD473AA885E67A631B8B8CB9787F5604`。
+Native Worker保留branchは`1278bf7f7a8dd61453b483dec698794e6b3e1a09`。
+2026-10-17開発方針の前回添付はこの会話では利用できず、repository内でも独立文書は未確認。
+AGENTS.md、architectureと既存ADRに従った。推奨指定はGPT-6.1 Sol / Very High、
+実行Model/Effortの設定値は取得可能なmetadataになく未確認。開始共有7-day Usageは36%使用。
+
+恒久回帰は`tests/test_chat_stop_reentrancy.py`。
+legacy/persistentのB正式受理、イベント中Character/Conversation切替、同期再入、
+queued signal配送、失効identityの重複/空配送、AppClose中のno-opを検証する。
+既存の停止連打・遅延final・旧provider未帰還中の継続・Speech/保存回帰も再利用した。
+
+実行証拠はignored `outputs/stage-c-p2-correction/stop-p1-*`、
+pytest一時rootは`outputs/sp1*`。既存cache/ACLには触れず、subprocessのTEMP/TMPだけを
+新規`outputs/stop-p1-owned-temp`へ明示した。
+
+| run | 結果・意味 |
+|---|---|
+| `stop-p1-red-20261019` | 実装修正前に恒久回帰で2 FAIL。両経路ともBがUSER_CANCELLEDになるP1を再現。 |
+| `stop-p1-green-20261019` | 同じ2件＋既存停止UI 15件が17 PASS。 |
+| `stop-p1-reentry-20261019` | 4 PASS / 7 FAIL。追加テストの存在しない属性/enum参照。ログを保持。 |
+| `stop-p1-reentry2-20261019` | 10 PASS / 1 FAIL。AppClose latch直後の非同期進捗を停止済みと誤期待。shutdown直後の状態を採取し、click配送後も同じであることとBridge cancel未呼出しを検証する形へ修正。 |
+| `stop-p1-focused-20261019` | 64 PASS。Astraの36件・17件の同じ範囲と新規11件。UNKNOWN/FAILED/成功保存、Speech fence/cleanup、Qt EnabledChange、停止→継続→保存→終了→別PID再開を含む。 |
+| `stop-p1-related-20261019` | 対象ファイル名誤記によりexit 4、0件実行。ログを保持し、正しいパスで別runを実施。 |
+| `stop-p1-related2-20261019` | 804 PASS / 3 SKIP（230.01秒）。Widgets/MainWindow/Chat authority、Conversation/Speech lifecycle、Bridge/独立回帰、Product composition/実Qt exec/Readiness、Input/AppClose、Speech pipeline/cleanup、worker admission、WAV/Playback queueの17ファイル。既存junction 2件・hardlink 1件の権限制約によるSKIPを保持。 |
+
+最初のlauncher直接file実行は`ModuleNotFoundError: app`でJob作成前に終了した。
+以降は既存launcherを`python -B -m scripts.observe_worker_verification`で実行。
+上表の全Jobはroot物理帰還、Job active process 0、host errorなし、observation error 0。
+失敗を根拠なく環境要因とは分類しない。
+
+focused Fake E2Eではcreate PID 43700 → resume PID 39860で同じConversationを再開し、
+`CANCELLED, SUCCEEDED` → `CANCELLED, SUCCEEDED, SUCCEEDED`を確認した。
+両processでworkers帰還・Storage close・Qt破棄を確認。focused/relatedはrun単位の件数であり、
+重複を除いたcoverage件数ではない。終了確認時の共有7-day Usageは37%使用で、
+開始36%との差をTask単独の消費量とは断定しない。
+
+過去のFAIL、Astra probe初回setup ERROR、Qt native abortの根因UNKNOWN、3 SKIP、
+全件未実行の事実は維持する。今回も通し全件はNOT RUN。実GPU/TTS/OpenAIは0/0/0、
+実Playbackも未使用。実ユーザーDB/HKCU、モデル/notice/cache/ACL、upstreamは変更していない。
+
+### Focused Astra Review Handoff
+
+判定: 再レビュー提出可。自己確認で未解決の新規blocking findingなし。
+独立再レビューとmain統合は本Taskでは実施していない。
+
+- 確認箇所: captureが`setEnabled(False)`より先であること、object付きsignalからexact配送まで
+  同一identityを使うこと、旧targetの失効時にBへ取り直さずno-opになること。
+- legacyはcanonical request objectとrecord/UI authority、persistentはcanonical accepted objectと
+  selection/bindingの現在性を既存ownerで確認する。Chat回収後のSpeech停止も確認対象。
+- 必要な回帰: 新規11件、Astraが確認した従来36件・17件、Fake別PID再開E2E。
+  これらは今回focused 64 PASS。周辺は上表の804 PASS / 3 SKIPで確認済み。
+- 未解決: 過去Qt native abortの根因、既存3 SKIP、通し全件未実施、実backend未検証。
+  保護manifestをstageせず、Native Worker保留branch、main/origin/main、remote設定を維持する。
