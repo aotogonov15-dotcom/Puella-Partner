@@ -51,7 +51,10 @@ from test_main import make_profile
 from test_product_composition import Provider
 
 
-def run(mode, directory):
+def run(mode, directory, exit_order="natural", quit_fault="normal"):
+    assert exit_order in ("natural", "storage_first", "source_first")
+    assert quit_fault in ("normal", "early_quit")
+    assert mode == "journey_resume" or (exit_order == "natural" and quit_fault == "normal")
     journey = mode in ("journey_create", "journey_resume")
     creating = mode in ("repeat", "journey_create")
     app = QApplication([])
@@ -106,6 +109,18 @@ def run(mode, directory):
         storage._StorageThread.start = storage_start
 
     store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
+    storage_close_entered, storage_close_release = Event(), Event()
+    close_store = store.close
+
+    def gated_store_close():
+        # The existing participant's close-job thread owns this call. Hold its
+        # entry before SQLite/QThread close, without changing any product state.
+        if mode == "journey_resume" and exit_order == "source_first":
+            storage_close_entered.set()
+            assert storage_close_release.wait(15), "isolated Storage close gate not released"
+        return close_store()
+
+    store.close = gated_store_close
     voice = mode in ("repeat", "resume") or journey
     tts_options = TtsFakeWorkerLaunch.contract_tests().tts_options() if voice else {}
     tts = TtsService(output_dir=directory / "wav", parent=app, **tts_options)
@@ -201,11 +216,37 @@ def run(mode, directory):
     tts.generation_request_accepted.connect(accepted_speech)
     tts.shutdown_finished.connect(lambda: out.update(
         fake_process_returned=tts._process.state() == tts._process.ProcessState.NotRunning))
-    about = []
-    app.aboutToQuit.connect(lambda: about.append(dict(disposed=root.qt_disposed,
-        storage_closed=store.observe().physically_closed, tts_quiet=tts.is_quiescent(),
-        wav_closed=tts.owned_wav_registry_closed, player_quiet=player.is_quiescent(),
-        sessions_retired=all(s.runtime_retirement_complete for s in journey_sessions))))
+    about, quit_attempts = [], []
+    pipeline, queue = window.speech_pipeline, window.audio_playback_queue
+
+    def quit_checks():
+        # Product owner evidence at the actual quit boundary, independent of
+        # the outer verification Job's later process containment/return.
+        return dict(disposed=root.qt_disposed,
+            storage_closed=store.observe().physically_closed,
+            settings_closed=startup.settings_worker.physically_closed,
+            persistence_settled=close._persistence.observe().settled,
+            chat_quiet=window.chat_quiescent, pipeline_quiet=pipeline.is_quiescent(),
+            queue_quiet=queue.is_quiescent(), tts_quiet=tts.is_quiescent(),
+            wav_closed=tts.owned_wav_registry_closed,
+            wav_released=not tts.has_owned_wav_registry or not tts.owned_wavs.pending_responsibility_keys,
+            wav_deleted=all(not result.output_path.exists() for result in results),
+            player_quiet=player.is_quiescent(), activation_retired=orchestrator.shutdown_cleanup_complete,
+            sessions_retired=all(s.runtime_retirement_complete for s in journey_sessions),
+            natives_disposed=all(not isValid(native) for native in natives.values()))
+
+    real_quit = app.quit
+
+    def checked_quit():
+        checks = quit_checks()
+        accepted = all(checks.values())
+        quit_attempts.append(dict(accepted=accepted, checks=checks))
+        assert accepted, "quit attempted before all product obligations settled"
+        real_quit()
+
+    app.quit = checked_quit
+    app.aboutToQuit.connect(lambda: about.append(quit_checks()))
+    normal_request_quit = close._request_persistence_quit
     gc_stop = Event()
     gc_counts = []
 
@@ -227,6 +268,8 @@ def run(mode, directory):
     journey_sessions = []
     conversations = {}
     release_ticks = 0
+    order_ticks = 0
+    close_observations = []
 
     def select_voice(character_id):
         menu = next((action.menu() for action in window.menuBar().actions() if action.text() == "キャラクター"), None)
@@ -259,11 +302,38 @@ def run(mode, directory):
 
     def held_source_ready():
         return mode == "journey_resume" and sent in (1, 3) and backends[-1].release_requested
+
+    def assert_not_quit():
+        assert close.is_closing and not about and not quit_attempts
+        assert not root.qt_disposed and isValid(window)
+
+    def release_media():
+        native = next(b for b in backends if isValid(b) and b.hold_release and b.release_requested)
+        native.hold_release = False
+        QObject.deleteLater(native)
+
+    def observe_close():
+        observation = close._persistence.observe()
+        facts = dict(storage_closed=store.observe().physically_closed,
+            close_jobs_pending=observation.pending_close_jobs,
+            source_pending=not player.is_quiescent(),
+            wav_pending=bool(tts.owned_wavs.pending_responsibility_keys),
+            quit_observed=bool(about), disposed=root.qt_disposed)
+        close_observations.append(facts)
+        return facts
+
+    def inject_early_quit():
+        if quit_fault == "early_quit":
+            # Deliberate AppClose regression: bypass its final owner barrier.
+            # checked_quit must reject it; callback_error restores the method
+            # and releases only fake gates for normal product-owned cleanup.
+            close._request_persistence_quit = app.quit
+            close._request_persistence_quit()
     timer = QTimer(app)
     timer.setInterval(5)
 
     def tick():
-        nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected, release_ticks
+        nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected, release_ticks, order_ticks
         now = perf_counter()
         max_gap = max(max_gap, now - last_tick)
         last_tick = now
@@ -412,19 +482,43 @@ def run(mode, directory):
             assert_source_held()
             release_ticks += 1
             if stage == "close_release":
-                assert close.is_closing and not store.observe().physically_closed
+                assert_not_quit()
                 assert not tts.owned_wav_registry_closed
                 out["close_waited_for_source"] = True
+                facts = observe_close()
+                if exit_order == "storage_first":
+                    if not facts["storage_closed"] or facts["close_jobs_pending"]:
+                        return
+                    order_ticks += 1
+                    if order_ticks < 5:
+                        return
+                    out["storage_first_accepted"] = True
+                    inject_early_quit()
+                elif exit_order == "source_first" and not storage_close_entered.is_set():
+                    return
             else:
                 assert not startup.sending_ready and not window.send_button.isEnabled()
                 out["switch_waited_for_source"] = True
-            if release_ticks == 5:
+            if release_ticks >= 5:
                 out[stage + "_ticks"] = release_ticks
                 release_ticks = 0
-                native = next(b for b in backends if isValid(b) and b.hold_release and b.release_requested)
-                native.hold_release = False
-                QObject.deleteLater(native)
-                stage = "closing" if stage == "close_release" else "selecting"
+                release_media()
+                stage = ("storage_release" if stage == "close_release" and exit_order == "source_first"
+                    else "closing" if stage == "close_release" else "selecting")
+        elif stage == "storage_release":
+            assert_not_quit()
+            facts = observe_close()
+            assert storage_close_entered.is_set() and not facts["storage_closed"]
+            assert facts["close_jobs_pending"] and not close._persistence.observe().settled
+            if (not facts["source_pending"] and not facts["wav_pending"] and pipeline.is_quiescent()
+                    and tts.is_quiescent() and all(not result.output_path.exists() for result in results)):
+                order_ticks += 1
+                if order_ticks == 5:
+                    out["source_first_accepted"] = True
+                    out["storage_wait_ticks"] = order_ticks
+                    inject_early_quit()
+                    storage_close_release.set()
+                    stage = "closing"
         elif stage == "settings" and not startup._jobs:
             window.grab().save(str(directory / f"readiness-{mode}.png"))
             stage = "closing"
@@ -439,6 +533,8 @@ def run(mode, directory):
         out["callback_errors"].append(kind.__name__)
         sys.__excepthook__(kind, error, traceback)
         timer.stop()
+        close._request_persistence_quit = normal_request_quit
+        storage_close_release.set()
         for native in backends:
             if isValid(native) and native.hold_release:
                 native.hold_release = False
@@ -470,6 +566,7 @@ def run(mode, directory):
         provider_calls=len(provider.calls), speech_requests=len(speech), playback_starts=len(playback),
         gc_collections=len(gc_counts), max_gui_tick_gap_ms=max_gap * 1000,
         submit_call_ms=[value * 1000 for value in send_times], about_to_quit=about,
+        quit_attempts=quit_attempts, exit_order=exit_order, close_observations=close_observations,
         wav_pending=list(tts.owned_wavs.pending_responsibility_keys) if tts.has_owned_wav_registry else [],
         wav_registry_closed=tts.owned_wav_registry_closed,
         generated_wavs_deleted=all(not result.output_path.exists() for result in results),
@@ -488,4 +585,4 @@ def run(mode, directory):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    run(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])

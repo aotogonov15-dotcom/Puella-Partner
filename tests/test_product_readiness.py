@@ -8,9 +8,9 @@ import sys
 import pytest
 
 
-def probe(mode, directory):
+def probe(mode, directory, exit_order="natural", quit_fault="normal"):
     result = subprocess.run([sys.executable, "-X", "faulthandler",
-        str(Path(__file__).with_name("product_readiness_probe.py")), mode, str(directory)],
+        str(Path(__file__).with_name("product_readiness_probe.py")), mode, str(directory), exit_order, quit_fault],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     (directory / f"{mode}-stdout.log").write_text(result.stdout, encoding="utf-8")
     (directory / f"{mode}-stderr.log").write_text(result.stderr, encoding="utf-8")
@@ -21,11 +21,19 @@ def probe(mode, directory):
 def assert_closed(out):
     assert "watchdog" not in out, out
     assert out["callback_errors"] == [], out
+    assert len(out["quit_attempts"]) == 1, out
+    assert_ownership_settled(out)
+
+
+def assert_ownership_settled(out):
+    assert "watchdog" not in out, out
     assert out["event_loop_return"] == 0
     assert out["qt_disposed"] and out["storage_closed"] and out["workers_returned"]
     assert all(not value for value in out["valid"].values())
     assert {thread for name, thread in out["destroyed"]} == {out["gui_thread"]}
     assert out["gc_collections"] > 0
+    assert len(out["about_to_quit"]) == 1 and all(out["about_to_quit"][0].values()), out
+    assert out["quit_attempts"][-1]["accepted"] and all(out["quit_attempts"][-1]["checks"].values()), out
 
 
 @pytest.mark.parametrize("mode", ["settings_start_fail", "settings_return_loss"])
@@ -79,11 +87,12 @@ def test_repeated_chat_speech_save_user_close_restart_context_with_worker_gc(tmp
     assert resumed["checkpoints"][0]["context_pairs"] == 3
 
 
-def test_full_fake_journey_restart_character_switch_and_return_to_original_main(tmp_path):
+@pytest.mark.parametrize("exit_order", ["natural", "storage_first", "source_first"])
+def test_full_fake_journey_restart_character_switch_and_return_to_original_main(tmp_path, exit_order):
     directory = tmp_path / "journey"
     created = probe("journey_create", directory)
     assert_closed(created)
-    resumed = probe("journey_resume", directory)
+    resumed = probe("journey_resume", directory, exit_order)
     assert_closed(resumed)
     assert created["pid"] != resumed["pid"]
     for out in (created, resumed):
@@ -109,4 +118,35 @@ def test_full_fake_journey_restart_character_switch_and_return_to_original_main(
     assert len({(c["worker"], c["runtime"]) for c in checkpoints}) == 3
     assert resumed["old_callbacks_fenced"] == 2 and resumed["switch_waited_for_source"]
     assert resumed["close_waited_for_source"]
-    assert resumed["switch_release_ticks"] == resumed["close_release_ticks"] == 5
+    assert resumed["switch_release_ticks"] == 5 and resumed["close_release_ticks"] >= 5
+    if exit_order == "storage_first":
+        assert resumed["storage_first_accepted"]
+        assert sum(c["storage_closed"] and not c["close_jobs_pending"]
+            and c["source_pending"] and c["wav_pending"] for c in resumed["close_observations"]) >= 5
+    elif exit_order == "source_first":
+        assert resumed["source_first_accepted"] and resumed["storage_wait_ticks"] == 5
+        assert sum(not c["storage_closed"] and c["close_jobs_pending"]
+            and not c["source_pending"] and not c["wav_pending"] for c in resumed["close_observations"]) >= 5
+    assert all(not c["quit_observed"] and not c["disposed"] for c in resumed["close_observations"])
+
+
+@pytest.mark.parametrize("exit_order", ["storage_first", "source_first"])
+def test_quit_oracle_detects_early_app_close_regression_and_recovers(tmp_path, exit_order):
+    directory = tmp_path / "j"
+    assert_closed(probe("journey_create", directory))
+    out = probe("journey_resume", directory, exit_order, "early_quit")
+    assert out["callback_errors"] == ["AssertionError"]
+    with pytest.raises(AssertionError):
+        assert_closed(out)  # The same normal-E2E oracle must reject this run.
+    assert len(out["quit_attempts"]) == 2
+    rejected = out["quit_attempts"][0]
+    assert not rejected["accepted"] and not rejected["checks"]["disposed"]
+    if exit_order == "storage_first":
+        assert out["storage_first_accepted"]
+        assert rejected["checks"]["storage_closed"] and rejected["checks"]["persistence_settled"]
+        assert not rejected["checks"]["player_quiet"] and not rejected["checks"]["wav_released"]
+    else:
+        assert out["source_first_accepted"]
+        assert not rejected["checks"]["storage_closed"] and not rejected["checks"]["persistence_settled"]
+        assert rejected["checks"]["player_quiet"] and rejected["checks"]["wav_released"]
+    assert_ownership_settled(out)  # Normal AppClose recovered after oracle rejection.

@@ -138,6 +138,50 @@ Fakeの一連E2E成立を、実LLM/TTSの製品READYやdefault切替承認とし
 Astra Highの独立レビューではメニューwrapperの寿命、実UI入口、A/Bの保存identityと元context、
 旧callbackの再入、media/WAV保留中の切替・quit拒否を実コードと回帰から確認すること。
 
+### Exit-order P2 follow-up
+
+Astra独立レビューはREQUEST_CHANGES。独立focusedの10 PASS / 1 FAILは、旧probeの
+`close.is_closing and not store.observe().physically_closed`がStorage先行closeを拒否したもの。
+ADR-0002とarchitectureの終了契約では、Storage closeとWAV/source回収は独立したbarrierであり、
+Storage完了だけではquitできない。製品のStorage/AppClose policyに変更は加えていない。
+
+probeの終了待機を次の観測へ修正した。
+
+- 自然順序を許容し、Storageの完了/未完と独立して、close開始済み・quit未発生・Window保持・
+  exact source/WAV責任保持を確認する。
+- Storage先行では、既存participantのclose-job帰還とStorage physical closeを観測した後も、
+  source/WAV保留中の5 GUI tickでquitしないことを確認する。
+- WAV/source先行では、同じclose-job threadのStore.close entryだけをEventで保留する。
+  source/WAVの実回収後もStorage/close-job未完の5 GUI tickでquitせず、gate解放後に正常終了する。
+  ownerの状態を直接書き換えず、固定sleepや既存timeoutの延長を使用しない。
+- 実`app.quit()`呼出し直前と`aboutToQuit`で、Storage/Settings、保存participant、Chat、Speech、
+  queue/player、TTS/Session/activation、WAV/registry、GUI native破棄の完了を別途確認する。
+  外側Jobのroot帰還/active=0は隔離回収の証拠であり、この内部終了証拠の代用にしない。
+- negative controlはAppCloseの最終barrierを無条件quitへ置換し、各pending状態で呼び出す。
+  同じquit assertionと正常E2E oracleがこの退行を拒否することを確認する。
+  失敗snapshot/callback errorを保持したまま、Fake gateと元methodを戻し、既存AppCloseで回収する。
+  回収後の正常quitを、退行側の早期quit成功として数えない。
+
+自然/Storage先行/WAV先行の各ケースで、同じ別process再開・A→B→A E2E、3/0/4 pair context、
+Conversation identity/本文分離、旧callback拒否の検証を継続する。記録は専用のignored
+`outputs/pe2p2/`、短い一時rootは`outputs/p2-*`に分離した。
+修正前assertionの決定的再現は期待したFAILを捕捉し、通常AppCloseで回収した診断であり、
+修正前E2EのPASSとして扱わない。初回修正後focusedは15 PASS（52.38秒）、Job active=0。
+最終候補はfocused matrixを含む関連回帰619 PASS（183.95秒）。Storage/AppClose、Input終了、
+実Qt寿命、Speech/WAV/Playback、TTS shutdown frame、executor帰還を検証した。
+両runともroot物理帰還、Job active=0、host/観測エラー0。source/WAV pendingとStorage pendingの
+negative controlは各1ケースで拒否snapshotを保持し、その後の通常AppClose回収を別に確認した。
+
+Astra High向けfocused再レビューhandoff: P2修正候補として提出可。自己レビューで新規blockingは未検出。
+`test_full_fake_journey_restart_character_switch_and_return_to_original_main`の3順序と
+`test_quit_oracle_detects_early_app_close_regression_and_recovers`の2退行注入を重点確認すること。
+Storage close-job帰還とsource/WAV未完の独立性、実quit境界のowner証拠、拒否後回収と外側Jobの区別を
+確認する。製品code/終了policyの変更はない。全件通し・旧音声batch全面再実行は未実施。
+
+以前の音声batch 1,465 PASS / 1 FAIL、Astra独立10 PASS / 1 FAIL、長いtemp pathの
+manifest作成失敗/watchdog、旧Qt native abort/TIMEOUTなどの記録は保持する。
+今回のfocused/分割回帰で過去FAILを消さず、連続全件PASSや実LLM/TTS READYへ昇格しない。
+
 ## Qt native abort の評価
 
 過去の `outputs/pytest-full-qt-diagnostic.log` では `Fatal Python error: Aborted` と access violation があり、
