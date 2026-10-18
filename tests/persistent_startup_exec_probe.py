@@ -24,7 +24,7 @@ from app.models.conversation_create import AttemptDurability, CreateConversation
 from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceProfile
 from app.services.audio_player import AudioPlayer
 from app.services.conversation_store import ConversationStore
-from app.services.tts_service import TtsService
+from app.services.tts_service import TtsService, TtsFakeWorkerLaunch
 from app.services.user_settings import ConversationRef, StartupDestination
 from app.services.openai_chat_service import OpenAIChatResult
 from app.models.chat_timing import ChatTimingMetrics
@@ -49,8 +49,7 @@ def run(mode, directory, settings_path=None, gate=False):
     directory.mkdir(exist_ok=True)
     store = ConversationStore(app_root=directory / "PuellaPartner")
     voice_mode = mode == "voice_switch"
-    tts_options = dict(tts_root=ROOT, python_executable=Path(sys.executable),
-        worker_arguments=[str(ROOT / "tests/fixtures/fake_tts_worker.py")],
+    tts_options = dict(**TtsFakeWorkerLaunch.contract_tests().tts_options(),
         start_timeout_ms=10000, generation_timeout_ms=10000) if voice_mode else {}
     tts = TtsService(output_dir=directory / "wav", parent=app, **tts_options)
     player = AudioPlayer(audio_output=QObject(), parent=app)

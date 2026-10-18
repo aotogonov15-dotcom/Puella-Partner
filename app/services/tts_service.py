@@ -7,6 +7,7 @@ import logging
 import ntpath
 import os
 import re
+import sys
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -64,6 +65,52 @@ _REFERENCE_PREPROCESSING_DEFAULTS: dict[str, object] = {
 
 logger = logging.getLogger(__name__)
 _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+WORKER_ADMISSION_CODE = "worker_not_admitted"
+WORKER_ADMISSION_MESSAGE = "実TTS workerは未承認のため起動できません。テキストのみで利用できます。"
+
+
+@dataclass(frozen=True, slots=True)
+class TtsFakeWorkerLaunch:
+    """Code-only recipes for the two existing first-party, stdlib-only Fakes.
+
+    No recipe accepts an interpreter, entrypoint, or arbitrary command. Merely
+    supplying matching arguments/environment to TtsService is not admission.
+    Repository source and the running interpreter remain trusted dependencies;
+    this is not a sandbox for hostile Python code or filesystem replacement.
+    """
+
+    kind: str
+    root: Path | None = None
+    environment: tuple[tuple[str, str], ...] | None = None
+
+    @classmethod
+    def contract_tests(cls) -> TtsFakeWorkerLaunch:
+        return cls("contract_tests")
+
+    @classmethod
+    def isolated_smoke(cls, root: Path, environment: Mapping[str, str]) -> TtsFakeWorkerLaunch:
+        return cls("isolated_smoke", root.resolve(), tuple(sorted(environment.items())))
+
+    def tts_options(self) -> dict[str, Any]:
+        if self.kind == "contract_tests" and self.root is None and self.environment is None:
+            source = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
+            cwd = PROJECT_ROOT
+            arguments = ["-I", "-B", "-S", str(source)]
+            environment = None
+        elif self.kind == "isolated_smoke" and self.root is not None and self.environment is not None:
+            if not self.root.is_absolute():
+                raise ValueError("absolute isolated root required")
+            source = PROJECT_ROOT / "app" / "smoke" / "worker_bootstrap.py"
+            cwd = self.root / "worker"
+            arguments = ["-I", "-B", "-S", str(source), "--fake", str(self.root)]
+            environment = dict(self.environment)
+        else:
+            raise ValueError("unknown Fake launch recipe")
+        if not source.is_file():
+            raise ValueError("first-party Fake source unavailable")
+        return dict(tts_root=cwd, python_executable=Path(sys.executable).resolve(),
+                    worker_arguments=arguments, worker_cwd=cwd,
+                    worker_environment=environment, fake_worker_launch=self)
 
 
 @dataclass(frozen=True)
@@ -1027,6 +1074,7 @@ class TtsService(QObject):
         worker_arguments: list[str] | None = None,
         worker_environment: dict[str, str] | None = None,
         worker_cwd: Path | str | None = None,
+        fake_worker_launch: TtsFakeWorkerLaunch | None = None,
         generation_timeout_ms: int | None = None,
         preload_timeout_ms: int | None = None,
         start_timeout_ms: int = DEFAULT_START_TIMEOUT_MS,
@@ -1053,6 +1101,7 @@ class TtsService(QObject):
         self._worker_arguments = worker_arguments or ["-m", "irodori_tts.local_worker"]
         self._worker_environment = None if worker_environment is None else dict(worker_environment)
         self._worker_cwd = None if worker_cwd is None else Path(worker_cwd)
+        self._fake_worker_launch = fake_worker_launch
         self._generation_timeout_ms = self._resolve_generation_timeout(
             generation_timeout_ms
         )
@@ -1510,6 +1559,73 @@ class TtsService(QObject):
             )
         )
 
+    def _worker_launch_admitted(self, process: QProcess | None = None) -> bool:
+        """Fresh, fail-closed check; never cache a positive launch verdict."""
+
+        try:
+            recipe = self._fake_worker_launch
+            if type(recipe) is not TtsFakeWorkerLaunch:
+                return False
+            if type(self._worker_arguments) is not list or any(
+                type(argument) is not str for argument in self._worker_arguments
+            ):
+                return False
+            expected = recipe.tts_options()
+            if not (
+                self._tts_root == expected["tts_root"]
+                and self._python_executable == expected["python_executable"]
+                and self._worker_arguments == expected["worker_arguments"]
+                and self._worker_cwd == expected["worker_cwd"]
+                and self._worker_environment == expected["worker_environment"]
+            ):
+                return False
+            return process is None or (
+                process.program() == str(expected["python_executable"])
+                and process.arguments() == expected["worker_arguments"]
+                and process.workingDirectory() == str(expected["worker_cwd"])
+                and (expected["worker_environment"] is None or {
+                    key: process.processEnvironment().value(key)
+                    for key in process.processEnvironment().keys()
+                } == expected["worker_environment"])
+            )
+        except Exception:
+            # Never expose exception values, paths, or environment to the UI.
+            return False
+
+    def _admit_worker_request(self, request: _QueuedRequest) -> bool:
+        # Preserve the established path failure codes for explicit Fake callers.
+        # These are read-only checks, and can only reject, never grant admission.
+        try:
+            path_failure = None
+            if type(self._fake_worker_launch) is TtsFakeWorkerLaunch:
+                if not self._tts_root.is_dir():
+                    path_failure = ("tts_root_not_found", "Irodori-TTS repositoryが見つかりません。")
+                elif not self._python_executable.is_file():
+                    path_failure = ("executable_not_found", "Irodori-TTS用Python executableが見つかりません。")
+        except Exception:
+            self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                               stage="worker_admission", reason="real_worker_disabled")
+            return False
+        if path_failure is not None:
+            self._emit_failure(request, *path_failure)
+            return False
+        if self._worker_launch_admitted():
+            return True
+        self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                           stage="worker_admission", reason="real_worker_disabled")
+        return False
+
+    def _admit_worker_dispatch(self, process: QProcess | None = None) -> bool:
+        if self._worker_launch_admitted(process):
+            return True
+        worker = self._current_worker
+        if worker is not None and worker.process_start_committed and not worker.authoritatively_finalized:
+            # Preserve the live generation/writer's exact cleanup responsibility.
+            self._fail_and_force_stop(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
+        else:
+            self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
+        return False
+
     def preload(
         self,
         reference_audio: Path | str | None = None,
@@ -1567,6 +1683,16 @@ class TtsService(QObject):
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
             )
+            return request_id
+        request = _QueuedPreloadRequest(
+            request_id=request_id,
+            reference_audio=resolved_reference,
+            character_session_mode=character_session_mode,
+            lifecycle_owner_id=lifecycle_owner_id,
+            work_admission=work_admission,
+            activation_context=activation_context,
+        )
+        if not self._admit_worker_request(request):
             return request_id
         pending_negotiation = self._pending_capability_negotiation(
             self._current_worker
@@ -2265,6 +2391,16 @@ class TtsService(QObject):
                 or (context is not None and not context.conversation_current())
             ):
                 return False
+            if boundary in {"process-start", "wire-send"} and not self._worker_launch_admitted(
+                self._process if boundary == "process-start" else None
+            ):
+                return False
+            if (
+                not self._accepts_new_requests
+                or request.terminal_kind is not None
+                or (context is not None and not context.admission.is_open)
+            ):
+                return False
             if context is None:
                 authority = request.legacy_start_authority
                 committed = bool(
@@ -2433,6 +2569,8 @@ class TtsService(QObject):
                 "音声生成serviceは終了処理中です。",
             )
             return request_id
+        if not self._admit_worker_request(request):
+            return request_id
         if not self._request_admission_open(request):
             self._emit_failure(
                 request,
@@ -2548,6 +2686,8 @@ class TtsService(QObject):
                 "service_shutting_down",
                 "音声生成serviceは終了処理中です。",
             )
+            return request_id
+        if not self._admit_worker_request(request):
             return request_id
         if not self._request_admission_open(request):
             self._emit_failure(
@@ -2802,6 +2942,8 @@ class TtsService(QObject):
             )
             return request_id
 
+        if not self._admit_worker_request(request):
+            return request_id
         self._activate_reference(reference_snapshot)
         request.reference_epoch = self._reference_epoch
         request.source_generation = self._source_generation
@@ -3509,6 +3651,8 @@ class TtsService(QObject):
             return DEFAULT_GENERATION_TIMEOUT_MS
 
     def _ensure_output_directory(self, request: _QueuedRequest) -> bool:
+        if not self._admit_worker_request(request):
+            return False
         try:
             self._output_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -3570,6 +3714,8 @@ class TtsService(QObject):
         if not self._can_dispatch():
             return
         if self._active is not None or not self._queue:
+            return
+        if not self._admit_worker_dispatch():
             return
 
         state = self._process.state()
@@ -3637,6 +3783,8 @@ class TtsService(QObject):
         )
 
     def _start_process(self) -> None:
+        if not self._admit_worker_dispatch():
+            return
         if not self._tts_root.is_dir():
             self._fail_all(
                 "tts_root_not_found",
@@ -3677,6 +3825,8 @@ class TtsService(QObject):
             eligible_requests[0] if eligible_requests else None,
         )
         if startup_request is None:
+            return
+        if not self._admit_worker_dispatch():
             return
         if not self._try_commit_request_start(startup_request, "worker-allocation"):
             self._cancel_revoked_requests()
@@ -3730,10 +3880,14 @@ class TtsService(QObject):
                     reason="worker_allocation_rejected",
                 )
                 return
+        if not self._admit_worker_dispatch(process):
+            self._finalize_denied_worker_start(worker)
+            return
         worker.start_timer.start(self._start_timeout_ms)
         # The successful exact-authority check records this worker's committed
         # start handoff before a reentrant observer can retire the generation.
         if not self._try_commit_request_start(startup_request, "process-start"):
+            self._admit_worker_dispatch(process)
             self._finalize_denied_worker_start(worker)
             self._cancel_revoked_requests()
             if self._queue and not self._closing:
@@ -4495,6 +4649,8 @@ class TtsService(QObject):
         worker = self._current_worker
         if request is None or worker is None:
             return
+        if not self._admit_worker_dispatch():
+            return
         if isinstance(request, (_QueuedPrepareVoiceRequest, _QueuedGenerationRequest)):
             # The request carries the source observed before payload assembly
             # and every callback-capable wire-send preparation.
@@ -4702,6 +4858,8 @@ class TtsService(QObject):
 
         # Final exact start commit: keep the following write callback-free.
         if not self._try_commit_request_start(request, "wire-send"):
+            if not self._admit_worker_dispatch():
+                return
             self._active = None
             self._terminalize_frozen_cancellations(
                 (request,),

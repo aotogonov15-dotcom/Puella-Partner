@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 from threading import Event, Thread
 
 from PySide6.QtCore import QProcess
@@ -18,6 +17,7 @@ from app.services.app_close_coordinator import AppCloseCoordinator, AppCloseStat
 from app.services.character_activation_coordinator import CharacterActivationCoordinator
 from app.services.tts_service import (
     ActivationOwnedTtsRequestContext,
+    TtsFakeWorkerLaunch,
     TtsService,
     _QueuedPreloadRequest,
     _WorkerGenerationRecord,
@@ -59,10 +59,14 @@ def _rig(
     queue = FakeOwner("queue", "accepts_new_items", order)
     player = FakeOwner("player", "accepts_new_playback", order)
     service = TtsService(
-        tts_root=Path(__file__).resolve().parents[1],
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "tts",
     )
+    # The matrix exercises the commit directly, with an inert synthetic worker.
+    # Supply the same fixed Fake configuration as the real start preparation.
+    service._process.setProgram(str(service._python_executable))
+    service._process.setArguments(service._worker_arguments)
+    service._process.setWorkingDirectory(str(service._worker_cwd))
     service.install_product_speech_start_gate(gate)
     scheduler = ManualScheduler()
     close = AppCloseCoordinator(

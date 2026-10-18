@@ -56,9 +56,13 @@ Phase C以降の音声product設定は、キャラクター側の`voice_profile_
 
 新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。音声Session準備に失敗した場合はREADYへ進まず、メニューから再選択できます。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
 
-既定では、隣接する`../Irodori-TTS` repositoryと、その`.venv/Scripts/python.exe`を使用します。別の場所を使う場合は`IRODORI_TTS_ROOT`と`IRODORI_TTS_PYTHON`で上書きできます。生成timeoutは`IRODORI_TTS_TIMEOUT_SECONDS`で変更できます。
+現在、通常製品の実TTS workerは[起動前admission](docs/product-tts-admission.md)で拒否されます。
+音声キャラクターの準備は失敗として表示され、「テキストのみ」を選ぶと会話できます。
+隣接する`../Irodori-TTS`、`IRODORI_TTS_ROOT`／`IRODORI_TTS_PYTHON`、任意のworker引数だけで
+この拒否を解除することはできません。既存の明示Fake検証経路は維持します。
 
-実modelを使った手動確認は、private参照音声を配置したうえで`uv run python -m scripts.manual_tts_smoke`を実行します。既定ではpreload後に生成し、比較用のcold generateは`--no-preload`、同一workerでの繰り返しは`--repeat 2`で確認できます。
+`scripts.manual_tts_smoke`も同じTtsServiceの拒否を受けます。実modelでの手動確認と実worker有効化には、
+未解決の許諾・安全条件の解決、独立レビュー、別のユーザー承認が必要です。
 
 TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_complete`、`speech_chunk_request`、`speech_chunk_ready`、`speech_playback_start`で処理を相関できます。`user_submit_to_first_playback` / `user_submit_to_first_playback_ms`はユーザー送信から最初の実playback startedまでをinteractionごとに一度だけ記録します。`final_playback_complete` / `final_playback_completed_at`は、正常完了した最後のchunkのlogical EndOfMedia時刻であり、TTS生成完了やqueue投入時刻でも、物理source解放時刻でもありません。`app_tts_elapsed`はPartnerがTTS requestを受け付けてから成功responseを確定するまでのwall time、`worker_generation_seconds`はIrodori-TTS workerが報告する生成処理時間です。
 

@@ -190,7 +190,6 @@ def test_e4_voice_setup_uses_general_admission_before_speech_readiness(
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-FAKE_WORKER = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
 TEST_OPERATION_TIMEOUT_MS = 10_000
 TEST_WAIT_TIMEOUT_SECONDS = 15.0
 TEST_STRESS_WAIT_TIMEOUT_SECONDS = 30.0
@@ -362,11 +361,10 @@ def service_factory(qapp: QApplication, tmp_path: Path):
     services: list[TtsService] = []
 
     def make(**overrides: object) -> TtsService:
+        from app.services.tts_service import TtsFakeWorkerLaunch
         options: dict[str, object] = {
-            "tts_root": PROJECT_ROOT,
-            "python_executable": Path(sys.executable),
+            **TtsFakeWorkerLaunch.contract_tests().tts_options(),
             "output_dir": tmp_path / f"outputs-{len(services)}",
-            "worker_arguments": [str(FAKE_WORKER)],
             "generation_timeout_ms": TEST_OPERATION_TIMEOUT_MS,
             "start_timeout_ms": TEST_OPERATION_TIMEOUT_MS,
             "shutdown_timeout_ms": 1_000,

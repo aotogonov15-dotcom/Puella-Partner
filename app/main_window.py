@@ -14,7 +14,7 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
 from shiboken6 import isValid
 
-from app.models.character_activation import ActivationId
+from app.models.character_activation import ActivationId, FailedSnapshot
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.character_profile import CharacterProfile
 from app.models.chat_submission import ChatSubmission
@@ -41,7 +41,7 @@ from app.services.character_activation_coordinator import (
 )
 from app.services.openai_chat_service import OpenAIChatService
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
-from app.services.tts_service import TtsService
+from app.services.tts_service import TtsService, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
 from app.widgets.chat_panel import ChatPanel
 from app.workers.chat_worker import (
@@ -657,6 +657,19 @@ class MainWindow(QMainWindow):
                     record.worker.request_stop()
         self._cancel_unauthorized_chat_requests()
         self._refresh_chat_panel_state()
+
+        # Cleanup/Speech notifications above can synchronously select another
+        # character. Project only the coordinator's fresh exact failure.
+        snapshot = self._activation_coordinator.snapshot
+        previous = getattr(self, "_tts_admission_status_message", None)
+        if isinstance(snapshot, FailedSnapshot) and snapshot.failure.error.code == WORKER_ADMISSION_CODE:
+            message = f"{snapshot.failure.target.display_name}: {WORKER_ADMISSION_MESSAGE}"
+            self._tts_admission_status_message = message
+            self.statusBar().showMessage(message)
+        elif previous is not None:
+            self._tts_admission_status_message = None
+            if self.statusBar().currentMessage() == previous:
+                self.statusBar().clearMessage()
 
     def _cancel_unauthorized_chat_requests(self) -> None:
         for record in tuple(self._chat_records.values()):

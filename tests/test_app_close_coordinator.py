@@ -56,13 +56,12 @@ from app.services.tts_service import (
     TtsRuntimeLost,
     TtsRuntimeRetired,
     TtsService,
+    TtsFakeWorkerLaunch,
 )
 from app.services.voice_profile_loader import VoiceProfileLoader
 from test_assistant_speech_pipeline import publish_test_readiness
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-FAKE_TTS_WORKER = Path(__file__).parent / "fixtures" / "fake_tts_worker.py"
 
 
 def make_activated_window(**kwargs: object) -> MainWindow:
@@ -1049,10 +1048,8 @@ def test_c6f4_initial_chat_shutdown_callback_cannot_start_tts(
 
     chat = ReentrantChatService()
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "c6f4-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
     )
     process_starts: list[str] = []
     monkeypatch.setattr(tts._process, "start", lambda: process_starts.append("start"))
@@ -1144,10 +1141,8 @@ def test_c6f4_request_committed_before_latch_keeps_cleanup_ownership(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "c6f4-existing-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
     )
     accepted: list[TtsAcceptedRequestIdentity] = []
     tts.generation_request_accepted.connect(accepted.append)
@@ -1198,10 +1193,8 @@ def test_late_handoff_success_automatically_recovers_blocked_coordinator(
     reference = tmp_path / "late-handoff-reference.wav"
     reference.write_bytes(b"reference")
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "late-handoff-tts",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -1433,10 +1426,8 @@ def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
     reference = tmp_path / "reference.wav"
     reference.write_bytes(b"fake reference")
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "tts-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -1484,10 +1475,8 @@ def test_draining_observes_character_session_admission_gate_closed(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "manager-tts-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -1582,10 +1571,8 @@ def test_app_close_converges_after_reentrant_nonphysical_runtime_loss_exit(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "fix-9-runtime-loss-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=200,
@@ -1724,10 +1711,8 @@ def test_app_close_converges_after_binding_invalidation_nested_exit(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "fix-10-binding-invalidation-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=200,
@@ -1894,10 +1879,8 @@ def test_generate_revalidates_after_binding_callback_app_close_nested_exit(
     generation_mode: str,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / f"fix-11-{generation_mode}-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=200,
@@ -2046,10 +2029,8 @@ def test_app_close_runtime_loss_delivery_precedes_readiness_and_quit(
     reentry_mode: str,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / f"runtime-loss-{reentry_mode}-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -2191,10 +2172,8 @@ def test_app_close_during_active_retirement_notifies_session_before_readiness(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "active-retirement-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -2308,10 +2287,8 @@ def test_close_current_survives_session_closing_nested_app_shutdown(
     tmp_path: Path,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "fix-12-close-reentry-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -2421,10 +2398,8 @@ def test_admission_close_survives_session_closing_nested_app_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "fix-13-admission-close-reentry-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -2540,10 +2515,8 @@ def test_app_close_from_reserved_preload_completes_without_submitting_tts_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "reserved-close-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -2630,10 +2603,8 @@ def test_app_close_waits_for_late_materialized_character_worker(
         lambda: type("RequestToken", (), {"hex": "coordinator-late"})(),
     )
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "__preload_slow__.wav",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=200,
@@ -2729,10 +2700,8 @@ def test_app_close_during_late_materialized_retirement_orders_owner_completion(
         lambda: type("RequestToken", (), {"hex": "retirement-late"})(),
     )
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "__preload_slow__.wav",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=200,
@@ -2874,10 +2843,8 @@ def test_reentrant_accept_cancel_never_leaves_coordinator_blocked_on_pipeline(
     reference = tmp_path / f"reference-{_iteration}.wav"
     reference.write_bytes(b"fake reference")
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / f"tts-output-{_iteration}",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
@@ -3968,10 +3935,8 @@ def test_c6f1_failed_start_during_real_coordinated_shutdown_completes_session(
     playback_delayed: bool,
 ) -> None:
     tts = TtsService(
-        tts_root=PROJECT_ROOT,
-        python_executable=Path(sys.executable),
+        **TtsFakeWorkerLaunch.contract_tests().tts_options(),
         output_dir=tmp_path / "c6f1-output",
-        worker_arguments=[str(FAKE_TTS_WORKER)],
     )
     manager, profile = make_character_manager(tts, tmp_path)
     process = tts._process

@@ -28,7 +28,7 @@ from app.models.voice_profile import ResolvedNeutralVoiceProfile, ResolvedVoiceP
 from app.services.audio_player import AudioPlayer
 from app.services.conversation_store import ConversationStore
 from app.services import conversation_store as storage
-from app.services.tts_service import TtsService
+from app.services.tts_service import TtsService, TtsFakeWorkerLaunch
 from app.services.user_settings import SettingsWorker, StartupDestination
 from test_audio_player import FakeMediaPlayer
 from test_main import make_profile
@@ -89,8 +89,7 @@ def run(mode, directory):
 
     store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
     voice = mode in ("repeat", "resume")
-    tts_options = dict(tts_root=ROOT, python_executable=Path(sys.executable),
-        worker_arguments=[str(ROOT / "tests/fixtures/fake_tts_worker.py")]) if voice else {}
+    tts_options = TtsFakeWorkerLaunch.contract_tests().tts_options() if voice else {}
     tts = TtsService(output_dir=directory / "wav", parent=app, **tts_options)
     backends = []
 

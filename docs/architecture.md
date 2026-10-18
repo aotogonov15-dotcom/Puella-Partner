@@ -13,6 +13,10 @@
 
 ## 実装状況と依存境界
 
+[製品TTS admission](product-tts-admission.md)は未承認real workerを出力作成・process起動前に拒否する。
+固定sourceの明示Fakeだけを許可し、Sessionの既存failure／receiptと現在activationのUI通知へ接続する。
+実workerの有効化、Runtimeの置換、default persistenceの変更は含まない。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
