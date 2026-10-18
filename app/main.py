@@ -261,6 +261,10 @@ def _install_character_selection(
 ) -> None:
     """Offer explicit selections; the menu itself owns no activation state."""
     menu = QMenu("キャラクター", window)
+    # Keep the Python wrapper for the window lifetime as well as Qt parentage.
+    # A temporary QAction.menu() wrapper can otherwise collect this menu after
+    # the first selection, removing the user's next Character switch entry.
+    window.character_menu = menu
     window.menuBar().addMenu(menu)
     profiles, errors = catalogue if catalogue is not None else _character_catalogue(startup_profile)
     window.character_profiles = tuple(profiles)

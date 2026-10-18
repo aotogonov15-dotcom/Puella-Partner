@@ -69,6 +69,75 @@ watchdog/`os._exit` は隔離診断専用で、製品の退出 policy ではな�
 最大 tick 間隔約220ms。tick 値には強制 GC の GIL 負荷と native 描画を含む。実 API/TTS latency、
 モデル準備時間、通常利用の percentile や性能保証を表す値ではない。
 
+## 2026-10-18: 再起動後の Character 切替を含む製品 E2E
+
+`test_full_fake_journey_restart_character_switch_and_return_to_original_main` は既存の
+`product_readiness_probe.py`、Provider、FakeMediaPlayer、固定Fake JSONL workerを拡張して使う。
+新しい製品Ownerや別E2E基盤は追加していない。実`app.exec()`とMainWindow、
+`--persistent`と同じ`compose_persistent_application`へ一時SQLite/INIを明示注入する。
+CLI引数解析、実ユーザーDB/HKCU、実API/GPU/TTS/mediaの評価とは区別する。
+
+1. 初回homeから実Characterメニューの音声actionを操作し、可視の明示main作成buttonを押す。
+   Aで3回送信し、Fake応答、保存、Speech/Playbackを経て`window.close()`で正常終了する。
+2. 同じ専用保存先を別PIDで開く。Aの6行の履歴表示だけではprovider/TTSを呼ばない。
+   メニューから音声を明示選択し、3 pairの元contextでAの同じmainへ継続送信する。
+3. 実メニューでBを選び、初回mainを明示作成する。Bのcontextは0 pairで送信する。
+   Aへ戻ると元mainの8行を表示し、Aだけの4 pairで続ける。最終表示は10行。
+   全保存行のCharacter/Conversation別本文・応答・SUCCEEDEDを照合し、ConversationはA/B各1件とする。
+4. 各Character切替で新Session/worker generationを確認し、旧SessionのRuntime retirementを待つ。
+   音声結果のaccepted request、Runtime、prepared voiceを現在Sessionのexact bindingと照合する。
+   Bの準備後とBのSpeech受理callback内で、実際に捕捉した旧provider delta callback、
+   旧Speech interactionへのdelta、旧TTS successを再配送する。旧Chatはcancelledとして拒否され、
+   表示・Speech受理件数・Playback開始件数を変えない。後続context/保存にも混入しない。
+5. 再開後Aの最初と最後のFake mediaのnative破棄を保留する。切替時とAppClose中に5回の
+   GUI tickを通じてsource責任、WAV file、registry未完責任が残ることを観測する。
+   Fake gateを解放した後だけ切替/終了が進む。quit前にStorage/Settings/Runtime/Playback/WAVが
+   回収され、生成WAVの削除、全対象QObjectのGUI thread破棄とGC thread帰還を確認する。
+
+このE2Eで、最初の`QAction.menu()`操作後にGC負荷下でCharacterメニューが消える問題を再現した。
+`_install_character_selection`でQMenu wrapperをWindowが保持する局所修正を加えた。
+Qt parentageに加えてPython wrapperの寿命をWindowへ結び付ける変更であり、
+Session/Input/Persistence/AppCloseのauthority・完了条件は変更しない。
+probeのQt slot例外は失敗として保持し、Fake gateの解放後も既存close ownerへ終了を依頼する。
+終了コード0だけでcallback中のassertion失敗を成功としない。
+
+probeは実SDK/モデルimportと外部socket通信をaudit hookで拒否する。
+既存18秒watchdog/30秒process上限、既存assertion、default persistence OFF、製品real worker拒否は維持する。
+初期試行のwatchdog/失敗と修正後の結果はignored
+`outputs/product-e2e-character-switch-20261018/`に別名で保持する。
+本文はsynthetic fixtureだけであり、tracked文書へ会話本文を転記しない。
+
+再現入口（`--basetemp`は毎回新しい専用pathを指定）:
+
+```powershell
+.\.venv\Scripts\python.exe -X faulthandler -m pytest tests/test_product_readiness.py tests/test_main.py -p no:cacheprovider --basetemp outputs/pcs-focused-new -q
+```
+
+実行記録は次のとおり。件数はrun単位で、重複を除いたcoverage件数ではない。
+
+| run | 結果 |
+|---|---|
+| 開始baseline: 既存Product Readiness | 6 PASS、16.67秒 |
+| focused-2: 新E2EとMain | 11 PASS、24.62秒 |
+| menu negative control | wrapper保持だけを外すと実メニュー消失を検出。通常AppCloseでStorage/Settings/Fake process/WAV/Qtを回収 |
+| related-persistence | 2,038 PASS、610.16秒。起動、Navigation、factory custody、Store/Settings寿命、Conversation、Input/Persistence、未保存本文、復旧を検証 |
+| related-runtime（補強途中） | 1,465 PASS / 新規assertion 1 FAIL、632.49秒。既存Session/Chat/Speech/WAV/Playback/AppClose/Executor/TTS admission/TTS回帰はPASS |
+| focused-final: 相関修正後の最終E2EとMain | 11 PASS、20.39秒。新しい一連E2Eと既存6件を含む。root物理帰還・Job active 0、host/観測エラー0 |
+
+補強途中のFAILは、新規テストがRuntime ID単独の世界的一意性を要求した誤りである。
+既存`tests/fixtures/fake_tts_worker.py`は固定のwire Runtime IDを返す。
+現在Sessionとのexact binding照合と`(worker generation, Runtime ID)`の組で検証するよう修正した。
+元FAIL/JUnit/host記録を保持し、既存assertion、時間上限、製品契約、Fake実装を変更していない。
+関連2 runの外側Jobはどちらもroot物理帰還・active process 0、host/観測エラー0を確認した。
+製品変更はこの2 runから最終focusedまで同一であり、補強テストの相関条件修正後は対象focusedを再実行した。
+音声関連run全体を再実行したPASSとは区別する。自己レビューで未解決の新規blocking findingはない。
+
+本Taskでは変更範囲に合わせたfocused/関連回帰を使用する。通し全件は未実行とし、
+過去の全件TIMEOUT/FAIL、native abortとその原因未確定を今回のPASSで取り消さない。
+Fakeの一連E2E成立を、実LLM/TTSの製品READYやdefault切替承認としない。
+Astra Highの独立レビューではメニューwrapperの寿命、実UI入口、A/Bの保存identityと元context、
+旧callbackの再入、media/WAV保留中の切替・quit拒否を実コードと回帰から確認すること。
+
 ## Qt native abort の評価
 
 過去の `outputs/pytest-full-qt-diagnostic.log` では `Fatal Python error: Aborted` と access violation があり、

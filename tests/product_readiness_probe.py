@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from dataclasses import replace
 from threading import Event, Thread, get_ident
 from time import perf_counter
 
@@ -14,6 +15,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 faulthandler.enable()
+
+
+def fake_only_audit(event, args):
+    if event == "import" and args[0].split(".")[0] in {
+        "openai", "torch", "torchaudio", "torchcodec", "irodori_tts", "silentcipher",
+    }:
+        raise AssertionError("real backend import prohibited")
+    if event.startswith(("socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto")):
+        raise AssertionError("external networking prohibited")
+
+
+sys.addaudithook(fake_only_audit)
 
 from PySide6.QtCore import QObject, QThread, QTimer
 from PySide6.QtGui import QFont, QFontDatabase
@@ -30,12 +43,17 @@ from app.services.conversation_store import ConversationStore
 from app.services import conversation_store as storage
 from app.services.tts_service import TtsService, TtsFakeWorkerLaunch
 from app.services.user_settings import SettingsWorker, StartupDestination
+from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceCancelled
+from app.models.chat_execution import ResponseCompleteness
+from app.models.chat_timing import ChatTimingMetrics
 from test_audio_player import FakeMediaPlayer
 from test_main import make_profile
 from test_product_composition import Provider
 
 
 def run(mode, directory):
+    journey = mode in ("journey_create", "journey_resume")
+    creating = mode in ("repeat", "journey_create")
     app = QApplication([])
     font_path = Path(os.environ.get("WINDIR", "")) / "Fonts/meiryo.ttc"
     if font_path.is_file():
@@ -44,7 +62,7 @@ def run(mode, directory):
         if families:
             app.setFont(QFont(families[0], 10))
     directory.mkdir(parents=True, exist_ok=True)
-    out = dict(mode=mode, gui_thread=get_ident(), checkpoints=[])
+    out = dict(mode=mode, pid=os.getpid(), gui_thread=get_ident(), checkpoints=[], callback_errors=[])
     release, returned = Event(), Event()
     started_workers = []
     real_start = Thread.start
@@ -88,7 +106,7 @@ def run(mode, directory):
         storage._StorageThread.start = storage_start
 
     store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
-    voice = mode in ("repeat", "resume")
+    voice = mode in ("repeat", "resume") or journey
     tts_options = TtsFakeWorkerLaunch.contract_tests().tts_options() if voice else {}
     tts = TtsService(output_dir=directory / "wav", parent=app, **tts_options)
     backends = []
@@ -96,8 +114,14 @@ def run(mode, directory):
     def backend():
         class NativeMedia(FakeMediaPlayer):
             def deleteLater(self):
-                QObject.deleteLater(self)
+                self.release_requested = True
+                if not self.hold_release:
+                    QObject.deleteLater(self)
         native = NativeMedia()
+        # Fault injection belongs to the fake media boundary. The real player,
+        # Speech, WAV registry and AppClose must retain their physical duties.
+        native.hold_release = mode == "journey_resume" and len(backends) in (0, 2)
+        native.release_requested = False
         native.setParent(app)
         # Use real AudioPlayer/source/queue ownership with a deterministic media
         # backend. EndOfMedia is scheduled after the actual started notification.
@@ -110,10 +134,27 @@ def run(mode, directory):
 
     player = AudioPlayer(media_player_factory=backend, audio_output=QObject(app), parent=app)
     provider = Provider()
+    deltas = []
+    expected = {"test": [], "second": []}
+    if mode == "journey_resume":
+        expected["test"] = [(f"synthetic journey test {i}", f"synthetic reply test {i}") for i in range(3)]
+    if journey:
+        stream = provider.stream_snapshot_with_metrics
+
+        def journey_stream(snapshot, *, on_delta, is_cancelled):
+            deltas.append(on_delta)
+            provider.result = OpenAIChatResult(
+                f"synthetic reply {snapshot.character_id} {len(snapshot.historical_pairs)}",
+                ChatTimingMetrics(), ResponseCompleteness.COMPLETE)
+            return stream(snapshot, on_delta=on_delta, is_cancelled=is_cancelled)
+
+        provider.stream_snapshot_with_metrics = journey_stream
+    profile = make_profile(voice_enabled=voice)
+    catalogue = ((profile, replace(profile, character_id="second", display_name="Synthetic B")), ()) if journey else None
     started_at = perf_counter()
     try:
         window, close, sessions, orchestrator = compose_persistent_application(
-            app, make_profile(voice_enabled=voice), persistence_store=store,
+            app, profile, persistence_store=store, character_catalogue=catalogue,
             settings_path=directory / "settings.ini", chat_service=provider,
             tts_service=tts, audio_player=player)
         out["factory_returned"] = True
@@ -130,10 +171,12 @@ def run(mode, directory):
     if voice:
         reference = directory / "reference.wav"
         reference.write_bytes(b"synthetic fake reference")
-        plan = CharacterActivationPlan("test", "Test", "synthetic instructions",
-            ResolvedVoiceProfile("fake", 1, ResolvedNeutralVoiceProfile(reference.resolve(), {}, {})), None)
-        sessions.resolve_activation = lambda profile: (plan if profile.voice is not None and profile.voice.enabled else
-            CharacterActivationPlan("test", "Test", "synthetic instructions", None, None))
+        def resolve(profile):
+            resolved = ResolvedVoiceProfile(f"fake-{profile.character_id}", 1,
+                ResolvedNeutralVoiceProfile(reference.resolve(), {}, {})) if profile.voice is not None and profile.voice.enabled else None
+            return CharacterActivationPlan(profile.character_id, profile.display_name,
+                f"synthetic instructions {profile.character_id}", resolved, None)
+        sessions.resolve_activation = resolve
     window.show()
     natives = dict(window=window, root=root, tts=tts, player=player,
         close=close, sessions=sessions, orchestrator=orchestrator, storage=store._thread)
@@ -146,6 +189,23 @@ def run(mode, directory):
     tts.generation_request_accepted.connect(lambda identity: speech.append(identity))
     playback = []
     player.playback_attempt_started.connect(lambda event: playback.append(event.playback_id))
+    results = []
+    tts.generation_succeeded.connect(results.append)
+    speech_interactions = []
+
+    def accepted_speech(_identity):
+        speech_interactions.append(window.speech_pipeline.current_interaction_id)
+        if mode == "journey_resume" and len(speech) == 2:
+            replay_old_callbacks()  # Reenter while B owns an accepted Speech request.
+
+    tts.generation_request_accepted.connect(accepted_speech)
+    tts.shutdown_finished.connect(lambda: out.update(
+        fake_process_returned=tts._process.state() == tts._process.ProcessState.NotRunning))
+    about = []
+    app.aboutToQuit.connect(lambda: about.append(dict(disposed=root.qt_disposed,
+        storage_closed=store.observe().physically_closed, tts_quiet=tts.is_quiescent(),
+        wav_closed=tts.owned_wav_registry_closed, player_quiet=player.is_quiescent(),
+        sessions_retired=all(s.runtime_retirement_complete for s in journey_sessions))))
     gc_stop = Event()
     gc_counts = []
 
@@ -164,11 +224,46 @@ def run(mode, directory):
     last_tick = perf_counter()
     max_gap = 0
     send_times = []
+    journey_sessions = []
+    conversations = {}
+    release_ticks = 0
+
+    def select_voice(character_id):
+        menu = next((action.menu() for action in window.menuBar().actions() if action.text() == "キャラクター"), None)
+        assert menu is not None, [action.text() for action in window.menuBar().actions()]
+        label = f"{startup.profiles[character_id].display_name} — 音声"
+        action = next(action for action in menu.actions() if action.text() == label)
+        assert action.isEnabled() and menu.menuAction().isVisible()
+        action.trigger()
+
+    def replay_old_callbacks():
+        before = window.history_edit.toPlainText(), len(speech), len(playback)
+        try:
+            deltas[0]("synthetic stale Chat callback")
+        except OpenAIChatServiceCancelled:
+            pass  # The exact old provider callback must reject its retired request.
+        else:
+            raise AssertionError("old Chat callback was not rejected")
+        window.speech_pipeline.feed_delta(speech_interactions[0], "synthetic stale Speech callback")
+        tts.generation_succeeded.emit(results[0])
+        assert (window.history_edit.toPlainText(), len(speech), len(playback)) == before
+        out["old_callbacks_fenced"] = out.get("old_callbacks_fenced", 0) + 1
+
+    def assert_source_held():
+        assert player.has_pending_release() and not player.is_quiescent()
+        assert player.owns_playback_responsibility(playback[-1])
+        assert tts.owned_wavs.pending_responsibility_keys
+        assert not tts.can_close_owned_wav_registry()
+        assert results[-1].output_path.exists()
+        assert not root.qt_disposed and isValid(window)
+
+    def held_source_ready():
+        return mode == "journey_resume" and sent in (1, 3) and backends[-1].release_requested
     timer = QTimer(app)
     timer.setInterval(5)
 
     def tick():
-        nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected
+        nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected, release_ticks
         now = perf_counter()
         max_gap = max(max_gap, now - last_tick)
         last_tick = now
@@ -200,36 +295,71 @@ def run(mode, directory):
                 stage = "closing"
             elif startup.settings is not None and startup._start_result is not None and startup._start_result.ready:
                 out["startup_ms"] = (now - started_at) * 1000
-                if mode == "repeat":
+                if creating:
                     assert startup.page == "home" and not window.send_button.isEnabled()
-                    startup.select_character(startup.profiles["test"], text_only=False)
+                    if journey:
+                        select_voice("test")
+                    else:
+                        startup.select_character(startup.profiles["test"], text_only=False)
                     stage = "selecting"
                 else:
                     stage = "ready"
         elif (stage == "selecting" and startup.page == "create_main"
               and startup.panel.buttons and startup.panel.buttons[0].isVisible()
               and startup.panel.buttons[0].width() > 0):
-            assert not provider.calls and window.conversation_binding.selection is None
+            assert window.conversation_binding.selection is None
+            if journey:
+                assert creating or sent == 1  # Only A's first visit or B's first visit may create.
+            else:
+                assert not provider.calls
             window.grab().save(str(directory / "readiness-create.png"))
             startup.panel.buttons[0].click()
             stage = "ready"
+        elif stage == "selecting" and startup.sending_ready:
+            assert journey and not creating
+            stage = "ready"
         elif stage == "ready" and startup.sending_ready:
-            if mode == "resume" and not resume_voice_selected:
+            if mode in ("resume", "journey_resume") and not resume_voice_selected:
                 out["history_only_no_execution"] = not provider.calls and not speech and tts.worker_generation == 0
                 assert len(window.chat_panel._messages) == 6
                 resume_voice_selected = True
-                startup.select_character(startup.profiles["test"], text_only=False)
+                if journey:
+                    select_voice("test")
+                else:
+                    startup.select_character(startup.profiles["test"], text_only=False)
                 return
             if identities is None:
                 identities = (window.chat_activation, sessions.current_session, tts.worker_generation)
                 out["conversation_id"] = window.conversation_binding.selection.conversation.conversation_id.value
-                if mode == "repeat":
+                if journey:
+                    cid = window.conversation_binding.selection.conversation.character_id
+                    assert cid == ("second" if mode == "journey_resume" and sent == 1 else "test")
+                    conversation_id = out["conversation_id"]
+                    assert conversations.setdefault(cid, conversation_id) == conversation_id
+                    assert len(set(conversations.values())) == len(conversations)
+                    session = sessions.current_session
+                    assert session.spec.character_id == cid and session.can_accept_speech
+                    assert all(session is not previous for previous in journey_sessions)
+                    assert all(previous.runtime_retirement_complete for previous in journey_sessions)
+                    journey_sessions.append(session)
+                    if mode == "journey_resume" and sent:
+                        assert tts.worker_generation > out["checkpoints"][-1]["worker"]
+                    pairs = expected[cid]
+                    assert [m.text for m in window.chat_panel._messages] == [text for pair in pairs for text in pair]
+                    # Replay actual old provider/Speech/TTS callback inputs after
+                    # a new Character has acquired authority. No owner state is edited.
+                    if mode == "journey_resume" and sent == 1:
+                        replay_old_callbacks()
+                if creating:
                     out["history_only_no_execution"] = not provider.calls and not speech
             assert identities == (window.chat_activation, sessions.current_session, tts.worker_generation)
-            target = 3 if mode == "repeat" else 1
+            target = 3 if creating or journey else 1
             if sent < target:
                 before = perf_counter()
-                window.message_input.setText(f"synthetic readiness {mode} {sent}")
+                cid = window.conversation_binding.selection.conversation.character_id
+                text = (f"synthetic journey {cid} {len(expected[cid])}" if journey
+                    else f"synthetic readiness {mode} {sent}")
+                window.message_input.setText(text)
                 window.send_button.click()
                 send_times.append(perf_counter() - before)
                 sent += 1
@@ -238,21 +368,63 @@ def run(mode, directory):
                 startup.set_destination(StartupDestination.LAST_CHARACTER_MAIN)
                 stage = "settings"
         elif (stage == "sending" and len(provider.calls) == sent and len(playback) == sent
-              and window.speech_pipeline.live_interaction_count == 0 and player.is_quiescent()
+              and (held_source_ready() or (window.speech_pipeline.live_interaction_count == 0 and player.is_quiescent()))
               and not window.persistence_product.core.observe().unresolved_logical_tickets
-              and not window.persistence_product.adapter.observe_shutdown().progress_pending
-              and not window.persistence_product.adapter.presentation_executions(window.persistence_product.bridge)):
+              and (held_source_ready() or (not window.persistence_product.adapter.observe_shutdown().progress_pending
+                  and not window.persistence_product.adapter.presentation_executions(window.persistence_product.bridge)))):
             snapshot = provider.calls[-1]
             assert snapshot.conversation_id.value == out["conversation_id"]
-            assert len(snapshot.historical_pairs) == (sent - 1 if mode == "repeat" else 3)
-            assert [pair.user_text for pair in snapshot.historical_pairs] == [
-                f"synthetic readiness repeat {index}" for index in range(sent - 1 if mode == "repeat" else 3)]
+            if journey:
+                cid = snapshot.character_id
+                result = results[-1]
+                binding = sessions.current_session.neutral_binding
+                assert result.accepted_request == speech[-1]
+                assert result.runtime_generation == binding.runtime_generation == sessions.current_session.runtime_generation
+                assert result.prepared_voice_id == binding.prepared_voice_id
+                assert binding.character_session_id == sessions.current_session.character_session_id
+                assert snapshot.instructions == f"synthetic instructions {cid}"
+                assert [(pair.user_text, pair.assistant_text) for pair in snapshot.historical_pairs] == expected[cid]
+                expected[cid].append((snapshot.current_user_text, provider.result.reply))
+                assert [m.text for m in window.chat_panel._messages] == [text for pair in expected[cid] for text in pair]
+            else:
+                assert len(snapshot.historical_pairs) == (sent - 1 if creating else 3)
+                assert [pair.user_text for pair in snapshot.historical_pairs] == [
+                    f"synthetic readiness repeat {index}" for index in range(sent - 1 if creating else 3)]
             assert window.message_input.text() == ""
             assert window.send_button.isEnabled()
-            assert len(window.chat_panel._messages) == (sent * 2 if mode == "repeat" else 8)
+            assert len(window.chat_panel._messages) == (len(expected[cid]) * 2 if journey else sent * 2 if creating else 8)
             out["checkpoints"].append(dict(turn=sent, context_pairs=len(provider.calls[-1].historical_pairs),
-                messages=len(window.chat_panel._messages), speech=len(speech), playback=len(playback)))
-            stage = "ready"
+                messages=len(window.chat_panel._messages), speech=len(speech), playback=len(playback),
+                character=snapshot.character_id, conversation=out["conversation_id"],
+                session=sessions.current_session.character_session_id, worker=tts.worker_generation,
+                runtime=sessions.current_session.runtime_generation))
+            if mode == "journey_resume" and sent < 3:
+                identities = None
+                select_voice("second" if sent == 1 else "test")
+                stage = "switch_release" if sent == 1 else "selecting"
+            elif mode == "journey_resume":
+                assert_source_held()
+                window.close()
+                stage = "close_release"
+            else:
+                stage = "ready"
+        elif stage in ("switch_release", "close_release"):
+            assert_source_held()
+            release_ticks += 1
+            if stage == "close_release":
+                assert close.is_closing and not store.observe().physically_closed
+                assert not tts.owned_wav_registry_closed
+                out["close_waited_for_source"] = True
+            else:
+                assert not startup.sending_ready and not window.send_button.isEnabled()
+                out["switch_waited_for_source"] = True
+            if release_ticks == 5:
+                out[stage + "_ticks"] = release_ticks
+                release_ticks = 0
+                native = next(b for b in backends if isValid(b) and b.hold_release and b.release_requested)
+                native.hold_release = False
+                QObject.deleteLater(native)
+                stage = "closing" if stage == "close_release" else "selecting"
         elif stage == "settings" and not startup._jobs:
             window.grab().save(str(directory / f"readiness-{mode}.png"))
             stage = "closing"
@@ -260,6 +432,21 @@ def run(mode, directory):
 
     timer.timeout.connect(tick)
     timer.start()
+
+    def callback_error(kind, error, traceback):
+        # Qt reports slot exceptions without failing app.exec(). Retain the
+        # failure, release only fake gates, and request the normal close owner.
+        out["callback_errors"].append(kind.__name__)
+        sys.__excepthook__(kind, error, traceback)
+        timer.stop()
+        for native in backends:
+            if isValid(native) and native.hold_release:
+                native.hold_release = False
+                if native.release_requested:
+                    QObject.deleteLater(native)
+        close.request_close()
+
+    sys.excepthook = callback_error
 
     def watchdog():
         print(json.dumps(dict(out, watchdog=stage, blockers=close.blocking_owners,
@@ -282,11 +469,21 @@ def run(mode, directory):
         valid={name: isValid(native) for name, native in natives.items()}, destroyed=destroyed,
         provider_calls=len(provider.calls), speech_requests=len(speech), playback_starts=len(playback),
         gc_collections=len(gc_counts), max_gui_tick_gap_ms=max_gap * 1000,
-        submit_call_ms=[value * 1000 for value in send_times])
+        submit_call_ms=[value * 1000 for value in send_times], about_to_quit=about,
+        wav_pending=list(tts.owned_wavs.pending_responsibility_keys) if tts.has_owned_wav_registry else [],
+        wav_registry_closed=tts.owned_wav_registry_closed,
+        generated_wavs_deleted=all(not result.output_path.exists() for result in results),
+        gc_returned=not collector.is_alive())
     if store.storage_location is not None and store.storage_location.exists():
         with sqlite3.connect(store.storage_location) as db:
             out["turns"] = db.execute("SELECT turn_seq, status FROM turns ORDER BY turn_seq").fetchall()
             out["conversation_count"] = db.execute("SELECT count(*) FROM conversations").fetchone()[0]
+            if journey:
+                for cid, pairs in expected.items():
+                    rows = db.execute("SELECT t.user_text, t.assistant_text, t.status FROM turns t JOIN conversations c USING(conversation_id) WHERE c.character_id=? ORDER BY t.turn_seq", (cid,)).fetchall()
+                    assert rows == [(user, reply, "SUCCEEDED") for user, reply in pairs]
+                out["histories_isolated"] = True
+                out["conversations"] = dict(db.execute("SELECT character_id, conversation_id FROM conversations"))
     print(json.dumps(out), flush=True)
 
 
