@@ -31,6 +31,7 @@ class ProductPersistence(QObject):
             self.admission, window.chat_panel, speech=window.speech_pipeline,
             voice_for_request=self.voice_for_request, parent=self,
         )
+        self.bridge.progressed.connect(window._refresh_chat_panel_state)
         self.shutdown = PersistenceShutdownParticipant([
             PersistenceShutdownRegistration(self.core, self.adapter, self.admission, self.bridge)
         ], parent=self)

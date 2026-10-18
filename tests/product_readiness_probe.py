@@ -56,7 +56,8 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
     assert quit_fault in ("normal", "early_quit")
     assert mode == "journey_resume" or (exit_order == "natural" and quit_fault == "normal")
     journey = mode in ("journey_create", "journey_resume")
-    creating = mode in ("repeat", "journey_create")
+    creating = mode in ("repeat", "journey_create", "stop_create")
+    stop_mode = mode in ("stop_create", "stop_resume")
     app = QApplication([])
     font_path = Path(os.environ.get("WINDIR", "")) / "Fonts/meiryo.ttc"
     if font_path.is_file():
@@ -149,6 +150,22 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
 
     player = AudioPlayer(media_player_factory=backend, audio_output=QObject(app), parent=app)
     provider = Provider()
+    stop_entered, stop_release = Event(), Event()
+    stop_callbacks = []
+    if mode == "stop_create":
+        original_stream = provider.stream_snapshot_with_metrics
+
+        def stop_stream(snapshot, *, on_delta, is_cancelled):
+            if not provider.calls:
+                provider.calls.append(snapshot)
+                stop_callbacks.append(on_delta)
+                on_delta("synthetic stop preview")
+                stop_entered.set()
+                assert stop_release.wait(6), "isolated stop gate not released"
+                return provider.result
+            return original_stream(snapshot, on_delta=on_delta, is_cancelled=is_cancelled)
+
+        provider.stream_snapshot_with_metrics = stop_stream
     deltas = []
     expected = {"test": [], "second": []}
     if mode == "journey_resume":
@@ -338,6 +355,47 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
         max_gap = max(max_gap, now - last_tick)
         last_tick = now
         ticks += 1
+        if stop_mode and stage.startswith("stop_"):
+            p = window.persistence_product
+            button = window.chat_panel.stop_button
+            if stage == "stop_stream" and stop_entered.is_set() and button.isEnabled():
+                accepted = p.admission.current_accepted(window.chat_activation)
+                assert accepted is not None and accepted.execution is not None
+                window.grab().save(str(directory / "stop-available.png"))
+                button.click()
+                button.click()
+                assert accepted.stop_cause.value == "user_cancelled"
+                assert not button.isEnabled() and button.text() == "停止処理中…"
+                assert not accepted.execution.retired
+                window.grab().save(str(directory / "stop-requested.png"))
+                out["stop_before_return"] = True
+                stop_release.set()
+                stage = "stop_draining"
+            elif (stage == "stop_draining" and not p.core.observe().unresolved_logical_tickets
+                  and not p.adapter.observe_shutdown().progress_pending):
+                with sqlite3.connect(store.storage_location) as db:
+                    assert db.execute("SELECT status, assistant_text FROM turns").fetchall() == [("CANCELLED", None)]
+                window.message_input.setText("synthetic stop continuation")
+                window.send_button.click()
+                sent += 1
+                try:
+                    stop_callbacks[0]("synthetic stale stop delta")
+                except OpenAIChatServiceCancelled:
+                    out["old_callback_fenced"] = True
+                stage = "stop_saving"
+            elif (stage == "stop_saving" and len(provider.calls) == sent
+                  and not p.core.observe().unresolved_logical_tickets
+                  and not p.adapter.observe_shutdown().progress_pending):
+                snapshot = provider.calls[-1]
+                assert snapshot.conversation_id.value == out["conversation_id"]
+                assert len(snapshot.historical_pairs) == (0 if creating else 1)
+                assert window.message_input.text() == "" and not button.isEnabled()
+                assert "synthetic stale stop delta" not in window.history_edit.toPlainText()
+                out["continued_same_conversation"] = True
+                out["context_pairs"] = len(snapshot.historical_pairs)
+                startup.set_destination(StartupDestination.LAST_CHARACTER_MAIN)
+                stage = "settings"
+            return
         if mode == "storage_return_loss" and returned.is_set() and not release.is_set():
             out["running_not_falsely_closed"] = QThread.isRunning(store._thread) and not store._physical_closed
             release.set()
@@ -389,6 +447,16 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
             assert journey and not creating
             stage = "ready"
         elif stage == "ready" and startup.sending_ready:
+            if stop_mode:
+                selection = window.conversation_binding.selection
+                out["conversation_id"] = selection.conversation.conversation_id.value
+                out["history_only_no_execution"] = not provider.calls and not speech and tts.worker_generation == 0
+                assert len(window.chat_panel._messages) == (0 if creating else 4)
+                window.message_input.setText("synthetic stop first" if creating else "synthetic stop resumed")
+                window.send_button.click()
+                sent += 1
+                stage = "stop_stream" if creating else "stop_saving"
+                return
             if mode in ("resume", "journey_resume") and not resume_voice_selected:
                 out["history_only_no_execution"] = not provider.calls and not speech and tts.worker_generation == 0
                 assert len(window.chat_panel._messages) == 6
@@ -535,6 +603,7 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
         timer.stop()
         close._request_persistence_quit = normal_request_quit
         storage_close_release.set()
+        stop_release.set()
         for native in backends:
             if isValid(native) and native.hold_release:
                 native.hold_release = False

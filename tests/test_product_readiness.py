@@ -87,6 +87,23 @@ def test_repeated_chat_speech_save_user_close_restart_context_with_worker_gc(tmp
     assert resumed["checkpoints"][0]["context_pairs"] == 3
 
 
+def test_stop_click_continue_save_close_then_resume_same_conversation_in_new_process(tmp_path):
+    directory = tmp_path / "stop"
+    created = probe("stop_create", directory)
+    assert_closed(created)
+    assert created["stop_before_return"] and created["old_callback_fenced"]
+    assert created["continued_same_conversation"] and created["provider_calls"] == 2
+    assert created["context_pairs"] == 0 and created["turns"] == [[1, "CANCELLED"], [2, "SUCCEEDED"]]
+    resumed = probe("stop_resume", directory)
+    assert_closed(resumed)
+    assert resumed["pid"] != created["pid"]
+    assert resumed["conversation_id"] == created["conversation_id"]
+    assert resumed["continued_same_conversation"] and resumed["history_only_no_execution"]
+    assert resumed["context_pairs"] == resumed["provider_calls"] == 1
+    assert resumed["turns"] == [[1, "CANCELLED"], [2, "SUCCEEDED"], [3, "SUCCEEDED"]]
+    assert created["speech_requests"] == resumed["speech_requests"] == 0
+
+
 @pytest.mark.parametrize("exit_order", ["natural", "storage_first", "source_first"])
 def test_full_fake_journey_restart_character_switch_and_return_to_original_main(tmp_path, exit_order):
     directory = tmp_path / "journey"

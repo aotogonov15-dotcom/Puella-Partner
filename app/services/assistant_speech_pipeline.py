@@ -504,6 +504,12 @@ class AssistantSpeechPipeline(QObject):
         return (interaction is not None and interaction.ownership is not None
                 and interaction.ownership.chat_request is request)
 
+    def cancellation_pending_for(self, request: ActivationOwnedChatRequest) -> bool:
+        """Read exact retained cleanup, independently of Chat record retirement."""
+        interaction = self._interactions.get(request.request_id)
+        return bool(self.owns_interaction(request.request_id, request)
+                    and interaction.cancellation is not None)
+
     def interaction_metrics(
         self, interaction_id: str
     ) -> SpeechInteractionMetrics | None:

@@ -19,6 +19,7 @@ from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.character_profile import CharacterProfile
 from app.models.chat_submission import ChatSubmission
 from app.models.conversation import ConversationId
+from app.models.persistence import StopCause
 from app.services.conversation_binding import (
     ConversationBindingOwner, ConversationLoad, ConversationRequestBinding, ConversationSelection,
 )
@@ -30,6 +31,7 @@ from app.services.activation_owned_chat import (
 )
 from app.services.assistant_speech_pipeline import (
     AssistantSpeechPipeline,
+    SpeechInteractionStatus,
     SpeechCleanupPending,
     SpeechFailure,
 )
@@ -523,9 +525,34 @@ class MainWindow(QMainWindow):
     @tracks_quiescence
     def request_chat_stop(self) -> bool:
         """Request cooperative stop for the current logical chat, if any."""
+        if not self.accepts_new_interactions:
+            return False
+        product = self.persistence_product
+        if product is not None:
+            accepted = product.admission.current_accepted(self._chat_activation)
+            if (accepted is None or accepted.stop_cause is not None or accepted.interrupted
+                    or not product.binding.is_current(accepted.binding)):
+                return False
+            try:
+                product.bridge.cancel(accepted)
+            finally:
+                self._refresh_chat_panel_state()
+            return True
         record = self._current_chat_record()
         if record is None or record.result_collected:
+            request = self._chat_interaction_ownership
+            speech = self._speech_pipeline
+            if not self._current_speech_stoppable(request):
+                return False
+            try:
+                speech.cancel_interaction(request.request_id)
+            finally:
+                self._refresh_chat_panel_state()
+            return True
+        if not self._owns_current_ui(record):
             return False
+        if record.logical_terminal is not None:
+            return record.cancel_reason == "user_cancelled"
         accepted = self._cancel_chat_record(record, reason="user_cancelled")
         if self._owns_current_ui(record):
             self._refresh_chat_panel_state()
@@ -620,6 +647,9 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
     def _connect_signals(self) -> None:
+        self.chat_panel.stop_requested.connect(self._on_chat_stop_requested)
+        if self._speech_pipeline is not None:
+            self._speech_pipeline.quiescence_changed.connect(self._refresh_chat_panel_state)
         self.chat_panel.set_submission_owner_capture(self._capture_chat_submission)
         self.chat_panel.message_submitted.connect(self._on_owned_message_submitted)
         if self._speech_pipeline is not None:
@@ -627,6 +657,17 @@ class MainWindow(QMainWindow):
             self._speech_pipeline.interaction_completed.connect(
                 self._on_speech_completed
             )
+
+    @Slot()
+    def _on_chat_stop_requested(self) -> None:
+        try:
+            self.request_chat_stop()
+        except Exception:
+            # Existing owners retain mechanical stop/cleanup duties. Do not
+            # retry a UI action or print a provider exception from a Qt slot.
+            self.statusBar().showMessage("停止処理の完了を待っています。")
+        finally:
+            self._refresh_chat_panel_state()
 
     @tracks_quiescence
     def _on_activation_state_changed(self, _snapshot: object) -> None:
@@ -1118,7 +1159,7 @@ class MainWindow(QMainWindow):
         record.start_state = _ChatStartState.COMPLETE
         self._try_reclaim_chat_record(record)
         self._start_newest_waiting_chat()
-        if owned_current and self._owns_current_ui(record):
+        if owned_current:
             self._refresh_chat_panel_state()
 
     def _start_newest_waiting_chat(self) -> None:
@@ -1339,6 +1380,29 @@ class MainWindow(QMainWindow):
         startup = getattr(self, "persistent_startup", None)
         self.chat_panel.set_accepting_messages(self.accepts_new_interactions
                                                and (startup is None or startup.sending_ready))
+        available = stopping = False
+        if self.accepts_new_interactions:
+            if self.persistence_product is not None:
+                accepted = self.persistence_product.admission.current_accepted(self._chat_activation)
+                if accepted is not None:
+                    stopping = accepted.stop_cause is StopCause.USER_CANCELLED
+                    available = (accepted.stop_cause is None and not accepted.interrupted
+                                 and self.persistence_product.binding.is_current(accepted.binding))
+            else:
+                available = response_active or self._current_speech_stoppable(self._chat_interaction_ownership)
+                stopping = bool(self._owns_current_ui(current) and current.cancel_reason == "user_cancelled"
+                                and not current.runner_completed)
+                request, speech = self._chat_interaction_ownership, self._speech_pipeline
+                if request is not None and speech is not None and request.activation is self._chat_activation:
+                    stopping = stopping or speech.cancellation_pending_for(request)
+        self.chat_panel.set_stop_state(available=available and not stopping, stopping=stopping)
+
+    def _current_speech_stoppable(self, request) -> bool:
+        speech = self._speech_pipeline
+        return bool(request is not None and speech is not None
+                    and request.activation is self._chat_activation
+                    and speech.owns_interaction(request.request_id, request)
+                    and speech.interaction_status(request.request_id) is SpeechInteractionStatus.ACTIVE)
 
     def _begin_speech_interaction(self, record: _ChatInteractionRecord) -> bool:
         interaction_id = record.interaction_id

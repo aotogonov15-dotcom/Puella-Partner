@@ -33,6 +33,7 @@ class ChatPanel(QWidget):
     """A reusable chat panel that emits submitted user messages."""
 
     message_submitted = Signal(object, object)
+    stop_requested = Signal()
     older_history_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -41,6 +42,10 @@ class ChatPanel(QWidget):
         self.history_edit = QTextEdit()
         self.message_input = QLineEdit()
         self.send_button = QPushButton("送信")
+        self.stop_button = QPushButton("停止")
+        self.stop_button.setEnabled(False)
+        self._stop_dispatch_active = False
+        self._stop_available = False
         self._is_submitting = False
         self._accepts_messages = True
         self._accepting_messages_apply_active = False
@@ -246,6 +251,28 @@ class ChatPanel(QWidget):
         self._is_submitting = is_submitting
         self.send_button.setText("割り込み送信" if is_submitting else "送信")
 
+    def set_stop_state(self, *, available: bool, stopping: bool = False) -> None:
+        """Display owner observations; this widget never owns cancellation."""
+        self._stop_available = available
+        self.stop_button.setText("停止処理中…" if stopping else "停止")
+        self.stop_button.setToolTip(
+            "停止要求済みです。処理や音声の回収は各担当が継続します。" if stopping else
+            "現在の応答・音声を停止します。" if available else "停止できる応答はありません。"
+        )
+        self.stop_button.setEnabled(available and not self._stop_dispatch_active)
+
+    def _request_stop(self) -> None:
+        if self._stop_dispatch_active or not self.stop_button.isEnabled():
+            return
+        # Frame guard only. Canonical stop facts remain with Chat/Input/Speech.
+        self._stop_dispatch_active = True
+        self.stop_button.setEnabled(False)
+        try:
+            self.stop_requested.emit()
+        finally:
+            self._stop_dispatch_active = False
+            self.stop_button.setEnabled(self._stop_available)
+
     def set_accepting_messages(self, accepts_messages: bool) -> None:
         """Enable or disable new input independently of response activity."""
         self._accepts_messages = bool(accepts_messages)
@@ -340,6 +367,9 @@ class ChatPanel(QWidget):
 
         input_layout.addWidget(self.message_input)
         input_layout.addWidget(self.send_button)
+        self.stop_button.setMinimumHeight(40)
+        self.stop_button.setMinimumWidth(112)
+        input_layout.addWidget(self.stop_button)
 
         chat_layout.addWidget(self.older_history_button)
         chat_layout.addWidget(self.history_edit)
@@ -347,6 +377,7 @@ class ChatPanel(QWidget):
 
     def _connect_signals(self) -> None:
         self.send_button.clicked.connect(self.submit_current_message)
+        self.stop_button.clicked.connect(self._request_stop)
         self.message_input.returnPressed.connect(self.submit_current_message)
         self.message_input.textChanged.connect(self._on_input_text_changed)
 

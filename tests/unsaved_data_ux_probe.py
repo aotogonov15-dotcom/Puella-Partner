@@ -30,7 +30,7 @@ from test_main import make_profile
 from test_product_composition import CID, SECOND, Provider
 
 
-def run(mode, directory):
+def run(mode, directory, stop_ui=False):
     app = QApplication([])
     directory.mkdir(parents=True)
     release, entered = Event(), Event()
@@ -145,6 +145,19 @@ def run(mode, directory):
         assert all(text in copied for text in texts)
         assert not root.qt_disposed and isValid(window)
         out["body_retained"] = True
+
+    def stop_without_resend():
+        accepted = intent.receipt.accepted
+        ticket = accepted.execution.ticket
+        winner = p.core.inspect(ticket).semantic
+        before = dict(counts), len(provider.calls)
+        window.chat_panel.stop_button.click()
+        window.chat_panel.stop_button.click()
+        assert p.core.inspect(ticket).semantic is winner
+        assert accepted.execution.ticket is ticket and accepted.binding.conversation.conversation_id == CID
+        assert (counts, len(provider.calls)) == before
+        assert not window.chat_panel.stop_button.isEnabled()
+        out["stop_ui_contract"] = True
 
     def checked():
         nonlocal stage, done_tick
@@ -279,6 +292,8 @@ def run(mode, directory):
                     # Incident may start AppClose before the UI probe sees its
                     # canonical UNKNOWN. Repeated user operations grant no write.
                     saved_count = dict(counts)
+                    if stop_ui:
+                        stop_without_resend()
                     assert_copy("synthetic exact user body")
                     if mode == "unknown_terminal":
                         assert provider.result.reply in ux.body_view.toPlainText()
@@ -294,6 +309,8 @@ def run(mode, directory):
                     if not snapshot.failed:
                         return
                     assert rows()[0][1] == "PENDING"
+                    if stop_ui:
+                        stop_without_resend()
                     assert_copy("synthetic exact user body", provider.result.reply)
                     assert "保存を完了できません" in ux.detail.text()
                     assert not ux.save_retry_button.isVisible()
@@ -460,4 +477,4 @@ def run(mode, directory):
 
 
 if __name__ == "__main__":
-    sys.exit(run(sys.argv[1], Path(sys.argv[2])))
+    sys.exit(run(sys.argv[1], Path(sys.argv[2]), stop_ui="stop_ui" in sys.argv[3:]))

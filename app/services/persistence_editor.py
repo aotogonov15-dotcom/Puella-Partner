@@ -45,6 +45,7 @@ class PersistenceEditor(QObject):
         if emergency is not None:
             emergency.capture()
         if isValid(self.window):
+            self.window._refresh_chat_panel_state()
             self.window.chat_quiescence_changed.emit()
 
     def _edited(self, _text):

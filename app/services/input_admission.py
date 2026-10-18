@@ -255,6 +255,7 @@ class InputAdmissionOwner:
         self._shutdown_fenced = False
         self._generation = 0
         self._held: AcceptedInput | None = None
+        self._current_accepted: AcceptedInput | None = None
         self._draft: InputIntent | None = None
         self._records: list[AcceptedInput] = []
         self._unsaved: list[AcceptedInput] = []
@@ -274,6 +275,24 @@ class InputAdmissionOwner:
     @property
     def draft(self) -> InputIntent | None:
         return self._draft
+
+    def current_accepted(self, activation) -> AcceptedInput | None:
+        """Read the newest canonical accepted input for the exact live view.
+
+        Editor intents/drafts are not stop targets. Stopped records remain
+        observable until their existing owner retires them; never fall back to
+        an older request merely because the newest one was stopped.
+        """
+        self._thread()
+        selection = self.binding.selection
+        if self._closed or selection is None or activation is None:
+            return None
+        record = self._current_accepted
+        if (record is not None and record.intent.activation is activation
+                and record.binding.selection is selection and not record._released
+                and (record.execution is None or not record.execution.retired)):
+            return record
+        return None
 
     def protected_inputs(self) -> tuple[InputIntent, ...]:
         """Read exact draft/accepted custody, including handoff return loss.
@@ -514,6 +533,10 @@ class InputAdmissionOwner:
                     InputPhase.WAIT_PREDECESSOR_STORAGE if dependencies else InputPhase.READY_TO_PREPARE,
                     time_ns() // 1000)
                 self._held = record
+                # Identity projection only: all stop/save/physical facts remain
+                # on the canonical record. Never search older outstanding work
+                # after this newest accepted input has completed.
+                self._current_accepted = record
                 self._acks.add(intent)
                 self._draft = None
                 committed = True
@@ -714,6 +737,8 @@ class InputAdmissionOwner:
                 elif not self.adapter.retire_unprepared(record.execution, record.intent.submission):
                     continue
                 record._released = True
+                if self._current_accepted is record:
+                    self._current_accepted = None
                 self._unsaved.remove(record)
                 if record in self._records:
                     self._records.remove(record)
@@ -742,6 +767,8 @@ class InputAdmissionOwner:
                 execution = record.execution
                 if execution is not None and execution.retired:
                     self._records.remove(record)
+                    if self._current_accepted is record:
+                        self._current_accepted = None
                     self._generation += 1
                 elif (execution is not None and execution.preparation_phase is PreparationPhase.UNACCEPTED
                       and record.unsaved is None):

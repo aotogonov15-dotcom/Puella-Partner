@@ -96,6 +96,9 @@ uv run pytest
 
 ## 開発
 
+チャットの[停止UI](docs/chat-stop-ui.md)はlegacyと明示persistentの両経路で利用できます。
+現在の応答・音声へ停止を要求し、その後の送信は既存admissionと保存・終了barrierに従います。
+
 [Stage C隔離worker基盤](docs/stage-c-worker.md)は明示Python/entrypoint/rootを使う
 Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・外部APIは有効化しません。
 通常起動/default persistenceは変更しません。

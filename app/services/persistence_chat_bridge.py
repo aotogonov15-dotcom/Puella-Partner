@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from threading import get_ident
 from typing import Callable
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from app.models.chat_presentation import ChatPresentation
 from app.models.conversation import TurnState
@@ -60,6 +60,8 @@ class PersistenceChatBridge(QObject):
     Optional timer keeps progressing after signal/return loss; it is not a quit
     barrier. Composition must include Input and all existing physical owners.
     """
+
+    progressed = Signal()
 
     def __init__(self, admission: InputAdmissionOwner, panel: ChatPanel, *,
                  speech: AssistantSpeechPipeline | None = None,
@@ -193,9 +195,12 @@ class PersistenceChatBridge(QObject):
             if self.speech is not None and self.speech.has_pending_cancellations:
                 self.speech.drive_cancellations()
         finally:
-            self._driving = False
-            if before != self._progress_signature():
-                self._generation += 1
+            try:
+                if before != self._progress_signature():
+                    self._generation += 1
+                self.progressed.emit()  # synchronous observers join this frame
+            finally:
+                self._driving = False
 
     def _advance_record(self, record):
         execution = record.execution
