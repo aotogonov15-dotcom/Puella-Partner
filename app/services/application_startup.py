@@ -6,6 +6,7 @@ from functools import wraps
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMenu, QStackedWidget
 
+from app.services.character_activation_coordinator import ActivationRequestOutcome
 from app.services.user_settings import SettingsWorker, StartupDestination
 from app.widgets.startup_panel import StartupPanel
 from app.widgets.startup_settings import StartupSettingsDialog, TitleScreen
@@ -42,6 +43,8 @@ class ApplicationStartup(QObject):
         self._routed = False
         self._title_pending = False
         self._generation = 0
+        # Reference to the existing exact attempt, never a second authority.
+        self._target_activation = None
         self.callback_frames = 0
         self._jobs = []
         self._driving = False
@@ -76,8 +79,12 @@ class ApplicationStartup(QObject):
 
     @property
     def sending_ready(self):
+        target = self._target_activation
         return (not self._closing and not self.close.is_closing and self.settings is not None
-                and self.page == "chat" and self.stack.currentWidget() is self.chat_page)
+                and self.page == "chat" and self.stack.currentWidget() is self.chat_page
+                and target is not None and self.window.chat_activation is target
+                and self.window.activation_coordinator.current is target
+                and self.window.activation_coordinator.can_start_work(target))
 
     @property
     def settled(self):
@@ -195,10 +202,23 @@ class ApplicationStartup(QObject):
             return
         self._generation += 1
         generation = self._generation
+        self._target_activation = None
         self.page = page
-        self.panel.present(title, detail, actions)
+        # StartupPanel is reused. Capture this presentation's generation before
+        # any native UI callback, including delayed delivery before deletion.
+        panel = self.panel
+        guarded = [(label, lambda _checked=False, callback=callback:
+                    self._panel_action(panel, generation, page, callback))
+                   for label, callback in actions]
+        panel.present(title, detail, guarded)
         if not self._closing and generation == self._generation:
             self.stack.setCurrentWidget(self.panel)
+
+    def _panel_action(self, panel, generation, page, callback):
+        if (not self._closing and not self.close.is_closing
+                and generation == self._generation and self.page == page
+                and self.panel is panel and self.stack.currentWidget() is panel):
+            callback()
 
     @_action
     def home(self):
@@ -216,21 +236,38 @@ class ApplicationStartup(QObject):
         if (self._closing or self.close.is_closing or self._title_pending or not self._routed
                 or self.settings is None or not any(p is profile for p in self.window.character_profiles)):
             return
-        selected = replace(profile, voice=None, voice_profile_id=None, character_lora=None) if text_only else profile
+        # Fence canonical submission capture before resolve/enable/stack calls
+        # can synchronously reenter. Failure or cancellation never restores A.
+        self._generation += 1
         generation = self._generation
+        self._target_activation = None
+        self.window._refresh_chat_panel_state()
+        if self._closing or self.close.is_closing or generation != self._generation:
+            return
+        selected = replace(profile, voice=None, voice_profile_id=None, character_lora=None) if text_only else profile
         try:
             plan = self.sessions.resolve_activation(selected)
         except Exception:
+            if self._closing or self.close.is_closing or generation != self._generation:
+                return
             self.window.statusBar().showMessage("キャラクターを準備できませんでした。")
+            if (generation == self._generation and self.page == "characters"
+                    and self.stack.currentWidget() is self.panel):
+                # The attempted selection consumed the old callbacks. Offer a
+                # fresh presentation for an explicit retry, with admission shut.
+                self.character_selection()
             return
         if self._closing or self.close.is_closing or generation != self._generation:
             return
-        self._generation += 1
-        generation = self._generation
         self.page = "chat"
         self.stack.setCurrentWidget(self.chat_page)
-        if not self._closing and generation == self._generation:
-            self.orchestrator.reactivate(plan)
+        if self._closing or self.close.is_closing or generation != self._generation:
+            return
+        result = self.orchestrator.reactivate(plan)
+        if (not self._closing and not self.close.is_closing and generation == self._generation
+                and result.outcome is ActivationRequestOutcome.ACCEPTED
+                and result.attempt is not None and result.attempt.plan is plan):
+            self._target_activation = result.attempt
 
     @_action
     def show_settings(self):
@@ -248,6 +285,7 @@ class ApplicationStartup(QObject):
     def begin_shutdown(self):
         self._closing = True
         self._generation += 1
+        self._target_activation = None
         self._title_pending = False
         self.title_screen.setEnabled(False)
         self.settings_dialog.hide()

@@ -40,6 +40,14 @@ Storageや設定の安全性を確認できない場合はエラーに留まり�
   記録済みの歴史的openと、その後の新しいnavigationは区別する。
 - 通常起動用の`ApplicationStartup`は表紙・ホーム・設定の表示と非同期Settings jobだけを扱う。
   ConversationStoreを構築せず、Character authorityは既存Orchestrator/Sessionへ渡す。
+  Character切替の開始時に既存画面世代を進め、対象activation参照を空にしてから、入力UI更新・
+  plan解決・stack切替・Orchestrator呼出しへ進む。帰還後も同じ画面世代なら返却されたexact attemptを保持し、
+  chat画面・current・Chat binding・work admissionの一致で送信を許す。失敗・取消・終了時に旧attemptを復活させない。
+  `MainWindow.accepts_new_interactions`と既存submission captureもこの条件を読むため、古いenabled表示や
+  ボタン・Enter・遅延送信でも未受理入力をclearしない。新しいauthority/ownerは作らない。
+  再利用panelの全actionは生成時のpanel・page・既存画面世代を捕捉する。Characterのprofileも生成時の対象を保持し、
+  画面離脱・再表示・選択開始・終了で失効したcallbackはno-opとする。常設Characterメニューの明示選択は維持する。
+  選択画面でplan解決に失敗した場合は、送信を閉じたまま新しい世代の選択画面を提示し、明示的な再選択を可能にする。
   Settings thread開始前にMainWindowへ保持し、既存Chat終了barrierにjob回収・callback帰還・
   Settings thread実帰還を含める。Future完了だけでquitしない。
 - `UserSettings.show_title`は既存単一QSettings recordのoptional bool。旧recordはONとして読む。
@@ -95,3 +103,26 @@ Smokeのrepository内basetempによるsetup error、sandboxのlink作成拒否�
 Astraへの申し送りは、通常モードの限定Settings capabilityとthread帰還、タイトル/menu/stackの同期再入、
 chat表示が戻ってからのID記録、UNKNOWN設定の再読込、既存Navigation/Stop/AppClose回帰を重点とする。
 判定は **Implementation Complete / Independent Review Pending**。main統合・pushは行わない。
+
+## P1/P2 correction（2026-10-19）
+
+Astraの独立レビューで、通常モードのA→HOME→Bにおける同期再入でAへの送信が受理されるP1と、
+古い選択ボタンから現在のCharacterを戻せるP2を確認した。元の3 failing probesを変更せず再実行し、
+修正前の3 FAIL / 4 PASSを`outputs/startup-destination-correction/before-probes.xml`へ保存した。
+レビュー時の`outputs/startup-destination-review/`と既存実装時ログは保持する。
+
+修正は上記の通常モードgateとpanel世代照合に限定する。
+`test_startup_destination_corrections.py`は、Qt stack通知・native EnabledChange・plan解決・activation帰還中の
+再入、古いenabled表示による送信、READY前拒否と本文保全、READY後送信、失敗・中断・新選択、
+同一Characterの別attempt、古いcallback・連続クリック・HOME再表示・native button破棄後の配送を検証する。
+`test_startup_destination_correction_exec.py`は別PID/実Qt event loopで通常モードの同じ遷移を検証し、
+Settings worker実帰還と既存終了barrierを確認してから、テストが保持する8 native objectをGUI threadで破棄する。
+通常製品closeが全nativeを自動破棄した証拠とは区別する。
+
+最終focusedは`verified.xml`、関連回帰は`regression-final.xml`へ記録する。
+最終focusedは96 PASS、関連回帰は718 PASS。いずれもFAIL/ERROR/SKIPは0、外側process exit 0。
+この選択した検証の成功をcontinuous full suite全件PASSや既知native abortの解決とは扱わない。
+回帰の初回コマンドは誤ったtest pathにより実行前終了（exit 4）したため、`regression.log/xml`として保持する。
+修正前の製品FAIL、検証準備の失敗、修正後の結果を混同しない。
+既存clipboard FAIL・Qt app-data layout FAIL・native abort原因UNKNOWN・continuous full suite未確認は継続管理する。
+修正後の判定は **Correction Complete / Independent Re-Review Pending**。main統合・pushは行わない。

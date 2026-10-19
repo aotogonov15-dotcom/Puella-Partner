@@ -17,6 +17,9 @@
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのwrite capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
 前回会話は検証済み履歴のchat表示が同期callbackから正常に戻った後に記録し、READY前の送信を閉じる。
+通常モードのCharacter切替はUI通知より前に送信を閉じ、選択呼出しが返したexact activationと
+current・Chat binding・work admissionの一致を正規の送信経路でも要求する。
+選択panelのcallbackは生成時のpanel・画面世代・対象profileを捕捉し、失効した通知を無効にする。
 既存Navigation/Storage/Stop/AppClose契約とdefault persistence OFFは維持する。
 
 [製品TTS admission](product-tts-admission.md)は未承認real workerを出力作成・process起動前に拒否する。
