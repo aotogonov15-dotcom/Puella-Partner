@@ -55,6 +55,7 @@ from app.models.turn_evidence import (
 )
 from app.services import conversation_schema as schema
 from app.models.recovery import RecoveryAction, RecoveryResult, RecoverySubmission, StartupFailure, StartupStage
+from app.models.conversation_rename import RenameCommand, RenameResult
 
 
 _NO_DELIVERY = object()
@@ -721,7 +722,7 @@ def _read_conversation(connection: sqlite3.Connection, conversation_id: Conversa
             conversation = Conversation(ConversationId(row[0]), row[1], ConversationState(state))
             revision = row[6]
         result = ConversationRead(store_id, owner_session_id, read_id, conversation_id,
-                                  conversation, revision)
+                                  conversation, revision, row[2] if row is not None else None)
         connection.commit()
         return result
     except BaseException:
@@ -756,7 +757,7 @@ def _product_read(connection, job, store_id, owner_session_id):
             ConversationState(schema._validate_conversation(connection, row))) for row in rows)
         if job.submission.listing:
             result = ConversationListRead(store_id, owner_session_id, job.read_id, job.character_id,
-                tuple(ConversationSummary(conversation, row[2], row[4], row[5])
+                tuple(ConversationSummary(conversation, row[2], row[4], row[5], row[7])
                       for conversation, row in zip(catalogue, rows)))
         elif job.conversation_id is None:
             result = catalogue
@@ -776,7 +777,7 @@ def _product_read(connection, job, store_id, owner_session_id):
                                                TurnState(body[3])), body[4], body[6]))
             metadata = ConversationRead(store_id, owner_session_id, job.read_id, job.conversation_id,
                                         Conversation(job.conversation_id, job.character_id,
-                                                     ConversationState.LIVE), parent[6])
+                                                     ConversationState.LIVE), parent[6], parent[2])
             result = ConversationHistoryRead(metadata, tuple(turns), len(bodies) > 100)
         connection.commit()
         return result
@@ -1539,6 +1540,75 @@ class ProductReadSubmission:
         return self._accepted
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class RenameSubmission:
+    command: RenameCommand
+    owner: object = field(repr=False)
+    store: object = field(repr=False)
+    returned: Event = field(default_factory=Event, repr=False)
+    accepted: bool = False
+    acknowledged: bool = False
+    stage: WriteStage = WriteStage.PRECHECK
+    result: RenameResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RenameJob:
+    submission: RenameSubmission
+
+
+def _execute_rename(connection, submission, store_id, hook):
+    """Single transaction, no replay/retry; UNKNOWN retains original result."""
+    command = submission.command
+    def stage(value):
+        object.__setattr__(submission, "stage", value)
+    try:
+        hook("before_rename_transaction")
+        connection.execute("BEGIN IMMEDIATE")
+        stage(WriteStage.TRANSACTION_ACTIVE)
+        if connection.execute("SELECT store_id FROM store_meta WHERE singleton=1").fetchone() != (store_id,):
+            raise schema.StoreVerificationError("rename store identity")
+        if command.store_id != store_id:
+            raise schema.StoreVerificationError("rename command identity")
+        row = connection.execute(f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
+                                 (command.conversation_id.value,)).fetchone()
+        if row is None or schema._validate_conversation(connection, row) != "LIVE" or row[1] != command.character_id:
+            connection.rollback()
+            return RenameResult(command, AttemptDurability.NOT_COMMITTED, "REJECTED")
+        if row[10] == command.operation_id:
+            connection.rollback()
+            exact = row[2] == command.title and row[7] == command.expected_title_revision + 1
+            return RenameResult(command, AttemptDurability.NOT_COMMITTED, "EXACT_PRIOR_COMMIT" if exact else "CONFLICT")
+        reused = connection.execute("SELECT 1 FROM conversations WHERE last_rename_op_id=?",
+                                    (command.operation_id,)).fetchone()
+        if row[7] != command.expected_title_revision or reused:
+            connection.rollback()
+            return RenameResult(command, AttemptDurability.NOT_COMMITTED, "CONFLICT")
+        now = time_ns() // 1000
+        if type(now) is not int or not 0 <= now <= 2**63 - 1 or row[6] == 2**63 - 1 or row[7] == 2**63 - 1:
+            connection.rollback()
+            return RenameResult(command, AttemptDurability.NOT_COMMITTED, "REJECTED")
+        hook("before_rename_update")
+        connection.execute("UPDATE conversations SET title=?, updated_at_us=?, revision=revision+1, "
+            "title_revision=title_revision+1, last_rename_op_id=? WHERE conversation_id=? AND character_id=? AND state='LIVE'",
+            (command.title, max(now, row[5]), command.operation_id,
+             command.conversation_id.value, command.character_id))
+        stage(WriteStage.MUTATION_APPLIED)
+        hook("before_rename_commit")
+        stage(WriteStage.COMMIT_ATTEMPTED)
+        hook("rename_commit_attempted")
+        connection.commit()
+        stage(WriteStage.COMMIT_CONFIRMED)
+        hook("after_rename_commit")
+        return RenameResult(command, AttemptDurability.COMMITTED, "CONFIRMED")
+    except BaseException:
+        if submission.stage is WriteStage.COMMIT_CONFIRMED:
+            return RenameResult(command, AttemptDurability.COMMITTED, "CONFIRMED")
+        proven = submission.stage is not WriteStage.COMMIT_ATTEMPTED and _settle_rollback(connection)
+        return RenameResult(command, AttemptDurability.NOT_COMMITTED if proven else AttemptDurability.UNKNOWN,
+                            "FAILED" if proven else "UNKNOWN")
+
+
 @dataclass(frozen=True, slots=True)
 class _ConversationReadJob:
     submission: ConversationReadSubmission
@@ -1668,7 +1738,7 @@ class _RecoveryJob:
     submission: RecoverySubmission
 
 
-_StorageJob = (_ProductReadJob | _ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
+_StorageJob = (_RenameJob | _ProductReadJob | _ConversationReadJob | _HistoryJob | _CreateJob | _InspectJob | _InitialJob | _InspectInitialJob
                | _TerminalJob | _InspectTerminalJob | _RecoveryJob)
 
 
@@ -1691,6 +1761,8 @@ class _OwnedCommandQueue(Queue[_StorageJob | None]):
         self.queue.append(job)
         if type(job) is _RecoveryJob:
             job.submission.accepted = True
+        if type(job) is _RenameJob:
+            object.__setattr__(job.submission, "accepted", True)
         if type(job) is _ProductReadJob:
             object.__setattr__(job.submission, "_accepted", True)
         if admission is not None:
@@ -1739,7 +1811,7 @@ class _StorageThread(QThread):
             job = self._active_job
             self._active_job = None
             self.commands.generation += 1
-            if type(job) is _RecoveryJob:
+            if type(job) in (_RecoveryJob, _RenameJob):
                 job.submission.returned.set()
 
     def run(self) -> None:
@@ -1872,7 +1944,16 @@ class _StorageThread(QThread):
                 command = self.commands.get()
                 if command is None:
                     break
-                if isinstance(command, _RecoveryJob):
+                if isinstance(command, _RenameJob):
+                    submission = command.submission
+                    _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                    object.__setattr__(submission, "result", _execute_rename(connection, submission, store_id, owner._hook))
+                    if submission.result.code in ("FAILED", "UNKNOWN"):
+                        owner._fail_closed()
+                        self._release_active_job()
+                        self._drain_unexecuted(owner)
+                        break
+                elif isinstance(command, _RecoveryJob):
                     submission = command.submission
                     if submission.result is None:
                         _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
@@ -2324,7 +2405,15 @@ class _StorageThread(QThread):
         return incident
 
     def _fail_unexecuted(self, owner: ConversationStore, job: _StorageJob) -> None:
-        if isinstance(job, _RecoveryJob):
+        if isinstance(job, _RenameJob):
+            submission = job.submission
+            if submission.result is None:
+                committed = submission.stage is WriteStage.COMMIT_CONFIRMED
+                untouched = submission.stage is WriteStage.PRECHECK
+                object.__setattr__(submission, "result", RenameResult(submission.command,
+                    AttemptDurability.COMMITTED if committed else AttemptDurability.NOT_COMMITTED if untouched else AttemptDurability.UNKNOWN,
+                    "CONFIRMED" if committed else "REJECTED" if untouched else "UNKNOWN"))
+        elif isinstance(job, _RecoveryJob):
             submission = job.submission
             if submission.result is None:
                 terminal = submission.terminal_progress
@@ -2578,6 +2667,9 @@ class ConversationStore:
         self._recovery_enabled = False
         self._recovery_expected_store = None
         self._recovery_submissions = {}
+        self._rename_submissions = {}
+        self._rename_commands = {}
+        self._unknown_rename_results = {}
         self._initial_order_evidence = {}
         self._recovery_candidates = {}
 
@@ -2654,6 +2746,7 @@ class ConversationStore:
             extra_jobs += int(active is not None and getattr(active, "attempt_id", None) not in attempts)
             handoffs = sum(not a.handed_off for a in self._create_attempts.values())
             handoffs += sum(not s.acknowledged for s in self._recovery_submissions.values())
+            handoffs += sum(not s.acknowledged for s in self._rename_submissions.values())
             handoffs += sum(not a.handed_off for a in self._terminal_attempts.values())
             handoffs += sum(int(not a.receipt_handed_off) + int(
                 a.result is not None and history_requirement(a.command, a.result) is HistoryRequirement.REQUIRED
@@ -3880,6 +3973,82 @@ class ConversationStore:
                     submission.future.set_exception(exc)
                 raise
             return submission.future
+
+    def prepare_rename(self, character_id, conversation_id, title, result_owner, *, expected_title_revision):
+        """Allocate before admission; existing v1 title policy, bounded raw input."""
+        if (type(character_id) is not str or not character_id
+                or type(conversation_id) is not ConversationId or result_owner is None):
+            raise ValueError("exact rename identity required")
+        if type(title) is not str or len(title) > 4096 or not schema._valid_title(title):
+            raise ValueError("invalid title")
+        title.encode("utf-8")  # Reject unpaired surrogates before SQLite admission.
+        title = title.strip(schema._TITLE_TRIM_CHARS)
+        if type(expected_title_revision) is not int or not 1 <= expected_title_revision <= 2**63 - 1:
+            raise ValueError("invalid expected title revision")
+        with self._lock:
+            command = RenameCommand(self._store_id, self._owner_session_id, uuid4().hex,
+                                    character_id, conversation_id, title, expected_title_revision)
+            return RenameSubmission(command, result_owner, self)
+
+    def submit_rename(self, submission):
+        if type(submission) is not RenameSubmission:
+            raise TypeError("exact prepared rename required")
+        with self._lock:
+            command = submission.command
+            if (type(command) is not RenameCommand or submission.store is not self or command.store_id != self._store_id
+                    or command.owner_session_id != self._owner_session_id):
+                raise ValueError("foreign rename")
+            if (type(command.character_id) is not str or not command.character_id
+                    or type(command.conversation_id) is not ConversationId
+                    or type(command.title) is not str or len(command.title) > 80
+                    or not schema._valid_title(command.title)
+                    or type(command.expected_title_revision) is not int
+                    or not 1 <= command.expected_title_revision <= 2**63 - 1
+                    or command.title != command.title.strip(schema._TITLE_TRIM_CHARS)):
+                raise ValueError("invalid rename command")
+            ConversationId(command.operation_id)
+            command.title.encode("utf-8")
+            command.character_id.encode("utf-8")
+            prior = self._rename_commands.get(command.operation_id)
+            if prior is not None and prior != command:
+                raise ValueError("rename operation identity reused with different payload")
+            if submission.accepted:
+                if self._rename_submissions.get(command.operation_id) is not submission:
+                    raise ValueError("retired rename cannot be resubmitted")
+                return submission
+            if submission.result is not None or self._phase is not StoragePhase.READY:
+                raise StorageClosedError("rename admission closed")
+            if command.operation_id in self._rename_submissions:
+                raise ValueError("rename operation already has an outstanding owner")
+            try:
+                self._rename_submissions[command.operation_id] = submission
+                self._rename_commands[command.operation_id] = command
+                self._advance_obligation_generation_locked()
+                self._thread.commands.put(_RenameJob(submission))
+            except BaseException:
+                if submission.accepted:
+                    self._thread.commands._wake_accepted()
+                else:
+                    self._rename_submissions.pop(command.operation_id, None)
+                raise
+        return submission
+
+    def collect_rename(self, submission, result_owner):
+        with self._lock:
+            if (self._rename_submissions.get(submission.command.operation_id) is not submission
+                    or submission.owner is not result_owner or not submission.returned.is_set()
+                    or submission.result is None):
+                raise RuntimeError("rename not available to exact owner")
+            result = submission.result
+            if result.durability is AttemptDurability.UNKNOWN:
+                # Handoff of an immutable UNKNOWN observation is not logical
+                # success or physical return of the storage thread. As with
+                # create receipts, existing close owns mandatory settlement.
+                self._unknown_rename_results[submission.command.operation_id] = result
+            object.__setattr__(submission, "acknowledged", True)
+            self._rename_submissions.pop(submission.command.operation_id)
+            self._advance_obligation_generation_locked()
+            return result
 
     def create_conversation(self, command: CreateConversationCommand) -> CreateSubmission:
         if type(command) is not CreateConversationCommand:

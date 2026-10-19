@@ -117,6 +117,8 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 メインチャットを開いた後は「画面 → 新しいサブConversationを作成」または一覧の同名ボタンで、
 選択中Characterの[独立したサブConversation](docs/new-sub-conversation.md)を明示作成できます。
 空の会話も作成時に保存され、一覧から再開できます。Characterの通常選択は引き続きmainを開きます。
+一覧の「タイトルを変更…」からmain/subの[会話タイトルを手動変更](docs/conversation-rename.md)できます。
+日本語に対応し、保存確認後に一覧と現在会話へ反映します。同名はIDで区別します。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell

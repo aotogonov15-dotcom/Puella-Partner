@@ -13,6 +13,7 @@ class ConversationRead:
     conversation_id: ConversationId
     conversation: Conversation | None
     revision: int | None
+    title: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,7 @@ class ConversationSummary:
     title: str
     created_at_us: int
     updated_at_us: int
+    title_revision: int = 1
 
 
 @dataclass(frozen=True, slots=True)

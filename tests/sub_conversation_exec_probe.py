@@ -41,7 +41,7 @@ from test_main import make_profile
 from test_product_composition import Provider
 
 
-def run(mode, directory):
+def run(mode, directory, *, rename=False):
     app = QApplication([])
     for name in ("meiryo.ttc", "msgothic.ttc"):
         path = Path(os.environ["WINDIR"]) / "Fonts" / name
@@ -67,6 +67,26 @@ def run(mode, directory):
     natives = dict(window=window, startup=s, root=root, tts=tts, player=player,
                    sessions=sessions, orchestrator=orchestrator, close=close)
     stage = "boot"
+    titles = dict(main="日本語🌸メイン", saved="保存したサブ会話", empty="新しい会話")
+
+    def edit(key):
+        dialog = s.conversation_list
+        for i in range(dialog.rows.topLevelItemCount()):
+            item = dialog.rows.topLevelItem(i)
+            if item.text(3) == ids[key]:
+                dialog.rows.setCurrentItem(item)
+                dialog.rename_button.click()
+                dialog.title_input.setText(titles[key])
+                dialog.grab().save(str(directory / f"rename-edit-{key}.png"))
+                dialog.save_title_button.click()
+                return
+        raise AssertionError("rename target absent")
+
+    def renamed(key):
+        return (s._catalogue is not None and s._catalogue.result is not None
+                and not any(job.kind == "rename" for job in s._jobs)
+                and any(row.conversation.conversation_id.value == ids[key] and row.title == titles[key]
+                        for row in s._catalogue.result.conversations))
 
     def selected():
         return p.binding.selection.conversation.conversation_id.value
@@ -78,6 +98,8 @@ def run(mode, directory):
         for i in range(dialog.rows.topLevelItemCount()):
             item = dialog.rows.topLevelItem(i)
             if item.data(0, Qt.ItemDataRole.UserRole) == ConversationId(ids[key]):
+                if rename and mode == "resume":
+                    assert item.text(0) == titles[key]
                 dialog.rows.setCurrentItem(item)
                 dialog.open_button.click()
                 return
@@ -100,6 +122,8 @@ def run(mode, directory):
                     stage = "empty_created"
                 else:
                     assert selected() == ids["main"]
+                    if rename:
+                        assert window.chat_panel.conversation_title.text() == titles["main"]
                     s._list_action.trigger()
                     stage = "list_empty"
             elif stage == "empty_created" and s.sending_ready:
@@ -138,6 +162,8 @@ def run(mode, directory):
             elif stage == "saved_resumed" and s.sending_ready:
                 assert selected() == ids["saved"] and "synthetic UI sub input" in window.history_edit.toPlainText()
                 out["history_restored"] = True
+                if rename:
+                    assert window.chat_panel.conversation_title.text() == titles["saved"]
                 out["history_did_not_execute"] = not provider.calls and tts.worker_generation == 0
                 window.message_input.setText("synthetic resumed UI sub input")
                 window.send_current_message()
@@ -153,10 +179,35 @@ def run(mode, directory):
             elif stage == "default" and s.sending_ready:
                 assert selected() == ids["main"] and not window.history_edit.toPlainText()
                 out["main_default"] = True
+                if rename and mode == "create":
+                    s._list_action.trigger()
+                    stage = "rename_list"
+                    return
+                if rename:
+                    assert window.chat_panel.conversation_title.text() == titles["main"]
+                    out["rename_checked"] = True
                 out["checked"] = True
                 stage = "closing"
                 close.request_close()
                 s.create_sub()
+            elif stage == "rename_list" and s._catalogue is not None and s._catalogue.result is not None:
+                edit("main")
+                stage = "rename_main"
+            elif stage == "rename_main" and renamed("main"):
+                assert window.chat_panel.conversation_title.text() == titles["main"]
+                edit("saved")
+                stage = "rename_sub"
+            elif stage == "rename_sub" and renamed("saved"):
+                assert selected() == ids["main"] and window.chat_panel.conversation_title.text() == titles["main"]
+                s.conversation_list.grab().save(str(directory / "rename-list.png"))
+                choose("saved")
+                stage = "rename_selected"
+            elif stage == "rename_selected" and s.sending_ready:
+                assert window.chat_panel.conversation_title.text() == titles["saved"]
+                out["rename_checked"] = True
+                out["checked"] = True
+                stage = "closing"
+                close.request_close()
         except BaseException:
             out["errors"].append(traceback.format_exc())
             stage = "failed"
@@ -178,10 +229,11 @@ def run(mode, directory):
     with sqlite3.connect(store.storage_location) as db:
         out["turns"] = db.execute("SELECT conversation_id, status FROM turns ORDER BY turn_seq").fetchall()
         out["conversation_count"] = db.execute("SELECT count(*) FROM conversations").fetchone()[0]
+        out["titles"] = dict(db.execute("SELECT conversation_id, title FROM conversations").fetchall())
         assert db.execute("SELECT count(*) FROM turns WHERE conversation_id=?", (ids["empty"],)).fetchone() == (0,)
     (directory / f"{mode}-facts.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out))
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    run(sys.argv[1], Path(sys.argv[2]), rename=len(sys.argv) > 3 and sys.argv[3] == "rename")

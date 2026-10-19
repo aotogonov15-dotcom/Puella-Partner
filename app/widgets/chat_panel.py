@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
+    QLabel,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -40,6 +41,10 @@ class ChatPanel(QWidget):
         super().__init__(parent)
 
         self.history_edit = QTextEdit()
+        self.conversation_title = QLabel(self)
+        self.conversation_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.conversation_title.setWordWrap(True)
+        self.conversation_title.hide()
         self.message_input = QLineEdit()
         self.send_button = QPushButton("送信")
         self.stop_button = QPushButton("停止")
@@ -92,6 +97,8 @@ class ChatPanel(QWidget):
                 self._render_history()
         else:
             self._bridge_selection = selection
+            self.conversation_title.clear()
+            self.conversation_title.hide()
             self._bridge_messages.clear()
             self._saved_pages.clear()
             self.older_history_button.hide()
@@ -117,6 +124,7 @@ class ChatPanel(QWidget):
             self._messages[:0] = messages
             self._saved_pages.add(key)  # model acceptance precedes native render
         self.older_history_button.setVisible(page.has_older)
+        self.set_conversation_title(selection, page.metadata.title)
         self._render_history()
         return self._bridge_selection is selection and not self.bridge_render_pending
 
@@ -125,6 +133,12 @@ class ChatPanel(QWidget):
         return (page is not None and self._bridge_selection is selection
                 and (selection, page.metadata.read_id) in self._saved_pages
                 and not self.bridge_render_pending)
+
+    def set_conversation_title(self, selection, title):
+        if selection is self._bridge_selection:
+            self.conversation_title.setText(title or "")
+            if selection is self._bridge_selection:
+                self.conversation_title.setVisible(bool(title))
 
     def apply_bridge_presentation(self, projection: ChatPresentation) -> bool:
         """Exact request-keyed replacement survives render/caller return loss."""
@@ -313,6 +327,7 @@ class ChatPanel(QWidget):
         chat_layout = QVBoxLayout(self)
         chat_layout.setContentsMargins(24, 24, 24, 24)
         chat_layout.setSpacing(16)
+        chat_layout.addWidget(self.conversation_title)
 
         self.history_edit.setReadOnly(True)
         self.history_edit.setPlaceholderText("会話履歴")

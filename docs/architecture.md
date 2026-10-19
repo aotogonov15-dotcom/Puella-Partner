@@ -486,6 +486,10 @@ mainを識別して選択できる。表示rowからauthorityを作らず、既�
 
 [製品 Conversation binding](conversation-binding.md) は既存の明示 open／切替契約を実装する optional primitive である。保存先は検証済み metadata read と受理時の exact selection token から固定し、Conversation 変更・stale load・遅延 callback で置換しない。default `MainWindow` の通常送信はlegacy pathを維持する。明示opt-inのeditor/保存送信は[製品composition](product-composition.md)に従う。
 
+[Conversation Rename](conversation-rename.md)は一覧内の明示編集を、既存Storage queueとStartup jobへ接続する。
+expected title revision・operation identity・exact Character/Conversationを検証し、確認済み結果だけを表示する。
+新しい保存owner／schema／migrationは導入せず、UNKNOWNの再送禁止と既存Navigation/READY/Stop/AppCloseを維持する。
+
 create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。
 
 新規 create は全列を次の初期値で明示する。空の Conversation は有効であり、create は最初の Turn を作らない。これらは caller が選ぶ default ではない。

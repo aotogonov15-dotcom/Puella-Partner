@@ -1,0 +1,29 @@
+"""実app.exec(): main/sub rename保存→正常終了→別PIDで一覧・履歴再開。"""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+
+def test_rename_survives_normal_appclose_and_distinct_process_restart(tmp_path):
+    facts = []
+    for mode in ("create", "resume"):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("sub_conversation_exec_probe.py")),
+            mode, str(tmp_path / "rename"), "rename"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30)
+        assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+        assert out["checked"] and out["rename_checked"] and not out["errors"] and "watchdog" not in out, out
+        assert out["event_loop_return"] == 0 and out["qt_disposed"] and out["storage_closed"] and out["settings_closed"]
+        assert all(not valid for valid in out["valid"].values())
+        assert out["provider_calls"] == 1 and out["context_correct"] and out["history_did_not_execute"]
+        assert out["empty_durable"] and out["main_default"] and out["conversation_count"] == 3
+        assert out["titles"][out["ids"]["main"]] == "日本語🌸メイン"
+        assert out["titles"][out["ids"]["saved"]] == "保存したサブ会話"
+        assert out["titles"][out["ids"]["empty"]] == "新しい会話"
+        assert len(out["turns"]) == len(facts) + 1
+        assert all(row == [out["ids"]["saved"], "SUCCEEDED"] for row in out["turns"])
+        facts.append(out)
+    assert facts[0]["pid"] != facts[1]["pid"]
+    assert facts[0]["ids"] == facts[1]["ids"] and facts[1]["history_restored"]
