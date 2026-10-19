@@ -114,6 +114,9 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 永続起動・メインチャット作成/再開・4種類の起動先設定は[永続起動製品経路](docs/persistent-startup.md)で利用できます。
 明示永続経路の「画面 → 保存済みConversation一覧…」から、選択中Characterの保存済み会話を
 [一覧で選択・再開](docs/conversation-list-selection.md)できます。未保存内容・処理中の保存責任がある切替は既存の保護UIで拒否します。
+メインチャットを開いた後は「画面 → 新しいサブConversationを作成」または一覧の同名ボタンで、
+選択中Characterの[独立したサブConversation](docs/new-sub-conversation.md)を明示作成できます。
+空の会話も作成時に保存され、一覧から再開できます。Characterの通常選択は引き続きmainを開きます。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell

@@ -215,8 +215,8 @@ def test_list_render_failure_or_reentry_retains_latest_and_chat(startup_product,
     dialog = env.s.conversation_list
     present = dialog.present
     fired = []
-    def render(*args):
-        result = present(*args)
+    def render(*args, **kwargs):
+        result = present(*args, **kwargs)
         if not fired:
             fired.append(True)
             if reentry == "refresh":

@@ -1,9 +1,11 @@
 # 保存済みConversation一覧と選択
 
 明示`--persistent`製品経路の「画面 → 保存済みConversation一覧…」から、選択中Characterの
-保存済み会話を開ける。一覧は非modalの読み取り専用dialogで、タイトル、メインチャット／現在の会話、
+保存済み会話を開ける。一覧は非modalのdialogで、タイトル、メインチャット／サブConversation／現在の会話、
 更新日時、完全なConversation IDを表示する。同名の会話もIDで区別でき、IDのtooltipも利用できる。
 従来のID入力は「Conversation IDで開く…」として維持する。
+READYの会話からは[新しいサブConversationの明示作成](new-sub-conversation.md)も要求できる。
+表示tokenは作成権限ではなく、既存navigation preflightとC1B createを通る。
 
 Character選択後は従来どおり対応するメインチャットへ進む。初回mainは明示作成する。
 main対応を失った既存会話を一覧から開くことはできるが、main昇格やmain対応表の更新はしない。

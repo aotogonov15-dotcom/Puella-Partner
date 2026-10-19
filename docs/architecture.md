@@ -475,6 +475,11 @@ Future adapter の境界は標準 `concurrent.futures.Future` の publication pr
 
 ## 会話操作と切替
 
+明示永続製品経路の[サブConversation新規作成](new-sub-conversation.md)は、READYの現在Characterと
+既存navigation checkpointを確認し、C1B create・metadata open・history/render・Settings rememberを再利用する。
+明示作成時に空のLIVE行を保存し、main対応表・schema・実行authority・保存ownerを追加変更しない。
+Characterの通常選択はmainを維持し、サブ作成・切替を拒否した意図は自動予約しない。
+
 明示永続製品経路の[Conversation一覧・選択](conversation-list-selection.md)は、既存Storage product readと
 Startup job、Binding／Navigation／AppCloseを再利用する。exact CharacterのLIVE summaryを読み取り、
 mainを識別して選択できる。表示rowからauthorityを作らず、既存metadata/history/view確認でREADYを判定する。

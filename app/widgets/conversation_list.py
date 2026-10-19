@@ -1,4 +1,4 @@
-"""保存済みConversationの読み取り専用projection。選択authorityは持たない。"""
+"""保存済みConversationのprojection。選択・作成authorityは持たない。"""
 
 from datetime import datetime, timedelta, timezone
 
@@ -10,13 +10,14 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QHeaderView, QLabel, QPushB
 class ConversationListDialog(QDialog):
     refresh_requested = Signal()
     conversation_requested = Signal(object, object)
+    create_requested = Signal(object)
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("保存済みConversation")
         self._projection = None
         self._revision = 0
-        self.resize(780, 420)
+        self.resize(920, 420)
         layout = QVBoxLayout(self)
         self.detail = QLabel(self)
         self.detail.setTextFormat(Qt.TextFormat.PlainText)
@@ -32,13 +33,16 @@ class ConversationListDialog(QDialog):
         layout.addWidget(self.rows)
         buttons = QHBoxLayout()
         self.refresh_button = QPushButton("再読み込み", self)
+        self.create_button = QPushButton("新しいサブConversationを作成", self)
+        self.create_button.setEnabled(False)
         self.open_button = QPushButton("選択した会話を開く", self)
         self.open_button.setEnabled(False)
         self.close_button = QPushButton("閉じる", self)
-        for button in (self.refresh_button, self.open_button, self.close_button):
+        for button in (self.refresh_button, self.create_button, self.open_button, self.close_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.refresh_button.clicked.connect(self.refresh_requested)
+        self.create_button.clicked.connect(lambda: self.create_requested.emit(self._projection))
         self.close_button.clicked.connect(self.reject)
         self.rows.itemSelectionChanged.connect(self._selection_changed)
         self.rows.itemDoubleClicked.connect(lambda *_: self._open())
@@ -57,19 +61,20 @@ class ConversationListDialog(QDialog):
         self._revision += 1
         self.rows.setEnabled(False)
         self.open_button.setEnabled(False)
+        self.create_button.setEnabled(False)
         self.refresh_button.setEnabled(retry)
         self.detail.setText(text)
         with QSignalBlocker(self.rows):
             self.rows.clear()
 
-    def present(self, projection, name, summaries, main_id, current_id):
+    def present(self, projection, name, summaries, main_id, current_id, *, can_create=False):
         self.message(f"{name}の保存済みConversation（{len(summaries)}件）", retry=True)
         revision = self._revision
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
         items = []
         for summary in summaries:
             cid = summary.conversation.conversation_id
-            role = "メインチャット" if cid == main_id else "Conversation"
+            role = "メインチャット" if cid == main_id else "サブConversation"
             if cid == current_id:
                 role += "・現在"
             try:
@@ -91,4 +96,5 @@ class ConversationListDialog(QDialog):
         if self._revision != revision:
             return False
         self._projection = projection
+        self.create_button.setEnabled(can_create)
         return True

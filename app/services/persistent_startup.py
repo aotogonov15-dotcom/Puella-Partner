@@ -165,6 +165,7 @@ class PersistentStartup(QObject):
         self.conversation_list = ConversationListDialog(window)
         self.conversation_list.refresh_requested.connect(self.show_conversations)
         self.conversation_list.conversation_requested.connect(self._select_list_row)
+        self.conversation_list.create_requested.connect(self._create_list_sub)
         self.page = "preparing"
         self.error = None
         self.stack = QStackedWidget(window)
@@ -198,6 +199,9 @@ class PersistentStartup(QObject):
         self._list_action = menu.addAction("保存済みConversation一覧…")
         self._list_action.setEnabled(False)
         self._list_action.triggered.connect(self.show_conversations)
+        self._sub_action = menu.addAction("新しいサブConversationを作成")
+        self._sub_action.setEnabled(False)
+        self._sub_action.triggered.connect(lambda _checked=False: self.create_sub())
         self._resume_action = menu.addAction("保持した入力の会話を開き直す")
         self._resume_action.setEnabled(False)
         self._resume_action.triggered.connect(self.resume_conversation)
@@ -955,7 +959,8 @@ class PersistentStartup(QObject):
         selection = self.window.conversation_binding.selection
         rendered = self.conversation_list.present(catalogue, job.navigation.profile.display_name, result.conversations,
             main.conversation_id if main else None,
-            selection.conversation.conversation_id if selection else None)
+            selection.conversation.conversation_id if selection else None,
+            can_create=self.sending_ready)
         if rendered and self._catalogue_current(catalogue):
             catalogue.result = result
         elif self._catalogue is catalogue:
@@ -967,6 +972,45 @@ class PersistentStartup(QObject):
 
     def _select_list_row(self, catalogue, conversation_id):
         self.select_listed_conversation(conversation_id, catalogue=catalogue)
+
+    def _create_list_sub(self, catalogue):
+        if self._catalogue_current(catalogue) and catalogue.result is not None:
+            self.create_sub(catalogue=catalogue)
+            if self._catalogue is catalogue and not self._catalogue_current(catalogue):
+                self._invalidate_catalogue()
+                self.conversation_list.hide()
+
+    @_action
+    def create_sub(self, *, catalogue=None):
+        """Explicit empty durable Conversation; main mapping is never reserved.
+
+        Reuse the navigation checkpoint and C1B result custody. A refused or
+        superseded transition cannot create a row; an admitted create survives
+        later navigation, but only the exact current navigation may open it.
+        """
+        source = self._navigation
+        if catalogue is not None and (not self._catalogue_current(catalogue) or catalogue.result is None):
+            return
+        if not self.sending_ready or source.stage != "ready":
+            return
+        ux = self.window.persistence_product.ux
+        checkpoint = ux.navigation_checkpoint()
+        if (checkpoint is None or self._navigation is not source or not self.sending_ready
+                or self._reusable_activation(source.profile.character_id) is not source.activation):
+            return
+        nav = _Navigation(source.profile, source.text_only, activation=source.activation, stage="creating")
+        if self._transition(checkpoint, nav) is None:
+            return
+        if self._reusable_activation(nav.profile.character_id) is not nav.activation:
+            self._cancel_navigation(nav, source)
+            return
+        nav.ref = ConversationRef(self.store.store_id, nav.profile.character_id, ConversationId(uuid4().hex))
+        command = CreateConversationCommand(nav.ref.store_id, nav.ref.conversation_id,
+                                             nav.ref.character_id, time_ns() // 1000)
+        self.page = "creating"
+        self._create(_Job("create", nav, command=command))
+        if self._current(nav) and nav.stage == "creating":
+            self._present("サブConversation作成中", "空の会話を保存しています。")
 
     @_action
     def select_listed_conversation(self, conversation_id, *, catalogue=None):
@@ -1146,7 +1190,7 @@ class PersistentStartup(QObject):
             if valid:
                 self._open(nav)
             else:
-                self._navigation_failed(nav, "open", "メインチャットの作成を確認できません。IDを保持し、追加作成は停止しました。")
+                self._navigation_failed(nav, "open", "Conversationの作成を確認できません。IDを保持し、追加作成は停止しました。")
         elif job.kind == "catalogue":
             if result:
                 nav.stage = "unresolved_main"
@@ -1234,7 +1278,7 @@ class PersistentStartup(QObject):
                                     recipient.receipt = receipt
                         result = job.receipt
                     except Exception:
-                        self._fail("メイン作成の結果を回収できません。IDと責任を保持しています。")
+                        self._fail("Conversation作成の結果を回収できません。IDと責任を保持しています。")
                         continue
                     if result is None:
                         continue
@@ -1315,6 +1359,7 @@ class PersistentStartup(QObject):
                         action.setChecked(self.settings is not None and self.settings.destination is value)
                     nav = self._navigation
                     self._list_action.setEnabled(self._list_navigation() is not None)
+                    self._sub_action.setEnabled(self.sending_ready)
                     self._create_action.setEnabled(not self._closing and nav is not None
                                                    and nav.stage == "missing_main")
                     self.window._refresh_chat_panel_state()
@@ -1357,6 +1402,7 @@ class PersistentStartup(QObject):
             self._invalidate_catalogue()
             self.conversation_list.hide()
             self._list_action.setEnabled(False)
+            self._sub_action.setEnabled(False)
             self._resume_action.setEnabled(False)
             self._create_action.setEnabled(False)
             self.settings_worker.close()  # queued writes retain their exact custody
