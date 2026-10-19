@@ -185,6 +185,17 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
 _compose_application = compose_application
 
 
+def compose_startup_application(app, character_profile, *, settings_path=None, **owners):
+    """通常起動のタイトル・設定。会話DBは作らずlegacy送信を維持する。"""
+    graph = compose_application(app, character_profile, **owners)
+    window, close, sessions, orchestrator = graph
+    from app.services.application_startup import ApplicationStartup
+    from PySide6.QtCore import QTimer
+    startup = ApplicationStartup(window, close, sessions, orchestrator, settings_path=settings_path)
+    QTimer.singleShot(0, startup, startup.start)
+    return graph
+
+
 def compose_persistent_application(app, character_profile, *, persistence_store=None,
                                    settings_path=None, character_catalogue=None, **owners):
     """Explicit persistent startup; the default composition remains legacy."""
@@ -279,6 +290,10 @@ def _install_character_selection(
         if startup is not None:
             startup.select_character(profile, text_only=text_only)
             return
+        entry = getattr(window, "application_startup", None)
+        if entry is not None:
+            entry.select_character(profile, text_only=text_only)
+            return
         ux = window.persistence_product.ux if window.persistence_product is not None else None
         checkpoint = ux.navigation_checkpoint() if ux is not None else None
         if ux is not None and checkpoint is None:
@@ -326,7 +341,7 @@ def main() -> int:
         )
         return 1
 
-    factory = compose_persistent_application if persistent else _compose_application
+    factory = compose_persistent_application if persistent else compose_startup_application
     window, _close, _sessions, _orchestrator = factory(
         app, character_profile
     )

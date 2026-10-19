@@ -172,6 +172,8 @@ def run(mode, directory, stop_ui=False):
 
     def tick():
         nonlocal stage, intent, saved_count, idle_start, held, draft
+        if persistent and window.persistent_startup.page == "title":
+            window.persistent_startup.title_screen.enter.click()
         out["gui_ticks"] += 1
         try:
             if stage == "starting":

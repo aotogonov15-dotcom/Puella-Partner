@@ -1,5 +1,11 @@
 # 永続起動・メインチャット・起動先設定
 
+現行の[タイトル画面とアプリ共通設定](startup-destination-title.md)は既定ONの明示的な表紙を追加する。
+ホームの「アプリ設定」からタイトルON/OFFと4起動先を保存し、次回起動から反映する。
+タイトル通過に加え、既存READY・履歴表示・設定確認が揃うまで送信を閉じる。
+前回参照の記録はchat表示の同期callbackが正常に戻った後に行い、取消された表示を記録しない。
+以下の歴史的棚卸しと既存保存・復旧・終了の所有権契約は維持する。
+
 [自動退避・復旧確認](emergency-recovery.md)を追加した。scanはDB/Settings非READYでも動作し、
 未復旧copyがあれば保存付き送信を開かない。Startupは従来のStorage/Settings/Navigation契約を維持する。
 後続の[Recovery Completion](recovery-completion.md)はADR-0007のRECOVERY sessionとtyped C1AXを追加する。

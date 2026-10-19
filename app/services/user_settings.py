@@ -2,6 +2,8 @@
 
 本文・runtime authority・create replay payloadは保存しない。Windows productionは
 HKCUの固定application identity、テストだけ明示INI pathを使う。
+通常モードの明示preferences-only capabilityはUI設定だけを更新し、
+Conversation identityのwriteには専用Storage ownerを必須とする。
 """
 
 from concurrent.futures import Future
@@ -44,6 +46,7 @@ class UserSettings:
     last_character_id: str | None = None
     last_conversation: ConversationRef | None = None
     mains: tuple[ConversationRef, ...] = ()
+    show_title: bool = True
 
     def main_for(self, store_id, character_id):
         return next((ref for ref in self.mains
@@ -58,6 +61,7 @@ def _ref_data(ref):
 def encode(settings):
     return json.dumps(dict(format="puella-user-settings", version=1,
                            destination=settings.destination.value,
+                           show_title=settings.show_title,
                            last_character_id=settings.last_character_id,
                            last_conversation=(_ref_data(settings.last_conversation)
                                               if settings.last_conversation else None),
@@ -72,11 +76,14 @@ def decode(raw):
         return values
 
     data = json.loads(raw, object_pairs_hook=pairs)
-    if (type(data) is not dict or set(data) != {"format", "version", "destination",
-            "last_character_id", "last_conversation", "mains"}
+    keys = {"format", "version", "destination", "last_character_id", "last_conversation", "mains"}
+    if (type(data) is not dict or set(data) not in (keys, keys | {"show_title"})
             or data["format"] != "puella-user-settings"
             or type(data["version"]) is not int or data["version"] != 1):
         raise ValueError("unknown settings format")
+    show_title = data.get("show_title", True)
+    if type(show_title) is not bool:
+        raise ValueError("invalid title preference")
     character = data["last_character_id"]
     if character is not None and (type(character) is not str or not character):
         raise ValueError("invalid last character")
@@ -94,17 +101,21 @@ def decode(raw):
         raise ValueError("duplicate main identity")
     return UserSettings(StartupDestination(data["destination"]), character,
                         ref(data["last_conversation"]) if data["last_conversation"] is not None else None,
-                        mains)
+                        mains, show_title)
 
 
 class SettingsWorker:
     """Qt objectはworker内で構築・破棄。GUIはFutureとthread帰還を別々に観測する。"""
     KEY = "product/settings-v1"
 
-    def __init__(self, *, ini_path: Path | None = None, store=None, autostart=True):
+    def __init__(self, *, ini_path: Path | None = None, store=None, autostart=True,
+                 preferences_only=False):
         self._thread = None
         self.ini_path = ini_path
         self.store = store
+        # Explicit legacy capability: only the two UI preferences may change.
+        # Conversation identity writes still require the dedicated Store owner.
+        self.preferences_only = preferences_only and store is None
         self._queue = Queue()
         self._closed = False
         self._admission = Lock()
@@ -133,6 +144,10 @@ class SettingsWorker:
                 raise RuntimeError("settings admission closed")
             authority = None
             if operation != "load":
+                if self.preferences_only and operation == "preferences":
+                    future = Future()
+                    self._queue.put((operation, args, "preferences", future))
+                    return future
                 if self.store is None:
                     raise RuntimeError("settings writes require the dedicated Storage owner")
                 authority = (self.store.store_id, self.store.owner_session_id)
@@ -167,6 +182,8 @@ class SettingsWorker:
         return self._waiting.is_set()
 
     def _require_owner(self, authority):
+        if self.preferences_only and authority == "preferences":
+            return
         if self.store is None or authority is None:
             raise RuntimeError("settings write authority unavailable")
         with self.store.conversation_binding_guard(*authority) as allowed:
@@ -271,6 +288,11 @@ class SettingsWorker:
             if type(destination) is not StartupDestination:
                 raise ValueError("typed destination required")
             updated = replace(snapshot, destination=destination)
+        elif operation == "preferences":
+            show_title, destination = args
+            if type(show_title) is not bool or type(destination) is not StartupDestination:
+                raise ValueError("typed startup preferences required")
+            updated = replace(snapshot, show_title=show_title, destination=destination)
         else:
             raise ValueError("unsupported settings operation")
         payload = encode(updated)

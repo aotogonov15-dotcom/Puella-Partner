@@ -581,6 +581,8 @@ class MainWindow(QMainWindow):
     def accepts_new_interactions(self) -> bool:
         return (
             self._accepts_new_interactions
+            and (getattr(self, "application_startup", None) is None
+                 or self.application_startup.sending_ready)
             and not getattr(getattr(self, "product_composition", None), "building", False)
             and not self._is_closing
             and self._chat_request_registry.can_accept(self._chat_activation)
@@ -624,7 +626,9 @@ class MainWindow(QMainWindow):
     def chat_quiescent(self) -> bool:
         composition = getattr(self, "product_composition", None)
         startup = getattr(self, "persistent_startup", None)
+        entry = getattr(self, "application_startup", None)
         return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and (entry is None or not self._is_closing or entry.settled)
                 and (startup is None or not self._is_closing or startup.settled)
                 and (composition is None or composition.callback_frames == 0)
                 and (self.persistence_product is None or not self._is_closing

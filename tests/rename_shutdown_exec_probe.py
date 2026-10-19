@@ -103,6 +103,8 @@ def run(directory):
             return not store._initial_attempts and not store._initial_by_logical
     def tick():
         nonlocal stage, record, saved_copy
+        if s.page == "title":
+            s.title_screen.enter.click()
         try:
             if stage == "boot" and s.settings is not None and s._start_result is not None:
                 s.select_character(s.profiles["test"])

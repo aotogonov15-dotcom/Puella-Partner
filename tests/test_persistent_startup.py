@@ -92,7 +92,7 @@ def close_startup_product(env):
 def startup_product(qapp, tmp_path, monkeypatch):
     made = []
 
-    def make(*, directory=None, hook=None, provider=None):
+    def make(*, directory=None, hook=None, provider=None, dismiss_title=True):
         directory = directory or tmp_path / str(len(made))
         directory.mkdir(exist_ok=True)
         store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
@@ -120,6 +120,8 @@ def startup_product(qapp, tmp_path, monkeypatch):
         except AssertionError:
             pytest.fail(str((s.page, s.error, s._start_result, s._settings_started,
                              [(job.kind, job.future.done() if job.future else None) for job in s._jobs])))
+        if dismiss_title and s.page == "title":
+            s.title_screen.enter.click()  # explicit user action in existing navigation regressions
         return env
 
     yield make

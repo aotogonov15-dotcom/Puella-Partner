@@ -351,6 +351,8 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
 
     def tick():
         nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected, release_ticks, order_ticks
+        if startup.page == "title":
+            startup.title_screen.enter.click()
         now = perf_counter()
         max_gap = max(max_gap, now - last_tick)
         last_tick = now

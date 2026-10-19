@@ -28,14 +28,8 @@ from app.services.conversation_store import StoragePhase
 from app.services.user_settings import ConversationRef, SettingsWorker, StartupDestination
 from app.widgets.startup_panel import StartupPanel
 from app.widgets.conversation_list import ConversationListDialog
+from app.widgets.startup_settings import DESTINATIONS, StartupSettingsDialog, TitleScreen
 
-
-DESTINATIONS = {
-    StartupDestination.HOME: "ホーム画面",
-    StartupDestination.LAST_CHARACTER_MAIN: "前回キャラクターのメインチャット",
-    StartupDestination.LAST_CONVERSATION: "前回開いたConversation",
-    StartupDestination.CHARACTER_SELECTION: "キャラクター選択画面",
-}
 
 # A failed continuation retains its operation, not a new navigation permit.
 _FAILURE_STAGES = {"history": "read_failed", "history_older": "read_failed",
@@ -120,6 +114,9 @@ def _action(method):
     @wraps(method)
     def run(self, *args, **kwargs):
         self._thread()
+        if getattr(self, "_entry_pending", False) and method.__name__ not in {
+                "start", "continue_title", "begin_shutdown", "retry", "resume_conversation"}:
+            return
         self.callback_frames += 1
         try:
             self.reconcile_navigation()
@@ -158,6 +155,9 @@ class PersistentStartup(QObject):
         self._ready = False
         self._closing = False
         self._routed = False
+        self._entry_pending = True
+        self._title_pending = False
+        self._startup_destination = None
         self._driving = False
         self.callback_frames = 0
         self._notifying = False
@@ -177,12 +177,19 @@ class PersistentStartup(QObject):
         self.panel = StartupPanel(self.stack)
         self.stack.addWidget(self.panel)
         self.stack.addWidget(self.chat_page)
+        self.title_screen = TitleScreen(self.stack)
+        self.stack.addWidget(self.title_screen)
+        self.title_screen.continued.connect(self.continue_title)
+        self.settings_dialog = StartupSettingsDialog(window)
+        self.settings_dialog.save_requested.connect(self.set_preferences)
         self.stack.currentChanged.connect(self._view_changed)
         window.setCentralWidget(self.stack)
         window.persistent_startup = self
         window.product_composition._selection_action.setText("Conversation IDで開く…")
         window.chat_panel.older_history_requested.connect(self.load_older_history)
         self._install_menu()
+        window.menuBar().setEnabled(False)
+        window.menuBar().hide()
         window.activation_coordinator.register_shutdown_admission_closer(self.begin_shutdown)
         self._timer = QTimer(self)
         self._timer.setInterval(25)
@@ -199,6 +206,8 @@ class PersistentStartup(QObject):
         menu = QMenu("画面", self.window)
         self.window.menuBar().addMenu(menu)
         menu.addAction("ホーム").triggered.connect(self.home)
+        self._settings_action = menu.addAction("アプリ設定…")
+        self._settings_action.triggered.connect(self.show_settings)
         menu.addAction("キャラクター選択").triggered.connect(self.character_selection)
         self._list_action = menu.addAction("保存済みConversation一覧…")
         self._list_action.setEnabled(False)
@@ -686,7 +695,8 @@ class PersistentStartup(QObject):
         generation = self._generation
         self.page = "home"
         self._present("Puella Partner", "キャラクターのメインチャットを作成・再開できます。",
-                      [("キャラクターを選択", self.character_selection)])
+                      [("キャラクターを選択", self.character_selection),
+                       ("アプリ設定", self.show_settings)])
         if self._generation == generation and self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
             self._cancel_navigation(None, original)
 
@@ -742,6 +752,11 @@ class PersistentStartup(QObject):
         self._fail(message, retry=self.resume_conversation)
 
     def _job_failed(self, job, message):
+        if job.kind in ("preferences", "preferences_load", "destination"):
+            if not self._closing:
+                self.settings_dialog.completed(False)
+                self.window.statusBar().showMessage("起動設定の保存・読込結果を確認できません。設定を開き直してください。")
+            return
         if job.kind == "rename":
             if self._rename_current(job):
                 self.window.statusBar().showMessage("タイトルの保存結果を検証できません。再送せず一覧を確認してください。")
@@ -786,7 +801,7 @@ class PersistentStartup(QObject):
         job = _Job(kind, nav)
         self._jobs.append(job)
         try:
-            job.future = self.settings_worker.submit(kind, *args)
+            job.future = self.settings_worker.submit("load" if kind == "preferences_load" else kind, *args)
             if not isinstance(job.future, Future):
                 raise ValueError("settings submission returned no tracked Future")
         except Exception:
@@ -800,6 +815,22 @@ class PersistentStartup(QObject):
         if (not self._closing and self.settings is not None and not self._jobs
                 and self.store.phase is StoragePhase.READY):
             self._settings_job("destination", None, value)
+
+    @_action
+    def show_settings(self):
+        if (not self._closing and not self.close.is_closing and self.settings is not None
+                and not self._jobs and self.store.phase is StoragePhase.READY):
+            # Re-read after an uncertain publication; never presume the old UI
+            # snapshot reflects disk. This does not change current navigation.
+            self._settings_job("preferences_load")
+
+    @_action
+    def set_preferences(self, show_title, destination):
+        if (not self._closing and not self.close.is_closing and self.settings is not None
+                and not self._jobs and self.store.phase is StoragePhase.READY):
+            self._settings_job("preferences", None, show_title, destination)
+        else:
+            self.settings_dialog.completed(False)
 
     @_action
     def select_character(self, profile, *, text_only=True, ref=None):
@@ -1232,8 +1263,39 @@ class PersistentStartup(QObject):
             if self._current(nav) and self.window.conversation_binding.navigation_identity == expected:
                 self._navigation_failed(nav, "open", "Conversationを開けませんでした。")
 
+    def _enter_startup(self):
+        self._startup_destination = self.settings.destination
+        if self.settings.show_title:
+            self._title_pending = True
+            self.page = "title"
+            if self._view(self.title_screen) and self._title_pending:
+                self.title_screen.enter.setFocus()
+        else:
+            self._entry_pending = False
+            generation = self._generation
+            self.window.menuBar().setEnabled(True)
+            if self._generation == generation and not self._closing:
+                self.window.menuBar().show()
+            if self._generation == generation and not self._closing:
+                self._route_startup()
+
+    @_action
+    def continue_title(self):
+        if (not self._title_pending or self._closing or self.close.is_closing
+                or self.store.phase is not StoragePhase.READY or self.settings is None
+                or self.stack.currentWidget() is not self.title_screen):
+            return
+        self._title_pending = False  # before any synchronous Qt notification
+        self._entry_pending = False
+        generation = self._generation
+        self.window.menuBar().setEnabled(True)
+        if self._generation == generation and not self._closing:
+            self.window.menuBar().show()
+        if self._generation == generation and not self._closing:
+            self._route_startup()
+
     def _route_startup(self):
-        destination = self.settings.destination
+        destination = self._startup_destination
         if destination is StartupDestination.HOME:
             self.home()
         elif destination is StartupDestination.CHARACTER_SELECTION:
@@ -1242,12 +1304,14 @@ class PersistentStartup(QObject):
             ref = self.settings.last_conversation
             if ref is None:
                 self.character_selection()
+                self.window.statusBar().showMessage("前回のチャット情報がないため、キャラクター選択を開きました。")
             else:
                 self.open_saved(ref)
         else:
             profile = self.profiles.get(self.settings.last_character_id)
             if profile is None:
                 self.character_selection()
+                self.window.statusBar().showMessage("前回のキャラクター情報がないため、キャラクター選択を開きました。")
             else:
                 self.select_character(profile)
 
@@ -1259,8 +1323,12 @@ class PersistentStartup(QObject):
         if job.kind == "conversation_list":
             self._complete_catalogue(job, result)
             return
-        if job.kind in ("load", "reserve_main", "remember", "destination"):
+        if job.kind in ("load", "reserve_main", "remember", "destination", "preferences", "preferences_load"):
             self.settings = result
+            if job.kind == "preferences_load" and not self._closing:
+                self.settings_dialog.present(result)
+            if job.kind == "preferences" and not self._closing:
+                self.settings_dialog.completed(True)
             if job.kind == "destination" and not self._closing:
                 self.window.statusBar().showMessage("起動先を保存しました: " + DESTINATIONS[result.destination])
         if job.kind == "reserve_main" and not self._closing:
@@ -1409,9 +1477,9 @@ class PersistentStartup(QObject):
             if self.settings_worker.waiting_for_lock:
                 self.window.statusBar().showMessage("設定の排他待機中です。画面操作と安全な終了は利用できます。")
             if (not self._routed and self._start_result is not None and self._start_result.ready
-                    and self.settings is not None):
+                    and self.settings is not None and self.store.phase is StoragePhase.READY):
                 self._routed = True
-                self._route_startup()
+                self._enter_startup()
             nav = self._navigation
             if nav is not None and self._current(nav):
                 if nav.stage == "character" and nav.activation is not None:
@@ -1448,7 +1516,13 @@ class PersistentStartup(QObject):
                         if self._effect_current(effect):
                             self._navigation_failed(nav, "render", "保存履歴を表示できませんでした。")
                     if rendered:
-                        if current:
+                        # A hidden native projection is not a completed open.
+                        # Present it while send remains gated, then reobserve
+                        # synchronous stack callbacks before remembering IDs.
+                        if (current and self._view(self.chat_page) and self._current(nav)
+                                and self.window.conversation_binding.selection is nav.selection
+                                and self.stack.currentWidget() is self.chat_page
+                                and self.window.chat_panel.saved_history_current(nav.selection, nav.history)):
                             nav.stage = "remembering"
                             self._settings_job("remember", nav, nav.ref)
             self._ensure_tracked_wait()
@@ -1460,9 +1534,11 @@ class PersistentStartup(QObject):
             try:
                 if isValid(self.window):
                     for value, action in self._destination_actions.items():
-                        action.setEnabled(not self._closing and self.settings is not None and not self._jobs
+                        action.setEnabled(not self._entry_pending and not self._closing and self.settings is not None and not self._jobs
                                           and self.store.phase is StoragePhase.READY)
                         action.setChecked(self.settings is not None and self.settings.destination is value)
+                    self._settings_action.setEnabled(not self._entry_pending and not self._closing
+                        and self.settings is not None and not self._jobs and self.store.phase is StoragePhase.READY)
                     nav = self._navigation
                     self._list_action.setEnabled(self._list_navigation() is not None)
                     self._sub_action.setEnabled(self.sending_ready)
@@ -1505,6 +1581,10 @@ class PersistentStartup(QObject):
             if self._navigation is not None:
                 self._navigation.stage, self._navigation.recovery = "closing", None
             self._ready = False
+            self._title_pending = False
+            self.title_screen.setEnabled(False)
+            self.settings_dialog.hide()
+            self.settings_dialog.setEnabled(False)
             self._invalidate_catalogue()
             self.conversation_list.hide()
             self._list_action.setEnabled(False)

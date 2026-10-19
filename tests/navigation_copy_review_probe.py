@@ -132,6 +132,8 @@ def run(mode, directory):
 
     def tick():
         nonlocal stage, old, cursor, reader, secondary
+        if persistent and window.persistent_startup.page == "title":
+            window.persistent_startup.title_screen.enter.click()
         out["ticks"] += 1
         try:
             if stage == "starting":

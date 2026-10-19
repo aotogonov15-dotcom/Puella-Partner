@@ -131,6 +131,8 @@ def run(mode, directory, settings_path=None, gate=False):
 
     def tick():
         nonlocal step, main_id, intent, gui_ticks, voice_before, sub_future
+        if startup.page == "title":
+            startup.title_screen.enter.click()
         gui_ticks += 1
         if (directory / "release-read").exists():
             release.set()

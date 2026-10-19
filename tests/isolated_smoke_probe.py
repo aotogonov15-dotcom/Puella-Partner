@@ -95,6 +95,8 @@ def run(mode, directory):
 
     def tick():
         nonlocal stage, count, ticks
+        if startup.page == "title":
+            startup.title_screen.enter.click()
         ticks += 1
         try:
             if (stage == "startup" and startup._routed and startup.settings is not None

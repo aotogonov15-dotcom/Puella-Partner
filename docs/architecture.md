@@ -13,6 +13,12 @@
 
 ## 実装状況と依存境界
 
+[起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
+既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
+通常モードのwrite capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
+前回会話は検証済み履歴のchat表示が同期callbackから正常に戻った後に記録し、READY前の送信を閉じる。
+既存Navigation/Storage/Stop/AppClose契約とdefault persistence OFFは維持する。
+
 [製品TTS admission](product-tts-admission.md)は未承認real workerを出力作成・process起動前に拒否する。
 固定sourceの明示Fakeだけを許可し、Sessionの既存failure／receiptと現在activationのUI通知へ接続する。
 実workerの有効化、Runtimeの置換、default persistenceの変更は含まない。

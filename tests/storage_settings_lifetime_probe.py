@@ -161,6 +161,8 @@ def run(stage, directory):
 
     def tick():
         nonlocal step, ticks, held_ticks, competing, future, read
+        if startup.page == "title":
+            startup.title_screen.enter.click()
         try:
             ticks += 1
             if step == "starting" and startup.sending_ready and not startup._jobs:

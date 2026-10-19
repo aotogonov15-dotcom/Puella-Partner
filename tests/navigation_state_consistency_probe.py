@@ -312,6 +312,8 @@ def run(mode, directory, *, failure=None):
 
     def tick():
         nonlocal stage, original, expected, activation, secondary
+        if s.page == "title":
+            s.title_screen.enter.click()
         try:
             if stage == "boot":
                 if s.settings is None or s._start_result is None:

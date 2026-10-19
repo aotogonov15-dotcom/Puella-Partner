@@ -107,6 +107,8 @@ def run(mode, directory, *, rename=False):
 
     def tick():
         nonlocal stage
+        if s.page == "title":
+            s.title_screen.enter.click()
         try:
             if stage == "boot" and s.page == "home" and s.settings is not None:
                 s.select_character(s.profiles["test"])
