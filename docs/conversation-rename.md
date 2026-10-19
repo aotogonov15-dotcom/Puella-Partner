@@ -29,6 +29,14 @@ metadata transactionを実行し、既存Startup `_jobs`が受付前からexact 
 Storageはqueue append時に受付を公開し、resultと処理帰還を保持する。受付済みのreturn lossは同じ結果を回収する。
 Future cancellationやGUI通知の有無で受理済みwriteを消さない。
 
+`collect_rename()`はexact submission／ownerのimmutable resultを非破壊で取得する。
+Startupが`_Job.rename_result`へ保持した後、`acknowledge_rename()`が同一resultのobject identityを
+照合してhandoffを終了する。取得のreturn lossは再取得し、ackのreturn lossは既に保持した結果と
+canonical acknowledged bitから回収する。jobはUI適用前に一度だけ外すので二重表示・二重cleanupをしない。
+取得とackはwrite再送ではなく、COMMITやUNKNOWNの解釈を変えない。
+登録からsubmitまでのUI表示・現在性確認も例外境界に含め、queueのcanonical `accepted is False`で
+未受付を証明できるjobだけを外す。受付が確認できない場合はexact jobと終了責任を保持する。
+
 製品受付では既存UnsavedDataUXのnavigation checkpointとcallback後の再検証を通る。
 未保存入力、Chat／初回・terminal保存待ち、FAILED／UNKNOWN等があれば本文を保持して拒否し、
 後で自動renameしない。Binding/historyをclearせず、READY判定、Chat保存先固定、main自動選択を維持する。
@@ -37,6 +45,10 @@ Future cancellationやGUI通知の有無で受理済みwriteを消さない。
 
 処理中の画面移動は既存navigation契約に従う。受理済みwriteは元targetだけへ完了し、
 stale completionは結果を回収するだけで新しい会話や表示を変えない。同期UI再入もwrite直前と表示直後に再検証する。
+renameは受付時の`view_revision`も保持する。成功・CONFLICT・FAILED・UNKNOWN・検証表示失敗の
+各通知は同じNavigation世代、Binding、Activation、Character、一覧token、表示revisionを照合する。
+現在画面のFAILED／UNKNOWN通知にはStore READYを要求しないが、read/write admissionは従来どおりREADY必須。
+現在会話のタイトル表示もrevisionをUI refresh後に再確認し、同じ会話への画面往復で古い表示を適用しない。
 StopはChatの既存停止先だけを扱い、metadata更新は取り消さない。
 
 成功表示はexact resultの`COMMITTED / CONFIRMED`または非変更の`EXACT_PRIOR_COMMIT`確認後だけ。
@@ -148,3 +160,102 @@ Start Usageは共有7-day 46%使用、完了時End Usageは47%使用。
 exact identityとtitle revision／operation冪等性、queue受理とhandoff／物理終了、stale表示と同期再入、
 Stopの初回受付前後、focused6の新native異常の根因・base同一性未確認を重点に審査すること。
 既存clipboard／Qt native／通し全件の未解決を解消済みとしない。main統合可否はユーザー判断に残す。
+
+## 2026-10-19 P2 Correction & Shutdown Evidence
+
+TaskはConversation Rename — P2 Correction & Shutdown Evidence。
+推奨指定はGPT-6.1 Sol / Very High。実行Model/Effortのexact設定metadataは取得できず未確認。
+開始HEADは`e9e801bb0f7a8e06d45c2206bb87b09c96a47483`、branchは`codex/conversation-rename`。
+main/origin/mainは`67fc11071faf02ede2e8bac139d4548fd3d8245f`で一致し、開始tracked差分なし。
+helperのWARNINGは期待したfeature HEADとorigin/mainの差だけ。
+別途git statusが報告した既存cache 2箇所のACL警告はそのまま保持した。
+
+Astraの保存済みprobeとログはignored `outputs/independent-rename-review-20261019/`で確認した。
+同じprobeを変更前に再実行し、post-collect return loss、submit前UI例外、HOME後CONFLICTの
+3 FAIL / 1 PASSを再現した。元の失敗条件を`tests/test_conversation_rename_corrections.py`へ移し、
+取得／ackの前後、exact ownerとresult、同じ結果の適用一回、受付済みUI例外、現在操作と旧画面の
+成功・失敗通知、Character／Conversation／表示revision切替、同期UI再入を恒久回帰にした。
+旧probeの直接Storage呼出しと既存テストは、非破壊取得後に明示ackする新しいhandoff契約へ合わせる。
+
+製品差分はStoreとStartupに限定。新owner・thread・独立barrier・schemaは追加していない。
+UNKNOWNは原結果のままStorageへ保持し、handoff受領と元connection／QThreadの物理終了を分離する。
+受付済みwriteは元targetへ一度だけ進め、Stopや旧UI通知を理由に再送・取消・成功推定をしない。
+
+### 初回保存受付前Stopと正常終了の証拠
+
+`tests/rename_shutdown_exec_probe.py`をpytestとは別PIDで起動し、実`app.exec()`を使う。
+metadata保存を既存hookで待たせ、Inputの既存GUI schedulerを受付直後で保留する。
+canonical Input receiptは成立している一方、preparation handoff／ticket／初回attempt／QUEUEDはまだない。
+この位相をassertして実Stop buttonを押し、exact対象のUSER_CANCELLED、NOT_MATERIALIZED、
+元本文のexact retention、Turn 0件、provider未実行を確認してからschedulerとmetadata gateを戻す。
+
+未保存Inputの保持中は製品の終了preflightがAppClose latchを拒否し、本文とStore／Settingsを保持する。
+その後、合成テスト上の明示的な復旧断念を既存ADR-0007の製品APIで行う。
+通常DBへの保存成功や本文の自動破棄とは扱わず、原文のdurable emergency copyを読戻し、
+断念後・正常終了後にも同じ原文が存在することを確認する。test専用のowner解除は使わない。
+この同意なしで未保存Inputが正常終了を許可した、とは主張しない。
+
+正常経路では`aboutToQuit`、Store／Settings終了、Startup／persistence barrierのsettled、
+graph rootsと全追跡Qt objectのowner thread上の破棄、`app.exec()`帰還0を記録する。
+初回専用runでは149/149 objectが破棄され、各root破棄前のphysical factsもすべて成立した。
+外側Windows VerificationHostはprocessの物理帰還とJob active process 0を別に確認する。
+pytest fixtureのcleanup、OSによるcontainment、製品本来の正常AppCloseは区別する。
+
+stage順序と非機密の状態は各test rootの`shutdown-events.jsonl`／`shutdown-facts.json`へ追記保存し、
+stderrにはfaulthandlerのnative/thread traceを有効にした。20秒のprobe watchdogと30秒の親timeoutは
+既存別PID検証と同じ予算で、正常終了の代用にしない。過去`0xC0000409`は原因・因果関係UNKNOWN。
+後続PASSは過去native異常の解消証明ではない。新たなbase対照runは不要と判断した。
+
+### 検証記録
+
+今回の全runはignored `outputs/rename-correction-20261019/<label>/`に保存する。
+`pytest.log`、XML、test events、host/observer記録をrun間で上書き・削除しない。
+最初のfocused実装にはackの二重Lock取得があり、途中runの停止・未完了を記録する。
+非再入Lock内で再度collectを呼ばないよう修正した。これは今回導入して直したPython側の不備であり、
+過去native異常や既知baseline FAILへ分類しない。
+
+最終結果、ログSHA-256、PID、終了状態は同directoryの`summary.json`と終了報告に記録する。
+重複実行をunique coverageの合計としない。
+
+| label | 結果 | 扱い |
+|---|---|---|
+| baseline-probes | 1 PASS / 3 FAIL | 変更前にAstraの3件を再現。 |
+| focused1 | pytest集計なし、600秒timeout／exit 124 | 途中実装の二重Lock。外側Jobの回収は正常AppCloseの証拠にしない。 |
+| focused2 | 74 PASS / 1 FAIL | 新テストの属性名`obligation_generation`誤用を`generation`へ修正。新規FAILとして保持。 |
+| shutdown1 | 1 PASS | 初回受付前Stopの独立別PID probe。 |
+| focused3 | 137 PASS | 表示revisionの追加補強前の途中版。 |
+| focused4 | 148 PASS | 最終製品コード。rename／corrections／list／sub作成と各別PID E2E。 |
+| storage-input | 1,804 PASS / 1 FAIL / 5 SKIP | Store initial/terminal、admission/dequeue/retirement、Binding、Input、Turn、保存終了。 |
+| navigation-close | 624 PASS / 1 deselected | Startup／Navigation／Stop／AppClose／Settings lifetime／composition／Bridge／execution。`copy_windows`のみ除外。 |
+
+最終focused4のrename E2Eはcreate PID 37252 → resume PID 39908。
+main/subタイトル、履歴、元context、通常main選択、空subの維持、各processの正常終了を確認した。
+初回受付前Stopの最終PID 44664では148/148の追跡nativeが破棄され、原文copyも残った。
+focused4は175.87秒で全件PASS、host exit 0／Job active 0、host/observation/observer error 0。
+navigation-closeは428.95秒で全件PASS、同じく正常process帰還・Job active 0、各observer error 0。
+今回の正常終了runで`0xC0000409`の再現はないが、過去の原因・base同一性は未確定のまま。
+
+既存Qt app-data layout FAILはAstraの同環境base/head対照で同じ拒否を確認済み。
+storage-inputの唯一のFAILも同じ`unexpected Qt app-data layout`。
+5 SKIPはjunction作成WinError 5が2件、initial-only parameter対象外が3件。
+clipboard原因UNKNOWN、Qt native abort原因UNKNOWN、continuous full suite未確認は継続する。
+今回新しいFAILは個別に原因と修正・再検証を記録し、既知問題へ読み替えない。
+
+変更ファイルは7件。
+
+- 製品: `app/services/conversation_store.py`、`app/services/persistent_startup.py`
+- 検証: `tests/test_conversation_rename.py`、`tests/test_conversation_rename_corrections.py`、
+  `tests/test_conversation_rename_exec.py`、`tests/rename_shutdown_exec_probe.py`
+- 文書: 本書
+
+開始／終了の共有7-day Usageは48%／49%使用。この差をTask単独の消費量と断定しない。
+保護manifestはuntrackedを維持し、SHA-256は
+`CB72D09DFCC8F69AD0EEBD0C559BCDE2BD473AA885E67A631B8B8CB9787F5604`。
+保留branchは`1278bf7f7a8dd61453b483dec698794e6b3e1a09`、main/origin/mainとremote設定も開始時のまま。
+実API／GPU／TTSは実行せず、一時SQLite／INI／Fakeだけを使った。依存、実ユーザーDB/HKCU、
+model、notice、upstream、既存log、ACL制約cacheは変更しない。local commit SHAと終了Git状態は最終報告に記す。
+
+独立再レビューでは取得→保持→ackの失敗境界、queueのcanonical admission bitによる責任分離、
+FAILED時も含む通知の現在性、callback内のrevision変化、未保存Inputが終了を拒否すること、
+明示dispositionと原文copy保全、正常Qt破棄とOS回収の区別を重点に確認する。
+main統合・push・branch削除は行わず、Correction Complete / Independent Re-Review Pendingとする。

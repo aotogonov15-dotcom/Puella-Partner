@@ -4034,12 +4034,21 @@ class ConversationStore:
         return submission
 
     def collect_rename(self, submission, result_owner):
+        """Read the exact retained result; caller must retain it before ack."""
         with self._lock:
             if (self._rename_submissions.get(submission.command.operation_id) is not submission
                     or submission.owner is not result_owner or not submission.returned.is_set()
                     or submission.result is None):
                 raise RuntimeError("rename not available to exact owner")
-            result = submission.result
+            return submission.result
+
+    def acknowledge_rename(self, submission, result_owner, result):
+        """Retire only after the exact recipient has retained this publication."""
+        with self._lock:
+            if (self._rename_submissions.get(submission.command.operation_id) is not submission
+                    or submission.owner is not result_owner or not submission.returned.is_set()
+                    or result is None or submission.result is not result):
+                raise RuntimeError("exact retained rename result required")
             if result.durability is AttemptDurability.UNKNOWN:
                 # Handoff of an immutable UNKNOWN observation is not logical
                 # success or physical return of the storage thread. As with
@@ -4048,7 +4057,6 @@ class ConversationStore:
             object.__setattr__(submission, "acknowledged", True)
             self._rename_submissions.pop(submission.command.operation_id)
             self._advance_obligation_generation_locked()
-            return result
 
     def create_conversation(self, command: CreateConversationCommand) -> CreateSubmission:
         if type(command) is not CreateConversationCommand:

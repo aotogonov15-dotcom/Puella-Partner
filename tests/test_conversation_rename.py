@@ -34,6 +34,12 @@ def renamed(env, cid, title):
                      for r in env.s._catalogue.result.conversations))
 
 
+def collect_and_ack(env, submission):
+    result = env.store.collect_rename(submission, env.s)
+    env.store.acknowledge_rename(submission, env.s, result)
+    return result
+
+
 @pytest.mark.parametrize("target", ["main", "sub"])
 def test_ui_rename_unicode_preserves_identity_history_context_settings(startup_product, target):
     env = startup_product()
@@ -148,7 +154,7 @@ def test_foreign_character_and_stale_catalogue_are_rejected(startup_product):
     submission = env.store.prepare_rename("test", OTHER, "forbidden", env.s, expected_title_revision=1)
     env.store.submit_rename(submission)
     wait_for(submission.returned.is_set)
-    result = env.store.collect_rename(submission, env.s)
+    result = collect_and_ack(env, submission)
     assert result.code == "REJECTED" and result.durability is AttemptDurability.NOT_COMMITTED
     assert rows(env, "SELECT DISTINCT title FROM conversations") == [("新しい会話",)]
 
@@ -379,7 +385,7 @@ def test_prepared_operation_joins_once_and_exact_owner_collects(startup_product)
     with pytest.raises(RuntimeError):
         env.store.collect_rename(submission, object())
     assert env.store.observe().pending_handoffs > 0
-    result = env.store.collect_rename(submission, env.s)
+    result = collect_and_ack(env, submission)
     assert result.command is submission.command and result.durability is AttemptDurability.COMMITTED
     with pytest.raises(ValueError):
         env.store.submit_rename(submission)
@@ -393,7 +399,7 @@ def test_expected_title_revision_conflict_preserves_intervening_rename(startup_p
     submission = env.store.prepare_rename("test", main, "intervening title", env.s, expected_title_revision=1)
     env.store.submit_rename(submission)
     wait_for(submission.returned.is_set)
-    assert env.store.collect_rename(submission, env.s).code == "CONFIRMED"
+    assert collect_and_ack(env, submission).code == "CONFIRMED"
     edit(env, main, "stale overwrite")
     wait_for(lambda: not any(j.kind == "rename" for j in env.s._jobs))
     assert rows(env, "SELECT title, title_revision FROM conversations") == [("intervening title", 2)]
@@ -411,7 +417,7 @@ def test_exact_prior_commit_is_idempotent_and_old_replay_is_superseded(startup_p
     def execute(submission):
         env.store.submit_rename(submission)
         wait_for(submission.returned.is_set)
-        return env.store.collect_rename(submission, env.s)
+        return collect_and_ack(env, submission)
     original = env.store.prepare_rename("test", main, "first title", env.s, expected_title_revision=1)
     assert execute(original).code == "CONFIRMED"
     def replay():

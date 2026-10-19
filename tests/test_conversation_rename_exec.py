@@ -6,6 +6,22 @@ import subprocess
 import sys
 
 
+def test_pre_initial_queue_stop_retains_body_and_product_shutdown(tmp_path):
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name("rename_shutdown_exec_probe.py")),
+        str(tmp_path / "pre-queue-stop")], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["checked"] and not out["errors"] and "watchdog" not in out, out
+    assert out["event_loop_return"] == 0 and out["qt_disposed"] and out["storage_closed"] and out["settings_closed"]
+    assert out["startup_settled"] and out["shutdown_settled"] and out["provider_calls"] == out["turns"] == 0
+    assert out["original_copy_preserved"] and out["about"] and all(all(f.values()) for f in out["about"])
+    assert out["all_native_destroyed"] and out["destroyed_on_owner"] and out["physical_at_destruction"]
+    assert out["tracked_count"] == out["destroyed_count"] and all(not v for v in out["valid"].values())
+    assert {"accepted_before_initial_queue", "stop_retained", "close_preflight_protected", "durable_copy_verified",
+            "explicit_disposition_settled", "appclose_latched", "about_to_quit", "event_loop_return"} <= set(out["stages"])
+
+
 def test_rename_survives_normal_appclose_and_distinct_process_restart(tmp_path):
     facts = []
     for mode in ("create", "resume"):

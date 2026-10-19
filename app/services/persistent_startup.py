@@ -71,6 +71,8 @@ class _Job:
     submission: object = None
     receipt: CreateReceipt | None = None
     catalogue: object = None
+    rename_result: RenameResult | None = None
+    view_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -741,9 +743,9 @@ class PersistentStartup(QObject):
 
     def _job_failed(self, job, message):
         if job.kind == "rename":
-            if not self._closing:
+            if self._rename_current(job):
                 self.window.statusBar().showMessage("タイトルの保存結果を検証できません。再送せず一覧を確認してください。")
-            if self._catalogue_current(job.catalogue):
+            if self._rename_current(job):
                 self._invalidate_catalogue()
             return
         if job.kind == "conversation_list":
@@ -890,10 +892,10 @@ class PersistentStartup(QObject):
         else:
             self._open(nav)
 
-    def _list_navigation(self):
+    def _list_navigation(self, *, require_ready=True):
         nav = self._navigation
         if (not self._closing and not self.close.is_closing and self.settings is not None
-                and self.store.phase is StoragePhase.READY and nav is not None
+                and (not require_ready or self.store.phase is StoragePhase.READY) and nav is not None
                 and nav.stage in ("ready", "missing_main", "unresolved_main", "failed",
                                   "read_failed", "render_failed", "settings_failed")
                 and self.profiles.get(nav.profile.character_id) is nav.profile
@@ -901,11 +903,17 @@ class PersistentStartup(QObject):
             return nav
         return None
 
-    def _catalogue_current(self, catalogue):
+    def _catalogue_current(self, catalogue, *, require_ready=True):
         return (catalogue is not None and catalogue is self._catalogue
                 and self.conversation_list.isVisible() and self._effect_current(catalogue.effect)
-                and self._list_navigation() is catalogue.effect.navigation
+                and self._list_navigation(require_ready=require_ready) is catalogue.effect.navigation
                 and self.window.chat_activation is catalogue.activation)
+
+    def _rename_current(self, job):
+        # Incident results still need a current failure notification when the
+        # Store has left READY. This relaxes no read/write admission predicate.
+        return (job.view_revision == self._view_revision
+                and self._catalogue_current(job.catalogue, require_ready=False))
 
     @_action
     def show_conversations(self):
@@ -1003,22 +1011,27 @@ class PersistentStartup(QObject):
         except (ValueError, UnicodeError):
             self.conversation_list.detail.setText("タイトルは前後の空白を除いて1〜80文字です。改行・制御文字は使えません。")
             return
-        job = _Job("rename", source, submission=submission, catalogue=catalogue)
+        job = _Job("rename", source, submission=submission, catalogue=catalogue,
+                   view_revision=self._view_revision)
         self._jobs.append(job)  # retain exact command/result before fallible admission
-        catalogue.result = None  # old rows cannot authorize another action during/after this write
-        self.conversation_list.message("タイトルを保存しています。結果確認前の再送は行いません。")
-        if not ux.navigation_current(checkpoint) or not self._catalogue_current(catalogue):
-            self._jobs.remove(job)
-            if self._catalogue_current(catalogue):
-                self.conversation_list.message("保存前に入力または画面が変わったため中止しました。再読み込みできます。", retry=True)
-            return
         try:
+            catalogue.result = None  # old rows cannot authorize another action during/after this write
+            self.conversation_list.message("タイトルを保存しています。結果確認前の再送は行いません。")
+            if not ux.navigation_current(checkpoint) or not self._catalogue_current(catalogue):
+                if self._catalogue_current(catalogue):
+                    self.conversation_list.message("保存前に入力または画面が変わったため中止しました。再読み込みできます。", retry=True)
+                return
             self.store.submit_rename(submission)
         except Exception:
-            if not submission.accepted:
-                self._jobs.remove(job)
+            if submission.accepted is False:
                 if self._catalogue_current(catalogue):
                     self.conversation_list.message("タイトル保存を受け付けられませんでした。再読み込みして確認してください。", retry=True)
+        finally:
+            # The queue's canonical admission bit is published at append. Only
+            # positive non-admission permits release, including pre-submit UI
+            # failure. An accepted/uncertain submission keeps its exact owner.
+            if submission.accepted is False and job in self._jobs:
+                self._jobs.remove(job)
 
     def _complete_rename(self, job, result):
         command = job.submission.command
@@ -1033,18 +1046,21 @@ class PersistentStartup(QObject):
                        if result.durability is AttemptDurability.UNKNOWN else "タイトルを保存できませんでした。再読み込みして確認してください。")
             if result.code == "CONFLICT":
                 message = "タイトルが既に変更されています。再読み込みしてから編集してください。"
-            self.window.statusBar().showMessage(message)
-        if confirmed and self._effect_current(job.catalogue.effect):
+            if self._rename_current(job):
+                self.window.statusBar().showMessage(message)
+        if (confirmed and job.view_revision == self._view_revision
+                and self._effect_current(job.catalogue.effect)):
             selection = self.window.conversation_binding.selection
             if (selection is not None and selection.conversation.conversation_id == command.conversation_id
                     and selection.conversation.character_id == command.character_id):
-                self._run_effect(job.catalogue.effect, lambda: self.window.chat_panel.set_conversation_title(selection, command.title))
-        if not self._catalogue_current(job.catalogue):
+                self._run_effect(job.catalogue.effect, lambda: self.window.chat_panel.set_conversation_title(selection, command.title)
+                    if job.view_revision == self._view_revision else None)
+        if not self._rename_current(job):
             return  # historical write is collected; newer view always wins
         if confirmed:
-            if self._catalogue_current(job.catalogue):
+            if self._rename_current(job):
                 self.window.statusBar().showMessage("会話タイトルを保存しました。")
-                if self._catalogue_current(job.catalogue):
+                if self._rename_current(job):
                     self.show_conversations()
         else:
             self.conversation_list.message(message, retry=self.store.phase is StoragePhase.READY)
@@ -1346,7 +1362,11 @@ class PersistentStartup(QObject):
                     if not job.submission.returned.is_set():
                         continue
                     try:
-                        result = self.store.collect_rename(job.submission, self)
+                        if job.rename_result is None:
+                            job.rename_result = self.store.collect_rename(job.submission, self)
+                        if not job.submission.acknowledged:
+                            self.store.acknowledge_rename(job.submission, self, job.rename_result)
+                        result = job.rename_result
                     except Exception:
                         continue  # keep handoff/close obligation until positively collected
                 elif job.kind == "create":
