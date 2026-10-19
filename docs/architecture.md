@@ -475,6 +475,10 @@ Future adapter の境界は標準 `concurrent.futures.Future` の publication pr
 
 ## 会話操作と切替
 
+明示永続製品経路の[Conversation一覧・選択](conversation-list-selection.md)は、既存Storage product readと
+Startup job、Binding／Navigation／AppCloseを再利用する。exact CharacterのLIVE summaryを読み取り、
+mainを識別して選択できる。表示rowからauthorityを作らず、既存metadata/history/view確認でREADYを判定する。
+
 [製品 Conversation binding](conversation-binding.md) は既存の明示 open／切替契約を実装する optional primitive である。保存先は検証済み metadata read と受理時の exact selection token から固定し、Conversation 変更・stale load・遅延 callback で置換しない。default `MainWindow` の通常送信はlegacy pathを維持する。明示opt-inのeditor/保存送信は[製品composition](product-composition.md)に従う。
 
 create は有効で一意な CharacterId に対する明示操作で初期 title `新しい会話`、commit 確認前に作成済みとしない。list/open は LIVE の読み取り、rename は expected title revision で競合検出、delete は後述の tombstone。title は trim 後 1～80 Unicode code points、改行・制御文字禁止、重複可。list は `updated_at_us DESC, created_at_us DESC, conversation_id ASC (binary)`。create では作成時刻を設定し、rename、Turn 追加・terminal commit では `updated_at_us = max(previous_updated_at_us, now_utc_us)` とする。open/delta/音声では変えない。時計逆行・同時刻でも Turn 順は seq、一覧は上記 tie-break を使う。履歴 load は provider/TTS/Speech/playback を開始しない。

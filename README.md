@@ -112,6 +112,8 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。
 
 永続起動・メインチャット作成/再開・4種類の起動先設定は[永続起動製品経路](docs/persistent-startup.md)で利用できます。
+明示永続経路の「画面 → 保存済みConversation一覧…」から、選択中Characterの保存済み会話を
+[一覧で選択・再開](docs/conversation-list-selection.md)できます。未保存内容・処理中の保存責任がある切替は既存の保護UIで拒否します。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell

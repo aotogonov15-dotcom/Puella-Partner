@@ -15,9 +15,10 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMenu, QStackedWidget
 from shiboken6 import isValid
 
-from app.models.conversation import ConversationId, ConversationState
+from app.models.conversation import Conversation, ConversationId, ConversationState
 from app.models.character_profile import CharacterProfile
-from app.models.conversation_binding import ConversationHistoryRead, ConversationRead
+from app.models.conversation_binding import (ConversationHistoryRead, ConversationRead,
+                                             ConversationListRead, ConversationSummary)
 from app.models.conversation_create import (AttemptDurability, CreateConversationCommand,
     CreateEvidence, CreateInterpretation, CreateReceipt, ObservedState)
 from app.services.character_activation_coordinator import ActivationAttempt
@@ -25,6 +26,7 @@ from app.services.conversation_binding import ConversationLoad, ConversationLoad
 from app.services.conversation_store import StoragePhase
 from app.services.user_settings import ConversationRef, SettingsWorker, StartupDestination
 from app.widgets.startup_panel import StartupPanel
+from app.widgets.conversation_list import ConversationListDialog
 
 
 DESTINATIONS = {
@@ -67,6 +69,7 @@ class _Job:
     command: CreateConversationCommand | None = None
     submission: object = None
     receipt: CreateReceipt | None = None
+    catalogue: object = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,13 @@ class _Effect:
     generation: int
     navigation: _Navigation | None
     binding: object
+
+
+@dataclass(eq=False)
+class _Catalogue:
+    effect: _Effect
+    activation: ActivationAttempt
+    result: ConversationListRead | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +161,10 @@ class PersistentStartup(QObject):
         self._reconciling = False
         self._resume_target = None
         self._recovery_target = None
+        self._catalogue = None
+        self.conversation_list = ConversationListDialog(window)
+        self.conversation_list.refresh_requested.connect(self.show_conversations)
+        self.conversation_list.conversation_requested.connect(self._select_list_row)
         self.page = "preparing"
         self.error = None
         self.stack = QStackedWidget(window)
@@ -161,7 +175,7 @@ class PersistentStartup(QObject):
         self.stack.currentChanged.connect(self._view_changed)
         window.setCentralWidget(self.stack)
         window.persistent_startup = self
-        window.product_composition._selection_action.setText("別のConversationを開く…")
+        window.product_composition._selection_action.setText("Conversation IDで開く…")
         window.chat_panel.older_history_requested.connect(self.load_older_history)
         self._install_menu()
         window.activation_coordinator.register_shutdown_admission_closer(self.begin_shutdown)
@@ -181,6 +195,9 @@ class PersistentStartup(QObject):
         self.window.menuBar().addMenu(menu)
         menu.addAction("ホーム").triggered.connect(self.home)
         menu.addAction("キャラクター選択").triggered.connect(self.character_selection)
+        self._list_action = menu.addAction("保存済みConversation一覧…")
+        self._list_action.setEnabled(False)
+        self._list_action.triggered.connect(self.show_conversations)
         self._resume_action = menu.addAction("保持した入力の会話を開き直す")
         self._resume_action.setEnabled(False)
         self._resume_action.triggered.connect(self.resume_conversation)
@@ -717,6 +734,11 @@ class PersistentStartup(QObject):
         self._fail(message, retry=self.resume_conversation)
 
     def _job_failed(self, job, message):
+        if job.kind == "conversation_list":
+            if self._catalogue_current(job.catalogue):
+                job.catalogue.result = None
+                self.conversation_list.message("会話一覧を読み込めませんでした。再読み込みできます。", retry=True)
+            return
         nav = job.navigation
         if nav is not None:
             step = job.kind if job.kind in ("history", "history_older", "remember", "catalogue") else "open"
@@ -856,6 +878,114 @@ class PersistentStartup(QObject):
         else:
             self._open(nav)
 
+    def _list_navigation(self):
+        nav = self._navigation
+        if (not self._closing and not self.close.is_closing and self.settings is not None
+                and self.store.phase is StoragePhase.READY and nav is not None
+                and nav.stage in ("ready", "missing_main", "unresolved_main", "failed",
+                                  "read_failed", "render_failed", "settings_failed")
+                and self.profiles.get(nav.profile.character_id) is nav.profile
+                and self._reusable_activation(nav.profile.character_id) is nav.activation):
+            return nav
+        return None
+
+    def _catalogue_current(self, catalogue):
+        return (catalogue is not None and catalogue is self._catalogue
+                and self.conversation_list.isVisible() and self._effect_current(catalogue.effect)
+                and self._list_navigation() is catalogue.effect.navigation
+                and self.window.chat_activation is catalogue.activation)
+
+    @_action
+    def show_conversations(self):
+        """List viewing never clears the current binding, editor or history."""
+        nav = self._list_navigation()
+        if nav is None:
+            self.window.statusBar().showMessage("キャラクターと会話の準備後に一覧を開いてください。")
+            return
+        if (self._catalogue_current(self._catalogue)
+                and any(job.kind == "conversation_list" and job.catalogue is self._catalogue for job in self._jobs)):
+            self.conversation_list.raise_()
+            return  # repeated menu clicks join the same admitted read
+        catalogue = _Catalogue(self._effect(), nav.activation)
+        self._catalogue = catalogue
+        self.conversation_list.message(f"{nav.profile.display_name}の会話一覧を読み込んでいます。")
+        self.conversation_list.show()
+        self.conversation_list.raise_()
+        if not self._catalogue_current(catalogue):
+            return
+        try:
+            submission = self.store.prepare_product_read(nav.profile.character_id, listing=True)
+            if not isinstance(submission.future, Future):
+                raise ValueError("list submission has no tracked Future")
+        except Exception:
+            if self._catalogue_current(catalogue):
+                self.conversation_list.message("一覧の読み込みを開始できませんでした。", retry=True)
+            return
+        job = _Job("conversation_list", nav, future=submission.future,
+                   submission=submission, catalogue=catalogue)
+        self._jobs.append(job)  # retain before callback-capable admission/return loss
+        try:
+            current, result = self._run_effect(catalogue.effect, lambda: self.store.read_product_conversation_list(
+                nav.profile.character_id, submission=submission))
+            if not submission.accepted and (result is not submission.future or not Future.done(submission.future)):
+                raise ValueError("list read was not admitted")
+        except Exception as exc:
+            if not submission.accepted and not Future.done(submission.future):
+                submission.future.set_exception(exc)
+
+    def _complete_catalogue(self, job, result):
+        catalogue = job.catalogue
+        if not self._catalogue_current(catalogue):
+            return  # stale Future is collected, with no projection or settings write
+        submission = job.submission
+        if (type(result) is not ConversationListRead
+                or (result.store_id, result.owner_session_id, result.read_id, result.character_id)
+                != (self.store.store_id, self.store.owner_session_id, submission.read_id, submission.character_id)
+                or type(result.conversations) is not tuple):
+            raise ValueError("list identity mismatch")
+        seen = set()
+        for row in result.conversations:
+            if (type(row) is not ConversationSummary or type(row.conversation) is not Conversation
+                    or row.conversation.character_id != result.character_id
+                    or row.conversation.state is not ConversationState.LIVE
+                    or row.conversation.conversation_id in seen):
+                raise ValueError("list row identity mismatch")
+            seen.add(row.conversation.conversation_id)
+        main = self.settings.main_for(result.store_id, result.character_id)
+        selection = self.window.conversation_binding.selection
+        rendered = self.conversation_list.present(catalogue, job.navigation.profile.display_name, result.conversations,
+            main.conversation_id if main else None,
+            selection.conversation.conversation_id if selection else None)
+        if rendered and self._catalogue_current(catalogue):
+            catalogue.result = result
+        elif self._catalogue is catalogue:
+            self._invalidate_catalogue()
+
+    def _invalidate_catalogue(self):
+        self._catalogue = None
+        self.conversation_list.message("キャラクターまたは会話が変わりました。一覧を開き直してください。")
+
+    def _select_list_row(self, catalogue, conversation_id):
+        self.select_listed_conversation(conversation_id, catalogue=catalogue)
+
+    @_action
+    def select_listed_conversation(self, conversation_id, *, catalogue=None):
+        catalogue = catalogue if catalogue is not None else self._catalogue
+        if (not self._catalogue_current(catalogue) or catalogue.result is None
+                or type(conversation_id) is not ConversationId
+                or not any(row.conversation.conversation_id == conversation_id
+                           for row in catalogue.result.conversations)):
+            if self._catalogue is catalogue:
+                self._invalidate_catalogue()
+            return
+        result = catalogue.result
+        # Existing fresh body/save/close preflight; a refusal retains the list
+        # and current conversation, without queuing an eventual switch.
+        self.open_saved(ConversationRef(result.store_id, result.character_id, conversation_id))
+        if self._catalogue is catalogue and not self._catalogue_current(catalogue):
+            self._invalidate_catalogue()
+            self.conversation_list.hide()
+
     def _reusable_activation(self, character_id):
         activation = self.window.chat_activation
         if (not self._closing and activation is not None
@@ -987,6 +1117,9 @@ class PersistentStartup(QObject):
 
     def _complete(self, job, result):
         nav = job.navigation
+        if job.kind == "conversation_list":
+            self._complete_catalogue(job, result)
+            return
         if job.kind in ("load", "reserve_main", "remember", "destination"):
             self.settings = result
             if job.kind == "destination" and not self._closing:
@@ -1121,6 +1254,8 @@ class PersistentStartup(QObject):
                     self._job_failed(job, "Conversationの検証または表示に失敗しました。")
             if self._closing:
                 return
+            if self._catalogue is not None and not self._catalogue_current(self._catalogue):
+                self._invalidate_catalogue()
             if self.settings_worker.waiting_for_lock:
                 self.window.statusBar().showMessage("設定の排他待機中です。画面操作と安全な終了は利用できます。")
             if (not self._routed and self._start_result is not None and self._start_result.ready
@@ -1179,6 +1314,7 @@ class PersistentStartup(QObject):
                                           and self.store.phase is StoragePhase.READY)
                         action.setChecked(self.settings is not None and self.settings.destination is value)
                     nav = self._navigation
+                    self._list_action.setEnabled(self._list_navigation() is not None)
                     self._create_action.setEnabled(not self._closing and nav is not None
                                                    and nav.stage == "missing_main")
                     self.window._refresh_chat_panel_state()
@@ -1218,6 +1354,9 @@ class PersistentStartup(QObject):
             if self._navigation is not None:
                 self._navigation.stage, self._navigation.recovery = "closing", None
             self._ready = False
+            self._invalidate_catalogue()
+            self.conversation_list.hide()
+            self._list_action.setEnabled(False)
             self._resume_action.setEnabled(False)
             self._create_action.setEnabled(False)
             self.settings_worker.close()  # queued writes retain their exact custody

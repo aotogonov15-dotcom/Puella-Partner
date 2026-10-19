@@ -28,7 +28,8 @@ from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths, QThread
 from shiboken6 import isValid
 
 from app.models.conversation import Conversation, ConversationId, ConversationState, PersistedTurn, Turn, TurnId, TurnState
-from app.models.conversation_binding import ConversationRead, ConversationHistoryRead
+from app.models.conversation_binding import (ConversationRead, ConversationHistoryRead,
+                                             ConversationListRead, ConversationSummary)
 from app.models.conversation_create import (
     AttemptDurability, AttemptState, CreateConversationCommand, CreateEvidence,
     CreateInterpretation, CreateReason, CreateReceipt, InvalidCreateCommand,
@@ -745,11 +746,19 @@ def _product_read(connection, job, store_id, owner_session_id):
         if job.conversation_id is not None:
             where += " AND conversation_id=?"
             parameters += (job.conversation_id.value,)
+        order = ("updated_at_us DESC, created_at_us DESC, conversation_id COLLATE BINARY ASC"
+                 if job.submission.listing else "conversation_id")
+        if job.submission.listing:
+            where += " AND state='LIVE'"
         rows = connection.execute(f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations "
-            f"WHERE {where} ORDER BY conversation_id", parameters).fetchall()
+            f"WHERE {where} ORDER BY {order}", parameters).fetchall()
         catalogue = tuple(Conversation(ConversationId(row[0]), row[1],
             ConversationState(schema._validate_conversation(connection, row))) for row in rows)
-        if job.conversation_id is None:
+        if job.submission.listing:
+            result = ConversationListRead(store_id, owner_session_id, job.read_id, job.character_id,
+                tuple(ConversationSummary(conversation, row[2], row[4], row[5])
+                      for conversation, row in zip(catalogue, rows)))
+        elif job.conversation_id is None:
             result = catalogue
         else:
             parent = next((row for row in rows if row[0] == job.conversation_id.value), None)
@@ -1523,6 +1532,7 @@ class ProductReadSubmission:
     future: Future = field(repr=False)
     _owner: object = field(repr=False)
     _accepted: bool = field(default=False, repr=False)
+    listing: bool = False
 
     @property
     def accepted(self):
@@ -3817,6 +3827,11 @@ class ConversationStore:
         """Body-free catalogue, including tombstones. No role inference."""
         return self._submit_product_read(character_id, None, 2**63 - 1, submission)
 
+    def read_product_conversation_list(self, character_id: str, *,
+                                      submission: ProductReadSubmission | None = None) -> Future[ConversationListRead]:
+        """Validated LIVE summaries in product order, on the existing owner."""
+        return self._submit_product_read(character_id, None, 2**63 - 1, submission, listing=True)
+
     def read_product_history(self, conversation_id: ConversationId, *, character_id: str,
                              before_turn_seq: int = 2**63 - 1,
                              submission: ProductReadSubmission | None = None) -> Future[ConversationHistoryRead]:
@@ -3825,7 +3840,7 @@ class ConversationStore:
         return self._submit_product_read(character_id, conversation_id, before_turn_seq, submission)
 
     def prepare_product_read(self, character_id: str, conversation_id: ConversationId | None = None,
-                             before_turn_seq: int = 2**63 - 1) -> ProductReadSubmission:
+                             before_turn_seq: int = 2**63 - 1, *, listing: bool = False) -> ProductReadSubmission:
         """Allocate identity/Future without starting work or extending admission."""
         if type(character_id) is not str or not character_id:
             raise ValueError("CharacterId required")
@@ -3833,15 +3848,18 @@ class ConversationStore:
             raise ValueError("invalid history bound")
         if conversation_id is not None and type(conversation_id) is not ConversationId:
             raise TypeError("exact ConversationId required")
+        if type(listing) is not bool or listing and conversation_id is not None:
+            raise ValueError("list read requires a Character only")
         with self._lock:
             return ProductReadSubmission(self._store_id, self._owner_session_id, uuid4().hex,
-                character_id, conversation_id, before_turn_seq, Future(), self)
+                character_id, conversation_id, before_turn_seq, Future(), self, listing=listing)
 
-    def _submit_product_read(self, character_id, conversation_id, before_turn_seq, submission=None):
-        submission = submission or self.prepare_product_read(character_id, conversation_id, before_turn_seq)
+    def _submit_product_read(self, character_id, conversation_id, before_turn_seq, submission=None, *, listing=False):
+        submission = submission or self.prepare_product_read(character_id, conversation_id, before_turn_seq, listing=listing)
         with self._lock:
             if (type(submission) is not ProductReadSubmission or submission._owner is not self
                     or submission.store_id != self._store_id or submission.owner_session_id != self._owner_session_id
+                    or submission.listing is not listing
                     or (submission.character_id, submission.conversation_id, submission.before_turn_seq)
                     != (character_id, conversation_id, before_turn_seq)):
                 raise ValueError("exact prepared display read required")

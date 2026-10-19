@@ -21,3 +21,21 @@ class ConversationHistoryRead:
     metadata: ConversationRead
     turns: tuple[PersistedTurn, ...]
     has_older: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationSummary:
+    """Body-free list row; no selection or execution authority."""
+    conversation: Conversation
+    title: str
+    created_at_us: int
+    updated_at_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationListRead:
+    store_id: str
+    owner_session_id: str
+    read_id: str
+    character_id: str
+    conversations: tuple[ConversationSummary, ...]
