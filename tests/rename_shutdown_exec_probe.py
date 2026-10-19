@@ -155,6 +155,7 @@ def run(directory):
                 stage = "backup"
             elif stage == "backup" and p.emergency.settled and p.emergency.status == "saved" and p.emergency._live_source is not None:
                 saved_copy, snapshot = p.emergency._live_source
+                out["checkpoint_path_length"] = len(str(saved_copy.absolute()))
                 assert any(e["kind"] == "input" and e["user"] == BODY for e in snapshot["entries"])
                 assert any(e["user"] == BODY for e in EmergencyFiles(p.emergency._files_root).read(saved_copy)["entries"])
                 note("durable_copy_verified", body_exact=True)
@@ -164,7 +165,11 @@ def run(directory):
                 stage = "disposition"
             elif stage == "disposition" and p.emergency.settled and not p.ux.snapshot().needs_attention:
                 assert not p.admission.unsaved_owner.retained() and turns() == 0 and no_initial()
-                assert saved_copy.exists()
+                # The product publishes Windows checkpoints through the extended
+                # path namespace. Re-read the exact original after disposition:
+                # plain Path.exists() can falsely report a missing long path.
+                assert any(e["kind"] == "input" and e["user"] == BODY for e in
+                    EmergencyFiles(p.emergency._files_root).read(saved_copy)["entries"])
                 note("explicit_disposition_settled", original_copy_present=True, turns=0)
                 out["checked"] = True
                 stage = "closing"

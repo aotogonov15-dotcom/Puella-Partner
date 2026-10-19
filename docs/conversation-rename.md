@@ -259,3 +259,89 @@ model、notice、upstream、既存log、ACL制約cacheは変更しない。local
 FAILED時も含む通知の現在性、callback内のrevision変化、未保存Inputが終了を拒否すること、
 明示dispositionと原文copy保全、正常Qt破棄とOS回収の区別を重点に確認する。
 main統合・push・branch削除は行わず、Correction Complete / Independent Re-Review Pendingとする。
+
+## 2026-10-19 Shutdown Probe Long Path P3 Correction
+
+Task: Rename Shutdown Probe — Long Path P3 Correction。推奨指定はGPT-6.1 Sol / High。
+実行Model/Effortのexact設定metadataは取得できず未確認。
+開始branchは`codex/conversation-rename`、HEADは`9595c1e71241f1beb7f06ca0a479ed4b01a26f63`。
+main/origin/mainは`67fc11071faf02ede2e8bac139d4548fd3d8245f`、tracked差分なし。
+helperのWARNINGは期待したfeature HEADとorigin/mainの差だけ。既存cache 2箇所のACL警告は保持した。
+
+### 原因と修正
+
+Astraの最新記録`outputs/rename-rereview-20261019/summary.json`と保存ログを確認し、
+記録済み42ファイルのSHA-256に不一致がないことを確認した。
+同レビューの271文字のcheckpointでの誤失敗を、変更前probeの別PID実行で再現した。
+今回の長いbasetempでは270文字となり、`saved_copy.exists()`がfalse、通常`stat()`が
+FileNotFoundError / WinError 3となる一方、同じファイルのextended-path存在確認と
+`EmergencyFiles.read()`は成功した。元input本文は完全一致で残り、製品のcopy喪失ではなかった。
+失敗はdisposition後の通常`Path.exists()`に限定され、`checked=False`と`failed` stageを記録した。
+例外handler経由のcloseは、要求した正常preflight→AppCloseの証明には扱わない。
+
+製品は既存`_native_path()`でWindowsのextended path namespaceを使用している。
+probeも同じ元checkpointを`EmergencyFiles.read()`でdisposition後に再読込し、
+input種別と元本文の完全一致をassertするよう修正した。読込失敗は従来どおりFAILになる。
+単なる存在確認から、製品のpath・ACL・schema・digest検査を通る本文保全確認へ置き換える。
+短い出力先への移動、assertion緩和、SKIP追加、例外の握りつぶし、timeout延長は行わない。
+
+恒久回帰では既存終了testをroot条件とlong条件にparameterizeする。
+long条件は専用root配下のdirectoryをpaddingし、実際のcheckpoint絶対path長が260超であることを
+子processの観測値からassertする。SQLite/INIは従来どおり専用rootに置く。
+root条件の既存検査とlong条件の全終了検査は共通である。
+
+### 検証記録
+
+新規証拠はignored `outputs/rename-p3-correction-20261019/`に保存する。
+各runの`pytest.log`、XML、test events、host/observer記録、変更前probeのcopy、path診断、
+集計`summary.json`を保持し、変更前後のrunを上書きしない。
+basetempは同directory配下、または短いignored `outputs/p3-*`を使い、既存環境を変更しない。
+
+| label | 結果 | checkpointと扱い |
+|---|---|---|
+| before-long | 1 PASS / 1 FAIL | 270文字で元P3を再現。Rename別PID E2EはPASS。 |
+| before-short | 2 PASS | 未変更probeの短いroot対照。 |
+| after-short | 3 PASS | root 229文字、long 283文字。Rename別PID E2EもPASS。 |
+| after-long | 3 PASS | root 270文字、long 283文字。Rename別PID E2EもPASS。 |
+| negative-control | 1 PASS | 故障注入した子probeのexit 94を既存親assertionが拒否したことを確認。 |
+| focused | 320 PASS / 0 FAIL / 0 SKIP | Rename/corrections、Stop UI、Input AppClose、AppCloseCoordinator、persistence shutdown、Storage/Settings lifetime。187.45秒。 |
+
+after-shortのroot条件は149/149、それ以外の終了probe 3件は148/148の追跡Qt objectが
+owner thread上で破棄された。各probeで原文copy保持、Turn 0件、provider呼出し0件、
+未保存本文によるclose preflight拒否、明示disposition後のclose latch、aboutToQuit、
+Store/Settings physical close、Startup/終了barrier settled、破棄時physical facts、
+全root無効化、`app.exec()`帰還0を確認した。親assertionはすべて維持している。
+各正常runで外側Jobのroot物理帰還、active process 0、host/observation/observer error 0を確認した。
+Rename別PID E2Eは短いrootがcreate PID 31644 → resume PID 41040、長いrootが41528 → 36364。
+両rootでmain/subタイトル・履歴・元contextの復元と各processの正常終了を確認した。
+上記は重複実行を含むため合計をunique coverageにはしない。
+
+negative controlはignored wrapperだけで`close._finalize_qt`をfalse固定にし、製品コードは変更しない。
+実Stop・本文保護・明示disposition・AppClose latchまでは進むがQt破棄とevent loop帰還が
+完了しない故障を注入した。既存20秒watchdogは`closing`、`close_latched=True`、
+`qt_disposed=False`を記録しexit 94。既存30秒親timeoutと全assertionは無変更である。
+期待どおりの拒否を1 PASSとし、子probeを正常AppClose成功には数えない。
+外側Jobのactive process 0とOS回収も正常終了の代用にはしない。
+
+補助的な既存ログhash確認scriptの初回読込はWindows既定encodingでUnicodeDecodeErrorとなった。
+UTF-8明示で再実行し42件一致を確認した。pytestの失敗や製品不具合へ分類しない。
+
+変更は`tests/rename_shutdown_exec_probe.py`、`tests/test_conversation_rename_exec.py`と本書だけ。
+製品コード、保存schema、Stop/AppClose/UNKNOWNの責任、persistence既定OFF、明示`--persistent`
+opt-inを変更しない。実API/GPU/TTS、checkpoint取得・モデルloadは実行しない。
+検証の合成emergency checkpointと一時SQLite/INIだけを新規ignored出力へ作る。
+既存ユーザーデータ、HKCU、モデル、依存環境、upstream、既存ログ、ACL制約cacheは保護する。
+
+既知Qt app-data layout FAIL、clipboard原因UNKNOWN、Qt native abort / `0xC0000409`原因UNKNOWN、
+continuous full suite未確認は継続する。今回のPASSをそれらの解決証明にはしない。
+
+開始／終了段階の共有7-day Usageは51%／51%使用。Task単独の消費量とは断定しない。
+保護manifestはuntrackedのまま、SHA-256は
+`CB72D09DFCC8F69AD0EEBD0C559BCDE2BD473AA885E67A631B8B8CB9787F5604`で不変。
+保留branchは`1278bf7f7a8dd61453b483dec698794e6b3e1a09`、main/origin/mainとorigin URLも不変。
+local commit SHAとcommit後の最終Git状態は終了報告およびignored集計に記録する。
+
+**Astra Review Handoff:** P3 Correction Complete / Independent Verification Pending。
+変更前270文字のFAILと同じ長さの変更後PASS、短いrootで強制した283文字の恒久回帰、
+disposition前後と正常終了後の同じ元copyの本文保全、negative controlのexit 94拒否を確認すること。
+製品の所有権・最終barrier・UNKNOWNの契約は変更していない。main統合・push・branch削除は行わない。

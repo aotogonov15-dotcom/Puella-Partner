@@ -5,14 +5,24 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
 
-def test_pre_initial_queue_stop_retains_body_and_product_shutdown(tmp_path):
+
+@pytest.mark.parametrize("long_checkpoint", [False, True], ids=["root", "long"])
+def test_pre_initial_queue_stop_retains_body_and_product_shutdown(tmp_path, long_checkpoint):
+    directory = tmp_path / "pre-queue-stop"
+    if long_checkpoint:
+        # Keep SQLite/INI paths modest, while the digest-bearing checkpoint
+        # filename crosses MAX_PATH even with a short pytest basetemp.
+        directory /= "long-" + "x" * max(1, 140 - len(str(directory.absolute())) - 6)
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("rename_shutdown_exec_probe.py")),
-        str(tmp_path / "pre-queue-stop")], capture_output=True, text=True,
+        str(directory)], capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=30)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     out = json.loads(result.stdout.strip().splitlines()[-1])
     assert out["checked"] and not out["errors"] and "watchdog" not in out, out
+    if long_checkpoint:
+        assert out["checkpoint_path_length"] > 260, out
     assert out["event_loop_return"] == 0 and out["qt_disposed"] and out["storage_closed"] and out["settings_closed"]
     assert out["startup_settled"] and out["shutdown_settled"] and out["provider_calls"] == out["turns"] == 0
     assert out["original_copy_preserved"] and out["about"] and all(all(f.values()) for f in out["about"])
