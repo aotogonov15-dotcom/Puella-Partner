@@ -210,9 +210,12 @@ class ApplicationStartup(QObject):
         guarded = [(label, lambda _checked=False, callback=callback:
                     self._panel_action(panel, generation, page, callback))
                    for label, callback in actions]
-        panel.present(title, detail, guarded)
-        if not self._closing and generation == self._generation:
-            self.stack.setCurrentWidget(self.panel)
+        current = lambda: (not self._closing and not self.close.is_closing
+                           and generation == self._generation and self.page == page
+                           and self.panel is panel)
+        panel.present(title, detail, guarded, is_current=current)
+        if current():
+            self.stack.setCurrentWidget(panel)
 
     def _panel_action(self, panel, generation, page, callback):
         if (not self._closing and not self.close.is_closing

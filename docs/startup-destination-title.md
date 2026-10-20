@@ -48,6 +48,12 @@ Storageや設定の安全性を確認できない場合はエラーに留まり�
   再利用panelの全actionは生成時のpanel・page・既存画面世代を捕捉する。Characterのprofileも生成時の対象を保持し、
   画面離脱・再表示・選択開始・終了で失効したcallbackはno-opとする。常設Characterメニューの明示選択は維持する。
   選択画面でplan解決に失敗した場合は、送信を閉じたまま新しい世代の選択画面を提示し、明示的な再選択を可能にする。
+  新規送信の準備状態と、受理済みrequestへのStop受付は分ける。Bの準備失敗で送信を閉じた場合も、
+  既存registryで有効なexact A requestを停止できる。UI capture・API・停止可否表示は同じ終了/activation条件を使い、
+  配送時にも捕捉済みrequestを照合する。再試行でBが成立しても、古いStopをBへ取り直さない。
+  panel描画にも既存画面世代の現在性を渡し、native呼出しの前後で検証する。旧buttonsのlistを先に切り離して
+  cleanupを保持し、同期再入後は新しいtitle/detail/buttonsを上書きしない。新buttonはlayoutへの追加前に保持し、
+  追加中に失効した場合はそのbuttonだけを回収する。永続側は既存Navigation effectの現在性を同じ描画へ渡す。
   Settings thread開始前にMainWindowへ保持し、既存Chat終了barrierにjob回収・callback帰還・
   Settings thread実帰還を含める。Future完了だけでquitしない。
 - `UserSettings.show_title`は既存単一QSettings recordのoptional bool。旧recordはONとして読む。
@@ -126,3 +132,17 @@ Settings worker実帰還と既存終了barrierを確認してから、テスト�
 修正前の製品FAIL、検証準備の失敗、修正後の結果を混同しない。
 既存clipboard FAIL・Qt app-data layout FAIL・native abort原因UNKNOWN・continuous full suite未確認は継続管理する。
 修正後の判定は **Correction Complete / Independent Re-Review Pending**。main統合・pushは行わない。
+
+## P2 follow-up correction（2026-10-20）
+
+Astra再レビューの新規P2は、BのVoiceProfile解決失敗で旧AのStopまで閉じる問題と、
+旧HOME buttonのnative EnabledChange中に新しい選択画面を描画した後、外側presentが表示を上書きする問題。
+保存probeを変更せず、開始HEAD `fa6a7316` の隔離sourceで3 FAILを再現した。
+修正と検証の証拠はignored `outputs/startup-destination-p2-followup/`へ保存し、既存FAILログは保持する。
+
+`test_startup_destination_followup.py`は実resolver失敗、送信gate閉鎖中Stop、本文保持、
+同期/queued Stop中のB再試行とexact target拒否、AppClose、旧描画のdisable/title/detail/layout追加中の
+同期再入、HOME復帰、最新buttonの操作と旧buttonのnative破棄を検証する。
+`test_startup_destination_followup_exec.py`は別PID/実app.exec()で同じ製品経路を通し、
+通常AppCloseとSettings/Chat/Activationの帰還後、テストが保持する8 nativeをGUI threadで破棄する。
+検証結果、watchdog 6件のbase比較、既知UNKNOWNと再レビューへの申し送りは同領域のreport.txtを参照する。

@@ -20,6 +20,8 @@
 通常モードのCharacter切替はUI通知より前に送信を閉じ、選択呼出しが返したexact activationと
 current・Chat binding・work admissionの一致を正規の送信経路でも要求する。
 選択panelのcallbackは生成時のpanel・画面世代・対象profileを捕捉し、失効した通知を無効にする。
+panel描画も既存世代/Navigation effectを検証し、同期再入後の旧描画は自分の部品のcleanupだけを完了する。
+新規送信gateの閉鎖中も、既存registryで有効な受理済みexact requestへのStopは終了状態とidentityを照合して受け付ける。
 既存Navigation/Storage/Stop/AppClose契約とdefault persistence OFFは維持する。
 
 [製品TTS admission](product-tts-admission.md)は未承認real workerを出力作成・process起動前に拒否する。

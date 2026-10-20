@@ -16,6 +16,9 @@ ChatPanelの「停止」buttonは、現在のaccepted interactionだけを停止
   identityはcanonical `ActivationOwnedChatRequest` object。現在ownershipとの同一性、
   recordのownershipと既存UI authorityを再確認する。Chat record回収後のSpeech停止も同じ
   request objectを使う。
+  通常Startupの新規送信gateとは受付を分ける。Bの準備失敗後も有効なA requestが残る場合、
+  送信は閉じたままAのStopを許す。capture・正規API・UI投影は同じactivation/終了条件を使う。
+  切替確定・新request受理後は旧targetを拒否し、AppClose開始後の停止/回収は既存終了ownerへ渡す。
   Chat terminal回収後も現在のexact requestがSpeechを所有していれば、既存pipelineの
   `cancel_interaction()`へ接続する。成功済み本文は変更しない。
 - persistent: `InputAdmissionOwner.current_accepted(activation)`が、現在のexact selectionと

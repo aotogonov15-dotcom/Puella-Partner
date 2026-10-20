@@ -285,9 +285,9 @@ def test_callback_survives_native_button_deletion_as_a_noop(legacy_entry, monkey
     env, _, second = ready_a(legacy_entry)
     actions = []
     present = env.s.panel.present
-    def capture(title, detail, callbacks):
+    def capture(title, detail, callbacks, **kwargs):
         actions[:] = callbacks
-        present(title, detail, callbacks)
+        present(title, detail, callbacks, **kwargs)
     monkeypatch.setattr(env.s.panel, "present", capture)
     env.s.home()
     stale_home_selection = actions[0][1]

@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from shiboken6 import isValid
 
 
 class StartupPanel(QWidget):
@@ -30,18 +31,42 @@ class StartupPanel(QWidget):
         self.layout.addWidget(self.location)
         self.buttons = []
 
-    def present(self, title, detail, actions):
-        # Removing old widgets disconnects their callbacks at native deletion.
-        # Controller callbacks also capture exact navigation tokens.
-        for button in self.buttons:
-            self.actions.removeWidget(button)
-            button.setEnabled(False)
-            button.deleteLater()
-        self.buttons = []
+    def present(self, title, detail, actions, *, is_current=lambda: True):
+        # Detach custody before native calls can reenter present(). Cleanup is
+        # unconditional, but only touches this frame's old widgets, never the
+        # buttons installed by a newer presentation.
+        if not is_current():
+            return
+        old, self.buttons = self.buttons, []
+        for button in old:
+            self._retire_button(button)
+        if not is_current():
+            return
         self.title.setText(title)
+        if not is_current():
+            return
         self.detail.setText(detail)
+        if not is_current():
+            return
         for label, callback in actions:
-            button = QPushButton(label, self)
+            # No parent yet: publish custody before addWidget can synchronously
+            # deliver ChildAdded/ParentChange or show/layout notifications.
+            button = QPushButton(label)
+            if not is_current():
+                self._retire_button(button)
+                return
             button.clicked.connect(callback)
-            self.actions.addWidget(button)
             self.buttons.append(button)
+            self.actions.addWidget(button)
+            if not is_current():
+                self._retire_button(button)
+                return
+
+    def _retire_button(self, button):
+        if isValid(button):
+            button.deleteLater()
+            self.actions.removeWidget(button)
+        if isValid(button):
+            button.hide()
+        if isValid(button):
+            button.setEnabled(False)

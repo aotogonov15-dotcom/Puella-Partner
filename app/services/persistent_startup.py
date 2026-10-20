@@ -631,7 +631,8 @@ class PersistentStartup(QObject):
         if self._closing:
             return
         effect = self._effect()
-        current, _ = self._run_effect(effect, lambda: self.panel.present(title, detail, actions))
+        current, _ = self._run_effect(effect, lambda: self.panel.present(
+            title, detail, actions, is_current=lambda: self._effect_current(effect)))
         if not current:
             return False
         nav = self._navigation

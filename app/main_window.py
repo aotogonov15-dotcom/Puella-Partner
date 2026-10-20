@@ -529,7 +529,7 @@ class MainWindow(QMainWindow):
 
     def _capture_chat_stop_target(self) -> object | None:
         """Observation only; capture before any callback-capable UI mutation."""
-        if not self.accepts_new_interactions:
+        if not self._chat_stop_admitted:
             return None
         if self.persistence_product is not None:
             return self.persistence_product.admission.current_accepted(self._chat_activation)
@@ -538,7 +538,7 @@ class MainWindow(QMainWindow):
     @tracks_quiescence
     def _request_exact_chat_stop(self, target: object | None) -> bool:
         """Revalidate the captured identity; never retarget a stale UI action."""
-        if target is None or not self.accepts_new_interactions:
+        if target is None or not self._chat_stop_admitted:
             return False
         product = self.persistence_product
         if product is not None:
@@ -576,6 +576,16 @@ class MainWindow(QMainWindow):
     @property
     def is_closing(self) -> bool:
         return self._is_closing
+
+    @property
+    def _chat_stop_admitted(self) -> bool:
+        # New-input readiness may close while an accepted exact request still
+        # belongs to A (e.g. B fails resolution). Stop retains the existing
+        # activation/shutdown checks; request identity is revalidated below.
+        return (self._accepts_new_interactions and not self._is_closing
+                and not self._shutdown_started
+                and not self._activation_coordinator.shutdown_started
+                and self._chat_request_registry.can_accept(self._chat_activation))
 
     @property
     def accepts_new_interactions(self) -> bool:
@@ -1401,7 +1411,7 @@ class MainWindow(QMainWindow):
         self.chat_panel.set_accepting_messages(self.accepts_new_interactions
                                                and (startup is None or startup.sending_ready))
         available = stopping = False
-        if self.accepts_new_interactions:
+        if self._chat_stop_admitted:
             if self.persistence_product is not None:
                 accepted = self.persistence_product.admission.current_accepted(self._chat_activation)
                 if accepted is not None:
