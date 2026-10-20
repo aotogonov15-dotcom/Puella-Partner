@@ -6,11 +6,11 @@
 
 - Task: Long Character Prompt v2 — Implementation。
 - 推奨 Model／Effort: GPT-6.1 Sol / Very High。実際の正確な設定は取得できず、一致確認不可。
-- 共有7-day Usage: Start 11% → End 15%。共有枠の表示であり差分を Task 単独の消費量とは断定しない。
-- branch: `codex/long-character-prompt-v2`。local commit SHA はチャット最終報告に記録する。
+- 共有7-day Usage: Start 11% → 実装commit前15% → 終了確認16%。共有枠の表示であり差分を Task 単独の消費量とは断定しない。
+- branch: `codex/long-character-prompt-v2`。実装commitは `96dc09fef6fd483fd66da78eb649ff2bd18a3e17`。報告確定後の最終local commit SHAはチャット最終報告に記録する。
 - 開始 HEAD／main／origin/main: `5ab242a27214440178569320a778a1e2c4e5f055`。
 - 開始時の実 remote 確認は sandbox 通信エラー。終了前の read-only `ls-remote` では上記 main SHA を確認。
-- merge／push／branch 削除は行わない。最終 diff／status／verify 結果はチャットにも記録する。
+- merge／push／branch 削除なし。終了時のtracked diff／staged diffは空、untrackedは保護manifestのみ。verifyはorigin/mainとfeature HEADの意図した差によるWARNINGだけで、他の不一致なし。
 
 ## D–H: 実装結果
 
