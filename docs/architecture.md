@@ -15,7 +15,11 @@
 
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
-通常モードのwrite capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
+通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
+[Character作成・編集](character-creation-editing.md)は[ADR-0008](decisions/0008-character-profile-storage.md)の
+限定承認に基づき、会話DBと独立した明示Character JSON保存を通常/永続起動に追加する。
+同梱設定は読取専用、有効なuser overrideを同IDで優先し、不正namespaceではfallbackしない。
+既存Conversation schema/identity、default persistence OFF、accepted requestのimmutable instructionsを維持する。
 前回会話は検証済み履歴のchat表示が同期callbackから正常に戻った後に記録し、READY前の送信を閉じる。
 通常モードのCharacter切替はUI通知より前に送信を閉じ、選択呼出しが返したexact activationと
 current・Chat binding・work admissionの一致を正規の送信経路でも要求する。

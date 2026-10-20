@@ -123,6 +123,9 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 空の会話も作成時に保存され、一覧から再開できます。Characterの通常選択は引き続きmainを開きます。
 一覧の「タイトルを変更…」からmain/subの[会話タイトルを手動変更](docs/conversation-rename.md)できます。
 日本語に対応し、保存確認後に一覧と現在会話へ反映します。同名はIDで区別します。
+通常起動・明示永続起動の両方で、ホームまたはキャラクター選択画面から[Characterの作成・編集](docs/character-creation-editing.md)ができます。
+名前だけでも作成でき、4段階の確認後に明示保存します。長文の詳細プロンプトは原文を保持し、編集は同じCharacter IDで保存します。
+ユーザーJSONは同梱設定に優先し、会話DBの既定OFFは維持します。保存容量8 MiBと会話への投入上限16,384 UTF-8 bytesは別です。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell

@@ -71,6 +71,7 @@ def compose_application(
     tts_service: TtsService | None = None,
     audio_player: AudioPlayer | None = None,
     character_catalogue=None,
+    character_repository=None,
     voice_profile_loader=None,
     legacy_project_root=None,
     tts_options=None,
@@ -102,6 +103,7 @@ def compose_application(
         graph = _build_application(app, character_profile, persistence_store=persistence_store,
             chat_service=chat_service, tts_service=tts_service, audio_player=audio_player,
             character_catalogue=character_catalogue, voice_profile_loader=voice_profile_loader,
+            character_repository=character_repository,
             legacy_project_root=legacy_project_root, tts_options=tts_options,
             audio_options=audio_options, portrait_path=portrait_path, composition=composition)
         if composition is not None and _composition is None:
@@ -115,14 +117,16 @@ def compose_application(
 
 def _build_application(app, character_profile, *, persistence_store, chat_service,
                        tts_service, audio_player, character_catalogue, voice_profile_loader,
-                       legacy_project_root, tts_options, audio_options, portrait_path, composition):
+                       character_repository, legacy_project_root, tts_options, audio_options, portrait_path, composition):
     construct = composition.construct if composition is not None else lambda factory, *a, role=None, **kw: factory(*a, **kw)
     if composition is not None:
         if tts_service is not None:
             composition.retain_runtime("tts", tts_service)
         if audio_player is not None:
             composition.retain_runtime("player", audio_player)
-    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
+    catalogue = ((character_repository.profiles, character_repository.diagnostics)
+                 if character_repository is not None else character_catalogue
+                 if character_catalogue is not None else _character_catalogue(character_profile))
     tts_service = tts_service if tts_service is not None else construct(TtsService, **(tts_options or {}), parent=app, role="tts")
     audio_player = audio_player if audio_player is not None else construct(AudioPlayer, **(audio_options or {}), parent=app, role="player")
     if tts_service.thread() != app.thread() or audio_player.thread() != app.thread():
@@ -175,6 +179,9 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         close_coordinator,
         catalogue=catalogue,
     )
+    if character_repository is not None:
+        from app.services.character_editing import CharacterEditing
+        window.character_editing = CharacterEditing(window, close_coordinator, character_repository)
     if composition is not None:
         composition.bind(close_coordinator, session_manager, activation_orchestrator)
     return window, close_coordinator, session_manager, activation_orchestrator
@@ -210,7 +217,9 @@ def compose_persistent_application(app, character_profile, *, persistence_store=
             raise ValueError("runtime owners must belong to the Qt GUI thread")
     if store._thread is not None:
         store.require_qt_owner_thread()
-    catalogue = character_catalogue if character_catalogue is not None else _character_catalogue(character_profile)
+    repository = owners.get("character_repository")
+    catalogue = ((repository.profiles, repository.diagnostics) if repository is not None
+                 else character_catalogue if character_catalogue is not None else _character_catalogue(character_profile))
     from app.product_composition import ProductComposition
     composition = ProductComposition(app, store=store, startup_required=True)
     try:
@@ -284,7 +293,9 @@ def _install_character_selection(
         menu.addAction(error).setEnabled(False)
 
     def select(profile: CharacterProfile, *, text_only: bool) -> None:
-        if close_coordinator.is_closing or getattr(getattr(window, "product_composition", None), "building", False):
+        if (close_coordinator.is_closing or getattr(getattr(window, "product_composition", None), "building", False)
+                or not any(profile is p for p in window.character_profiles)
+                or getattr(getattr(window, "character_editing", None), "active", False)):
             return
         startup = getattr(window, "persistent_startup", None)
         if startup is not None:
@@ -314,18 +325,22 @@ def _install_character_selection(
         # voice/text choice for the same character ID.
         orchestrator.reactivate(plan)
 
-    for profile in profiles:
-        if profile.voice_profile_id is not None or (
-            profile.voice is not None and profile.voice.enabled
-        ):
-            voice_action = menu.addAction(f"{profile.display_name} — 音声")
-            voice_action.triggered.connect(
-                lambda _checked=False, selected=profile: select(selected, text_only=False)
-            )
-        text_action = menu.addAction(f"{profile.display_name} — テキストのみ")
-        text_action.triggered.connect(
-            lambda _checked=False, selected=profile: select(selected, text_only=True)
-        )
+    def render():
+        menu.clear()
+        for error in window.character_profile_errors:
+            menu.addAction(error).setEnabled(False)
+        for profile in window.character_profiles:
+            if profile.voice_profile_id is not None or (
+                profile.voice is not None and profile.voice.enabled
+            ):
+                voice_action = menu.addAction(f"{profile.display_name} — 音声")
+                voice_action.triggered.connect(
+                    lambda _checked=False, selected=profile: select(selected, text_only=False))
+            text_action = menu.addAction(f"{profile.display_name} — テキストのみ")
+            text_action.triggered.connect(
+                lambda _checked=False, selected=profile: select(selected, text_only=True))
+    window.refresh_character_menu = render
+    render()
 
 
 def main() -> int:
@@ -333,7 +348,11 @@ def main() -> int:
     app = QApplication([value for value in sys.argv if value != "--persistent"])
     try:
         character_profile = load_character_profile()
-    except CharacterProfileError as exc:
+        from app.services.character_profiles import CharacterProfiles, user_character_root
+        bundled, errors = _character_catalogue(character_profile)
+        repository = CharacterProfiles(user_character_root(), bundled, errors,
+                                       bundled_directory=DEFAULT_CHARACTER_PROFILE_PATH.parent)
+    except (CharacterProfileError, ValueError, OSError) as exc:
         QMessageBox.critical(
             None,
             "起動エラー",
@@ -343,7 +362,7 @@ def main() -> int:
 
     factory = compose_persistent_application if persistent else compose_startup_application
     window, _close, _sessions, _orchestrator = factory(
-        app, character_profile
+        app, character_profile, character_repository=repository
     )
     window.show()
     return app.exec()

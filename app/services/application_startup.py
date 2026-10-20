@@ -15,6 +15,9 @@ from app.widgets.startup_settings import StartupSettingsDialog, TitleScreen
 def _action(method):
     @wraps(method)
     def run(self, *args, **kwargs):
+        if (method.__name__ not in {"advance", "begin_shutdown"}
+                and getattr(getattr(self.window, "character_editing", None), "active", False)):
+            return
         self.callback_frames += 1
         try:
             return method(self, *args, **kwargs)
@@ -226,13 +229,25 @@ class ApplicationStartup(QObject):
     @_action
     def home(self):
         self._present("home", "Puella Partner", "キャラクターを選ぶと会話を始められます。",
-                      [("キャラクターを選択", self.character_selection), ("アプリ設定", self.show_settings)])
+                      [("キャラクターを選択", self.character_selection), *self._editing_actions(), ("アプリ設定", self.show_settings)])
+
+    def _editing_actions(self, profile=None):
+        editing = getattr(self.window, "character_editing", None)
+        if editing is None or not editing.repository.available:
+            return []
+        return [(f"{profile.display_name}を編集" if profile is not None else "新しいキャラクターを作成",
+                 lambda _checked=False: editing.open(profile))]
 
     @_action
     def character_selection(self):
-        self._present("characters", "キャラクター選択", "会話の保存・復元は無効です。",
+        detail = "会話の保存・復元は無効です。"
+        if self.window.character_profile_errors:
+            detail += "\n" + "\n".join(self.window.character_profile_errors)
+        self._present("characters", "キャラクター選択", detail,
                       [(f"{p.display_name} — テキストのみ", lambda _checked=False, p=p: self.select_character(p))
-                       for p in self.window.character_profiles] + [("ホーム", self.home)])
+                       for p in self.window.character_profiles]
+                      + [action for p in self.window.character_profiles for action in self._editing_actions(p)]
+                      + self._editing_actions() + [("ホーム", self.home)])
 
     @_action
     def select_character(self, profile, *, text_only=True):
@@ -246,6 +261,11 @@ class ApplicationStartup(QObject):
         self._target_activation = None
         self.window._refresh_chat_panel_state()
         if self._closing or self.close.is_closing or generation != self._generation:
+            return
+        from app.services.character_profiles import profile_usage_error
+        error = profile_usage_error(profile)
+        if error is not None:
+            self.window.statusBar().showMessage(error)
             return
         selected = replace(profile, voice=None, voice_profile_id=None, character_lora=None) if text_only else profile
         try:

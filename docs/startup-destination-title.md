@@ -61,6 +61,8 @@ Storageや設定の安全性を確認できない場合はエラーに留まり�
 - 通常モードは`SettingsWorker(preferences_only=True)`を明示し、`load`と二つのUI設定を一括保存する
   `preferences`だけを許す。`remember`、`reserve_main`、従来の`destination` writeは専用Store権限が必須。
   Storeを渡す既存workerのwrite権限・owner-release guardは維持する。
+  [ADR-0008](decisions/0008-character-profile-storage.md)のCharacter明示保存は独立したprivate JSON権限であり、
+  このSettingsWorker権限を広げず、ConversationStoreも暗黙構築しない。
 - 両モードとも既存のprocess間QLockFileで排他し、lock取得後の再読込→変更→sync→別instanceでのreadbackを使う。
   通常モードの設定writeも、main/last情報を変更せず最新recordを保存する。
   保存結果不明では現在会話を切り替えず、設定を開き直した際にread-onlyで再確認する。

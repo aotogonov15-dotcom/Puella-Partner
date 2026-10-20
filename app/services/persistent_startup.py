@@ -114,6 +114,9 @@ def _action(method):
     @wraps(method)
     def run(self, *args, **kwargs):
         self._thread()
+        if (method.__name__ not in {"advance", "begin_shutdown"}
+                and getattr(getattr(self.window, "character_editing", None), "active", False)):
+            return
         if getattr(self, "_entry_pending", False) and method.__name__ not in {
                 "start", "continue_title", "begin_shutdown", "retry", "resume_conversation"}:
             return
@@ -697,6 +700,7 @@ class PersistentStartup(QObject):
         self.page = "home"
         self._present("Puella Partner", "キャラクターのメインチャットを作成・再開できます。",
                       [("キャラクターを選択", self.character_selection),
+                       *self._editing_actions(),
                        ("アプリ設定", self.show_settings)])
         if self._generation == generation and self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
             self._cancel_navigation(None, original)
@@ -722,12 +726,21 @@ class PersistentStartup(QObject):
             if profile.voice_profile_id is not None or (profile.voice is not None and profile.voice.enabled):
                 actions.append((f"{profile.display_name} — 音声",
                     lambda _checked=False, profile=profile: self.select_character(profile, text_only=False)))
+        actions.extend(action for profile in self.profiles.values() for action in self._editing_actions(profile))
+        actions.extend(self._editing_actions())
         detail = "通常の選択はメインチャットを開きます。"
         if self.window.character_profile_errors:
             detail += "\n" + "\n".join(self.window.character_profile_errors)
         self._present("キャラクター選択", detail, actions)
         if self._generation == generation and self._current(None) and not ux.navigation_current(checkpoint, after_clear=True):
             self._cancel_navigation(None, original)
+
+    def _editing_actions(self, profile=None):
+        editing = getattr(self.window, "character_editing", None)
+        if editing is None or not editing.repository.available:
+            return []
+        return [(f"{profile.display_name}を編集" if profile is not None else "新しいキャラクターを作成",
+                 lambda _checked=False: editing.open(profile))]
 
     def _fail(self, message, *, retry=None):
         self._ready = False
@@ -849,6 +862,11 @@ class PersistentStartup(QObject):
         if ref is not None and (type(ref) is not ConversationRef or ref.store_id != self.store.store_id
                                 or ref.character_id != profile.character_id):
             self._fail("Conversationの参照と選択したキャラクターまたはStorageが一致しません。")
+            return
+        from app.services.character_profiles import profile_usage_error
+        error = profile_usage_error(profile)
+        if error is not None:
+            self._fail(error)
             return
         reusable = self._reusable_activation(profile.character_id)
         if ref is not None and reusable is not None and reusable.plan.is_text_only == text_only:
@@ -1159,6 +1177,9 @@ class PersistentStartup(QObject):
         if (not self._closing and activation is not None
                 and self.window.activation_coordinator.current is activation
                 and activation.plan.character_id == character_id
+                and (getattr(self.window, "character_editing", None) is None
+                     or character_id not in self.profiles
+                     or activation.plan.instructions == self.profiles[character_id].build_instructions())
                 and activation.has_authority and activation.admits_new_work
                 and self.window.accepts_new_interactions):
             return activation

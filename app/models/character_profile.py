@@ -77,6 +77,15 @@ class CharacterProfile:
     voice: VoiceConfig | None = None
     voice_profile_id: str | None = None
     character_lora: CharacterLoraConfig | None = None
+    user_address: str = ""
+    summary: str = ""
+    conversation_traits: str = ""
+    dialogue_examples: str = ""
+    world_setting: str = ""
+    backstory: str = ""
+    other_relationships: str = ""
+    timeline: str = ""
+    detailed_prompt: str = ""
 
     def build_instructions(self) -> str:
         """Build OpenAI instructions from this character profile."""
@@ -89,6 +98,8 @@ class CharacterProfile:
             self._format_list("話し方", self.speaking_style),
             self._format_list("返答ルール", self.response_rules),
         ]
+        sections.extend(f"{title}:\n{getattr(self, key)}" for key, title in PROFILE_TEXT_FIELDS.items()
+                        if getattr(self, key))
         return "\n\n".join(section for section in sections if section)
 
     def to_persistent_dict(self) -> dict[str, object]:
@@ -113,6 +124,7 @@ class CharacterProfile:
             # Transitional read/write support. New profiles should use
             # voice_profile_id and config/voices instead.
             data["voice"] = self.voice.to_persistent_dict()
+        data.update({key: getattr(self, key) for key in PROFILE_TEXT_FIELDS if getattr(self, key)})
         return data
 
     @staticmethod
@@ -122,3 +134,17 @@ class CharacterProfile:
 
         items = "\n".join(f"- {value}" for value in values)
         return f"{title}:\n{items}"
+
+
+# Optional, additive JSON fields. Existing files need no migration.
+PROFILE_TEXT_FIELDS = {
+    "user_address": "ユーザーの呼び方",
+    "summary": "基本プロフィール・概要",
+    "conversation_traits": "感情表現・会話の特徴",
+    "dialogue_examples": "セリフ例",
+    "world_setting": "世界観・背景",
+    "backstory": "生い立ち",
+    "other_relationships": "他の登場人物との関係",
+    "timeline": "時間軸・独自設定",
+    "detailed_prompt": "詳細プロンプト（原文）",
+}

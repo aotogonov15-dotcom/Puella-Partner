@@ -517,6 +517,9 @@ class MainWindow(QMainWindow):
 
     def request_safe_close(self):
         """User close preflight; direct coordinator calls retain their authority."""
+        editing = getattr(self, "character_editing", None)
+        if editing is not None and not editing.request_close():
+            return
         if self.persistence_product is not None and self.persistence_product.ux.close is not None:
             self.persistence_product.ux.request_close()
         else:
@@ -591,6 +594,7 @@ class MainWindow(QMainWindow):
     def accepts_new_interactions(self) -> bool:
         return (
             self._accepts_new_interactions
+            and not getattr(getattr(self, "character_editing", None), "active", False)
             and (getattr(self, "application_startup", None) is None
                  or self.application_startup.sending_ready)
             and not getattr(getattr(self, "product_composition", None), "building", False)
@@ -637,7 +641,9 @@ class MainWindow(QMainWindow):
         composition = getattr(self, "product_composition", None)
         startup = getattr(self, "persistent_startup", None)
         entry = getattr(self, "application_startup", None)
+        editing = getattr(self, "character_editing", None)
         return (self._chat_starts_in_progress == 0 and not self._chat_records
+                and (editing is None or not self._is_closing or editing.settled)
                 and (entry is None or not self._is_closing or entry.settled)
                 and (startup is None or not self._is_closing or startup.settled)
                 and (composition is None or composition.callback_frames == 0)

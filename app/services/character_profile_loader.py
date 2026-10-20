@@ -11,6 +11,7 @@ from app.models.character_profile import (
     CharacterLoraCompatibility,
     CharacterLoraConfig,
     CharacterProfile,
+    PROFILE_TEXT_FIELDS,
     VoiceConfig,
 )
 
@@ -63,6 +64,7 @@ class CharacterProfileLoader:
             character_lora=cls._build_character_lora(
                 data.get("character_lora"), profile_path
             ),
+            **{key: data.get(key, "") for key in PROFILE_TEXT_FIELDS},
         )
 
     @staticmethod
@@ -121,6 +123,9 @@ class CharacterProfileLoader:
                 )
 
         cls._validate_voice(data.get("voice"), path)
+        for key in PROFILE_TEXT_FIELDS:
+            if not isinstance(data.get(key, ""), str):
+                raise CharacterProfileError(f"キャラクター設定項目は文字列にしてください: {key} ({path})")
         cls._validate_voice_profile_id(data.get("voice_profile_id"), path)
         cls._validate_character_lora(data.get("character_lora"), path)
 
