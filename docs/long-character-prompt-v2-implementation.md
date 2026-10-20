@@ -2,6 +2,9 @@
 
 日付: 2026-10-20。状態: **Implementation Complete / Independent Review Pending**。
 
+統合gateの後続診断は [Integration Gate Diagnostics](long-character-prompt-v2-integration-gate.md) を参照。
+P2のverifier注入テストは修正したが、既存Recovery後のStartup再入場不具合とnative原因UNKNOWNによりmain統合は保留。
+
 ## Retained Backup & File-Session Safety（2026-10-20）
 
 状態: **Implementation Complete / Independent Review Pending**。main統合判定ではない。

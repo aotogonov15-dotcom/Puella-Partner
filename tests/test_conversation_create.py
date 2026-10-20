@@ -7,6 +7,7 @@ from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 import sqlite3
 from threading import Event, Thread, get_ident
+from uuid import uuid4
 
 import pytest
 
@@ -17,6 +18,7 @@ from app.models.conversation_create import (
     CreateReason as Reason, InvalidCreateCommand, ObservedState, WriteStage,
 )
 from app.services import conversation_schema as schema
+from app.services import conversation_schema_v2 as schema_v2
 from app.services import conversation_store as storage
 from app.services.conversation_store import Admission, ConversationStore, StoragePhase
 
@@ -807,57 +809,102 @@ def test_connection_close_failure_after_create_retains_owner(
     assert len(set(close_threads)) == 1 and close_threads[0] != get_ident()
 
 
+def close_and_assert_returned(owner: ConversationStore) -> None:
+    owner.close()
+    assert owner.observe().physically_closed
+    assert owner._thread is not None and owner._thread.wait(0)
+    assert not owner._thread.isRunning()
+
+
 def test_existing_writable_reopen_is_create_prohibited_and_verified_first(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = app_root(tmp_path)
-    first = start(app)
-    first.close()
+    first = ConversationStore(app_root=app)
+    try:
+        assert first.start().result(10).ready
+    finally:
+        close_and_assert_returned(first)
     opened: list[bool] = []
-    verified = False
+    verifications: list[bool] = []
     real_connect = storage._connect
-    real_verify = schema.verify
-    def verify(connection, store_id):
-        nonlocal verified
-        real_verify(connection, store_id)
-        verified = True
+    real_verify = schema_v2.verify
+    def verify(connection, store_id, *, read_only=False):
+        real_verify(connection, store_id, read_only=read_only)
+        verifications.append(read_only)
     def tracked_connect(target, *, fresh, writable_existing=False):
         if writable_existing:
-            assert verified
+            assert verifications == [True]
         opened.append(writable_existing)
         return real_connect(target, fresh=fresh, writable_existing=writable_existing)
-    monkeypatch.setattr(schema, "verify", verify)
+    monkeypatch.setattr(schema_v2, "verify", verify)
     monkeypatch.setattr(storage, "_connect", tracked_connect)
-    owner = start(app)
-    assert opened == [False, True]
-    assert submit(owner, command(owner)).attempt_durability is Durability.COMMITTED
-    owner.close()
+    owner = ConversationStore(app_root=app)
+    try:
+        assert owner.start().result(10).ready
+        assert owner.phase is StoragePhase.READY
+        assert verifications == [True, False]
+        assert opened == [False, True]
+        assert submit(owner, command(owner)).attempt_durability is Durability.COMMITTED
+    finally:
+        close_and_assert_returned(owner)
     db(app).unlink()
     target = storage._resolve_target(app)
     with pytest.raises(sqlite3.OperationalError):
         real_connect(target, fresh=False, writable_existing=True)
     assert not db(app).exists()
     missing = ConversationStore(app_root=app)
-    assert not missing.start().result(10).ready
-    missing.close()
+    try:
+        assert not missing.start().result(10).ready
+    finally:
+        close_and_assert_returned(missing)
     assert not db(app).exists()
 
 
+@pytest.mark.parametrize("schema_version", [1, 2])
 def test_existing_verification_failure_never_opens_writable(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schema_version: int) -> None:
     app = app_root(tmp_path)
-    start(app).close()
+    if schema_version == 1:
+        # Frozen v1 fixture: normal reopening must still use the v1 verifier.
+        app.mkdir()
+        (app / "conversations").mkdir()
+        target = storage._resolve_target(app)
+        store_id = uuid4().hex
+        storage._publish_intent(target, uuid4().hex, store_id)
+        with sqlite3.connect(db(app), isolation_level=None) as connection:
+            schema.configure(connection)
+            schema.bootstrap(connection, store_id)
+    else:
+        first = ConversationStore(app_root=app)
+        try:
+            assert first.start().result(10).ready
+        finally:
+            close_and_assert_returned(first)
     opened: list[bool] = []
+    verifications: list[tuple[int, bool]] = []
     real_connect = storage._connect
     def tracked_connect(target, *, fresh, writable_existing=False):
         opened.append(writable_existing)
         return real_connect(target, fresh=fresh, writable_existing=writable_existing)
     monkeypatch.setattr(storage, "_connect", tracked_connect)
-    monkeypatch.setattr(schema, "verify",
-                        lambda *args: (_ for _ in ()).throw(schema.StoreVerificationError("injected")))
+    def fail_verification(connection, store_id, *, read_only=False):
+        verifications.append((connection.execute("PRAGMA user_version").fetchone()[0], read_only))
+        raise schema.StoreVerificationError("injected")
+    monkeypatch.setattr(schema if schema_version == 1 else schema_v2,
+                        "verify", fail_verification)
     owner = ConversationStore(app_root=app)
-    assert not owner.start().result(10).ready
-    owner.close()
-    assert opened == [False]
+    try:
+        assert not owner.start().result(10).ready
+        assert owner.phase is not StoragePhase.READY
+        assert verifications == [(schema_version, True)]
+        assert opened == [False]
+        rejected = owner.create_conversation(
+            CreateConversationCommand("a" * 32, CID, "character", 123)).future.result(10)
+        assert rejected.interpretation is Interpretation.REJECTED
+        assert rejected.reason is Reason.ADMISSION_CLOSED
+        assert rejected.attempt_durability is Durability.NOT_COMMITTED
+    finally:
+        close_and_assert_returned(owner)
 
 
 def test_verification_connection_close_failure_never_opens_writable(
