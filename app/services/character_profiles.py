@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from PySide6.QtCore import QLockFile, QStandardPaths
@@ -129,11 +130,18 @@ class CharacterProfiles:
     def _read_users(self):
         _safe_path(self.root)
         entries = {}
-        if not self.root.exists():
+        try:
+            mode = self.root.stat().st_mode
+        except FileNotFoundError:
             return entries
-        if not self.root.is_dir():
+        if not stat.S_ISDIR(mode):
             raise ValueError("invalid Character directory")
-        for path in self.root.glob("*.json"):
+        # Path.glob can suppress scandir PermissionError and yield an empty
+        # namespace. Only a proven missing directory permits bundled fallback.
+        with os.scandir(self.root) as scan:
+            paths = [self.root / item.name for item in scan
+                     if item.name.casefold().endswith(".json")]
+        for path in paths:
             _safe_path(path)
             with path.open("rb") as file:
                 raw = file.read(MAX_PROFILE_FILE_BYTES + 1)

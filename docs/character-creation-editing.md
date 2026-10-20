@@ -1,6 +1,6 @@
 # Character作成・編集
 
-状態: **Implementation Complete / Independent Review Pending**。
+状態: **Correction Complete / Independent Re-Review Pending**。
 保存権限と読込優先規則の限定承認は[ADR-0008](decisions/0008-character-profile-storage.md)に記す。
 
 ## 操作
@@ -37,6 +37,9 @@
 ID/filename不一致、duplicate key、重複ID、壊れたJSON、schema不正、上限超過等があれば、ユーザーnamespace全体を
 利用不可にして選択画面にエラーを表示する。Characterの同梱設定へのfallbackや、破損fileの削除・自動修復はしない。
 設定fileを修復した後に再起動する。保存データはprivateなユーザー領域にあり、repositoryへcommitしない。
+directoryの不存在だけを初回状態として扱い、stat・列挙開始/途中・個別readの権限/I/O障害は空集合にしない。
+例外を隠す`Path.glob()`を使わず、`os.scandir()`の完走を要求する。編集開始時、保存lock下、UNKNOWNの
+再確認でも同じ検査を使う。確認できないnamespaceで同梱snapshotを保存してoverrideを置換することはできない。
 
 更新は読込時digestと現在のuser file digestを共通process間lock下で比較する。異なる場合やlock競合では
 CONFLICTとなり、元fileを上書きしない。同directoryの一時fileをflush/fsync後atomic replaceし、原文のexact readbackで
@@ -56,12 +59,24 @@ UNKNOWNの後に加えた編集があれば、その入力を保持し、確認�
 `ExactTextEdit`はQtの表示用テキストとは別に原文と位置対応を保持する。CRLF/CR/LF、Unicodeの段落区切り・NBSP、
 絵文字、タブ、記号を、paste、copy、前後移動、native編集、Undo/Redo、保存、読戻しで保持する。
 ユーザーの同意なしに要約・整形・Unicode正規化を行わない。list項目を実際に編集した場合だけ行分割を使う。
+Qtのcursor/`contentsChange`はUTF-16単位なので、原文もUTF-16 bytesで管理し、CRLFの縮約だけを疎な配列で
+対応させる。Pythonの文字indexや表示全文のprefix/suffix比較から削除位置を推測しない。
+IMEは未確定表示のblock全体への通知を本文変更にせず、明示されたselection/replacement/commitだけを記録する。
+dropの遅延・集約通知も重ねて適用せず、drop位置と移動元selectionで原文を更新する。
+位置単位は[QTextCursor](https://doc.qt.io/qt-6/qtextcursor.html#position)、IMEのselection/replacement/未確定表示は
+[QInputMethodEvent](https://doc.qt.io/qt-6/qinputmethodevent.html)の契約に従う。
 
 保存上限は**UTF-8のJSON file全体8 MiB（8,388,608 bytes）**。文字数ではなく、JSON key、構造、escapeも含む。
 起動時の無制限読込とメモリ負荷を避けつつ、50,000字の設定を十分扱うための上限である。
 最大sizeを超えるfileはbounded readで拒否し、保存時の超過は原文を切り詰めず、未保存のまま保持する。
-QLineEditの名前・一人称はQt標準の32,767 UTF-16 code units、複数行欄にそれより小さい文字数制限は設けない。
+QLineEditの名前・一人称の入力capacityは8,388,608 UTF-16 code unitsとし、有効な保存JSON内のfieldが
+Qt標準の32,767単位で読み込み時に切り詰められないようにする。保存可否はJSON全体の8 MiB gateで別に判定する。
+複数行欄にもそれより小さい文字数制限は設けない。
 原文用Undo履歴は編集差分を保持し、各打鍵で長文の全snapshotを積み上げない。
+新規文字入力では挿入範囲だけをQtから取得し、全文の変換・比較・文字ごとのindex配列は作らない。
+連続bytesである原文のspliceは依然O(n)のコピーを伴うため、無制限に大きいeditorではない。
+本文が100,000 UTF-16単位を超える欄と、100,000文字を超える確認欄は自動折り返しを止め、横スクロールで
+表示する。これは表示policyであり入力・保存上限ではない。短い本文へ戻した後は折り返しを戻す。
 
 会話への投入は別の上限である。既存の`recent-pairs-v1`は、組立て後の**instructions全体16,384 UTF-8 bytes**、
 context全体65,536 unitsを要求する。fieldだけの文字数制限やサービス側model token上限とは異なる。
@@ -101,6 +116,39 @@ context全体65,536 unitsを要求する。fieldだけの文字数制限やサ�
 継続管理する。本機能のコピー確認はQMimeData/selectionであり、実Windows clipboardの既存FAIL解消の証拠ではない。
 今回の実Qt検証はoffscreen/Fakeであり、実APIの生成品質、実音声、実ユーザー環境の権限/電源断耐性は未検証。
 本検証をcontinuous full suiteの成功とは扱わない。
+
+### P1/P2 correctionの追加検証
+
+修正前HEAD `99923e6`でAstraの元probeをそのまま再実行し、9 PASS / 6 FAILを再現した。
+修正後probeは例外注入先だけを`Path._accessor.scandir`から`os.scandir`へ合わせ、元の期待値を保った。
+元probe・修正前source・全ログはignored `outputs/character-creation-correction/` に保持する。
+`tests/test_character_corrections.py`は通常/永続の正規panelからの列挙障害、編集中の保存拒否、UNKNOWN再確認、
+部分列挙障害、UTF-16位置のDelete/Backspace/選択置換/paste/Undo/Redo/IME、32,768文字の反例、
+非BMPの32,768/65,536単位、他field/list/将来fieldと10,000/50,000字の完全一致を継続検証する。
+最終focusedは94 PASS（4 PIDの実event loop E2Eを含む）、関連18 moduleは694 PASS / 1 SKIP、
+Astra probeは15 PASS。moduleを分離した検証でありcontinuous full suiteではない。
+
+同一Windows/Python 3.10.20・PySide6/Qt 6.11.1・offscreen・別PIDのAstra近傍probeでは、JSONがちょうど
+8 MiBとなる8,388,217 ASCII文字をloadして末尾へ1文字追加した。単発計測で、専有環境の保証値ではない。
+
+| 状態 | load | 1文字追加 | 確認画面 | peak working set |
+| --- | ---: | ---: | ---: | ---: |
+| 修正前・非表示 | 2,805.94 ms | 3,255.98 ms | 1,202.98 ms | 1,066.7 MiB |
+| 修正後・非表示 | 1,881.92 ms | 1,900.23 ms | 1,218.85 ms | 753.6 MiB |
+| 修正後・表示中 | 1,965.62 ms | 2,139.91 ms | 2,204.67 ms | 758.1 MiB |
+
+原文同期修正後・表示policy追加前のcProfileでは約1.40秒のうち原文同期は約4 ms、残りはQtの
+`QTextCursor.insertText`内だった。
+折返し無効化は非表示widgetでの同期時間を改善しなかったが、表示中の長い単一段落のloadと確認欄で
+30秒TIMEOUTが別に再現したため、本文と確認の両方に上記表示policyを加えた。元HEADの表示probeも
+load中に外部30秒TIMEOUTで停止した。対策後は表のとおり表示中でも正常終了した。8 MiBは保存のbounded I/O上限として
+維持するが、そのsizeで快適に編集できる保証にはならない。
+
+巨大な単一段落ではGUI threadの秒単位停止と大きい一時メモリが残る。これは操作性の未解決事項であり、
+非blockingやmain統合可能とは判定していない。仮想化・分割editor等へ進む場合は別の設計承認を要する。
+TIMEOUT probeと途中のテスト不備はログを残している。最初の表示probeは内部45秒watchdogも帰還せず、
+確認済み専用PIDだけを外側から停止した。後続の性能検証は別processの監督・外部timeoutを使う。
+実Windows clipboard、実IMEデバイス、native abort/watchdogの根因、continuous full suiteは未解決/未検証を維持する。
 
 ## 独立レビューへの重点
 
