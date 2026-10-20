@@ -5,6 +5,17 @@ import os
 import sys
 
 
+def offline_guard():
+    def audit(event, arguments):
+        if event in {"socket.connect", "socket.connect_ex", "socket.getaddrinfo", "socket.sendto"}:
+            raise RuntimeError("offline trial network prohibited")
+        if event.startswith("winreg."):
+            raise RuntimeError("trial registry access prohibited")
+        if event == "import" and arguments[0].split(".")[0] in {"torch", "irodori_tts", "torchaudio", "silentcipher"}:
+            raise RuntimeError("real TTS/GPU prohibited")
+    sys.addaudithook(audit)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True)
@@ -33,14 +44,7 @@ def main(argv=None):
         os.environ.update(environment, QT_QPA_PLATFORM=platform)
         import tempfile
         tempfile.tempdir = str(paths.temp)
-        def audit(event, arguments):
-            if event in {"socket.connect", "socket.connect_ex", "socket.getaddrinfo", "socket.sendto"}:
-                raise RuntimeError("offline trial network prohibited")
-            if event.startswith("winreg."):
-                raise RuntimeError("trial registry access prohibited")
-            if event == "import" and arguments[0].split(".")[0] in {"torch", "irodori_tts", "torchaudio", "silentcipher"}:
-                raise RuntimeError("real TTS/GPU prohibited")
-        sys.addaudithook(audit)
+        offline_guard()
         paths.reopen()
         if args.check:
             from app.smoke.budget import RequestBudget

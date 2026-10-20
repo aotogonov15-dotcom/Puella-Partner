@@ -102,45 +102,18 @@ class RequestBudget:
     def inspect_trial(self):
         """同じSQLite排他でDBとjournalを読む。観測で初期化・修復しない。"""
         self.paths.validate_trial()
-        with closing(sqlite3.connect(self.paths.budget.as_uri() + "?mode=rw", uri=True, timeout=5)) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            rows, _ = self._trial_rows(connection)
-            return rows
+        from app.smoke.authority import OfflineAuthority
+        return OfflineAuthority(self.paths).inspect()
 
     def reserve_trial(self, request_id, conversation_id, store_id):
-        """Publish spend before COMMIT. Any unknown result consumes or blocks forever.
-
-        同一requestの再入・別PID再実行は拒否。成功receiptを再実行権限にしない。
-        """
+        """固定external authorityとrootの二つの消費証拠が一致した実行だけを返す。"""
         try:
             if (type(request_id) is not str or re.fullmatch("[0-9a-f]{64}", request_id) is None
                     or any(type(v) is not str or re.fullmatch("[0-9a-f]{32}", v) is None for v in (conversation_id, store_id))):
                 raise ValueError("exact trial request identity required")
             self.paths.validate_trial()
-            connection = sqlite3.connect(self.paths.budget.as_uri() + "?mode=rw", uri=True, timeout=5)
-            try:
-                connection.execute("PRAGMA synchronous=FULL")
-                connection.execute("BEGIN IMMEDIATE")
-                rows, previous = self._trial_rows(connection)
-                if any(row[1] == request_id for row in rows):
-                    raise OpenAIChatServiceError("Trial exact requestは既に消費済みです。")
-                if len(rows) == self.LIMIT:
-                    raise OpenAIChatServiceError("Trial送信上限（通算3件）に達しました。")
-                if rows and (conversation_id, store_id) != rows[0][2:]:
-                    raise ValueError("trial Conversation changed")
-                slot = len(rows) + 1
-                self._publish(self.paths.quota / f"{slot:04}.json",
-                              dict(slot=slot, request_id=request_id, conversation_id=conversation_id,
-                                   store_id=store_id, previous=previous, provider_outcome="UNVERIFIED"))
-                connection.execute("INSERT INTO trial_requests VALUES (?,?,?,?)",
-                                   (slot, request_id, conversation_id, store_id))
-                connection.execute("UPDATE slots SET consumed=1 WHERE id=?", (slot,))
-                connection.commit()
-                return slot
-            finally:
-                connection.close()
-        except OpenAIChatServiceError:
-            raise
+            from app.smoke.authority import OfflineAuthority
+            return OfflineAuthority(self.paths).reserve(request_id, conversation_id, store_id, self._publish)
         except Exception:
             raise OpenAIChatServiceError("Trial送信枠を安全に確保できません。枠は返却しません。") from None
 

@@ -12,12 +12,15 @@ sys.path.insert(0, str(REPO))
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 
-def run(mode, root):
+def run(mode, root, trial_id):
     from app.smoke.trial import TrialPaths, LONG_TEXT, compose_trial
     from app.smoke.fakes import FakeStream
     from scripts.isolated_smoke import configure_environment
-    paths = TrialPaths(root, trial_id="a" * 32, model="gpt-5-mini", max_output_tokens=4096).reopen()
+    paths = TrialPaths(root, trial_id=trial_id, model="gpt-5-mini", max_output_tokens=4096).reopen()
     configure_environment(paths)
+    from app.smoke.authority import AUTHORITY_ROOT, OfflineAuthority
+    authority = OfflineAuthority(paths)
+    allowed_sqlite = {AUTHORITY_ROOT / "registry.sqlite3", authority.external.budget}
     # The probe forbids network, registry and non-isolated SQLite opens. Unlike
     # the historical smoke test, it does not inspect real HKCU/user DB metadata.
     def audit(event, args):
@@ -28,7 +31,7 @@ def run(mode, root):
             value = os.fsdecode(args[0])
             if value.startswith("file:"):
                 value = unquote(urlparse(value).path).lstrip("/")
-            assert Path(value).is_relative_to(paths.root), "SQLite outside isolation"
+            assert Path(value).is_relative_to(paths.root) or Path(value) in allowed_sqlite, "SQLite outside isolation"
         if event == "open" and isinstance(args[0], (str, bytes)):
             value = Path(os.fsdecode(args[0]))
             assert value.name != ".env", "credential file access"
@@ -59,6 +62,11 @@ def run(mode, root):
                                                              incomplete_details=None, output_text=final)
         return result
     client.stream = stream
+    if mode == "authority-denied":
+        def unavailable(path, value):
+            path.with_suffix(".pending").write_bytes(b"partial")
+            raise OSError("synthetic authority publication unavailable")
+        provider.budget._publish = unavailable
     feeds, voices, releases, stops = [], [], [], []
     feed = speech.feed_delta
     def observed_feed(interaction, text):
@@ -102,6 +110,19 @@ def run(mode, root):
                 sent += 1
                 stage = "sent"
             elif stage == "sent":
+                if mode == "authority-denied":
+                    if (not window.persistence_product.core.observe().unresolved_logical_tickets
+                            and not window.persistence_product.adapter.observe_shutdown().progress_pending
+                            and provider._budget_blocked):
+                        assert client.calls == [] and feeds == voices == []
+                        draft = "  synthetic unsent after authority rejection\u00a0 "
+                        window.message_input.setText(draft)
+                        window.send_current_message()
+                        assert window.message_input.text() == draft
+                        facts.update(draft_preserved=True, accepted_terminal_preserved=True)
+                        window.message_input.clear()  # test withdraws its own synthetic draft
+                        stage = "settings"
+                    return
                 settled = (len(client.calls) == sent and not window.message_input.text()
                            and not window.persistence_product.core.observe().unresolved_logical_tickets
                            and not window.persistence_product.adapter.observe_shutdown().progress_pending
@@ -125,10 +146,13 @@ def run(mode, root):
             elif stage == "settings" and not startup._jobs:
                 facts["history_counts"] = [(len(call["input"]) - 1) // 2 for call in client.calls]
                 assert all(LONG_TEXT in call["instructions"] for call in client.calls)
-                assert feeds == [final] * expected, (len(feeds), len(voices))
-                assert len(voices) == expected and stops and all(stops)
-                assert len(releases) == expected
-                facts.update(voices=len(voices), final_only=True, stop=True)
+                if mode == "authority-denied":
+                    assert feeds == voices == releases == []
+                else:
+                    assert feeds == [final] * expected, (len(feeds), len(voices))
+                    assert len(voices) == expected and stops and all(stops)
+                    assert len(releases) == expected
+                facts.update(voices=len(voices), final_only=True, stop=bool(stops))
                 close.request_close()
                 stage = "closing"
         except Exception as exc:
@@ -158,7 +182,11 @@ def run(mode, root):
     connection = sqlite3.connect((paths.app / "conversations/conversations.sqlite3").as_uri() + "?mode=ro", uri=True)
     try:
         turns = connection.execute("SELECT status FROM turns ORDER BY turn_seq").fetchall()
-        assert turns == [("SUCCEEDED",)] * (2 if mode == "first" else 3), turns
+        if mode == "authority-denied":
+            assert turns == [("FAILED",)], turns
+            assert connection.execute("SELECT user_text FROM turns").fetchone() == ("synthetic trial 3",)
+        else:
+            assert turns == [("SUCCEEDED",)] * (2 if mode == "first" else 3), turns
     finally:
         connection.close()
     facts.update(normal_appclose=True, physical_return=True)
@@ -168,4 +196,4 @@ def run(mode, root):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    run(sys.argv[1], Path(sys.argv[2]), sys.argv[3])

@@ -1850,6 +1850,7 @@ class _StorageThread(QThread):
             exclusive = _ExclusiveOwner(target)
             startup_stage = StartupStage.OWNERSHIP
             exclusive.acquire()
+            owner._startup_guard()
             startup_stage = StartupStage.DISCOVERY
             anchor_identity = _identity(target.anchor)
             state = _discover(target, owner._unrelated, maintenance=owner._maintenance_request)
@@ -1977,6 +1978,7 @@ class _StorageThread(QThread):
                 if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() and not owner._recovery_enabled:
                     raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
+            owner._startup_guard()
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 closing = owner._phase == StoragePhase.CLOSING
@@ -2688,11 +2690,15 @@ class ConversationStore:
 
     def __init__(self, *, app_root: Path | None = None,
                  unrelated_app_data: Callable[[Path], bool] | None = None,
+                 startup_guard: Callable[[], None] | None = None,
                  _test_hook: Callable[[str], None] | None = None) -> None:
         self._app_root = app_root
         self._storage_location: Path | None = None
         self._unrelated = unrelated_app_data or (lambda path: False)
         self._hook = _test_hook or (lambda event: None)
+        # Optional trial identity check, before discovery/SQLite adoption and
+        # again before READY. It must not wait for Store or another worker.
+        self._startup_guard = startup_guard or (lambda: None)
         self._lock = Lock()
         self._phase = StoragePhase.NOT_STARTED
         self._thread: _StorageThread | None = None

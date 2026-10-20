@@ -39,7 +39,8 @@ def compose_smoke(app, paths, *, model, max_output_tokens, trial_service=None):
     # Runtime construction also stays in the existing composition custody:
     # provide options via the product factory, never build a second owner.
     return compose_persistent_application(app, catalogue[0][0],
-        persistence_store=ConversationStore(app_root=paths.app), settings_path=paths.settings,
+        persistence_store=ConversationStore(app_root=paths.app,
+            startup_guard=paths.store_boundary if trial_service is not None else None), settings_path=paths.settings,
         character_catalogue=catalogue, voice_profile_loader=voices, legacy_project_root=paths.root,
         portrait_path=paths.assets / "synthetic-portrait.png",
         chat_service=service, tts_options=dict(output_dir=paths.wav, **launch.tts_options()),

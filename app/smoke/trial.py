@@ -9,6 +9,8 @@ import sqlite3
 from threading import Lock
 from io import BytesIO
 import wave
+from contextlib import closing
+from pathlib import Path
 
 from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK
 from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServiceError
@@ -22,6 +24,7 @@ LONG_TEXT = "合成試験の設定です。" * 5000  # exactly 50,000 Japanese c
 
 class TrialPaths(SmokePaths):
     TRIAL_MARKER = ".puella-bounded-trial.json"
+    REGISTRATION = ".puella-trial-registration.json"
 
     def __init__(self, root, *, trial_id, model, max_output_tokens):
         if type(trial_id) is not str or re.fullmatch("[0-9a-f]{32}", trial_id) is None:
@@ -32,7 +35,8 @@ class TrialPaths(SmokePaths):
         super().__init__(root)
         self.identity = trial_id
         self.quota = self.root / "quota"
-        self.contract = dict(format="puella-bounded-trial-v1", trial_id=trial_id, root=str(self.root),
+        self.contract = dict(format="puella-bounded-trial-v2", trial_id=trial_id, root=str(self.root),
+                             authorization_id="offline-fake:" + trial_id,
                              model=model, max_requests=3, max_output_tokens=max_output_tokens,
                              capacity_revision=CAPACITY.revision, capacity_expires_at=CAPACITY.expires_at,
                              product_output_reservation=CAPACITY.output_reservation,
@@ -48,8 +52,13 @@ class TrialPaths(SmokePaths):
                     detailed_prompt=LONG_TEXT)
 
     def initialize(self):
+        from app.smoke.authority import OfflineAuthority, identity
+        import subprocess
+        import sys
         if self.root.exists():
             raise IsolationError("trial initialization requires a nonexistent root; never reset")
+        authority = OfflineAuthority(self)
+        authority.begin()
         super().prepare(identity=self.identity)
         (self.characters / "smoke-test.json").write_text(json.dumps(self.character()), encoding="utf-8")
         # Empty explicit INI. Product SettingsWorker owns subsequent writes.
@@ -58,20 +67,25 @@ class TrialPaths(SmokePaths):
             os.fsync(file.fileno())
         RequestBudget.initialize_trial(self)
         RequestBudget._publish(self.root / self.TRIAL_MARKER, self.contract)
-        return self.reopen()
+        RequestBudget._publish(authority.directory / "prepared-root.json", dict(root_identity=identity(self.root)))
+        # 正規Store ownerを隔離環境で起動。親のキー/homeを子へ継承しない。
+        environment = self.environment()
+        # constructorの保護homeがtrial自身の子にならない合成bootstrap home。
+        environment.update(HOME=str(self.root.parent), USERPROFILE=str(self.root.parent),
+                           LOCALAPPDATA=str(self.root.parent))
+        result = subprocess.run([sys.executable, "-B", "-m", "scripts.bounded_trial_initialize",
+            str(self.root), self.identity, str(self.contract["max_output_tokens"])],
+            cwd=str(Path(__file__).resolve().parents[2]), env=environment,
+            capture_output=True, timeout=30)
+        if result.returncode:
+            raise IsolationError("trial initialization incomplete; no adoption or repair")
+        # 子でREGISTEREDとreadbackを完了済み。親は環境隔離前にQtをimportしない。
+        return self
 
     def reopen(self):
         # Never call base prepare on restart: it can initialize an empty root.
         self.validate_trial()
-        rows = RequestBudget(self).inspect_trial()
-        if rows:
-            store, conversations = self.database_identity()
-            if store != rows[0][3] or conversations != {rows[0][2]}:
-                raise IsolationError("trial database identity changed")
-            value = self.settings_snapshot()
-            refs = value.mains + ((value.last_conversation,) if value.last_conversation else ()) if value else ()
-            if (not refs or any((ref.store_id, ref.conversation_id.value) != (store, rows[0][2]) for ref in refs)):
-                raise IsolationError("trial settings identity changed")
+        RequestBudget(self).inspect_trial()  # budget 0でも登録済みStoreを常時照合
         return self
 
     def validate_trial(self, *, check_settings=True):
@@ -108,13 +122,67 @@ class TrialPaths(SmokePaths):
                     raise IsolationError("foreign Character settings")
         # No new arbitrary top-level configuration/data. Existing product control
         # paths are reused, including its intent, emergency directory and locks.
-        allowed = {self.MARKER, self.TRIAL_MARKER, "request-budget.sqlite3", "request-budget.sqlite3-journal",
+        allowed = {self.MARKER, self.TRIAL_MARKER, self.REGISTRATION, "request-budget.sqlite3", "request-budget.sqlite3-journal",
                    "quota", "PuellaPartner", "PuellaPartnerEmergency", "settings.ini", "settings.ini.lock",
                    "settings.ini.product-settings.lock", ".PuellaPartner.conversations.intent.v1",
                    ".PuellaPartner.conversations.guard.v1", "characters", "voices", "assets", "wav",
                    "cache", "tmp", "worker", "diagnostics"}
         if any(p.name not in allowed for p in self.root.iterdir()):
             raise IsolationError("unknown trial root entry")
+
+    @property
+    def database(self):
+        return self.app / "conversations" / "conversations.sqlite3"
+
+    def filesystem_binding(self):
+        from app.smoke.authority import identity
+        from app.smoke.paths import _canonical_directory
+        paths = (self.root, self.app, self.database.parent, self.database,
+                 self.root / ".PuellaPartner.conversations.intent.v1", self.budget)
+        if _canonical_directory(self.root) != self.root or _canonical_directory(self.app) != self.app:
+            raise IsolationError("trial canonical path changed")
+        if ({p.name for p in self.app.iterdir()} != {"conversations"}
+                or {p.name for p in self.database.parent.iterdir()} != {self.database.name}):
+            raise IsolationError("unknown trial Store artifact")
+        return {str(path): identity(path) for path in paths}
+
+    def registration_snapshot(self, *, empty=False):
+        """初期化自身が作成したStoreだけを登録。再開でこの値を採用しない。"""
+        from app.services import conversation_schema_v2 as schema
+        intent = (self.root / ".PuellaPartner.conversations.intent.v1").read_bytes()
+        meta = json.loads(intent)
+        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as connection:
+            schema.verify(connection, meta["store_id"], read_only=True)
+            conversations = connection.execute("SELECT conversation_id,character_id,state,created_at_us FROM conversations").fetchall()
+            if len(conversations) != 1 or conversations[0][1:3] != ("smoke-test", "LIVE"):
+                raise IsolationError("unregistered Conversation or Character")
+            if empty and connection.execute("SELECT count(*) FROM turns").fetchone() != (0,):
+                raise IsolationError("initial Store must have no Turns")
+            migrations = connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
+        return dict(filesystem=self.filesystem_binding(), bootstrap=intent.decode(),
+                    store_id=meta["store_id"], conversation_id=conversations[0][0], character_id="smoke-test",
+                    created_at_us=conversations[0][3], migrations=[list(row) for row in migrations])
+
+    def verify_registration(self, registration):
+        # UUIDをコピーした別DBも、SQLを開く前にfilesystem identityで拒否する。
+        self.validate_trial()
+        if self.filesystem_binding() != registration["binding"]["filesystem"]:
+            raise IsolationError("registered root or Store replaced")
+        if self.registration_snapshot() != registration["binding"]:
+            raise IsolationError("registered Store metadata changed")
+        value = self.settings_snapshot()
+        if value is None:
+            raise IsolationError("registered INI missing")
+        exact = (registration["store_id"], "smoke-test", registration["conversation_id"])
+        refs = value.mains + ((value.last_conversation,) if value.last_conversation else ())
+        if (len(value.mains) != 1 or value.last_character_id not in {None, "smoke-test"}
+                or any((r.store_id, r.character_id, r.conversation_id.value) != exact for r in refs)):
+            raise IsolationError("unregistered INI reference")
+
+    def store_boundary(self):
+        # 既存ownerの排他取得後・READY前。Store threadから他workerを待たない。
+        from app.smoke.authority import OfflineAuthority
+        OfflineAuthority(self).registration()
 
     def settings_snapshot(self):
         if self.settings.stat().st_size == 0:
@@ -130,17 +198,6 @@ class TrialPaths(SmokePaths):
             raise IsolationError("nonempty unknown settings")
         return decode(settings.value(SettingsWorker.KEY))
 
-    def database_identity(self):
-        database = self.inside(self.app / "conversations" / "conversations.sqlite3")
-        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        try:
-            meta = connection.execute("SELECT store_id, schema_version FROM store_meta").fetchall()
-            if len(meta) != 1 or meta[0][1] != 2:
-                raise IsolationError("trial requires fresh schema 2")
-            conversations = {r[0] for r in connection.execute("SELECT conversation_id FROM conversations")}
-            return meta[0][0], conversations
-        finally:
-            connection.close()
 
 
 class BoundedTrialService(OpenAIChatService):
@@ -189,6 +246,12 @@ class BoundedTrialService(OpenAIChatService):
         store = self.store.store_id
         request = sha256((snapshot.conversation_id.value + ":" + snapshot.turn_id.value).encode()).hexdigest()
         try:
+            from app.smoke.authority import OfflineAuthority
+            registration = OfflineAuthority(self.paths).registration()
+            if (snapshot.character_id != registration["character_id"]
+                    or snapshot.conversation_id.value != registration["conversation_id"]
+                    or store != registration["store_id"]):
+                raise OpenAIChatServiceError("Trial request identityが登録と一致しません。")
             slot = self.budget.reserve_trial(request, snapshot.conversation_id.value, store)
         except Exception:
             try:
@@ -198,7 +261,7 @@ class BoundedTrialService(OpenAIChatService):
             except Exception:
                 with self._budget_lock:
                     self._budget_blocked = True
-            raise
+            raise OpenAIChatServiceError("Trial認可・消費を確認できません。入力の保存責任は維持します。") from None
         with self._budget_lock:
             self._known_consumed = max(self._known_consumed, slot)
 

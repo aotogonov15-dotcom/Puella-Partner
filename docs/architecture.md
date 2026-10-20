@@ -45,6 +45,9 @@ Startup/AppClose authorityを変更しない。通常起動/default persistence�
 RequestBudgetと製品compositionを使い、明示初期化・固定plan・耐久3送信・exact Turn重複拒否を
 追加する。現版はoffline Fakeだけで、実API解除経路はない。生成予約を維持した範囲内で
 試験wire出力上限を固定し、資格情報・費用・モデル提供確認は後続の明示承認を必要とする。
+F1/F2修正では承認された固定root外のoffline認可・消費台帳を正本とし、rootだけの巻戻しを
+世代照合で拒否する。新規Storeを既存ownerで作成して初期登録し、消費0件でもidentityを照合する。
+このFake認可は実API権限へ昇格せず、製品の保存・Recovery・Stop・AppClose責任を代替しない。
 
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
