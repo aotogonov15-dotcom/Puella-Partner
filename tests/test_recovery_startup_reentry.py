@@ -6,6 +6,8 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 
 from app.services.conversation_store import StoragePhase
 from app.services.emergency_backup import command_value
@@ -140,6 +142,22 @@ def test_reentry_uses_title_then_exact_original_once_and_keeps_start_failure(bac
     assert backend.initial.user_text in ui.window.history_edit.toPlainText()
     assert not ui.provider.calls
     assert resume(entry) and ui.s._navigation is nav and ui.p.binding.selection is selection
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_confirmed_title_focus_allows_keyboard_continuation(
+        backend, startup_product, monkeypatch, recovered):
+    if recovered:
+        ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
+        assert resume(entry)
+    else:
+        ui = startup_product(dismiss_title=False)
+    ui.window.activateWindow()
+    wait_for(ui.window.isActiveWindow)
+    assert ui.s._title_current() and ui.s.title_screen.enter.isEnabled()
+    assert ui.app.focusWidget() is ui.s.title_screen.enter
+    QTest.keyClick(ui.s.title_screen.enter, Qt.Key.Key_Return)
+    assert ui.s.page == "home" and not ui.s._entry_pending and not ui.provider.calls
 
 
 @pytest.mark.parametrize("fence", ["generation", "view_roundtrip", "rescan", "settings", "close", "core_close"])

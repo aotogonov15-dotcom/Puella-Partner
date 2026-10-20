@@ -1462,7 +1462,6 @@ class PersistentStartup(QObject):
                 or self._view_revision != revision + 1
                 or entry is not None and not self._recovery_entry_current(entry)):
             return
-        self.title_screen.enter.setFocus()
         if (self._effect_current(effect) and self._title_pending
                 and self.stack.currentWidget() is self.title_screen
                 and self._view_revision == revision + 1
@@ -1471,6 +1470,8 @@ class PersistentStartup(QObject):
             if entry is not None:
                 entry.transition = "complete"
             self.title_screen.setEnabled(True)
+            if self._title_current():
+                self.title_screen.enter.setFocus()
 
     def _title_current(self):
         confirmation = self._title_confirmation

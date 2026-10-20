@@ -82,6 +82,10 @@ traceのtest開始記録はなく全件検証として扱わない。runnerは�
 `native-signal-close`は2 PASS / 1 FAIL。実title変更後の同期closeを強化した際、終了済みの
 遅延通知が破棄済みstackを読む順序を検出した。終了／effectのpure確認をwidget観測より前へ移した。
 故障callback内の検証は外側でassertし、製品の例外回収がテストassertionを飲み込まないようにした。
+`3141cdbc6055c011b5433a8b6483a86dc24869f3`で重要回帰124件はPASSしたが、追加の
+`focus-observation`で通常titleのkeyboard focus喪失1 FAILを検出した。
+確定前の無効化中にfocusを要求していたため、有効化後にcurrent titleを再確認してfocusを設定する。
+通常／Recovery両方のfocusとEnter通過を製品回帰へ追加し、別のlocal commitへ収める。
 修正後の結果および最終commit上の重要回帰は各`*-corrected`／`final-*` logと最終報告を参照する。
 
 | local commit前の検証 | 結果 |
@@ -92,10 +96,13 @@ traceのtest開始記録はなく全件検証として扱わない。runnerは�
 | `related`（R5保管／F4／v2／Speech／Stop／Startup custody／別PID起動） | 170 PASS / 2 SKIP |
 | `precommit-title`（通常title／設定／受理済み未完失効／全起動先） | 37 PASS |
 | `native-signal-corrected`（実title境界4件＋別PID Fake E2E 5件） | 9 PASS |
+| `focus-corrected`（通常／Recovery keyboard focus＋native境界＋別PID） | 11 PASS |
 
 各実行の先頭にHEADとsource SHA-256を保持する。途中sourceのPASSは最終commitの結果へ読み替えない。
 特に`focused-corrected`／`eight-corrected`はタイトルlatchとclose観測順序の最終強化前であり、
 最終commitでは元8件・新規Recovery全件・通常title・native probe・別PID・直接重要回帰を再実行する。
+focus追補後の最終commit検証は`final-corrected-core`／`final-corrected-eight`／
+`final-corrected-critical`に分け、最初のcommit上の124 PASSと区別する。
 SKIPはhardlink作成WinError 5とjunction作成exit 1。deselectedは既知のhardlink作成拒否1件。
 この除外でACLを変更せず、環境制約をPASSへ読み替えない。
 
