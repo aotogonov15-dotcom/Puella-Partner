@@ -1851,7 +1851,8 @@ class _StorageThread(QThread):
                     _discover(target, owner._unrelated, maintenance=owner._maintenance_request)
                 run_maintenance(target.database, owner._maintenance_request,
                     connections=self._maintenance_connections, owner_check=maintenance_check,
-                    hook=owner._hook, file_call=owner._maintenance_file_call)
+                    hook=owner._hook, file_call=owner._maintenance_file_call,
+                    file_session=owner._maintenance_file_session)
                 state = _discover(target, owner._unrelated)
             if owner._recovery_expected_store is not None and state is not Admission.EXISTING_STORE:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "fixed recovery requires existing database")
@@ -2720,6 +2721,7 @@ class ConversationStore:
         self._maintenance_request = None
         self._maintenance_source_digest = None
         self._maintenance_file_call = lambda call: call()
+        self._maintenance_file_session = None
         self._maintenance_cancel = Event()
 
     @property
@@ -3832,7 +3834,7 @@ class ConversationStore:
     def maintenance_source_digest(self):
         return self._maintenance_source_digest
 
-    def start_maintenance(self, request, *, file_call=None):
+    def start_maintenance(self, request, *, file_call=None, file_session=None):
         """Explicit isolated 1→2 startup, never ordinary Startup/inspection."""
         from app.services.schema_maintenance import MaintenanceRequest
         if type(request) is not MaintenanceRequest or self._app_root is None:
@@ -3845,6 +3847,7 @@ class ConversationStore:
                 raise RuntimeError("maintenance owner already used")
             self._maintenance_request = request
             self._maintenance_file_call = file_call or (lambda call: call())
+            self._maintenance_file_session = file_session
         return self.start()
 
     def defer_maintenance(self):

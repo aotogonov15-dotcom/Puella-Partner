@@ -38,6 +38,7 @@ class ProductPersistence(QObject):
         self._detached = False
         self._store_handoff = None
         self._maintenance = None
+        self._maintenance_admitting = False
         from app.services.unsaved_data_ux import UnsavedDataUX
         self.ux = UnsavedDataUX(self)
         from app.services.emergency_backup import EmergencyBackup
@@ -80,6 +81,32 @@ class ProductPersistence(QObject):
 
     def request_schema_upgrade(self, request):
         """Explicit isolated maintenance, using existing close and Store owners."""
+        if self._maintenance_admitting:
+            raise RuntimeError("maintenance admission reentered")
+        self._maintenance_admitting = True
+        try:
+            return self._request_schema_upgrade(request)
+        finally:
+            self._maintenance_admitting = False
+
+    def _check_maintenance_duties(self, *, settled=False):
+        from app.services.emergency_backup import collect_entries
+        observation = self.core.observe()
+        if (observation.unresolved_logical_tickets or observation.pending_physical_work
+                or observation.pending_handoffs or observation.pending_private_retention
+                or observation.retry_or_reconciliation_pending or self.adapter.observe_shutdown().progress_pending
+                or self.admission.protected_inputs() or collect_entries(self)
+                or not self.emergency.recovery_ready or self.emergency._observation_failed
+                or not self.emergency.maintenance_quiescent
+                or settled and not self.emergency.settled):
+            raise RuntimeError("live/held/recovery/file duties remain")
+        if self.binding.registry._requests:
+            raise RuntimeError("live exact request remains")
+        startup = getattr(self.window, "persistent_startup", None)
+        if startup is not None and startup._jobs:
+            raise RuntimeError("Startup jobs remain")
+
+    def _request_schema_upgrade(self, request):
         from app.services.conversation_store import StoragePhase
         from app.services.persistence_shutdown import _CloseJob
         request.validate()
@@ -87,21 +114,12 @@ class ProductPersistence(QObject):
             raise RuntimeError("maintenance/shutdown already pending")
         if self.store.phase not in (StoragePhase.UPGRADE_REQUIRED, StoragePhase.FAILED):
             raise RuntimeError("source is not waiting for maintenance")
-        observation = self.core.observe()
-        if (observation.unresolved_logical_tickets or observation.pending_physical_work
-                or observation.pending_handoffs or observation.pending_private_retention
-                or observation.retry_or_reconciliation_pending or self.adapter.observe_shutdown().progress_pending
-                or self.admission.protected_inputs() or not self.emergency.settled):
-            raise RuntimeError("live/held/recovery/file duties remain")
-        if self.binding.registry._requests:
-            raise RuntimeError("live exact request remains")
-        startup = getattr(self.window, "persistent_startup", None)
-        if startup is not None and startup._jobs:
-            raise RuntimeError("Startup jobs remain")
+        self._check_maintenance_duties(settled=True)
         if (str(self.store.storage_location) != request.database
                 or self.store.store_id is not None and self.store.store_id != request.store_id):
             raise ValueError("maintenance source mismatch")
         self.binding.clear(expected=self.binding.navigation_identity)
+        self._check_maintenance_duties(settled=True)
         job = self.shutdown._jobs.setdefault(self.store, _CloseJob(self.store))
         self._maintenance = dict(request=request, source=self.store, close=job, replacement=None, done=False)
         self.close_settings_workers()
@@ -124,13 +142,19 @@ class ProductPersistence(QObject):
             if closing:
                 pending["done"] = True
                 return
+            try:
+                self._check_maintenance_duties()
+            except (RuntimeError, ValueError):
+                pending["blocked"] = pending["done"] = True
+                return
             source = pending["source"]
             replacement = ConversationStore(app_root=source._app_root, unrelated_app_data=source._unrelated,
                                             _test_hook=source._hook)
             pending["replacement"] = replacement
             self.core._stores.add(replacement)  # custody before launch/return loss
             replacement.prepare_qt_resources()
-            pending["future"] = replacement.start_maintenance(pending["request"], file_call=self.emergency.maintenance_file_call)
+            pending["future"] = replacement.start_maintenance(pending["request"],
+                file_session=self.emergency.maintenance_file_session)
         future = pending.get("future", replacement._start_future)
         if not future.done():
             return

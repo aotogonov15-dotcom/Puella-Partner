@@ -44,9 +44,11 @@ immutable `ModelCapacity` を request に捕捉する。revision は
 更新の適用まで送信を停止する。保存・閲覧・Recovery・terminal 保存・exact Stop・AppClose は
 各操作固有の安全条件の下で維持する。
 
-wall／monotonic の乖離が5秒を超える場合や逆行を process 内で latch する。OS 時刻の補正
-だけでは解除しない。明示「容量情報を再確認」で時刻基準・revision・model・容量・有効期間を
-再検証する。外部信頼時刻を使わないため、別 process 間の任意の時計改変の検出保証はない。
+wall／monotonic の乖離が5秒を超える場合に加え、直前の有効な観測からの小さな逆行も
+process 内で latch する。期限ちょうどの失効も保持し、OS 時刻の補正だけでは解除しない。
+明示「容量情報を再確認」で時刻基準・revision・model・容量・有効期間を再検証する。
+失敗した再確認自身が観測した失効・時計異常も保持する。外部信頼時刻を使わないため、
+別 process 間の任意の時計改変の検出保証はない。
 
 ## Schema と Recovery
 
@@ -99,6 +101,22 @@ cleanup は今回新規作成した exact backup のみ。検証済み target、
 削除しない。COMPLETE 後の現在 DB に移行時全体 digest を恒久要求せず、正常な Turn 追加を許す。
 AppClose は新工程を閉じ、必要な証拠保持・settlement と全 connection／file／Store／Settings／
 executor の物理帰還を完了する。未完 phase を残す延期終了は通常 READY 復帰と区別する。
+
+P1/P2是正（2026-10-20）: file worker の終了と Recovery 解消は別条件である。入口は
+editor／held／live request と完全なRecovery観測を確認し、同期再入を拒否する。source／
+Settingsの物理帰還後にも再確認する。既存serial file workerの一つのjobが共通file排他を
+R5開始前から工程終了まで保持する。最新inventoryと最終dispositionの照合後だけ進め、
+SQL直前とCOMMIT前も再照合する。SQLとconnectionの責任はStore QThreadに留め、workerへ
+SQLを移さない。Storeはfile応答を待てるが、file workerはStore Futureを待たない。
+file workerの物理帰還と既存通知責任の回収まで元jobを保持する。AppCloseは新工程を閉じ、
+受理済みtransaction／connection／workerのsettlementを待つ。
+
+cleanupは同じfile worker・共通排他内で削除直前の全inventory、権限、immutable request、
+最新耐久chain、検証済みsource digest、exact cleanup plan、primary／backup identityと
+backup checksumを再確認する。owner確認後の未知artifact・別ID・差替え・不一致では
+削除を開始しない。cleanup途中の不在を回収できるのは、元の耐久plan・backup証拠と
+target再検証が成立する場合だけである。v1の限定Recovery完了はUPGRADE_REQUIREDへ進み、
+通常READYと区別したまま、別の明示maintenance要求を必要とする。
 
 ## 通常 completeness と Speech
 

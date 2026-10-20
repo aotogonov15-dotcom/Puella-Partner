@@ -2,6 +2,72 @@
 
 日付: 2026-10-20。状態: **Implementation Complete / Independent Review Pending**。
 
+## P1/P2 Correction（2026-10-20）
+
+最新状態: **Correction Complete / Independent Re-Review Pending**。
+以下は初回実装とAstra独立レビュー後の是正であり、後段の初回報告を置き換えずに追記する。
+
+- Task: Long Character Prompt v2 — P1/P2 Correction。
+- 推奨 Model／Effort: GPT-6.1 Sol / Very High。実際の正確な設定は取得できず、一致確認不可。
+- 共有7-day Usage: Start 25% → local commit前26%。最終確認はチャット終了報告に記録する。
+  共有枠の差分をTask単独の消費量とは断定しない。
+- branch: `codex/long-character-prompt-v2`。
+  開始HEADは `f5f215d20abbd52afb3a4586d9e4f43f0337b7e1`。修正commitの完全SHAはチャット終了報告に記録する。
+- main／origin/main／実remote mainは `5ab242a27214440178569320a778a1e2c4e5f055`。
+  remote URL、保護manifest、保留branchは指定値を維持。merge／push／branch削除なし。
+
+| Finding | 修正前の独立probe | 是正・修正後 |
+|---|---|---|
+| F1 | 未解決draftを残してschema 2へ移行しFAIL | Recovery readinessとlive／held／editor／file通知責任を別々に確認。同期再入を拒否し、source物理帰還後と最新file inventoryでも再確認。共通排他を保持して移行へ進む。PASS |
+| F2 | owner確認後に未知artifactを追加するとbackup削除でFAIL | 同じfile worker・共通排他内で削除直前のinventory／耐久plan／request／権限／primary・backup identity／checksumを確認。未知artifact時はunlink呼出し0回、元backupのbytes完全一致。PASS |
+| F3 | 直前から1秒逆行と、期限到達後の1秒逆行の2probeがFAIL | 直前のwall／monotonic観測を追跡し、小さな逆行と期限切れをlatch。失敗した再確認も異常観測を消さない。正常な明示再確認だけで再検証。2probeともPASS |
+
+SQLとconnectionは従来のStore QThreadが所有する。既存serial file workerの一つのjobが共通排他を
+保持してfile操作を処理し、Store Futureを待つ循環を作らない。新規owner／終了機構／削除権限は追加しない。
+v1限定Recoveryの完了はUPGRADE_REQUIREDとして通知・物理責任を回収し、通常READYを開かず、別の明示upgradeを待つ。
+通常Startup／inspection-onlyの自動migration、保存既定OFF、explicit `--persistent`は変更しない。
+期限切れの拒否は新規送信に適用し、捕捉済みModelCapacity、歴史的Recovery、terminal保存、exact Stop、AppCloseを維持する。
+
+検証ログは ignored `outputs/long-character-v2/correction-20261020/`。件数には重複がある。
+
+| 実行 | 結果・証拠 |
+|---|---|
+| 保存済みAstra probe、修正前 | 4 FAIL／9 PASS、exit 1。`01-before-probes.log` |
+| 最終focused／独立probe／R5 fault | 117 PASS、exit 0。`12-final-focused.log`。10 phaseの再開、COMMIT UNKNOWN、別PIDでのSQL再実行ゼロ、v1／v2混在、全cell比較、PENDING／hot journal拒否、v1 Recovery→明示upgrade、cleanup競合、mutex／通知return loss、clock境界を含む |
+| Recovery関連回帰 | 256 PASS／9 FAIL、exit 1。`07-recovery-regression.log`。8件は既存Astraレビューと同じ画面再開FAIL。追加1件はhardlink作成自体のWinError 5 |
+| Store／core／Input／Startup／通常Service・Worker・Speech／AppClose／長文別PID | 1,786 PASS／22 FAIL／2 SKIP／1 teardown ERROR。`08-related-e2e.log`。終了コード `-1073740791`（`0xC0000409`）も保持 |
+| 上記FAILの限定base比較 | 開始HEADをGit archiveした独立sourceで、coreの20 subprocessケース＋Startup待機1件は21 PASS、exit 0。`13-base-targeted.log`。現在sourceは同21件＋通常Speech11件で32 PASS、exit 0。`14-current-targeted.log` |
+| 最終の別PID Fake E2E | 2 PASS、exit 0。`15-isolated-e2e-final.log`。日本語50,000文字の通常／永続計4PIDの全文一致・Character／main/sub分離・正常AppCloseと、別3PIDでのCOMMIT return loss→再SQLゼロ→COMPLETE後Startupを確認 |
+
+広い回帰の20 subprocess FAILは既定sandbox TEMPの作成／cleanup権限に起因し、追加の限定実行は新規Task専用
+TEMP／TMPを明示した。ACL／venv／依存環境／既存cacheは変更しない。Qt app-data layoutの1 FAILとjunctionの
+2 SKIPも継続。Startup待機FAIL／teardown ERRORは限定base・現在sourceで再現せず、元FAILを取り消さない。
+`0xC0000409`の根因・差分との因果はUNKNOWN。既存レビューの`0xC0000005`とは別の観測として残す。
+確認できたprocess一覧でPythonの残留は見られなかったが、全native異常の解消証明とは扱わない。
+Qt fixtureと別PID probeは通常AppClose・owner thread破棄・Store／Settings／file workerの物理帰還をassertする。
+
+是正中の初回追加テストでは長すぎるfixture pathによる誤判定と、自分のactive journalを未知artifact扱いする
+誤りがあり、`04-corrections.log`に保持した。専用の短い新規rootを使い、transaction中のCOMMIT前はRecoveryを
+再照合し、owned journalの再discoveryはsettlement後に行う。assertion／timeoutを緩和していない。
+既存ログは保持。実API／GPU／実TTS／実ユーザーDB upgrade／既存backupの処分は実行しない。
+clipboard、watchdog、長文Editor性能、continuous full suite未確認は継続管理する。
+
+今回の変更ファイルは以下の8件。
+
+- `app/models/model_capacity.py`
+- `app/services/conversation_store.py`
+- `app/services/emergency_backup.py`
+- `app/services/product_persistence.py`
+- `app/services/schema_maintenance.py`
+- `tests/test_long_character_v2_corrections.py`
+- `docs/long-character-prompt-v2.md`
+- `docs/long-character-prompt-v2-implementation.md`
+
+再レビューへの申し送り: F1のcached readinessと完全な最新inventoryの区別、同期再入／通知遅延／return loss、
+共通mutexを保持したStore SQLとfile workerの非循環、v1 Recoveryのupgrade待ち、F2のowner確認後・削除前注入での
+削除0回とbackup完全保持、元durable planによるcleanup crash再開、F3の失敗再確認によるlatch巻戻し防止を重点確認する。
+既存8 Recovery FAIL、hardlink／Qt環境制約、広い回帰のStartup／native異常は独立に追跡し、main統合は行わない。
+
 ## A–C: 実行と Git
 
 - Task: Long Character Prompt v2 — Implementation。

@@ -3,6 +3,7 @@
 Only explicitly created synthetic fixtures under the task output namespace
 can receive migration/cleanup authority in this release. No restore exists.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -227,7 +228,9 @@ def classify_inventory(database, *, request=None):
     if not directory.exists():
         return ()
     from app.services.conversation_store import _reject_reparse_components
+    from app.services.emergency_files import WindowsPrivacy
     _reject_reparse_components(directory)
+    WindowsPrivacy().check(directory, directory=True)
     require(directory.is_dir(), "maintenance inventory")
     records = []
     roots = list(directory.iterdir())
@@ -255,12 +258,50 @@ def verify_complete(db, database):
                 == (request.checksum, request.maintenance_id), "completion migration binding")
 
 
-def run(database, request, *, connections, owner_check, hook, file_call=lambda call: call()):
+def recovery_inventory_clear(files):
+    """Latest complete projection and final dispositions, under the common mutex.
+
+    Include every session, including this application's checkpoints. No GUI
+    cached readiness or empty/failed inventory can grant maintenance authority.
+    """
+    from app.services.recovery_workflow import inventory_certificate
+    observations = []
+    recovery, issues = files.scan("maintenance", on_observation=observations.append)
+    require(not issues and observations and observations[0].complete, "incomplete Recovery inventory")
+    refs = [(str(p), e) for p, value in recovery for e in value["entries"]]
+    require(inventory_certificate(files, "maintenance", refs) is not None, "unresolved Recovery")
+
+
+@contextmanager
+def _local_file_session(database, file_call):
+    # Standalone synthetic Store probes execute their file calls inline on the
+    # Store thread. Product composition supplies its existing serial worker.
+    from app.services.emergency_files import EmergencyFiles
+    files = EmergencyFiles(Path(database).parents[2] / "PuellaPartnerEmergency")
+    with files.locked():
+        yield file_call
+
+
+def run(database, request, *, connections, owner_check, hook, file_call=lambda call: call(), file_session=None):
+    session = file_session() if file_session is not None else _local_file_session(database, file_call)
+    with session as call:
+        return _run(database, request, connections=connections, owner_check=owner_check, hook=hook, file_call=call)
+
+
+def _run(database, request, *, connections, owner_check, hook, file_call):
     """Calling Store retains every connection before any callback can escape."""
     request.validate()
     require(str(database) == request.database, "exact source")
     root, backup = Path(request.backup).parent, Path(request.backup)
     phase, evidence = "PREPARING", {}
+
+    def recovery_check():
+        from app.services.emergency_files import EmergencyFiles
+        recovery_inventory_clear(EmergencyFiles(Path(database).parents[2] / "PuellaPartnerEmergency"))
+
+    def inventory_check():
+        recovery_check()
+        owner_check()
 
     def connect(path, writable=False):
         from urllib.parse import quote
@@ -277,8 +318,10 @@ def run(database, request, *, connections, owner_check, hook, file_call=lambda c
 
     def publish(next_phase, **kwargs):
         nonlocal phase
-        owner_check()
-        file_call(lambda: _publish(root, request, next_phase, evidence, **kwargs))
+        def publication():
+            inventory_check()
+            return _publish(root, request, next_phase, evidence, **kwargs)
+        file_call(publication)
         phase = next_phase
         hook("maintenance_" + phase.lower())
 
@@ -295,7 +338,7 @@ def run(database, request, *, connections, owner_check, hook, file_call=lambda c
             close(db)
 
     try:
-        owner_check()
+        file_call(inventory_check)
         if root.exists():
             record = file_call(lambda: read_chain(root)[-1])
             require(record["request"] == asdict(request), "request binding")
@@ -358,10 +401,17 @@ def run(database, request, *, connections, owner_check, hook, file_call=lambda c
                     db.execute("BEGIN IMMEDIATE")
                     require(data_digest(db) == request.source_digest, "source changed in transaction")
                     hook("maintenance_before_sql")
+                    # The file worker retains common exclusion through SQL and
+                    # COMMIT. Recheck after the last callback-capable hook.
+                    file_call(inventory_check)
                     for statement in v2.MIGRATION_SQL:
                         db.execute(statement)
                     db.execute("INSERT INTO schema_migrations VALUES (2,?,?,?)", (time_ns() // 1000, request.checksum, request.maintenance_id))
                     hook("maintenance_before_commit")
+                    # Our active transaction may own a journal here. Keep the
+                    # Recovery check, without classifying that owned journal as
+                    # a foreign startup artifact before mandatory settlement.
+                    file_call(recovery_check)
                     db.commit()
                     evidence["commit_confirmed"] = True
                     hook("maintenance_after_commit")
@@ -383,7 +433,23 @@ def run(database, request, *, connections, owner_check, hook, file_call=lambda c
             owner_check()
             require(evidence.get("verified") == request.source_digest and evidence.get("cleanup_plan") == request.backup, "durable cleanup evidence")
             observe(database, target=True)
+            target_sha256 = _file_digest(database)
             def cleanup():
+                # This runs on the same file worker holding common exclusion.
+                # No owner notification/callback separates this check and unlink.
+                inventory_check()
+                request.validate()
+                records = classify_inventory(database, request=request)
+                latest = next(r for r in records if r["request"] == asdict(request))
+                durable_phase = latest["last_phase"] if latest["phase"] == "MAINTENANCE_BLOCKED" else latest["phase"]
+                require(durable_phase == "VERIFIED_CLEANUP_PENDING"
+                        and latest["evidence"] == evidence
+                        and evidence.get("verified") == request.source_digest
+                        and evidence.get("cleanup_plan") == request.cleanup_backup
+                        and evidence.get("commit_observed") is True
+                        and "backup_sha256" in evidence and "backup_identity" in evidence, "exact durable cleanup plan")
+                require(evidence.get("primary_identity") == _identity(database)
+                        and _file_digest(database) == target_sha256, "cleanup primary changed")
                 require(not connections, "cleanup connection remains")
                 if backup.exists():
                     require(_file_digest(backup) == evidence["backup_sha256"] and _identity(backup) == evidence["backup_identity"], "cleanup exact backup")

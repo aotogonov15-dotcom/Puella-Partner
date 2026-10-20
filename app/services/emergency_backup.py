@@ -8,6 +8,7 @@ from threading import Event, Lock, Thread, get_ident
 from time import monotonic
 from uuid import uuid4
 from concurrent.futures import Future
+from contextlib import contextmanager
 from queue import Queue, Empty
 
 from PySide6.QtCore import QObject, QTimer
@@ -174,6 +175,12 @@ class EmergencyBackup(QObject):
     @property
     def settled(self):
         self._thread()
+        return self.maintenance_quiescent and not self._driving
+
+    @property
+    def maintenance_quiescent(self):
+        """File/notification custody is empty even inside the GUI progress drive."""
+        self._thread()
         return (self._worker is None and self._pending is None and not self._jobs
                 and self._maintenance_files.empty()
                 and self._worker_job is None
@@ -181,7 +188,7 @@ class EmergencyBackup(QObject):
                 and self._admission_lease is None
                 and not self._launch_uncertain
                 and not self._capture_due
-                and not self.callback_frames and not self._capturing and not self._driving)
+                and not self.callback_frames and not self._capturing)
 
     @property
     def message(self):
@@ -241,6 +248,10 @@ class EmergencyBackup(QObject):
                     or not entries and (inputs.pending_preparations or inputs.pending_private_retention)):
                 raise ValueError("incomplete protected-body projection")
             validate_entries(entries)
+            if entries and self.product._maintenance is not None and not self.product._maintenance["done"]:
+                replacement = self.product._maintenance.get("replacement")
+                if replacement is not None:
+                    replacement.defer_maintenance()
             raw = encode(entries)
             self._observation_failed = False
             if raw != self._wanted:
@@ -255,6 +266,9 @@ class EmergencyBackup(QObject):
                 self._due = 0
         except Exception:
             self._observation_failed = True
+            pending = self.product._maintenance
+            if pending is not None and not pending["done"] and pending.get("replacement") is not None:
+                pending["replacement"].defer_maintenance()
             self._pending = None
             self._wanted = None  # the next successful observation gets a fresh revision
             self.status = "failed"
@@ -414,7 +428,7 @@ class EmergencyBackup(QObject):
                 self.window.chat_quiescence_changed.emit()
             if (self._resume_physical_pending and self._db_matches and self._dispositions_confirmed
                     and self._worker is None and self._notification is None and not self._closing()
-                    and self.product.store.phase.value == "READY"):
+                    and self.product.store.phase.value in ("READY", "UPGRADE_REQUIRED")):
                 duties = self.product.core.observe()
                 execution = self.product.adapter.observe_shutdown()
                 if (not any((duties.unresolved_logical_tickets, duties.pending_physical_work,
@@ -575,6 +589,47 @@ class EmergencyBackup(QObject):
         future = Future()
         self._maintenance_files.put((operation, future))
         return future.result()
+
+    @contextmanager
+    def maintenance_file_session(self):
+        """One existing file-worker duty holds exclusion through SQL/cleanup.
+
+        Only the Store thread waits for file replies; this worker never waits
+        for a Store Future or executes SQL. Exit still waits for the existing
+        native-return/notification barrier, including notification return loss.
+        """
+        commands, entered, completion = Queue(), Future(), Future()
+
+        def serve():
+            try:
+                with EmergencyFiles(self._files_root).locked():
+                    entered.set_result(None)
+                    while True:
+                        item = commands.get()
+                        if item is None:
+                            break
+                        operation, reply = item
+                        try:
+                            reply.set_result(operation())
+                        except BaseException as error:
+                            reply.set_exception(error)
+            except BaseException as error:
+                if not entered.done():
+                    entered.set_exception(error)
+                raise
+
+        def call(operation):
+            reply = Future()
+            commands.put((operation, reply))
+            return reply.result()
+
+        self._maintenance_files.put((serve, completion))
+        try:
+            entered.result()
+            yield call
+        finally:
+            commands.put(None)
+            completion.result()  # canonical job survives caller/notification loss
 
     @_operation
     def show_recovery(self):
@@ -789,7 +844,7 @@ class EmergencyBackup(QObject):
                 record, receipt = value
                 self.product.core.finish_recovery(record, disposition_confirmed=True)
             self._promoting = False
-            if not success or value is None or value[1].code != "READY":
+            if not success or value is None or value[1].code not in ("READY", "UPGRADE_REQUIRED"):
                 if not self._closing(): self.rescan()
                 return
             if self._closing() or attempt != (self.product.store.owner_session_id, self._scan_epoch, self._action_epoch): return

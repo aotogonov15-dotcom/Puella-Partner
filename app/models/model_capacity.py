@@ -49,7 +49,7 @@ CAPACITY = ModelCapacity()
 
 
 class CapacityClock:
-    """Process latch: wall/monotonic skew >5s needs explicit revalidation.
+    """Process latch: rollback, skew or expiry needs explicit revalidation.
 
     No trusted external clock is assumed; arbitrary edits between processes
     cannot be detected. Restart never changes the bundled validity interval.
@@ -58,19 +58,27 @@ class CapacityClock:
         self.wall, self.steady = wall, steady
         self._lock = RLock()
         self._wall, self._steady = wall(), steady()
+        self._last_wall, self._last_steady = self._wall, self._steady
         self._latched = False
+        self._expired = False
 
     def validate(self, captured=CAPACITY, *, model=None) -> None:
         with self._lock:
-            now, tick = self.wall(), self.steady()
+            try:
+                now, tick = self.wall(), self.steady()
+            except Exception:
+                self._latched = True
+                raise CapacityRejected(CapacityReason.CLOCK) from None
             if not all(type(value) in (int, float) and isfinite(value)
-                       for value in (now, tick, self._wall, self._steady)):
+                       for value in (now, tick, self._wall, self._steady, self._last_wall, self._last_steady)):
                 self._latched = True
                 raise CapacityRejected(CapacityReason.CLOCK)
-            if tick < self._steady or abs((now - self._wall) - (tick - self._steady)) > 5:
+            if (now < self._last_wall or tick < self._last_steady
+                    or abs((now - self._wall) - (tick - self._steady)) > 5):
                 self._latched = True
             if self._latched:
                 raise CapacityRejected(CapacityReason.CLOCK)
+            self._last_wall, self._last_steady = now, tick
             if type(captured) is not ModelCapacity or captured != CAPACITY:
                 raise CapacityRejected(CapacityReason.REVISION)
             if model is not None and model != captured.model:
@@ -80,18 +88,30 @@ class CapacityClock:
             if now < start:
                 self._latched = True
                 raise CapacityRejected(CapacityReason.CLOCK)
-            if now >= end:
+            if now >= end or self._expired:
+                self._expired = True
                 raise CapacityRejected(CapacityReason.EXPIRED)
 
     def reconfirm(self, captured=CAPACITY, *, model=None) -> None:
         """Explicit caller action after checking OS UTC; no validity extension."""
         with self._lock:
-            old = (self._wall, self._steady, self._latched)
-            self._wall, self._steady, self._latched = self.wall(), self.steady(), False
+            old = (self._wall, self._steady, self._last_wall, self._last_steady, self._latched, self._expired)
             try:
+                try:
+                    wall, tick = self.wall(), self.steady()
+                except Exception:
+                    raise CapacityRejected(CapacityReason.CLOCK) from None
+                self._wall, self._steady, self._latched = wall, tick, False
+                self._last_wall, self._last_steady, self._expired = wall, tick, False
                 self.validate(captured, model=model)
             except Exception:
-                self._wall, self._steady, self._latched = old
+                expired = self._expired
+                (self._wall, self._steady, self._last_wall, self._last_steady,
+                 self._latched, self._expired) = old
+                # A failed recheck must not erase its own expiry/anomaly
+                # observation when restoring the previous trusted baseline.
+                self._latched = True
+                self._expired |= expired
                 raise
 
 
