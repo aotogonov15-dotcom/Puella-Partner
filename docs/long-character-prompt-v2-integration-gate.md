@@ -4,6 +4,9 @@
 Recovery後のStartup再入場には既存の製品不具合があり、製品状態機械の変更は本Taskで行わない。
 案B、長文投入、v1/v2の保存契約、Speechの再設計は行っていない。
 
+後続の承認済み製品修正は[Recovery → Startup再入場是正](recovery-startup-reentry-correction.md)を参照する。
+本書のFAIL・native異常・広域中断は当時の診断記録として保持する。
+
 ## 実行設定・前提
 
 - Task: Long Character Prompt v2 — Integration Gate Diagnostics。

@@ -267,6 +267,7 @@ class EmergencyBackup(QObject):
         self._operation_progress = {}
         self._promoting = False
         self._promotion_attempt = None
+        self._startup_reentry = None
         self._certificate = None
         self._admission_lease = None
         product.admission._inventory_gate = self
@@ -430,7 +431,7 @@ class EmergencyBackup(QObject):
         if not self._started or self._detached or len(self._jobs) >= 8:
             return False
         self._jobs.append((kind, data, callback))
-        if kind == "admit":
+        if kind in ("admit", "verify_reentry"):
             # Canonical registration survives dequeue, synchronous callbacks
             # and loss of this method's return. A lease alone is not a job.
             data["queued"] = True
@@ -545,12 +546,15 @@ class EmergencyBackup(QObject):
                     self._notification = (callback, success, result)
                 self.window.chat_quiescence_changed.emit()
                 self.window._refresh_chat_panel_state()
-            if (self._automatic_pending and self._worker is None and not self._jobs
+            startup = getattr(self.window, "persistent_startup", None)
+            startup_observed = (startup is None or startup._start_result is not None
+                and startup.settings is not None and not startup._driving and not startup.callback_frames)
+            if (self._automatic_pending and startup_observed and self._worker is None and not self._jobs
                     and self.product.store.phase.value in ("READY", "RECOVERY") and not self._closing()):
                 from app.models.recovery import RecoveryAction
                 self._automatic_pending = False
                 self._queue_recovery(RecoveryAction.CHECK, include_live=False, automatic=True)
-            if (self.recovery_ready and not self.recovery and self.product.store.phase.value == "RECOVERY"
+            if (startup_observed and self.recovery_ready and not self.recovery and self.product.store.phase.value == "RECOVERY"
                     and self._worker is None and not self._jobs and self._notification is None and not self._closing()):
                 self._promote(None)
             if (not self._prune_requested and self.recovery_ready and self._worker is None
@@ -587,6 +591,7 @@ class EmergencyBackup(QObject):
                     self._resume_physical_pending = False
                     self.window.chat_quiescence_changed.emit()
                     self.window._refresh_chat_panel_state()
+            self._resume_startup()
             job = None
             if self._pending is not None and not self._capture_due and monotonic() >= self._due:
                 job = ("backup", self._pending, None)
@@ -628,13 +633,14 @@ class EmergencyBackup(QObject):
                         elif kind == "recover":
                             from app.services.recovery_workflow import operate
                             result = operate(self, data["refs"], data["action"], automatic=data["automatic"], progress=data["progress"], certification=data)
-                        elif kind in ("verify_ready", "admit"):
+                        elif kind in ("verify_ready", "verify_reentry", "admit"):
                             from app.services.recovery_workflow import inventory_certificate
                             files = EmergencyFiles(self._files_root)
                             with files.locked():
                                 current = inventory_certificate(files, self.session, data["refs"])
                                 result = (current is not None and current == data["certificate"]
-                                          and self.product.store.verify_retention())
+                                          and (kind == "verify_reentry" and self.product.store.phase.value == "UPGRADE_REQUIRED"
+                                               or self.product.store.verify_retention()))
                                 if kind == "admit":
                                     data["valid"] = result
                                     data["ready"].set()
@@ -918,6 +924,17 @@ class EmergencyBackup(QObject):
             # provider when its predecessor becomes resolved. Fence it through
             # the existing Input/Binding owner before completing that predecessor.
             self.product.admission.selection_changed(expected=self.product.binding.navigation_identity)
+        startup = getattr(self.window, "persistent_startup", None)
+        previous = getattr(startup, "_recovery_entry", None)
+        entry = None
+        if startup is not None and (self.product.store.phase.value == "RECOVERY"
+                or startup._entry_pending and previous is not None and previous.record is not None
+                and previous.store is self.product.store):
+            entry = startup.capture_recovery_entry((self._scan_epoch, epoch), None)
+            if entry is not None and self.product.store.phase.value == "READY":
+                # A current CHECK/explicit action renews inventory coverage of
+                # the same completed OPEN_NORMAL, with its own Startup effect.
+                entry.record, entry.result = previous.record, previous.result
         progress = []
         data = dict(refs=refs, action=action, automatic=automatic, progress=progress)
         def complete(success, outcomes):
@@ -934,6 +951,8 @@ class EmergencyBackup(QObject):
             final = bool(success and data.get("certificate") is not None and outcomes and not self.scan_issues and self.identity_observation.complete
                 and self._scan_complete and all(confirmed and state in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED") for _, _, confirmed, state in outcomes))
             self._certificate = data.get("certificate") if final else None
+            if entry is not None:
+                entry.certificate = self._certificate
             if self.recovery_dialog is not None and isValid(self.recovery_label):
                 all_abandoned = final and all(state == "ABANDONED" for _, _, _, state in outcomes)
                 message = ("復旧断念の対象とDB状態を確認しました。原文コピーは保持しています。" if all_abandoned else
@@ -942,9 +961,11 @@ class EmergencyBackup(QObject):
                     "容量またはquotaが不足し、復旧の永続記録を確認できません。原文を保持し、送信を停止しています。" if data.get("capacity_failed") else
                     "復旧確認は未完了です。原文を保持しています。PENDINGの断念は次回起動の処理完了まで送信を再開しません。")
             if final and self.product.store.phase.value == "RECOVERY" and not self._closing():
-                self._promote(refs[0])
+                self._promote(refs[0], entry=entry)
             elif final and not self._closing():
-                self._verify_ready(refs)
+                if entry is not None:
+                    self._startup_reentry = entry
+                self._verify_ready(refs, entry=entry)
             elif success and data.get("certificate") is None and all(state in ("RESTORED", "DB_ALREADY_SAVED", "ABANDONED") for _, _, _, state in outcomes):
                 self.rescan()  # new copies are checked, never added to this consent
             self.window._refresh_chat_panel_state()
@@ -980,38 +1001,78 @@ class EmergencyBackup(QObject):
         if epoch != self._action_epoch or self._closing(): return False
         return self._queue_recovery(RecoveryAction.ABANDON, refs=refs)
 
-    def _promote(self, ref):
+    def _promote(self, ref, *, entry=None):
         attempt = (self.product.store.owner_session_id, self._scan_epoch, self._action_epoch)
         if self._promoting or self._promotion_attempt == attempt: return
         self._promotion_attempt = attempt
         self._promoting = True
+        startup = getattr(self.window, "persistent_startup", None)
+        if entry is None and startup is not None and ref is None:
+            entry = startup.capture_recovery_entry(attempt[1:], self._certificate)
         def complete(success, value):
             if value is not None:
                 record, receipt = value
-                self.product.core.finish_recovery(record, disposition_confirmed=True)
+                if not self.product.core.finish_recovery(record, disposition_confirmed=True):
+                    raise RuntimeError("normal promotion handoff pending")
             self._promoting = False
             if not success or value is None or value[1].code not in ("READY", "UPGRADE_REQUIRED"):
                 if not self._closing(): self.rescan()
                 return
             if self._closing() or attempt != (self.product.store.owner_session_id, self._scan_epoch, self._action_epoch): return
             self._db_matches = self._dispositions_confirmed = True
-            startup = getattr(self.window, "persistent_startup", None)
-            if startup is not None:
-                startup._ready = False
-                startup._view_confirmation = None
-                startup._routed = True
-                startup.character_selection()
+            if entry is not None and not entry.accepted:
+                entry.record, entry.result = value
+                self._startup_reentry = entry
+                self._db_matches = self._dispositions_confirmed = False
+                self._verify_ready(self._source_refs(False), entry=entry)
         self._enqueue("promote", dict(ref=ref, refs=self._source_refs(False), certificate=self._certificate), complete)
 
-    def _verify_ready(self, refs):
+    def _resume_startup(self):
+        entry = self._startup_reentry
+        if (entry is None or self._closing()
+                or self._worker is not None or self._notification is not None or self._jobs
+                or self._pending is not None or self._capture_due):
+            return
+        startup = getattr(self.window, "persistent_startup", None)
+        if startup is not None:
+            if (entry.epoch != (self._scan_epoch, self._action_epoch)
+                    or entry.store is not self.product.store or startup._recovery_entry is not entry
+                    or not entry.accepted and (not startup._effect_current(entry.effect)
+                        or startup._view_revision != entry.view_revision)):
+                self._startup_reentry = None  # expired notification, never a new navigation
+                return
+            if not entry.verified:
+                try:
+                    self._verify_ready(self._source_refs(False), entry=entry)
+                except Exception:
+                    pass  # canonical queued marker retains the same file check
+                return
+            if not self.recovery_ready:
+                return
+            try:
+                accepted = startup.reenter_after_recovery(entry)
+            except Exception:
+                return  # retain the same notification; never repeat OPEN_NORMAL
+            if accepted:
+                self._startup_reentry = None
+
+    def _verify_ready(self, refs, *, entry=None):
         epoch = (self._scan_epoch, self._action_epoch)
         def complete(success, valid):
             if epoch != (self._scan_epoch, self._action_epoch) or self._closing(): return
             if success and valid:
                 self._db_matches = self._dispositions_confirmed = True
+                if entry is not None:
+                    entry.verified = True
             else:
                 self.rescan()
-        self._enqueue("verify_ready", dict(refs=refs, certificate=self._certificate), complete)
+        if entry is None:
+            self._enqueue("verify_ready", dict(refs=refs, certificate=self._certificate), complete)
+        else:
+            if entry.verification is None:
+                entry.verification = dict(refs=refs, certificate=entry.certificate, queued=False)
+            if not entry.verification["queued"]:
+                self._enqueue("verify_reentry", entry.verification, complete)
 
     def admission_current(self, intent):
         lease = self._admission_lease
@@ -1136,7 +1197,8 @@ class EmergencyBackup(QObject):
         startup = getattr(self.window, "persistent_startup", None)
         if startup is not None:
             from app.services.user_settings import ConversationRef
-            startup.open_saved(ConversationRef(target["store"], target["character"], ConversationId(target["conversation"])))
+            self._resume_startup()
+            return startup.open_recovered(ConversationRef(target["store"], target["character"], ConversationId(target["conversation"])))
         else:
             self.window.open_conversation(ConversationId(target["conversation"]), character_id=target["character"])
         return True

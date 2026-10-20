@@ -110,6 +110,22 @@ class _NavigationPlan:
     selection: ConversationSelection | None = None
 
 
+@dataclass(eq=False)
+class _RecoveryEntry:
+    effect: _Effect = field(repr=False)
+    view_revision: int
+    store: object
+    owner_session_id: str
+    settings_worker: object
+    epoch: tuple
+    certificate: str | None
+    record: object = field(default=None, repr=False)
+    result: object = field(default=None, repr=False)
+    verification: object = field(default=None, repr=False)
+    verified: bool = False
+    accepted: bool = False
+
+
 def _action(method):
     @wraps(method)
     def run(self, *args, **kwargs):
@@ -118,7 +134,8 @@ def _action(method):
                 and getattr(getattr(self.window, "character_editing", None), "active", False)):
             return
         if getattr(self, "_entry_pending", False) and method.__name__ not in {
-                "start", "continue_title", "begin_shutdown", "retry", "resume_conversation"}:
+                "start", "continue_title", "begin_shutdown", "retry", "resume_conversation",
+                "reenter_after_recovery", "open_recovered"}:
             return
         self.callback_frames += 1
         try:
@@ -161,6 +178,7 @@ class PersistentStartup(QObject):
         self._entry_pending = True
         self._title_pending = False
         self._startup_destination = None
+        self._recovery_entry = None
         self._driving = False
         self.callback_frames = 0
         self._notifying = False
@@ -1286,6 +1304,93 @@ class PersistentStartup(QObject):
             if self._current(nav) and self.window.conversation_binding.navigation_identity == expected:
                 self._navigation_failed(nav, "open", "Conversationを開けませんでした。")
 
+    def capture_recovery_entry(self, epoch, certificate):
+        """Capture correlation before asynchronous Recovery; no admission grant."""
+        self._thread()
+        effect = self._effect()
+        if self._entry_pending and self._navigation is None:
+            # Recovery records will require the existing protection view. Show
+            # this operation's projection before freezing its view revision.
+            if not self._show_input_recovery(None):
+                return None
+        if not self._effect_current(effect):
+            return None
+        entry = _RecoveryEntry(self._effect(), self._view_revision, self.store, self.store.owner_session_id,
+                               self.settings_worker, epoch, certificate)
+        self._recovery_entry = entry
+        return entry
+
+    @_action
+    def reenter_after_recovery(self, entry):
+        """Consume the exact settled promotion once, through ordinary Startup."""
+        if entry is not self._recovery_entry:
+            return False
+        if entry.accepted:
+            return True  # notification return loss must not route again
+        from app.models.recovery import RecoveryAction
+        emergency = self.window.persistence_product.emergency
+        record, result = entry.record, entry.result
+        if (not self._effect_current(entry.effect) or self.store is not entry.store
+                or self._view_revision != entry.view_revision
+                or self.store.owner_session_id != entry.owner_session_id
+                or self.settings_worker is not entry.settings_worker or self.settings is None
+                or self._jobs or emergency._closing() or not emergency.recovery_ready
+                or not entry.verified
+                or entry.epoch != (emergency._scan_epoch, emergency._action_epoch)
+                or entry.certificate is None or entry.certificate != emergency._certificate
+                or record is None or record["store"] is not self.store or not record["done"]):
+            return False
+        duties = self.window.persistence_product.core.observe()
+        execution = self.window.persistence_product.adapter.observe_shutdown()
+        if (any((duties.unresolved_logical_tickets, duties.pending_physical_work,
+                 duties.pending_handoffs, duties.pending_private_retention))
+                or execution.progress_pending or execution.pending_registry_retirements
+                or emergency._worker is not None or emergency._notification is not None
+                or emergency._jobs or emergency._pending is not None or emergency._capture_due
+                or self.store.phase is StoragePhase.READY and not self.store.retention_healthy):
+            return False
+        submission = record["submission"]
+        if (submission.action is not RecoveryAction.OPEN_NORMAL or not submission.accepted
+                or not submission.returned.is_set() or not submission.acknowledged
+                or result is None or result is not submission.result
+                or result.operation_id != submission.operation_id or result.entry_digest != submission.entry_digest
+                or result.store_id != self.store.store_id or result.owner_session_id != entry.owner_session_id
+                or (result.code, self.store.phase) not in {
+                    ("READY", StoragePhase.READY), ("UPGRADE_REQUIRED", StoragePhase.UPGRADE_REQUIRED)}):
+            return False
+        entry.accepted = True  # before callback-capable view/menu notifications
+        self._ready = False
+        self._view_confirmation = None
+        self._routed = True
+        if result.code == "UPGRADE_REQUIRED":
+            self._fail("会話DBのupgrade待ちです。復旧は完了しました。通常送信は停止し、別の明示maintenance要求を待ちます。")
+        elif self._entry_pending:
+            self._enter_startup()
+        else:
+            self.character_selection()
+        return True
+
+    @_action
+    def open_recovered(self, ref):
+        """An explicit original-open may continue the recovered title gate."""
+        emergency = self.window.persistence_product.emergency
+        if (self._closing or self.close.is_closing or self.settings is None
+                or self.store.phase is not StoragePhase.READY
+                or emergency._closing() or not emergency.recovery_ready):
+            return False
+        if self._entry_pending:
+            entry = self._recovery_entry
+            if (entry is None or not entry.accepted or not self._title_pending
+                    or not self._effect_current(entry.effect)
+                    or self.stack.currentWidget() is not self.title_screen):
+                return False
+            self._complete_entry(lambda: self.open_saved(ref))
+        else:
+            self.open_saved(ref)
+        nav = self._navigation
+        return bool(nav is not None and nav.ref == ref and self._current(nav)
+                    and nav.profile is self.profiles.get(ref.character_id))
+
     def _enter_startup(self):
         self._startup_destination = self.settings.destination
         if self.settings.show_title:
@@ -1294,13 +1399,17 @@ class PersistentStartup(QObject):
             if self._view(self.title_screen) and self._title_pending:
                 self.title_screen.enter.setFocus()
         else:
-            self._entry_pending = False
-            generation = self._generation
-            self.window.menuBar().setEnabled(True)
-            if self._generation == generation and not self._closing:
-                self.window.menuBar().show()
-            if self._generation == generation and not self._closing:
-                self._route_startup()
+            self._complete_entry(self._route_startup)
+
+    def _complete_entry(self, route):
+        self._title_pending = False  # before any synchronous Qt notification
+        self._entry_pending = False
+        effect = self._effect()
+        self.window.menuBar().setEnabled(True)
+        if self._effect_current(effect):
+            self.window.menuBar().show()
+        if self._effect_current(effect):
+            route()
 
     @_action
     def continue_title(self):
@@ -1308,14 +1417,7 @@ class PersistentStartup(QObject):
                 or self.store.phase is not StoragePhase.READY or self.settings is None
                 or self.stack.currentWidget() is not self.title_screen):
             return
-        self._title_pending = False  # before any synchronous Qt notification
-        self._entry_pending = False
-        generation = self._generation
-        self.window.menuBar().setEnabled(True)
-        if self._generation == generation and not self._closing:
-            self.window.menuBar().show()
-        if self._generation == generation and not self._closing:
-            self._route_startup()
+        self._complete_entry(self._route_startup)
 
     def _route_startup(self):
         destination = self._startup_destination

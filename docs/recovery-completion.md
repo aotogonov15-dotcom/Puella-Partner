@@ -58,6 +58,16 @@ custodyだけを解放し、新しい入力、未帰還worker、未完handoffは
 gateはdispositionだけで開かない。完全scan、DB再確認、durable file、exact handoff、
 PENDING不在、通常READY、新しいBinding/Navigation/history、AppClose未開始を要する。
 手動復旧では既存Input/Bindingでheld requestをfenceし、自動送信しない。
+RecoveryからStartupへの再入場は[是正記録](recovery-startup-reentry-correction.md)を参照する。
+Startupの起動結果・Settings初回読込とcallback frameの帰還後に自動CHECKを開始し、
+Recovery開始時のexact Startup effect・view revision・Store session・Settings workerを捕捉する。
+OPEN_NORMALの元record/resultの回収・ackと、file workerによる最新inventory再確認、
+論理責任・worker・通知の解消後に、Startup自身が同じ通知を一度だけ受理する。
+旧StartResultをREADYへ書換えず、通常のtitle/起動先へ戻る。明示「元の会話を開く」は
+復旧後のtitleを通過できるが、通常のNavigation/Binding/history検証と本文保護を要する。
+UPGRADE_REQUIREDは通知を回収してupgrade待ちを表示するだけで、入場gateとR5明示要求を維持する。
+追加copyでinventoryが失効した場合は再scan/current CHECKを必要とし、同じStoreの完了済み
+OPEN_NORMALを再実行せず、新しい操作世代・Startup effectに対応する別通知で再確認する。
 操作refsは同意時に固定し、scanの有効projection全体のcoverageと全historical fileのdigest、
 最終disposition世代をcertificateへ対応付ける。旧refsで追加copyを網羅できなければREADYへ昇格せず、
 元の成功結果を保持したまま再scan・CHECKへ進む。追加copyへwrite/断念同意を拡張しない。
