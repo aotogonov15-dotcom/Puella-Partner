@@ -39,7 +39,7 @@ class AdmissionStore(GuardedStore):
     complete = ReadStore.complete
 
     @contextmanager
-    def conversation_binding_guard(self, store_id, owner_session_id):
+    def conversation_binding_guard(self, store_id, owner_session_id, *, existing=False):
         with self._lock:
             yield (self.open and self.phase is StoragePhase.READY and self.store_id == store_id
                    and self.owner_session_id == owner_session_id)

@@ -175,7 +175,7 @@ def upgrade(app, request, hook=None):
     return result
 
 
-def test_upgrade_exact_complete_and_old_app_rejection(tmp_path):
+def test_upgrade_exact_retained_and_old_app_rejection(tmp_path):
     app, database, request = make_v1(tmp_path)
     before = database.read_bytes()
     old = ConversationStore(app_root=app)
@@ -186,8 +186,8 @@ def test_upgrade_exact_complete_and_old_app_rejection(tmp_path):
     assert database.read_bytes() == before
     result = upgrade(app, request)
     assert result.ready, result
-    assert read_chain(Path(request.backup).parent)[-1]["phase"] == "COMPLETE"
-    assert not Path(request.backup).exists()
+    assert read_chain(Path(request.backup).parent)[-1]["phase"] == "VERIFIED_RETAINED"
+    assert Path(request.backup).exists()
     with sqlite3.connect(database) as db:
         v2.verify(db, request.store_id)
         assert data_digest(db, target=True) == request.source_digest
@@ -198,7 +198,7 @@ def test_upgrade_exact_complete_and_old_app_rejection(tmp_path):
 
 
 @pytest.mark.parametrize("event", ["preparing", "backup_ready", "before_sql", "before_commit", "after_commit", "committed_unverified",
-    "after_reopen", "verified_cleanup_pending", "after_cleanup", "complete"])
+    "after_reopen", "verified_cleanup_pending", "before_retention_publication", "verified_retained"])
 def test_r5_durable_return_loss_resume(tmp_path, event):
     app, database, request = make_v1(tmp_path)
     hit = []
@@ -209,7 +209,7 @@ def test_r5_durable_return_loss_resume(tmp_path, event):
     assert not upgrade(app, request, fault).ready
     assert hit
     assert upgrade(app, request).ready
-    assert not Path(request.backup).exists()
+    assert Path(request.backup).exists()
     with sqlite3.connect(database) as db:
         assert data_digest(db, target=True) == request.source_digest
 

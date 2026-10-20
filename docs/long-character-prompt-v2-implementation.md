@@ -2,6 +2,143 @@
 
 日付: 2026-10-20。状態: **Implementation Complete / Independent Review Pending**。
 
+## Retained Backup & File-Session Safety（2026-10-20）
+
+状態: **Implementation Complete / Independent Review Pending**。main統合判定ではない。
+本節の正式保管契約は後段の初回実装・P1/P2是正時の自動cleanup説明を置き換える。
+
+- Task: Long Character Prompt v2 — Retained Backup & File-Session Safety。
+- 推奨: GPT-6.1 Sol / Very High。正確な実行Model／Effortは取得できず、一致確認不可。
+- branch: `codex/long-character-prompt-v2`。
+- 開始HEAD: `736dd0f8a8529e46ca3350de8034ec293ef6e9fd`。
+  local commitの完全SHAと最終Usageはチャット最終報告に記録する。
+- 共有7-day Usage: Start 38% → commit前41%。最終取得値はチャット終了報告に記録する。共有枠の変動をTask単独の消費量と断定しない。
+- 実在AGENTS.md、architecture、ADR-0007/0008/0009、現v2契約・実装報告、保存済み独立probeを参照。
+  チャット「修正 cleanup 競合と session 応答喪失」「再レビュー F1・F2・F3」、
+  「再評価するR5 cleanup安全契約」「R5安全な会話再開方式を評価」の結論も照合した。
+  別ファイルとしての「最新版開発方針」は特定できず、現在のAGENTS.mdを適用した。
+
+### 実装と証拠
+
+`VERIFIED_RETAINED`を新しい終端状態とし、元のexact backup pathで正式保管する。
+source→backup→target→close/reopen targetの全cell・型・rowid/PK・ID・本文・履歴・digest証明、
+COMMIT UNKNOWN照合、旧phase別再開条件を維持する。retention recordはbody-freeで、責任主体、
+policy、store/maintenance ID、source/target schema、program/checksum、全値digest、reopen確認、
+canonical backup path、identity、size、SHA-256、chain anchorを耐久publication/readbackする。
+`cleanup_plan`/`cleanup_backup`は旧exact requestの互換fieldとして残すが、処分権限を与えない。
+
+正常系・異常系・旧phase・再起動・return loss・AppCloseのR5 backup破壊経路を削除した。
+BACKUP_READY登録後は読取・検証だけで、登録物をunlink/rename/truncate/上書きしない。
+将来処分、TTL/quota処分、Emergency Recoveryの30日pruneへの混入、restore/downgradeはない。
+`COMPLETE`は旧cleanup完了の意味を維持し、今回のコードでは生成しない。歴史的COMPLETEの
+証拠だけではF2以前の削除の正当性を保証できないため、自動READYを拒否する。
+
+DBのschema_migrations.maintenance_idから必須保管物を要求する。逆方向にもstore ID、schema、
+migration checksum、maintenance ID、primary/backup identityを照合する。fresh v2のNULLと厳密に
+区別し、directory全体欠落・最新manifest欠落・partial・別identity・改変・未知artifactを拒否する。
+不正な最新記録を旧世代で置き換えない。移行後の通常Turn追加やrenameへ移行時の全体digest一致を
+恒久要求しない。同一Conversationを新PIDで継続しても元backupのidentity/bytesを保持する。
+
+Startup、Store再open、Binding/再Binding、send前、既存保存のbinding境界、明示再確認で検証する。
+sendは既存file worker・共通排他で最新Recovery certificateと保管物を確認し、exact Input受理まで
+順序付ける。Store境界は元connectionでmigration bindingを確認する。新DB ownerは作らない。
+検知済み異常をsession内でlatchし、新規send/create/rename/Settings/Bindingを閉じる。
+既存selectionとexact requestを失効させず、terminal保存・限定retry・Stop・AppCloseを継続する。
+確定COMMITを未保存やUNKNOWNへ戻さない。外部異常を理由にbackupへ自動restoreしない。
+
+保管検証以外にもschema/domain、Recovery解消、単独Storage owner、activation、履歴読込、
+AppClose未開始の従来条件を必要とする。R5後のStartupは新Settingsを読み直して通常のtitle/entry
+経路へ戻す。旧失敗起動の_entry_pendingを残して会話再開できなくなる問題を専用E2Eで検出し修正した。
+v2 renameで必要な凍結title trim定数のalias不足も同E2Eで検出・補完した。v1定数/DDLは変更しない。
+
+F4はoperationのcanonical結果/例外とFuture通知を分離した。受付・queue・終了を同一Conditionで
+順序付け、worker異常時はactive/pendingを回収し、終了済み投入・同期自己待機を拒否する。
+outer queueのpublication return lossも受理事実を照合する。副作用を自動再実行しない。
+元file workerのnative帰還を直接観測し、completion通知喪失でStoreを滞留させない。
+最後のreply後のmutex解放失敗もcanonical failureとしてStoreへ返す。GUIの通知frameと
+Store/Settings/file worker/executorの物理責任は既存AppClose barrierで回収する。
+
+保管状態メニュー/status barに検証済み・保存先・容量・障害状態を示し、既存file workerによる
+明示再確認を設けた。既知障害の同session自動解除は行わない。
+
+変更ファイル（20件）:
+
+- source: `app/services/conversation_binding.py`, `conversation_schema_v2.py`, `conversation_store.py`,
+  `emergency_backup.py`, `persistent_startup.py`, `product_persistence.py`, `schema_maintenance.py`, `turn_persistence.py`。
+- test/probe: `tests/retained_backup_exec_probe.py`, `test_retained_backup.py`, `test_file_session_safety.py`,
+  `test_conversation_binding.py`, `test_input_admission.py`, `test_long_character_v2.py`,
+  `test_long_character_v2_corrections.py`, `test_turn_persistence.py`。
+- docs: `docs/architecture.md`, `docs/decisions/0009-long-character-prompt-v2.md`,
+  `docs/long-character-prompt-v2.md`, `docs/long-character-prompt-v2-implementation.md`。
+
+### 実行した検証
+
+今回のログはignored `outputs/long-character-v2/retained-20261020/`。以下は実行別で重複を含む。
+fixture、SQLite、INI、backup、Fake provider/Speechだけを使用した。実ユーザーSQLite/HKCU/
+LOCALAPPDATA、実API/GPU/TTS/checkpoint、依存、ACL、既存cache・ログ・backupは変更しない。
+
+| 実行 | 今回の結果・ログ |
+|---|---|
+| F4修正前の保存済み独立probe | 1 FAIL。次replyの滞留とInvalidStateErrorを再現。`f4-before.log` |
+| 最終focused・R5・保管・F4・長文Speech・別PID E2E | **177 PASS / 2 SKIP、exit 0**。`24-product-focused-final.log`。hardlink作成WinError 5とjunction作成不可の2 SKIPを含む |
+| Store / initial / terminal / Binding最終 | **394 PASS / 2 SKIP / 1 deselected、exit 0**。`25-storage-binding-final.log`。deselectedは実行済み既知Qt layout FAILだけ。junction 2 SKIP |
+| core / execution / shutdown / InputClose | `16-core-execution.log`: 1163 PASS / 36 FAIL。36件は実行開始時のFake guard旧signatureによるもの。fixture更新後に該当全件を含むInputClose全37件がPASS（`22-input-close-final.log`、exit 0）。core通算のfull再実行成功とは報告しない |
+| Startup / AppClose / Settings lifetime / Product / rename / Service / Worker | **302 PASS、exit 0**。`17-startup-close-ui.log`。この実行にteardown ERROR/native異常なし |
+| Binding / Input / read history修正・保管破壊ゼロ・pending AppClose補足 | **139 PASS、exit 0**。`18-binding-history.log` |
+| F4 completion通知喪失・mutex解放失敗・実AppClose | **15 PASS、exit 0**。`21-f4-physical-final.log`。保存済み独立probeを含む。最終focusedにも包含 |
+| 元の最後のstat直後の別PID3反例と破壊ゼロ | **5 PASS、exit 0**。`20-last-stat-new-probes.log`。未知artifact追加、同内容別identity差替え、内容改変を注入。外部PID自身の変更後bytesは元のままと主張しない |
+| Recovery関連 | **123 PASS / 9 FAIL、exit 1**。`13-recovery-regression.log`。既存画面再開8 FAILとhardlink作成WinError 5 |
+| 開始HEADの限定baseline照合 | Git archiveの独立sourceで同じRecovery 9件＋Qt layout 1件がすべてFAIL、uncommitted history 1件はPASS。**10 FAIL / 1 PASS**、`23-baseline-existing-failures.log`。今回の新規失敗とは区別する |
+
+最終の別PID Qt E2Eは、同じmain/subのv1履歴・IDを保持して製品入口からR5を実行し、50,000文字の
+instructions全文一致、v2 Turn追加、title rename、正常AppClose、別PIDで同じsubへの追加とmain/sub履歴分離を
+確認した。旧Turnの全列は完全一致、保管backupのidentityとSHA-256も両PIDで同一である。
+`11-retained-pid-e2e.log`単独1 PASSと最終focused内で再確認した。Store/Settings/file worker/
+executor/callbackのphysical return、native破棄もassertする。fresh v2の通常READYとv1限定Recoveryは既存focusedで維持した。
+
+5,058,560 bytesの合成backupで、移行約2.47秒、保管再検証5回が約61–74 msだった。
+全cell証明の再実行を禁止するprobe下で測定した。実product file workerでの再走査全体は約557 ms、
+GUI 2 ms heartbeatは79回、最大間隔8.5 ms。長文別PID E2Eのheartbeat最大間隔は約13 / 68 ms。
+このfixture/環境の観測であり、実データ量や長文Editor全体の性能保証ではない。I/OはGUIで待たず、
+毎sendのmigration全cell証明を追加していない。保管物SHA-256の検証はbackup容量に比例する。
+
+中間実行の失敗は削除しない。`01-focused.log`はclose/reopen間のNone connection検査と旧COMPLETE期待を
+含み、`02-focused.log`で105 PASS。`03-retention-f4.log`のterminal gate問題とテスト送信signal引数誤りは
+修正し、`05-terminal-send.log`で4 PASS。`08`/`09`は移行後entry gate待ちtimeout、`10`はv2 title定数不足を
+検出し、製品を修正して`11`と最終focusedでPASS。`12`のStop期待値誤りは既存CANCELLED契約へテストを訂正した。
+`15`の23 Fake signature FAILと余計なhistory binding検査の回帰はfixture/実装を修正し、`18`/`25`で確認した。
+`07-related-regression.log`はこれらの中間状態で約91%まで実行後に診断用Ctrl-Cで中断したため、
+最終件数・continuous suite成功・正常AppCloseの証拠にはしない。native資源の正常帰還は最終fixture/E2Eで別に検証する。
+最初のbaseline harness `19`のmissing basetemp parent ERRORも残し、専用親directoryを作った`23`で再実行した。
+AST parse（変更sourceと新test/probeの11ファイル）と`git diff --check`もPASS。
+
+
+既存8 Recovery画面FAIL、Startup draft解消待ちtimeout、teardown ERROR、過去のnative終了異常
+`0xC0000409`/`0xC0000005`の根因は未解決であり、後続PASSで取り消さない。clipboard、Qt app-data
+layout、junction/hardlink権限制約、watchdogの不安定性、長文Editor性能、continuous full suite未確認も継続する。
+今回の最終検証で観測した問題と過去保存ログは上表で区別する。無関係な大規模Qt/native調査は行わない。
+
+### 保証範囲・Git・Review Handoff
+
+アプリ自身のR5 backup破壊を禁止し、外部変更を定義された境界で検知した後の新規admissionを閉じる。
+検証直後から次の境界までの外部変更未検出は承認された残余リスクであり、受理ゼロは保証しない。
+同権限による証拠一式の整合した改ざん、特権操作、媒体故障、電源断後の完全保全は対象外である。
+checksum chainを認証と扱わない。保管物は移行前資料であり、追加後の最新会話backupではない。
+
+main/origin/mainは`5ab242a27214440178569320a778a1e2c4e5f055`、保留branch tipは
+`1278bf7f7a8dd61453b483dec698794e6b3e1a09`を保持する。originのfetch/push identityは指定Puellaのみ。
+実remote mainは今回のls-remoteが通信エラーで確認できず、local origin/mainと区別する。
+保護manifestはuntrackedでSHA-256
+`CB72D09DFCC8F69AD0EEBD0C559BCDE2BD473AA885E67A631B8B8CB9787F5604`を維持する。
+開始/終了のverify、diff/status、local commitを実施し、merge/push/branch削除は行わない。
+
+Astraへの重点申し送り: DB→必須保管物の逆向き照合、最新chainと歴史的COMPLETEの扱い、
+保管publicationの前後と最後のstat直後の別PID3反例、検知後の新規gateと既受理terminal/Stopの分離、
+file-sessionの返信/終了通知return loss・mutex解放失敗・enqueue対終了、Startup title/Settings再読込、
+新PID main/sub継続、AppClose全worker/callback物理帰還を実コードと独立probeで確認してほしい。
+既存Recovery/native異常とSKIPは別途追跡し、本報告をmain統合承認に使わない。
+
+
 ## P1/P2 Correction（2026-10-20）
 
 最新状態: **Correction Complete / Independent Re-Review Pending**。

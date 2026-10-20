@@ -3,7 +3,7 @@
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
-phase 別再開条件は v2 文書を適用する。未 upgrade v1 の ADR-0007 Recovery は維持する。
+phase別再開条件と正式保管`VERIFIED_RETAINED`／条件付きREADYはv2文書を適用する。未 upgrade v1 の ADR-0007 Recovery は維持する。
 
 本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、C1C0 の Turn write 契約、および [ADR-0003](decisions/0003-persistence-orchestration.md) の persistence orchestration 契約を記す。承認済み設計と実装状況は分けて読む。
 

@@ -13,6 +13,7 @@ _require = v1._require
 _CONVERSATION_COLUMNS = v1._CONVERSATION_COLUMNS
 _validate_conversation = v1._validate_conversation
 _valid_title = v1._valid_title
+_TITLE_TRIM_CHARS = v1._TITLE_TRIM_CHARS
 REASON_CODES = v1.REASON_CODES
 
 DDL = dict(v1.DDL)

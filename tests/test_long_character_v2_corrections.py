@@ -124,7 +124,7 @@ def test_v1_resolved_draft_waits_for_separate_explicit_upgrade(tmp_path, startup
 
 
 @pytest.mark.parametrize("artifact", ["unknown", "other_id", "backup_identity", "backup_checksum", "primary_content", "permissions", "plan"])
-def test_cleanup_rechecks_before_any_delete(tmp_path, monkeypatch, artifact):
+def test_retention_rechecks_without_any_delete(tmp_path, monkeypatch, artifact):
     app, database, request = make_v1(tmp_path)
     backup = Path(request.backup)
     saved, deletion_attempts, injected = [], [], []
@@ -140,7 +140,7 @@ def test_cleanup_rechecks_before_any_delete(tmp_path, monkeypatch, artifact):
         return check(privacy, path, *args, **kwargs)
     monkeypatch.setattr(WindowsPrivacy, "check", checked)
     def file_call(operation):
-        if operation.__name__ == "cleanup":
+        if operation.__name__ == "register_retention":
             saved.append(backup.read_bytes())
             injected.append(True)
             if artifact == "unknown":
@@ -189,7 +189,7 @@ def test_product_cleanup_unknown_artifact_never_starts_delete(tmp_path, startup_
     def injecting_session():
         with original_session() as dispatch:
             def call(operation):
-                if operation.__name__ == "cleanup":
+                if operation.__name__ == "register_retention":
                     def inject():
                         saved.append(backup.read_bytes())
                         (backup.parent / "unknown-evidence.txt").write_bytes(b"synthetic")

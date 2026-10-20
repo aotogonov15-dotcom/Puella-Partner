@@ -82,41 +82,75 @@ maintenance ID、program／checksum、backup／cleanup path を immutable reques
 | BACKUP_READY + exact target | COMMIT return loss の照合。SQL 再実行禁止 |
 | COMMITTED_UNVERIFIED + target | backup 比較、primary close/reopen と独立 v2 検証 |
 | COMMITTED_UNVERIFIED 以降 + source | 証拠矛盾として BLOCKED。再 migration 禁止 |
-| VERIFIED_CLEANUP_PENDING + target | 耐久検証証拠と exact plan を照合後、登録 backup cleanup |
-| MAINTENANCE_BLOCKED | 最後の確定 phase を保持。transient 原因解消と元 predicate 成立時のみ明示再開 |
-| COMPLETE | 完了 artifact、cleanup 証拠、現在 schema／migration／domain を検証し既存 Startup へ |
+| VERIFIED_CLEANUP_PENDING + target | 全値証明とclose/reopenを再確認。削除せず正式保管の耐久登録へ |
+| VERIFIED_RETAINED | exact保管物・最新chain・DB側maintenance IDを再照合して既存Startupへ |
+| MAINTENANCE_BLOCKED | 最後の確定phaseを保持。transient原因解消と元predicate成立時のみ明示再開 |
+| COMPLETE | cleanup・不在確認まで終えた旧状態という意味を維持。今回のコードは生成しない。過去の誤削除を認証できないため自動READYを拒否し独立確認を要する |
 
-manifest は checksum chain を持つ immutable 世代。fsync、同一 volume の Windows write-through
-MoveFileEx、readback を使い、旧検証世代を上書きしない。partial／未知 file、空の未登録 directory、
-checksum／ID 不一致、PENDING、UNKNOWN、Recovery、hot journal、未帰還 owner は開始／READY を拒否する。
-不正な最新世代を無視して過去へ戻らない。
+manifestはchecksum chainを持つimmutable世代。fsync、同一volumeのWindows write-through
+MoveFileEx、exact readbackを使い、旧世代を上書きしない。partial／未知file、世代欠落、不正な
+最新記録、checksum／ID不一致では過去の正常世代へfallbackしない。
 
-source → backup → target → reopen target は全 table の column 位置／宣言情報、全 rowid／PK 集合、
-全 SQLite cell type・NULL・TEXT bytes・BLOB bytes を比較する。許容差分は store_meta の版と新
-migration row だけ。旧 checksum、本文、旧 NULL、seq、revision、next_seq、Policy、digest を含む。
-比較不成立なら backup を保持し、cleanup／READY を禁止する。
+source → backup → target → reopen targetは全tableのcolumn位置／宣言情報、全rowid／PK集合、
+全SQLite cell type・NULL・TEXT bytes・BLOB bytesを比較する。許容差分はstore_metaの版と新
+migration rowだけ。旧checksum、本文、NULL、seq、revision、next_seq、Policy、digestを保持する。
+COMMIT return lossでexact targetを確認できればSQLを再実行しない。確定COMMIT以降のsource観測は矛盾である。
 
-cleanup は今回新規作成した exact backup のみ。検証済み target、backup checksum／identity と
-耐久 plan を必要とする。途中の不在は既存 plan がある場合だけ回収する。既存／未知 backup は
-削除しない。COMPLETE 後の現在 DB に移行時全体 digest を恒久要求せず、正常な Turn 追加を許す。
-AppClose は新工程を閉じ、必要な証拠保持・settlement と全 connection／file／Store／Settings／
-executor の物理帰還を完了する。未完 phase を残す延期終了は通常 READY 復帰と区別する。
+### 正式保管と通常READY（案B・2026-10-20承認）
 
-P1/P2是正（2026-10-20）: file worker の終了と Recovery 解消は別条件である。入口は
-editor／held／live request と完全なRecovery観測を確認し、同期再入を拒否する。source／
-Settingsの物理帰還後にも再確認する。既存serial file workerの一つのjobが共通file排他を
-R5開始前から工程終了まで保持する。最新inventoryと最終dispositionの照合後だけ進め、
-SQL直前とCOMMIT前も再照合する。SQLとconnectionの責任はStore QThreadに留め、workerへ
-SQLを移さない。Storeはfile応答を待てるが、file workerはStore Futureを待たない。
-file workerの物理帰還と既存通知責任の回収まで元jobを保持する。AppCloseは新工程を閉じ、
-受理済みtransaction／connection／workerのsettlementを待つ。
+`VERIFIED_RETAINED`は、移行検証・COMMIT照合・target close/reopenが完了し、exact backupの
+保管責任がdurableに登録されreadbackで確認された別の終端状態である。`COMPLETE`へ読み替えない。
+登録先は元の`maintenance/<maintenance_id>/backup.sqlite3`。既存ProductPersistenceが保管責任を
+継続し、既存Store QThread／serial file worker／終了barrierを再利用する。第二のDB ownerは作らない。
 
-cleanupは同じfile worker・共通排他内で削除直前の全inventory、権限、immutable request、
-最新耐久chain、検証済みsource digest、exact cleanup plan、primary／backup identityと
-backup checksumを再確認する。owner確認後の未知artifact・別ID・差替え・不一致では
-削除を開始しない。cleanup途中の不在を回収できるのは、元の耐久plan・backup証拠と
-target再検証が成立する場合だけである。v1の限定Recovery完了はUPGRADE_REQUIREDへ進み、
-通常READYと区別したまま、別の明示maintenance要求を必要とする。
+保管証拠はpolicy、custodian、store ID、maintenance ID、source/target schema、program/checksum、
+sourceとtargetの全値digest、reopen確認、canonical backup path、identity、size、SHA-256、
+manifest chain anchorを含む。本文は複製しない。登録済みbackupへのアプリ起因の削除、rename、
+truncate、上書き、TTL／quota処分は禁止する。Emergency Recoveryの30日pruneには含めない。
+将来の処分は別の安全契約と対象承認を必要とし、容量不足でもbackupを消さない。
+
+DB側のmigration IDがNULLのfresh v2とR5 upgrade済みv2を区別する。DBのmaintenance IDから必須の
+保管directory／記録／backupを要求し、記録側からstore、schema、migration、primary/backup identityを
+照合する。directory全体が消えても「記録なし」で正常化しない。歴史的COMPLETEは安全な削除を
+遡及証明できないため停止する。旧VERIFIED_CLEANUP_PENDINGにbackupがなければ保管完了へ進めない。
+
+Startup／Store open、Character/Conversationのbinding／再binding、明示send前、通常の保存の既存
+binding境界、異常通知と明示再確認で保管物を検証する。sendは既存file workerが共通file排他下で
+最新Recovery certificateと保管検証を行い、exact Input receiptの公開まで排他を保持する。
+SQL・connectionはStore QThreadだけが所有する。binding／保存では既存Store検証境界を利用し、
+DB migration bindingと保管物を再確認する。GUIではhash／SQL／fsyncを待たない。
+
+通常READYには現在DBのschema／migration／integrity／FK／domain、Recovery解消、Store単独所有、
+Character activation、新しいBindingと履歴読込、AppClose未開始等、従来の条件すべてを要する。
+保管記録だけではREADYにならない。再開後の正規Turn追加／renameに、移行時DB全体digest一致を
+恒久要求しない。保管物は移行前資料であり、最新Turnのbackupではない。
+
+検知した保管障害はsession内でlatchし、新規send、create、rename、Settings、bindingの受付を閉じる。
+既存selection／exact request／winnerは撤回せず、既受理Turnのterminal保存と許可済みretry、exact Stop、
+Character切替、AppCloseの責任を継続する。確定COMMITを取消し、backupへ自動restoreする処理はない。
+正規の証拠が復旧しても同sessionで自動解除しない。次回Startupは完全な再検証を必要とする。
+
+外部の非協調PIDはmutexを無視できる。最後の検証直後から次の境界までの変更未検出は承認された
+残余リスクであり、外部変更後のoperation受理ゼロは保証しない。検知後は新規admissionを閉じる。
+同権限による証拠一式の整合した改ざん、特権操作、媒体故障、電源断後の完全保全は保証しない。
+checksum chainは認証ではない。hardlink／reparse／読取不能／共有違反は正常扱いしない。
+
+メニュー「移行前backupの保管状態」とstatus barは保管済み／検証障害を表示し、詳細に保存先と容量を
+示す。「移行前backupを再確認」は既存file workerへ再走査を登録する。本文を保守表示・記録へ出さない。
+
+### File-sessionと終了責任（F4）
+
+各file commandの結果／例外をcanonical holderへ一度保持してから、Futureへ通知する。通知前失敗・
+公開後return lossは結果を変更せず、公開済みFutureを二重完了させない。副作用を再実行しない。
+sessionの受付・deque登録・終了を同じConditionで順序付け、終了確定後の投入とworker同期再入を拒否する。
+受付済みpendingは通常終了まで処理し、異常帰還ではactive／pendingを確定例外で回収する。
+outer jobのqueue登録return lossも同じjobの受理事実を照合し、再投入しない。
+
+operation完了、reply通知、native Thread帰還、GUI通知責任は別事実である。既存EmergencyBackupの
+native帰還観測はsessionへ直接引き渡し、completion通知喪失だけでStoreを自己待機させない。
+元job／通知は既存AppClose barrierに残し、Store／Settings／file worker／executor／callbackの
+物理責任が揃うまで終了しない。未完phaseの延期終了は通常READYと区別する。
+
 
 ## 通常 completeness と Speech
 

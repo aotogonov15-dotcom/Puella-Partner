@@ -225,15 +225,26 @@ class ProductPersistence(QObject):
             startup._start_result = None
             startup._ready = False
             startup._view_confirmation = None
-            startup._routed = True
+            maintenance_resume = self._maintenance is not None and self._maintenance["replacement"] is replacement
+            startup._routed = not maintenance_resume
             startup._generation += 1
             startup._navigation = None
-            startup.character_selection()
+            if maintenance_resume:
+                # The v1 failure never passed the initial title/admission gate.
+                # Resume through the ordinary Startup route with fresh Settings;
+                # selecting a page here would leave _entry_pending latched.
+                startup._entry_pending = True
+                startup._title_pending = False
+                startup.settings = None
+            else:
+                startup.character_selection()
             if not worker._start_attempted:
                 try:
                     worker.start()
                 except Exception:
                     startup._fail("アプリ設定の実行を開始できません。既存workerを保持して安全な終了を待ちます。")
+            if maintenance_resume and not any(job.kind == "load" for job in startup._jobs):
+                startup._settings_job("load")
         pending["done"] = True
 
     def detach(self):

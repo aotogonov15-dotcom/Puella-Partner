@@ -115,6 +115,10 @@ class AcknowledgingFuture(Future):
 class FakeStore:
     """An adapter with independently controlled durable and physical facts."""
 
+    @property
+    def terminal_admission_open(self):
+        return self.open
+
     def __init__(self, initial=(), terminal=()):
         self.owner_session_id = uuid4().hex
         self.store_id = "e" * 32

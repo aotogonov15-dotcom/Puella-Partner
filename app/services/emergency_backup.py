@@ -4,7 +4,8 @@ from dataclasses import fields
 from enum import Enum
 from functools import wraps
 import json
-from threading import Event, Lock, Thread, get_ident
+from threading import Condition, Event, Lock, Thread, get_ident
+from collections import deque
 from time import monotonic
 from uuid import uuid4
 from concurrent.futures import Future
@@ -91,12 +92,135 @@ def _operation(method):
     return call
 
 
+class _FileReply:
+    """Operation outcome survives a fallible Future notification."""
+    def __init__(self):
+        self.future, self.finished = Future(), Event()
+        self.value, self.error = None, None
+
+    def finish(self, value=None, error=None):
+        self.value, self.error = value, error
+        self.finished.set()
+        try:
+            if not self.future.done():
+                if error is None:
+                    self.future.set_result(value)
+                else:
+                    self.future.set_exception(error)
+        except BaseException:
+            pass  # notification loss cannot change the held operation outcome
+
+    def result(self):
+        self.finished.wait()
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+class _MaintenanceQueue(Queue):
+    def _put(self, item):
+        self.queue.append(item)
+        item[1]._file_accepted = True
+
+
+class _FileSession:
+    """One FIFO and one synchronized admission/termination boundary."""
+    def __init__(self, root):
+        self.root = root
+        self.entered = _FileReply()
+        self.completion = Future()  # existing physical-return notification
+        self.returned = Event()
+        self.finalized = False
+        self.failure = None
+        self.completion._file_session = self
+        self.condition = Condition(Lock())
+        self.commands = deque()
+        self.running = self.closing = False
+        self.worker_id = None
+        self.active = None
+        self.completion.add_done_callback(lambda _: self.observe_return())
+
+    def observe_return(self):
+        # Called only by the existing native-return observer, independently of
+        # whether delivery of its completion Future succeeds.
+        self.stop()
+        if not self.finalized and self.failure is None:
+            self.failure = RuntimeError("file session did not finalize")
+        if not self.entered.finished.is_set():
+            self.entered.finish(error=RuntimeError("file worker returned before entry"))
+        self.returned.set()
+
+    def call(self, operation):
+        reply = _FileReply()
+        with self.condition:
+            if get_ident() == self.worker_id:
+                raise RuntimeError("file session synchronous reentry")
+            if not self.running or self.closing:
+                raise RuntimeError("file session admission closed")
+            self.commands.append((operation, reply))
+            self.condition.notify()
+        return reply.result()
+
+    def stop(self):
+        with self.condition:
+            self.closing = True
+            self.condition.notify_all()
+
+    def serve(self):
+        error = RuntimeError("file session worker returned")
+        try:
+            with EmergencyFiles(self.root).locked():
+                with self.condition:
+                    self.worker_id, self.running = get_ident(), True
+                self.entered.finish()
+                while True:
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.commands or self.closing)
+                        if not self.commands:
+                            break
+                        self.active = self.commands.popleft()
+                    operation, reply = self.active
+                    try:
+                        value = operation()
+                    except BaseException as failure:
+                        reply.finish(error=failure)
+                    else:
+                        reply.finish(value)
+                    with self.condition:
+                        self.active = None
+        except BaseException as failure:
+            error = failure
+            self.failure = failure
+            raise
+        finally:
+            with self.condition:
+                self.running, self.closing = False, True
+                pending = list(self.commands)
+                self.commands.clear()
+                if self.active is not None:
+                    pending.insert(0, self.active)
+                self.active = None
+            # No callback runs under the admission lock; reentry is rejected.
+            if not self.entered.finished.is_set():
+                self.entered.finish(error=error)
+            for _, reply in pending:
+                if not reply.finished.is_set():
+                    reply.finish(error=error)
+            self.finalized = True
+
+
 class EmergencyBackup(QObject):
     """Own only file jobs. Readable backups never settle live persistence duties."""
 
     def __init__(self, product, *, automatic_start=True):
         super().__init__(product)
         self.product, self.window = product, product.window
+        self._retention_label = QLabel(self.window)
+        self.window.statusBar().addPermanentWidget(self._retention_label)
+        self._retention_action = self.window.menuBar().addAction("移行前backupの保管状態")
+        self._retention_action.triggered.connect(self.show_retention)
+        self._retention_recheck = self.window.menuBar().addAction("移行前backupを再確認")
+        self._retention_recheck.triggered.connect(self.rescan)
         self.session = uuid4().hex
         self._thread_id = get_ident()
         self._revision = 0
@@ -108,7 +232,7 @@ class EmergencyBackup(QObject):
         self._due = 0
         self._jobs = []
         self._worker = None
-        self._maintenance_files = Queue()
+        self._maintenance_files = _MaintenanceQueue()
         self._worker_job = None
         self._result = None
         self._result_capacity = False
@@ -192,6 +316,9 @@ class EmergencyBackup(QObject):
 
     @property
     def message(self):
+        retained = self.product.store.retention_message
+        if retained:
+            return retained
         if self.status == "saved":
             return "自動退避を検証しました。通常DBへの保存完了とは異なります。"
         if self.status == "failed":
@@ -199,6 +326,13 @@ class EmergencyBackup(QObject):
                 return "自動退避を確認できません。退避領域の容量またはquotaが不足しています。原文を保持しています。空き容量を確保し、本文のコピー・別ファイルへの書出しを利用してください。"
             return "自動退避を確認できません。データを失う可能性があります。本文のコピー・別ファイルへの書出しを利用してください。"
         return "自動退避を準備・処理中です。完了前の本文復旧は保証されません。"
+
+    def show_retention(self):
+        QMessageBox.information(self.window, "移行前backupの保管状態",
+            (self.product.store.retention_message or
+             ("移行前backupの登録はありません。" if self.product.store.phase.value == "READY" else
+              "保管情報は未検証です。Storage障害中は正常保管とは扱いません。"))
+            + "\nメニューの「移行前backupを再確認」で再検証できます。検知済み障害の解除は次回起動時の完全検証を必要とします。")
 
     @property
     def recovery_ready(self):
@@ -313,6 +447,10 @@ class EmergencyBackup(QObject):
             return
         self._driving = True
         try:
+            retained = self.product.store.retention_message
+            self._retention_label.setText("移行前backup: 検証障害・新規操作停止" if not self.product.store.retention_healthy
+                                          else "移行前backup: 正式保管・検証済み" if retained else "")
+            self._retention_label.setToolTip(retained)
             self.product.advance_schema_maintenance()
             while True:
                 try:
@@ -320,6 +458,16 @@ class EmergencyBackup(QObject):
                 except Empty:
                     break
                 def complete(success, value, future=future):
+                    session = getattr(future, "_file_session", None)
+                    if session is not None and session.returned.is_set():
+                        # The exact session holds outcome/failure and native
+                        # return. This Future is an optional notification only.
+                        try:
+                            if not future.done():
+                                future.set_result(value) if success else future.set_exception(session.failure or OSError("file session failed"))
+                        except BaseException:
+                            pass
+                        return
                     if not future.done():
                         if success:
                             future.set_result(value)
@@ -354,6 +502,8 @@ class EmergencyBackup(QObject):
                 if self._worker.is_alive():
                     return  # result publication is not physical return evidence
                 kind, data, callback, success, result = self._result or (*self._worker_job, False, None)
+                if kind == "maintenance" and isinstance(getattr(data, "__self__", None), _FileSession):
+                    data.__self__.observe_return()
                 self._worker = None
                 self._worker_job = None
                 self._launch_uncertain = False
@@ -464,6 +614,8 @@ class EmergencyBackup(QObject):
                                 recovery, issues = files.scan(self.session, on_observation=observations.append)
                                 refs = [(str(p), e) for p, v in recovery for e in v["entries"]]
                                 result = (recovery, issues, observations[0], inventory_certificate(files, self.session, refs))
+                                if self.product.store.phase.value == "READY":
+                                    self.product.store.verify_retention()
                         elif kind == "export":
                             export_body(*data)
                         elif kind == "reconcile":
@@ -481,7 +633,8 @@ class EmergencyBackup(QObject):
                             files = EmergencyFiles(self._files_root)
                             with files.locked():
                                 current = inventory_certificate(files, self.session, data["refs"])
-                                result = current is not None and current == data["certificate"]
+                                result = (current is not None and current == data["certificate"]
+                                          and self.product.store.verify_retention())
                                 if kind == "admit":
                                     data["valid"] = result
                                     data["ready"].set()
@@ -586,6 +739,8 @@ class EmergencyBackup(QObject):
         The Future is published only after native file-worker return; accepted
         jobs remain exit obligations through the existing emergency barrier.
         """
+        if get_ident() in (getattr(self, "_thread_id", None), getattr(getattr(self, "_worker", None), "ident", None)):
+            raise RuntimeError("GUI/file worker cannot wait for file operations")
         future = Future()
         self._maintenance_files.put((operation, future))
         return future.result()
@@ -598,38 +753,29 @@ class EmergencyBackup(QObject):
         for a Store Future or executes SQL. Exit still waits for the existing
         native-return/notification barrier, including notification return loss.
         """
-        commands, entered, completion = Queue(), Future(), Future()
-
-        def serve():
-            try:
-                with EmergencyFiles(self._files_root).locked():
-                    entered.set_result(None)
-                    while True:
-                        item = commands.get()
-                        if item is None:
-                            break
-                        operation, reply = item
-                        try:
-                            reply.set_result(operation())
-                        except BaseException as error:
-                            reply.set_exception(error)
-            except BaseException as error:
-                if not entered.done():
-                    entered.set_exception(error)
-                raise
-
-        def call(operation):
-            reply = Future()
-            commands.put((operation, reply))
-            return reply.result()
-
-        self._maintenance_files.put((serve, completion))
+        if get_ident() in (getattr(self, "_thread_id", None), getattr(getattr(self, "_worker", None), "ident", None)):
+            raise RuntimeError("GUI/file worker cannot wait for a file session")
+        session = _FileSession(self._files_root)
+        item = (session.serve, session.completion)
         try:
-            entered.result()
-            yield call
+            self._maintenance_files.put(item)
+        except BaseException:
+            with self._maintenance_files.mutex:
+                accepted = (getattr(session.completion, "_file_accepted", False)
+                            or any(value is item for value in self._maintenance_files.queue))
+                if accepted:
+                    self._maintenance_files.not_empty.notify()
+            if not accepted:
+                session.stop()
+                raise
+        try:
+            session.entered.result()
+            yield session.call
         finally:
-            commands.put(None)
-            completion.result()  # canonical job survives caller/notification loss
+            session.stop()
+            session.returned.wait()  # notification remains an EmergencyBackup duty
+            if session.failure is not None:
+                raise session.failure
 
     @_operation
     def show_recovery(self):

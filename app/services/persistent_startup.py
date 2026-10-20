@@ -263,6 +263,7 @@ class PersistentStartup(QObject):
                 and view.history is nav.history
                 and self.window.chat_panel.saved_history_current(nav.selection, nav.history)
                 and self.store.phase is StoragePhase.READY
+                and self.store.retention_healthy
                 and self.window.chat_activation is nav.activation
                 and self.window.activation_coordinator.current is nav.activation
                 and self.window.conversation_binding.selection is not None

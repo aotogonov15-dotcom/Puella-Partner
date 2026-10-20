@@ -599,7 +599,7 @@ def _identity(path: Path) -> tuple[int, int]:
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "target identity unavailable") from exc
 
 
-def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: bool = False, maintenance=None) -> Admission:
+def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: bool = False, maintenance=None, skip_retention=False) -> Admission:
     """Enumerate known canonical control/store locations; unknown means blocked."""
     _reject_reparse_components(target.database)
     anchor_entries = _list(target.anchor)
@@ -634,7 +634,8 @@ def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: 
         for entry in contents:
             if entry == target.conversations / "maintenance":
                 from app.services.schema_maintenance import classify_inventory
-                classify_inventory(target.database, request=maintenance)
+                if not skip_retention:
+                    classify_inventory(target.database, request=maintenance)
                 continue
             if entry != target.database:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "recovery/journal/migration or unknown evidence")
@@ -681,14 +682,29 @@ def _connect(target: _Target, *, fresh: bool, writable_existing: bool = False,
 
 def _check_existing_binding(target: _Target, owner: _ExclusiveOwner,
                             identities: tuple[tuple[int, int], ...],
-                            intent_bytes: bytes, unrelated: Callable[[Path], bool]) -> None:
+                            intent_bytes: bytes, unrelated: Callable[[Path], bool], connection, store) -> None:
     owner.check()
     if (_resolve_target(target.app) != target
-            or _discover(target, unrelated) is not Admission.EXISTING_STORE
+            or _discover(target, unrelated, skip_retention=True) is not Admission.EXISTING_STORE
             or tuple(_identity(path) for path in (target.anchor, target.app, target.conversations,
                                                    target.database, target.intent)) != identities
             or target.intent.read_bytes() != intent_bytes):
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "existing target binding changed")
+
+    from app.services.schema_maintenance import database_registration, verify_required
+    binding = database_registration(connection) if connection is not None else store._retention_binding
+    if binding != store._retention_binding:
+        raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "database migration binding changed")
+    try:
+        retained = verify_required(target.database, binding)
+    except Exception:
+        if store.phase is StoragePhase.STARTING:
+            raise
+        store.latch_retention_fault()
+        # Existing accepted writes retain their original transaction contract.
+        # The latch closes new operations; it does not revoke committed data.
+    else:
+        store._retention_status = retained
 
 
 def _history(connection: sqlite3.Connection, conversation_id: ConversationId,
@@ -1934,7 +1950,7 @@ class _StorageThread(QThread):
                 from app.services.schema_maintenance import data_digest
                 owner._maintenance_source_digest = data_digest(connection)
             from app.services.schema_maintenance import verify_complete
-            verify_complete(connection, target.database)
+            owner._retention_binding = verify_complete(connection, target.database)
             has_pending = connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is not None
             if has_pending and owner._inspection_source is None and not owner._recovery_enabled:
                 raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
@@ -1946,21 +1962,21 @@ class _StorageThread(QThread):
             intent_bytes = target.intent.read_bytes()
             if state == Admission.EXISTING_STORE and owner._inspection_source is None and (version == 2 or owner._recovery_enabled):
                 owner._hook("after_existing_verification")
-                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                 # A close failure leaves the verification connection owned by this
                 # thread; no writable connection is opened until close succeeds.
                 connection.close()
                 connection = None
                 owner._hook("after_verification_close")
-                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                 startup_stage = StartupStage.OPEN
                 connection = _connect(target, fresh=False, writable_existing=True)
-                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                 startup_stage = StartupStage.VERIFY
                 schema.verify_known(connection, store_id)
                 if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() and not owner._recovery_enabled:
                     raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
-            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
             with owner._lock:
                 owner._advance_obligation_generation_locked()
                 closing = owner._phase == StoragePhase.CLOSING
@@ -1980,7 +1996,7 @@ class _StorageThread(QThread):
                     break
                 if isinstance(command, _RenameJob):
                     submission = command.submission
-                    _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                    _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                     object.__setattr__(submission, "result", _execute_rename(connection, submission, store_id, owner._hook))
                     if submission.result.code in ("FAILED", "UNKNOWN"):
                         owner._fail_closed()
@@ -1990,7 +2006,7 @@ class _StorageThread(QThread):
                 elif isinstance(command, _RecoveryJob):
                     submission = command.submission
                     if submission.result is None:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         submission.result = self._execute_recovery(connection, submission, store_id)
                     self._publish_recovery(submission)
                     if owner.phase is StoragePhase.FAILED:
@@ -2002,12 +2018,12 @@ class _StorageThread(QThread):
                         self._release_active_job()
                         continue
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         submission = command.submission
                         owner._hook("before_conversation_read")
                         result = _read_conversation(connection, submission.conversation_id,
                                                     store_id, owner._owner_session_id, submission.read_id)
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         command.future.set_result(result)
                     except BaseException as exc:
                         command.future.set_exception(exc)
@@ -2020,10 +2036,10 @@ class _StorageThread(QThread):
                         self._release_active_job()
                         continue
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         owner._hook("before_product_read")
                         result = _product_read(connection, command, store_id, owner._owner_session_id)
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         command.future.set_result(result)
                     except BaseException as exc:
                         command.future.set_exception(exc)
@@ -2048,7 +2064,7 @@ class _StorageThread(QThread):
                     owner._mark_create_state(command.attempt_id, AttemptState.EXECUTING)
                     progress = command.progress
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         receipt, incident = _execute_create(connection, command.command,
                                                             owner._owner_session_id, command.attempt_id,
                                                             store_id, owner._hook,
@@ -2104,7 +2120,7 @@ class _StorageThread(QThread):
                         self._release_active_job()
                         continue
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         # Transfer acquisition directly into the preallocated
                         # active owner before entering any fallible helper.
                         command.submission_owner.pending_result = _inspect_terminal(
@@ -2123,7 +2139,7 @@ class _StorageThread(QThread):
                         self._release_active_job()
                         continue
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         command.submission_owner.pending_result = _inspect_initial(
                             connection, command.command, owner._owner_session_id, command.attempt_id, store_id)
                     except BaseException:
@@ -2140,7 +2156,7 @@ class _StorageThread(QThread):
                         self._release_active_job()
                         continue
                     try:
-                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+                        _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
                         receipt = _inspect_create(connection, command.command, owner._owner_session_id,
                                                   command.attempt_id, store_id)
                     except BaseException:
@@ -2154,6 +2170,9 @@ class _StorageThread(QThread):
                 self._release_active_job()
                 command = None
         except BaseException as exc:
+            from app.services.schema_maintenance import MaintenanceBlocked
+            if isinstance(exc, MaintenanceBlocked):
+                owner.latch_retention_fault()
             classification = exc.admission if isinstance(exc, _AdmissionFailure) else Admission.RECOVERY_BLOCKED
             with owner._lock:
                 owner._advance_obligation_generation_locked()
@@ -2375,7 +2394,7 @@ class _StorageThread(QThread):
         owner._mark_initial_state(job.attempt_id, AttemptState.EXECUTING)
         progress = job.progress
         try:
-            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
             # Acquisition goes directly into this preallocated, worker-owned
             # slot, including replay and typed noncommit evidence.
             progress.acquired_result, incident = _execute_initial(
@@ -2424,7 +2443,7 @@ class _StorageThread(QThread):
         owner._mark_terminal_state(job.attempt_id, AttemptState.EXECUTING)
         progress = job.progress
         try:
-            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
+            _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated, connection, owner)
             progress.acquired_result, incident = _execute_terminal(
                 connection, job.command, owner._owner_session_id, job.attempt_id,
                 store_id, owner._hook,
@@ -2723,6 +2742,53 @@ class ConversationStore:
         self._maintenance_file_call = lambda call: call()
         self._maintenance_file_session = None
         self._maintenance_cancel = Event()
+        self._retention_binding = None
+        self._retention_fault = False
+        self._retention_status = None
+
+    @property
+    def retention_healthy(self):
+        with self._lock:
+            return not self._retention_fault
+
+    @property
+    def terminal_admission_open(self):
+        """Original accepted Turn settlement survives a retention-only fault."""
+        with self._lock:
+            return self._phase is StoragePhase.READY
+
+    def latch_retention_fault(self):
+        with self._lock:
+            self._retention_fault = True
+            self._advance_obligation_generation_locked()
+
+    def verify_retention(self):
+        """File-worker boundary. No second SQLite connection or GUI I/O."""
+        from app.services.schema_maintenance import verify_required
+        with self._lock:
+            binding, database = self._retention_binding, self._storage_location
+            if self._retention_fault or binding is None or database is None:
+                return False
+        try:
+            retained = verify_required(database, binding)
+        except Exception:
+            self.latch_retention_fault()
+            return False
+        with self._lock:
+            self._retention_status = retained
+            return not self._retention_fault and self._retention_binding == binding
+
+    @property
+    def retention_message(self):
+        with self._lock:
+            record, failed = self._retention_status, self._retention_fault
+        if failed:
+            location = record["backup"] if record else str(self._storage_location.parent / "maintenance") if self._storage_location else "未確認"
+            size = f"{record['size']:,} bytes" if record else "容量未検証"
+            return f"移行前backupの検証に失敗しました。新規操作を停止し、確定済み会話と保存責任を保持しています。\n保管先: {location}\n{size}"
+        if record is None:
+            return ""
+        return f"移行前backupを正式保管済み（検証済み・自動処分なし）: {record['backup']} / {record['size']:,} bytes"
 
     @property
     def storage_location(self) -> Path | None:
@@ -2812,7 +2878,7 @@ class ConversationStore:
             closing_work = int(self._phase in (StoragePhase.STARTING, StoragePhase.CLOSING, StoragePhase.FAILED)
                                and not closed)
             return StorageObservation(
-                self._owner_session_id, self._store_id, self._phase is StoragePhase.READY,
+                self._owner_session_id, self._store_id, self._phase is StoragePhase.READY and not self._retention_fault,
                 len(attempts) + len(self._write_admissions) + extra_jobs + closing_work,
                 handoffs, private, closed, self._obligation_generation + queue_generation)
 
@@ -2926,7 +2992,7 @@ class ConversationStore:
         no callback, SQL, observation, or authority restoration belongs here.
         """
         with self._lock:
-            allowed = self._phase is StoragePhase.READY and self._store_id == store_id
+            allowed = self._phase is StoragePhase.READY and not self._retention_fault and self._store_id == store_id
             if allowed:
                 for aid, identity, recipient in attempts:
                     self._require_result_owner_locked(
@@ -2940,7 +3006,7 @@ class ConversationStore:
 
     def _execution_admission_open_locked(self, store_id: str) -> bool:
         """Pure predicate; caller must hold provider_entry_guard's storage lock."""
-        return self._phase is StoragePhase.READY and self._store_id == store_id
+        return self._phase is StoragePhase.READY and not self._retention_fault and self._store_id == store_id
 
     def execution_admission_current_locked(self, store_id: str, attempts: tuple, *, mismatch_state) -> bool:
         """Fresh canonical gate/provenance/latch predicate inside entry guard.
@@ -3946,14 +4012,15 @@ class ConversationStore:
         return self.start()
 
     @contextmanager
-    def conversation_binding_guard(self, store_id: str, owner_session_id: str):
+    def conversation_binding_guard(self, store_id: str, owner_session_id: str, *, existing=False):
         """Serialize a local binding commit with one-shot store admission close.
 
         The caller performs only pure identity checks/local publication inside.
         This guard grants no SQL, provider or runtime authority.
         """
         with self._lock:
-            yield (self._execution_admission_open_locked(store_id)
+            yield ((self._execution_admission_open_locked(store_id) if not existing else
+                    self._phase is StoragePhase.READY and self._store_id == store_id)
                    and self._owner_session_id == owner_session_id)
 
     def read_conversation(self, conversation_id: ConversationId) -> ConversationReadSubmission:
@@ -3966,7 +4033,7 @@ class ConversationStore:
             raise TypeError("conversation_id must be ConversationId")
         with self._lock:
             self._advance_obligation_generation_locked()
-            if self._phase is not StoragePhase.READY or self._thread is None:
+            if self._retention_fault or self._phase is not StoragePhase.READY or self._thread is None:
                 raise StorageClosedError("storage is not ready for Conversation reads")
             submission = ConversationReadSubmission(
                 self._store_id, self._owner_session_id, uuid4().hex, conversation_id, Future())
@@ -3982,7 +4049,7 @@ class ConversationStore:
             raise ValueError("before_turn_seq must be positive")
         with self._lock:
             self._advance_obligation_generation_locked()
-            if self._phase != StoragePhase.READY or self._thread is None:
+            if self._retention_fault or self._phase != StoragePhase.READY or self._thread is None:
                 raise StorageClosedError("storage is not ready for reads")
             future: Future[tuple[PersistedTurn, ...]] = Future()
             self._thread.commands.put(_HistoryJob(
@@ -4037,7 +4104,7 @@ class ConversationStore:
                 raise ValueError("rejected display read requires a fresh explicit submission")
             self._advance_obligation_generation_locked()
             try:
-                if self._phase is not StoragePhase.READY or self._thread is None:
+                if self._retention_fault or self._phase is not StoragePhase.READY or self._thread is None:
                     raise StorageClosedError("storage is not ready for product reads")
                 self._thread.commands.put(_ProductReadJob(character_id, conversation_id, before_turn_seq,
                     submission.read_id, submission.future, StorageClosedError("storage admission closed"), submission))
@@ -4091,7 +4158,7 @@ class ConversationStore:
                 if self._rename_submissions.get(command.operation_id) is not submission:
                     raise ValueError("retired rename cannot be resubmitted")
                 return submission
-            if submission.result is not None or self._phase is not StoragePhase.READY:
+            if submission.result is not None or self._phase is not StoragePhase.READY or self._retention_fault:
                 raise StorageClosedError("rename admission closed")
             if command.operation_id in self._rename_submissions:
                 raise ValueError("rename operation already has an outstanding owner")
@@ -4147,7 +4214,7 @@ class ConversationStore:
         pending_admission: _WriteAdmission | None = None
         with self._lock:
             self._advance_obligation_generation_locked()
-            if self._phase != StoragePhase.READY or self._thread is None or self._store_id is None:
+            if self._retention_fault or self._phase != StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = CreateReason.ADMISSION_CLOSED
             elif command.expected_store_id != self._store_id:
                 reason = CreateReason.STORE_ID_MISMATCH
@@ -4271,7 +4338,7 @@ class ConversationStore:
         pending_admission: _WriteAdmission | None = None
         with self._lock:
             self._advance_obligation_generation_locked()
-            if self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
+            if self._retention_fault or self._phase is not StoragePhase.READY or self._thread is None or self._store_id is None:
                 reason = InitialReason.ADMISSION_CLOSED
             elif command.expected_store_id != self._store_id:
                 reason = InitialReason.STORE_ID_MISMATCH

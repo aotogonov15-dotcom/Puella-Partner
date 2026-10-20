@@ -133,7 +133,7 @@ class ConversationBindingOwner:
         with self._lock:
             selection = self._selection
             if selection is not None:
-                with self.store.conversation_binding_guard(selection.store_id, selection.owner_session_id) as ready:
+                with self.store.conversation_binding_guard(selection.store_id, selection.owner_session_id, existing=True) as ready:
                     if not ready:
                         return None
             return selection
@@ -276,7 +276,7 @@ class ConversationBindingOwner:
 
     def _current_locked(self, binding) -> bool:
         with binding.fence._lock, self.registry._lock:
-            with self.store.conversation_binding_guard(binding.store_id, binding.owner_session_id) as ready:
+            with self.store.conversation_binding_guard(binding.store_id, binding.owner_session_id, existing=True) as ready:
                 with binding.request.admission._scoped_start_guard(binding.request.activation_id) as admitted:
                     return (ready and admitted and self._selected_locked(binding.selection)
                             and binding.store is self.store and binding.registry is self.registry

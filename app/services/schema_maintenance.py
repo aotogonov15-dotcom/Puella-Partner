@@ -1,7 +1,7 @@
 """Limited R5 1→2. SQL/backup connections belong to the calling Store QThread.
 
 Only explicitly created synthetic fixtures under the task output namespace
-can receive migration/cleanup authority in this release. No restore exists.
+can receive migration authority. Backups are retained; no disposal/restore exists.
 """
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -21,7 +21,8 @@ from app.services import conversation_schema_v2 as v2
 
 ISOLATED_ROOT = Path(__file__).resolve().parents[2] / "outputs" / "long-character-v2"
 PHASES = ("PREPARING", "BACKUP_READY", "COMMITTED_UNVERIFIED",
-          "VERIFIED_CLEANUP_PENDING", "COMPLETE", "MAINTENANCE_BLOCKED")
+          "VERIFIED_CLEANUP_PENDING", "COMPLETE", "VERIFIED_RETAINED", "MAINTENANCE_BLOCKED")
+RETENTION_POLICY = "r5-retained-v1"
 
 
 class MaintenanceBlocked(ValueError):
@@ -123,7 +124,10 @@ def data_digest(db, *, target=False):
 
 def _file_digest(path):
     with Path(path).open("rb") as source:
-        return sha256(source.read()).hexdigest()
+        digest = sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def _identity(path):
@@ -160,7 +164,7 @@ def read_chain(root):
         require(record["checksum"] == sha256(encode({k:v for k,v in record.items() if k != "checksum"})).hexdigest(), "manifest checksum")
         request = MaintenanceRequest(**record["request"]).validate()
         evidence = record["evidence"]
-        require(type(evidence) is dict and set(evidence) <= {"primary_identity", "backup_identity", "backup_sha256", "verified", "cleanup_plan", "cleanup_absent", "commit_confirmed", "commit_observed"}
+        require(type(evidence) is dict and set(evidence) <= {"primary_identity", "backup_identity", "backup_sha256", "verified", "cleanup_plan", "cleanup_absent", "commit_confirmed", "commit_observed", "retention"}
                 and "primary_identity" in evidence, "manifest evidence inventory")
         for key in ("primary_identity", "backup_identity"):
             if key in evidence:
@@ -177,14 +181,42 @@ def read_chain(root):
         for key in ("commit_confirmed", "commit_observed"):
             if key in evidence:
                 require(evidence[key] is True, "commit observation evidence")
+        if "retention" in evidence:
+            retained = evidence["retention"]
+            require(type(retained) is dict and set(retained) == {
+                "policy", "custodian", "store_id", "maintenance_id", "source_schema", "target_schema",
+                "program", "checksum", "source_digest", "target_digest", "reopened", "backup",
+                "identity", "size", "sha256", "chain_anchor"}, "retention format")
+            require(type(retained["source_schema"]) is int and type(retained["target_schema"]) is int
+                    and retained["reopened"] is True, "retention schema/reopen types")
+            require(retained == dict(policy=RETENTION_POLICY, custodian="ProductPersistence",
+                store_id=request.store_id, maintenance_id=request.maintenance_id, source_schema=1, target_schema=2,
+                program=request.program, checksum=request.checksum, source_digest=request.source_digest,
+                target_digest=request.source_digest, reopened=True, backup=request.backup,
+                identity=evidence.get("backup_identity"), size=retained["size"], sha256=evidence.get("backup_sha256"),
+                chain_anchor=retained["chain_anchor"])
+                and type(retained["size"]) is int and retained["size"] > 0
+                and evidence.get("commit_observed") is True and evidence.get("verified") == request.source_digest
+                and "cleanup_absent" not in evidence, "retention binding")
+            first_retained = next((r for r in records if "retention" in r["evidence"]), None)
+            require(retained["chain_anchor"] == (first_retained["previous"] if first_retained else previous), "retention chain anchor")
+        require(record["phase"] != "VERIFIED_RETAINED" or "retention" in evidence, "retention responsibility missing")
+        require(record["phase"] == "MAINTENANCE_BLOCKED" or record["last_phase"] is None and record["reason"] is None,
+                "terminal phase metadata")
         require(Path(request.backup).parent == root and record["generation"] == index
                 and record["previous"] == previous and record["phase"] in PHASES, "manifest chain")
         if records:
             require(record["request"] == records[0]["request"], "manifest identity drift")
             prior = records[-1]
             phase = prior["last_phase"] if prior["phase"] == "MAINTENANCE_BLOCKED" else prior["phase"]
+            successors = {"PREPARING": "BACKUP_READY", "BACKUP_READY": "COMMITTED_UNVERIFIED",
+                          "COMMITTED_UNVERIFIED": "VERIFIED_CLEANUP_PENDING"}
+            allowed = {phase, successors.get(phase)}
+            if phase == "VERIFIED_CLEANUP_PENDING":
+                allowed.update(("COMPLETE", "VERIFIED_RETAINED"))
             require(record["phase"] == "MAINTENANCE_BLOCKED" and record["last_phase"] == phase
-                    or record["phase"] != "MAINTENANCE_BLOCKED" and PHASES.index(record["phase"]) in (PHASES.index(phase), PHASES.index(phase)+1), "phase chain")
+                    or record["phase"] != "MAINTENANCE_BLOCKED" and record["phase"] in allowed, "phase chain")
+            require(all(evidence.get(k) == value for k, value in prior["evidence"].items()), "evidence regression")
         else:
             require(record["phase"] == "PREPARING", "first phase")
         records.append(record)
@@ -225,11 +257,11 @@ def _publish(root, request, phase, evidence, *, last_phase=None, reason=None):
 def classify_inventory(database, *, request=None):
     """Recognize only exact registered maintenance; unknown artifacts block."""
     directory = Path(database).parent / "maintenance"
-    if not directory.exists():
-        return ()
     from app.services.conversation_store import _reject_reparse_components
     from app.services.emergency_files import WindowsPrivacy
     _reject_reparse_components(directory)
+    if not directory.exists():
+        return ()
     WindowsPrivacy().check(directory, directory=True)
     require(directory.is_dir(), "maintenance inventory")
     records = []
@@ -243,19 +275,58 @@ def classify_inventory(database, *, request=None):
         if request is not None and latest["request"] == asdict(request):
             records.append(latest)
         else:
-            require(latest["phase"] == "COMPLETE" and not (root / "backup.sqlite3").exists(), "unfinished maintenance")
+            require(latest["phase"] == "VERIFIED_RETAINED", "unfinished or historical cleanup requires review")
+            verify_retained(latest)
             records.append(latest)
     return tuple(records)
 
 
+def database_registration(db):
+    """DB-side requirement: an upgraded DB cannot become a fresh v2 by losing files."""
+    meta = db.execute("SELECT store_id,schema_version FROM store_meta WHERE singleton=1").fetchone()
+    require(meta is not None and meta[1] in (1, 2), "registration schema")
+    rows = db.execute("SELECT version,migration_sha256,maintenance_id FROM schema_migrations ORDER BY version").fetchall()
+    require(rows and rows[0] == (1, v1.MIGRATION_SHA256, None), "registration source migration")
+    require(len(rows) == meta[1], "registration migration inventory")
+    if meta[1] == 2:
+        require(rows[1][:2] == (2, v2.MIGRATION_SHA256), "registration target migration")
+    return (meta[0], meta[1], rows[-1][2])
+
+
+def verify_retained(record):
+    request = MaintenanceRequest(**record["request"]).validate()
+    evidence = record["evidence"]
+    require(record["phase"] == "VERIFIED_RETAINED" and "retention" in evidence, "retention not finalized")
+    backup = Path(request.backup)
+    retained = evidence["retention"]
+    # Privacy checks include single-link and reparse rejection. Digest is bytes,
+    # not an immutable SQLite view that could conceal an external replacement.
+    _safe_artifacts(backup.parent)
+    before = backup.stat()
+    require([before.st_dev, before.st_ino] == retained["identity"] and before.st_size == retained["size"]
+            and _file_digest(backup) == retained["sha256"]
+            and _identity(backup) == retained["identity"] and backup.stat().st_size == retained["size"], "retained backup missing/changed")
+
+
+def verify_required(database, binding, *, records=None):
+    records = classify_inventory(database) if records is None else records
+    store_id, version, maintenance_id = binding
+    if maintenance_id is None:
+        require(not records, "fresh/source DB with foreign maintenance")
+        return None
+    require(version == 2 and len(records) == 1, "required retained directory/manifest missing")
+    record = records[0]
+    request = MaintenanceRequest(**record["request"])
+    require((request.store_id, 2, request.maintenance_id) == binding, "retention migration binding")
+    require(record["evidence"].get("primary_identity") == _identity(database), "retention primary binding")
+    # classify_inventory already verifies the exact backup.
+    return record["evidence"]["retention"]
+
+
 def verify_complete(db, database):
-    records = classify_inventory(database)
-    for record in records:
-        request = MaintenanceRequest(**record["request"])
-        require(record["evidence"].get("verified") == request.source_digest
-                and record["evidence"].get("cleanup_absent") is True, "completion evidence")
-        require(db.execute("SELECT migration_sha256,maintenance_id FROM schema_migrations WHERE version=2").fetchone()
-                == (request.checksum, request.maintenance_id), "completion migration binding")
+    binding = database_registration(db)
+    verify_required(database, binding)
+    return binding
 
 
 def recovery_inventory_clear(files):
@@ -305,7 +376,7 @@ def _run(database, request, *, connections, owner_check, hook, file_call):
 
     def connect(path, writable=False):
         from urllib.parse import quote
-        uri = "file:" + quote(Path(path).as_posix(), safe="/:") + ("?mode=rw" if writable else "?mode=ro&immutable=1")
+        uri = "file:" + quote(Path(path).as_posix(), safe="/:") + ("?mode=rw" if writable else "?mode=ro")
         db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=1)
         connections.append(db)
         return db
@@ -321,7 +392,13 @@ def _run(database, request, *, connections, owner_check, hook, file_call):
         def publication():
             inventory_check()
             return _publish(root, request, next_phase, evidence, **kwargs)
-        file_call(publication)
+        try:
+            file_call(publication)
+        except Exception:
+            latest = file_call(lambda: read_chain(root)[-1])
+            if latest["request"] == asdict(request) and latest["phase"] == next_phase and latest["evidence"] == evidence:
+                phase = next_phase
+            raise
         phase = next_phase
         hook("maintenance_" + phase.lower())
 
@@ -355,7 +432,7 @@ def _run(database, request, *, connections, owner_check, hook, file_call):
         db = connect(database)
         version = db.execute("PRAGMA user_version").fetchone()[0]
         close(db)
-        if phase == "COMPLETE":
+        if phase in ("COMPLETE", "VERIFIED_RETAINED"):
             db = connect(database)
             try:
                 v2.verify(db, request.store_id, read_only=True)
@@ -365,7 +442,7 @@ def _run(database, request, *, connections, owner_check, hook, file_call):
             return
         require(version in (1, 2), "unknown observed schema")
         require(not (phase == "PREPARING" and version != 1), "PREPARING target contradiction")
-        require(not (phase in ("COMMITTED_UNVERIFIED", "VERIFIED_CLEANUP_PENDING") and version != 2), "committed source contradiction")
+        require(not (phase in ("COMMITTED_UNVERIFIED", "VERIFIED_CLEANUP_PENDING", "VERIFIED_RETAINED", "COMPLETE") and version != 2), "committed source contradiction")
         if phase == "PREPARING":
             owner_check()
             observe(database)
@@ -434,37 +511,36 @@ def _run(database, request, *, connections, owner_check, hook, file_call):
             require(evidence.get("verified") == request.source_digest and evidence.get("cleanup_plan") == request.backup, "durable cleanup evidence")
             observe(database, target=True)
             target_sha256 = _file_digest(database)
-            def cleanup():
-                # This runs on the same file worker holding common exclusion.
-                # No owner notification/callback separates this check and unlink.
+            def register_retention():
                 inventory_check()
                 request.validate()
                 records = classify_inventory(database, request=request)
                 latest = next(r for r in records if r["request"] == asdict(request))
                 durable_phase = latest["last_phase"] if latest["phase"] == "MAINTENANCE_BLOCKED" else latest["phase"]
-                require(durable_phase == "VERIFIED_CLEANUP_PENDING"
-                        and latest["evidence"] == evidence
-                        and evidence.get("verified") == request.source_digest
-                        and evidence.get("cleanup_plan") == request.cleanup_backup
-                        and evidence.get("commit_observed") is True
-                        and "backup_sha256" in evidence and "backup_identity" in evidence, "exact durable cleanup plan")
-                require(evidence.get("primary_identity") == _identity(database)
-                        and _file_digest(database) == target_sha256, "cleanup primary changed")
-                require(not connections, "cleanup connection remains")
-                if backup.exists():
-                    require(_file_digest(backup) == evidence["backup_sha256"] and _identity(backup) == evidence["backup_identity"], "cleanup exact backup")
-                    backup.unlink()
-                require(not backup.exists(), "cleanup absence")
+                require(durable_phase == "VERIFIED_CLEANUP_PENDING" and latest["evidence"] == evidence,
+                        "exact durable verification")
+                require(not connections and evidence.get("primary_identity") == _identity(database)
+                        and _file_digest(database) == target_sha256, "retention owner binding")
+                _safe_artifacts(root)
+                require(backup.exists() and _file_digest(backup) == evidence.get("backup_sha256")
+                        and _identity(backup) == evidence.get("backup_identity"), "retention exact backup")
+                evidence["retention"] = dict(policy=RETENTION_POLICY, custodian="ProductPersistence",
+                    store_id=request.store_id, maintenance_id=request.maintenance_id, source_schema=1, target_schema=2,
+                    program=request.program, checksum=request.checksum, source_digest=request.source_digest,
+                    target_digest=request.source_digest, reopened=True, backup=request.backup,
+                    identity=evidence["backup_identity"], size=backup.stat().st_size, sha256=evidence["backup_sha256"],
+                    chain_anchor=sha256(encode(latest)).hexdigest())
             owner_check()
-            file_call(cleanup)
-            hook("maintenance_after_cleanup")
-            evidence["cleanup_absent"] = True
-            publish("COMPLETE")
+            file_call(register_retention)
+            hook("maintenance_before_retention_publication")
+            publish("VERIFIED_RETAINED")
+            file_call(lambda: verify_required(database, (request.store_id, 2, request.maintenance_id)))
     except Exception as exc:
         # Preserve the last confirmed phase; a mismatch cannot become retryable
         # just because a later observer sees a valid source image.
-        if root.exists() and phase != "COMPLETE":
+        if root.exists() and phase not in ("COMPLETE", "VERIFIED_RETAINED"):
             try:
+                evidence.pop("retention", None)
                 file_call(lambda: _publish(root, request, "MAINTENANCE_BLOCKED", evidence,
                     last_phase=phase, reason="TRANSIENT" if isinstance(exc, (OSError, sqlite3.Error)) else "EVIDENCE_MISMATCH"))
             except Exception:

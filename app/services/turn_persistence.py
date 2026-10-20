@@ -1288,13 +1288,15 @@ class TurnPersistenceOwner:
 
     def _retry_allowed(self, record: _Ticket, operation: PersistenceOperation) -> bool:
         gate = record.store.observe()
+        write_open = (record.store.terminal_admission_open if operation is PersistenceOperation.TERMINAL
+                      else gate.write_admission_open)
         op = self._op(record, operation)
         if (record.retired or (record.saving_stopped and operation is PersistenceOperation.INITIAL)
                 or op.confirmed or op.reconciliation_required
                 or op.additional_retries >= 2 or not op.writes or self._command(record, operation) is None
                 or record.block in (PersistenceBlock.EVIDENCE_MISMATCH, PersistenceBlock.SNAPSHOT_FAILED,
                                     PersistenceBlock.SUBMISSION_FAILED)
-                or not gate.write_admission_open or not self._check_ticket_evidence(record)):
+                or not write_open or not self._check_ticket_evidence(record)):
             return False
         for run in op.writes:
             if not run.complete or run.receipt is None or run.receipt.attempt_durability is not D.NOT_COMMITTED:
@@ -1407,7 +1409,7 @@ class TurnPersistenceOwner:
                     if record.initial.confirmed and record.semantic is not None and not record.terminal.writes:
                         if record.block in (PersistenceBlock.EVIDENCE_MISMATCH, PersistenceBlock.SUBMISSION_FAILED):
                             pass
-                        elif record.store.observe().write_admission_open:
+                        elif record.store.terminal_admission_open:
                             self._submit(record, PersistenceOperation.TERMINAL)
                         else:
                             _set_block(record, PersistenceBlock.STORAGE_GATE)
