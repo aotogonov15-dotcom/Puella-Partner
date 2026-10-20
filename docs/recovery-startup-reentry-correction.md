@@ -1,5 +1,126 @@
 # Recovery → Startup 再入場是正
 
+## UI遷移ack是正（2026-10-20）
+
+Task: Recovery Re-entry — UI Transition Acknowledgment Correction。
+推奨GPT-6.1 Sol / Very High。実行Model/Effortのexact metadataは取得できず、一致確認不可。
+開始HEADは`2f17f0961f2df79a2fec1525971c156b1f5016a0`、branchは
+`codex/long-character-prompt-v2`。共有7-day Usageは開始64%。終了値と最終commit完全SHAは
+チャット最終報告に記録し、共有枠の変動をTask単独消費量としない。
+
+先行Astraレビューの`outputs/long-character-v2/review-reentry-20261020-01/review-results.json`と
+`native-probe/pytest.log`を参照した。タイトルへの実`QStackedWidget.setCurrentWidget()`が
+副作用前に例外を返すと、`accepted=True`だけを根拠に次の配送を成功ackしていた。
+Emergencyは唯一の未完了通知を破棄し、Startupはタイトル以外で入場待ちのまま残った。
+
+### 受理・表示・継続の責任
+
+`_RecoveryEntry.accepted`はexact Recovery証拠を一度受理したfactとして保持する。
+UIの完了と通知ackは同じrecordの`transition`から判断する。
+
+| 状態 | 意味と再配送 |
+|---|---|
+| `pending` | 正当性確認後のUI引継ぎ前。まだ画面完了のackではない |
+| `title` | 起動先を捕捉済み、タイトル表示が未確定。同じ通知からこの表示だけを回収する |
+| `dispatched` | 既存の通常route／upgrade表示へ引継ぎ済み。Navigationを再dispatchしない |
+| `complete` | タイトル表示確定、または通常routeの帰還を確認済み。重複配送はackだけを返す |
+
+`entering`は同期配送frameの再入ガードで、未完了の再入はFalseを返す。
+新規owner・終了制御・保存権限ではなく、既存StartupのUI進行記録だけである。
+`_entry_pending`は入場gate、`_title_pending`はタイトル通過待ちのまま分離する。
+入場gateを解除するのは従来の`_complete_entry()`だけである。
+
+タイトル回収では毎回、元effect（generation／Navigation／Binding）、同じStore/session、
+Settings worker、Recovery epoch/certificate、exact OPEN_NORMAL record/result/ack、
+file worker・core・adapterの責任解消とshutdown latchを再確認する。
+画面revisionは元revisionのまま、またはその一回の遷移で`+1`かつ実currentWidgetが
+exact titleである場合だけ認める。別画面を往復してtitleへ戻っただけでは認めない。
+表示前例外は未完了の通知を保持する。表示後return lossは現在のwidget／revision／effectを
+確認し、`setCurrentWidget()`を繰り返さず完了できる。
+例外だけを無視して成功にせず、`accepted`をFalseへ巻き戻さない。
+
+`_title_confirmation`は表示後に再検証したeffectとrevisionだけを保持する不活性な表示証拠。
+stack変更・通過・shutdownで失効する。通常Startupもこの表示確定を共用する。
+確定前はTitleScreenを無効にし、同期`proceed()`で一回限りのUI latchを消費しない。
+`continue_title()`とRecoveryの明示original-openも確定したtitleを要求する。
+表示確定後の明示操作は既存の一回限りの通過／Navigationへ接続する。
+
+通常routeの帰還は内側の`_complete_entry()`で記録するため、外側Startup呼出しのreturn lossで
+完成済みNavigationを作り直さない。通常route自体の未確認例外は`dispatched`のまま保持し、
+新しいNavigationを推測・再作成しない。今回の再試行対象は未完了のタイトル表示に限る。
+OPEN_NORMAL、durable Recovery、SQL、保存owner、既決Stop／Navigation／shutdown winnerは再実行・変更しない。
+
+### 回帰証拠と残件
+
+今回の新規証拠はignored `outputs/ui-reentry-20261020/`、SQLite/INI/TEMP/TMPは
+短い`outputs/long-character-v2/u20-*`の新規隔離rootを使用する。
+既存ログ・backup・ACL制約cache・venv・モデル資産は変更しない。
+
+`test_recovery_startup_reentry.py`に実stack呼出し境界の表示前例外、表示後return loss、
+同期AppClose、同期再配送／早期title操作、受理済み未完了通知の失効、
+タイトルON/OFF×4起動先、Startup帰還喪失を追加した。
+同じOPEN_NORMAL submission／resultを保持し、再配送後のStore再submissionとcore再finishが0回、
+完了後のNavigation／selection／activationのexact identityが同一であることを確認する。
+既存の通知再入テストは、進行中の配送を成功ackにしない期待へ強化した。
+
+別PID probeは実`app.exec()`で同じ3つのnative title境界を通す。
+既存Store hookの`before_recovery_promote`を数え、OPEN_NORMALが1回だけであること、
+同じ元Turn ID/seqから履歴を再構築して次の明示Fake送信を保存できることを確認する。
+同期AppCloseは実`currentChanged`内から開始し、送信0回・新規Navigationなし・後着通知拒否を確認する。
+自然なevent loop帰還、全Store QThread、Settings worker、file worker、close job、
+既存Qt ownerの正式barrier／native回収を帰還証拠にする。
+
+途中の失敗は別記録として保持する。
+`before`は旧sourceで新規契約の4 FAIL（未導入completed属性・未完再入ackを含む）。
+`first`は58 PASS / 1 FAIL、`before-diagnostic`は1 FAILで、新規テストが
+`open_original()`による正当な保留通知の再配送を観測していた。Startup直接入口へ観測を修正した。
+`correction`は新規Recovery 50 PASS後、probeがworker専用メソッドをStoreに求めた
+`AttributeError`で1 FAIL、子PIDは`0xC0000409`。これは正常な物理帰還証拠ではなく、
+製品のnative異常解消の証拠にもしない。正しい既存Store hookによる計測へ修正した。
+`eight`／`focused`はPowerShellの未引用`@`引数省略で対象が空になり、収集段階で中断した。
+traceのtest開始記録はなく全件検証として扱わない。runnerは対象省略を起動前に拒否するよう修正した。
+`native-signal-close`は2 PASS / 1 FAIL。実title変更後の同期closeを強化した際、終了済みの
+遅延通知が破棄済みstackを読む順序を検出した。終了／effectのpure確認をwidget観測より前へ移した。
+故障callback内の検証は外側でassertし、製品の例外回収がテストassertionを飲み込まないようにした。
+修正後の結果および最終commit上の重要回帰は各`*-corrected`／`final-*` logと最終報告を参照する。
+
+| local commit前の検証 | 結果 |
+|---|---|
+| `independent-original`（保存済みAstra native probe、変更なし） | 3 PASS |
+| `eight-corrected`（元Recovery 8件、後続assertion／teardownまで） | 8 PASS |
+| `focused-corrected`（Recovery／Startup／Settings lifetime／AppClose／shutdown） | 334 PASS / 1 deselected |
+| `related`（R5保管／F4／v2／Speech／Stop／Startup custody／別PID起動） | 170 PASS / 2 SKIP |
+| `precommit-title`（通常title／設定／受理済み未完失効／全起動先） | 37 PASS |
+| `native-signal-corrected`（実title境界4件＋別PID Fake E2E 5件） | 9 PASS |
+
+各実行の先頭にHEADとsource SHA-256を保持する。途中sourceのPASSは最終commitの結果へ読み替えない。
+特に`focused-corrected`／`eight-corrected`はタイトルlatchとclose観測順序の最終強化前であり、
+最終commitでは元8件・新規Recovery全件・通常title・native probe・別PID・直接重要回帰を再実行する。
+SKIPはhardlink作成WinError 5とjunction作成exit 1。deselectedは既知のhardlink作成拒否1件。
+この除外でACLを変更せず、環境制約をPASSへ読み替えない。
+
+先行レビューの長いpath由来17 FAILは短いrootで修正なしにPASSした履歴であり、今回の新規FAILではない。
+hardlink作成のWinError 5、junction作成権限、過去native異常、clipboard、app-data layout、
+watchdogと長文Editor性能の残件は継続する。連続full suite／実ユーザーDB／HKCU／LOCALAPPDATA／
+実API／GPU／TTS／checkpointの検証は行わない。
+
+### Astra重点再レビューへの申し送り
+
+受理factとcomplete ackの分離、元revisionから一回だけのtitle遷移、
+表示後例外時のcurrentWidget／effect／epoch再確認、同期再入中のFalse、
+確定前のUI latch非消費、AppClose後の非再入、完成済みrouteの非再dispatchを独立評価する。
+元Recovery 8件の後続assertion、全起動先、draft保持、UNKNOWN／古い世代の拒否、
+main/subと全文50k、VERIFIED_RETAINED、F4、Speech／exact Stop、別PIDの物理帰還を確認する。
+R5／v1/v2 canonical・容量・default persistence OFF／明示`--persistent`は変更しない。
+main統合・push・branch削除は行わず、独立再レビューはPendingとする。
+開始・commit前・終了には`verify_repo_state.ps1`を適用する。main／origin/mainと実remote mainは
+`5ab242a27214440178569320a778a1e2c4e5f055`。最初のsandbox内remote照会はnetworkエラー、
+読み取り専用の権限拡張後の照会は成功した。remote上のfeature／保留branch refは見つからず、
+local tipを確認対象とする。manifestのuntracked／SHA-256、保留branch tipは指定値を維持する。
+別の最新版開発方針文書は特定できず、実在AGENTS.mdとarchitecture／関連ADRを適用した。
+
+## 先行Recovery再入場是正の記録
+
 2026-10-20。Task: Recovery → Startup Re-entry Handoff Correction。
 推奨はGPT-6.1 Sol / Very High。実行Model/Effortのexact metadataは取得できず、一致確認不可。
 開始branchは`codex/long-character-prompt-v2`、HEADは

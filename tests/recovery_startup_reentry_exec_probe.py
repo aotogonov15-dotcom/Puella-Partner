@@ -22,7 +22,7 @@ from test_recovery_completion import backend, publish, run, A, CID, TID
 from test_recovery_p1 import alias
 
 
-def main(mode, directory):
+def main(mode, directory, boundary=None):
     directory.mkdir()
     app = QApplication([])
     seed = backend.__wrapped__(directory)
@@ -36,7 +36,11 @@ def main(mode, directory):
         assert all(state == "ABANDON_AUTHORIZED" for _, _, state in run(env, refs, A.ABANDON))
     env.store.close()
     assert env.store.observe().physically_closed
-    store = ConversationStore(app_root=env.root)
+    title_calls, normal_sql = [], []
+    def recovery_hook(event):
+        if event == "before_recovery_promote":
+            normal_sql.append(True)
+    store = ConversationStore(app_root=env.root, _test_hook=recovery_hook)
     provider = Provider()
     tts = TtsService(output_dir=directory / "wav", parent=app)
     output = QObject()
@@ -49,10 +53,31 @@ def main(mode, directory):
     startup, product = window.persistent_startup, window.persistence_product
     root, emergency = window.product_composition, product.emergency
     phase, errors, observed = ["start"], [], {}
+    if boundary is not None:
+        set_widget = startup.stack.setCurrentWidget
+        if boundary == "close":
+            startup.stack.currentChanged.connect(lambda _index:
+                close.request_close() if startup.stack.currentWidget() is startup.title_screen else None)
+        def title_transition(widget):
+            if widget is startup.title_screen:
+                title_calls.append(True)
+                if len(title_calls) == 1:
+                    if boundary == "before":
+                        raise RuntimeError("synthetic title exception before native effect")
+                    if boundary == "close":
+                        set_widget(widget)  # close reenters inside native currentChanged
+                        return
+                    set_widget(widget)
+                    raise RuntimeError("synthetic title return loss after native effect")
+            return set_widget(widget)
+        startup.stack.setCurrentWidget = title_transition
     timer = QTimer(app)
     timer.setInterval(5)
     def tick():
         try:
+            if boundary == "close" and close.is_closing:
+                phase[0] = "close"
+                return
             if phase[0] == "start":
                 if startup._start_result is None or startup.settings is None or not emergency.settled:
                     return
@@ -109,13 +134,24 @@ def main(mode, directory):
         assert product.adapter.observe_shutdown().settled
         assert all(owner.observe().physically_closed for owner in product.core.storage_owners())
         assert all(job.physically_returned for job in product.shutdown._jobs.values())
+        assert len(normal_sql) == 1
+        if boundary is not None:
+            assert len(title_calls) == (2 if boundary == "before" else 1)
+            entry = startup._recovery_entry
+            if boundary == "close":
+                assert not entry.completed and startup._navigation is None and not provider.calls
+                assert not startup.reenter_after_recovery(entry)
+                assert len(title_calls) == 1
+            else:
+                assert entry.completed
         print(json.dumps(dict(pid=os.getpid(), mode=mode, event_loop_returned=True,
             native_disposed=root.qt_disposed, store_closed=store.observe().physically_closed,
             settings_closed=product.settings_physically_closed, file_settled=emergency.settled,
-            provider_calls=len(provider.calls), **observed)))
+            provider_calls=len(provider.calls), title_calls=len(title_calls), open_normal_sql=len(normal_sql),
+            **observed)))
     finally:
         seed.close()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]))
+    main(sys.argv[1], Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else None)

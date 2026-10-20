@@ -124,6 +124,12 @@ class _RecoveryEntry:
     verification: object = field(default=None, repr=False)
     verified: bool = False
     accepted: bool = False
+    transition: str = "pending"  # pending -> title / dispatched -> complete
+    entering: bool = False  # synchronous delivery frame, never an ack
+
+    @property
+    def completed(self):
+        return self.transition == "complete"
 
 
 def _action(method):
@@ -177,6 +183,7 @@ class PersistentStartup(QObject):
         self._routed = False
         self._entry_pending = True
         self._title_pending = False
+        self._title_confirmation = None
         self._startup_destination = None
         self._recovery_entry = None
         self._driving = False
@@ -300,6 +307,7 @@ class PersistentStartup(QObject):
     def _view_changed(self, _index):
         self._view_revision += 1
         self._view_confirmation = None
+        self._title_confirmation = None
 
     def _effect(self):
         return _Effect(self._generation, self._navigation, self.window.conversation_binding.navigation_identity)
@@ -1325,13 +1333,46 @@ class PersistentStartup(QObject):
         """Consume the exact settled promotion once, through ordinary Startup."""
         if entry is not self._recovery_entry:
             return False
-        if entry.accepted:
-            return True  # notification return loss must not route again
+        if entry.completed:
+            return True  # completed notification return loss never routes again
+        if entry.entering or not self._recovery_entry_current(entry):
+            return False
+        entry.accepted = True  # evidence acceptance is not a UI completion ack
+        entry.entering = True
+        try:
+            if entry.transition == "title":
+                self._present_title(entry)  # only the unfinished UI effect
+            elif entry.transition == "pending":
+                self._ready = False
+                self._view_confirmation = None
+                self._routed = True
+                if entry.result.code == "UPGRADE_REQUIRED":
+                    entry.transition = "dispatched"
+                    self._fail("会話DBのupgrade待ちです。復旧は完了しました。通常送信は停止し、別の明示maintenance要求を待ちます。")
+                    self._finish_recovery_route(entry)
+                elif self._entry_pending:
+                    self._enter_startup(entry)
+                else:
+                    entry.transition = "dispatched"
+                    self.character_selection()
+                    self._finish_recovery_route(entry)
+            return entry.completed
+        finally:
+            entry.entering = False
+
+    def _recovery_entry_current(self, entry):
+        """Recheck the same promotion; allow only its single title view change."""
+        if not self._effect_current(entry.effect):
+            return False  # shutdown may already have disposed the native stack
         from app.models.recovery import RecoveryAction
         emergency = self.window.persistence_product.emergency
         record, result = entry.record, entry.result
-        if (not self._effect_current(entry.effect) or self.store is not entry.store
-                or self._view_revision != entry.view_revision
+        title_shown = (entry.transition == "title"
+                       and self._view_revision == entry.view_revision + 1
+                       and self.stack.currentWidget() is self.title_screen)
+        if (self.store is not entry.store
+                or self._recovery_entry is not entry
+                or self._view_revision != entry.view_revision and not title_shown
                 or self.store.owner_session_id != entry.owner_session_id
                 or self.settings_worker is not entry.settings_worker or self.settings is None
                 or self._jobs or emergency._closing() or not emergency.recovery_ready
@@ -1358,17 +1399,19 @@ class PersistentStartup(QObject):
                 or (result.code, self.store.phase) not in {
                     ("READY", StoragePhase.READY), ("UPGRADE_REQUIRED", StoragePhase.UPGRADE_REQUIRED)}):
             return False
-        entry.accepted = True  # before callback-capable view/menu notifications
-        self._ready = False
-        self._view_confirmation = None
-        self._routed = True
-        if result.code == "UPGRADE_REQUIRED":
-            self._fail("会話DBのupgrade待ちです。復旧は完了しました。通常送信は停止し、別の明示maintenance要求を待ちます。")
-        elif self._entry_pending:
-            self._enter_startup()
-        else:
-            self.character_selection()
         return True
+
+    def _finish_recovery_route(self, entry):
+        # The ordinary route owns Navigation/Binding from dispatch onwards.
+        # Record its normal return inside that call, before outer return loss.
+        emergency = self.window.persistence_product.emergency
+        if (entry is self._recovery_entry and not self._closing and not self.close.is_closing
+                and not emergency._closing() and emergency.recovery_ready
+                and self.store is entry.store and self.store.owner_session_id == entry.owner_session_id
+                and self.settings_worker is entry.settings_worker
+                and entry.epoch == (emergency._scan_epoch, emergency._action_epoch)
+                and entry.certificate == emergency._certificate):
+            entry.transition = "complete"
 
     @_action
     def open_recovered(self, ref):
@@ -1380,9 +1423,8 @@ class PersistentStartup(QObject):
             return False
         if self._entry_pending:
             entry = self._recovery_entry
-            if (entry is None or not entry.accepted or not self._title_pending
-                    or not self._effect_current(entry.effect)
-                    or self.stack.currentWidget() is not self.title_screen):
+            if (entry is None or not entry.completed or not self._title_current()
+                    or not self._effect_current(entry.effect)):
                 return False
             self._complete_entry(lambda: self.open_saved(ref))
         else:
@@ -1391,18 +1433,59 @@ class PersistentStartup(QObject):
         return bool(nav is not None and nav.ref == ref and self._current(nav)
                     and nav.profile is self.profiles.get(ref.character_id))
 
-    def _enter_startup(self):
+    def _enter_startup(self, entry=None):
         self._startup_destination = self.settings.destination
         if self.settings.show_title:
-            self._title_pending = True
-            self.page = "title"
-            if self._view(self.title_screen) and self._title_pending:
-                self.title_screen.enter.setFocus()
+            if entry is not None:
+                entry.transition = "title"
+            self._present_title(entry)
         else:
-            self._complete_entry(self._route_startup)
+            self._complete_entry(self._route_startup, entry=entry)
 
-    def _complete_entry(self, route):
+    def _present_title(self, entry=None):
+        effect = entry.effect if entry is not None else self._effect()
+        revision = entry.view_revision if entry is not None else self._view_revision
+        if not self._effect_current(effect):
+            return
+        self._title_pending = True
+        self.page = "title"
+        self.title_screen.setEnabled(False)  # an early click must not consume the UI latch
+        if self.stack.currentWidget() is not self.title_screen:
+            if self._view_revision != revision:
+                return
+            try:
+                self._view(self.title_screen)
+            except Exception:
+                pass  # only the observed exact view below can recover return loss
+        if (not self._effect_current(effect) or not self._title_pending
+                or self.stack.currentWidget() is not self.title_screen
+                or self._view_revision != revision + 1
+                or entry is not None and not self._recovery_entry_current(entry)):
+            return
+        self.title_screen.enter.setFocus()
+        if (self._effect_current(effect) and self._title_pending
+                and self.stack.currentWidget() is self.title_screen
+                and self._view_revision == revision + 1
+                and (entry is None or self._recovery_entry_current(entry))):
+            self._title_confirmation = (effect, self._view_revision)
+            if entry is not None:
+                entry.transition = "complete"
+            self.title_screen.setEnabled(True)
+
+    def _title_current(self):
+        confirmation = self._title_confirmation
+        entry = self._recovery_entry
+        return (self._title_pending and confirmation is not None
+                and self._effect_current(confirmation[0])
+                and self._view_revision == confirmation[1]
+                and self.stack.currentWidget() is self.title_screen
+                and (entry is None or not entry.accepted or entry.completed))
+
+    def _complete_entry(self, route, *, entry=None):
+        if entry is not None:
+            entry.transition = "dispatched"  # never replay an ordinary Navigation
         self._title_pending = False  # before any synchronous Qt notification
+        self._title_confirmation = None
         self._entry_pending = False
         effect = self._effect()
         self.window.menuBar().setEnabled(True)
@@ -1410,10 +1493,12 @@ class PersistentStartup(QObject):
             self.window.menuBar().show()
         if self._effect_current(effect):
             route()
+            if entry is not None:
+                self._finish_recovery_route(entry)
 
     @_action
     def continue_title(self):
-        if (not self._title_pending or self._closing or self.close.is_closing
+        if (not self._title_current() or self._closing or self.close.is_closing
                 or self.store.phase is not StoragePhase.READY or self.settings is None
                 or self.stack.currentWidget() is not self.title_screen):
             return
@@ -1710,6 +1795,7 @@ class PersistentStartup(QObject):
                 self._navigation.stage, self._navigation.recovery = "closing", None
             self._ready = False
             self._title_pending = False
+            self._title_confirmation = None
             self.title_screen.setEnabled(False)
             self.settings_dialog.hide()
             self.settings_dialog.setEnabled(False)

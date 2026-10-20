@@ -10,7 +10,7 @@ import pytest
 from app.services.conversation_store import StoragePhase
 from app.services.emergency_backup import command_value
 from app.services.emergency_files import EmergencyFiles
-from app.services.user_settings import StartupDestination
+from app.services.user_settings import ConversationRef, StartupDestination
 from test_persistent_startup import startup_product, wait_for
 from test_recovery_completion import backend, publish, CID
 
@@ -33,6 +33,96 @@ def held_reentry(env, startup_product, monkeypatch):
     return ui, entry, resume
 
 
+@pytest.mark.parametrize("boundary", ["before", "after", "close", "reentrant"])
+def test_native_title_transition_acknowledges_only_confirmed_view(
+        backend, startup_product, monkeypatch, boundary):
+    ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
+    emergency, startup = ui.p.emergency, ui.s
+    record, submission = entry.record, entry.record["submission"]
+    finish = ui.p.core.finish_recovery
+    sql_replays, views, deliveries, inflight, early = [], [], [], [], []
+    submit = ui.store.submit_recovery
+    def submit_again(token):
+        sql_replays.append(token)
+        return submit(token)
+    monkeypatch.setattr(ui.store, "submit_recovery", submit_again)
+    def finish_again(*args, **kwargs):
+        sql_replays.append(True)
+        return finish(*args, **kwargs)
+    monkeypatch.setattr(ui.p.core, "finish_recovery", finish_again)
+    set_widget = startup.stack.setCurrentWidget
+    def set_current(widget):
+        if widget is not startup.title_screen:
+            return set_widget(widget)
+        views.append(widget)  # actual product QStackedWidget call boundary
+        if len(views) == 1:
+            inflight.append(resume(entry))
+            startup.continue_title()
+            startup.title_screen.proceed()
+            early.append((startup._entry_pending, startup._navigation is None, not startup.title_screen._used))
+            if boundary == "before":
+                raise RuntimeError("synthetic native view failure before effect")
+            if boundary == "close":
+                set_widget(widget)  # synchronous native currentChanged closes the app
+                inflight.append(resume(entry))
+                return
+            set_widget(widget)
+            startup.continue_title()  # currentWidget alone is not confirmation
+            startup.title_screen.proceed()
+            early.append((startup._entry_pending, startup._navigation is None, not startup.title_screen._used))
+            if boundary == "after":
+                raise RuntimeError("synthetic native view return loss")
+            return
+        return set_widget(widget)
+    monkeypatch.setattr(startup.stack, "setCurrentWidget", set_current)
+    if boundary == "close":
+        startup.stack.currentChanged.connect(lambda _index:
+            ui.close.request_close() if startup.stack.currentWidget() is startup.title_screen else None)
+    def deliver(token):
+        result = resume(token)
+        deliveries.append(result)
+        return result
+    monkeypatch.setattr(startup, "reenter_after_recovery", deliver)
+    emergency._resume_startup()
+    assert entry.accepted and len(views) == 1
+    # Assertions stay outside the fault callback: product exception recovery
+    # must never swallow an assertion and accidentally make this test pass.
+    assert inflight == ([False, False] if boundary == "close" else [False])
+    assert early == [(True, True, True)] * (1 if boundary in ("before", "close") else 2)
+    if boundary == "close":
+        assert deliveries == [False] and not entry.completed
+        wait_for(lambda: ui.root.qt_disposed)
+        assert not resume(entry) and len(views) == 1
+        assert ui.store.observe().physically_closed and ui.p.settings_physically_closed
+        assert emergency.settled and ui.p.shutdown.observe().settled
+        assert startup._navigation is None and not ui.provider.calls
+        return
+    if boundary == "before":
+        assert deliveries == [False] and not entry.completed
+        assert emergency._startup_reentry is entry and startup._entry_pending
+        startup.continue_title()
+        ref = ConversationRef(ui.store.store_id, "test", CID)
+        assert not startup.open_recovered(ref) and startup._navigation is None
+    wait_for(lambda: emergency._startup_reentry is None)
+    assert entry.completed and startup.stack.currentWidget() is startup.title_screen
+    assert len(views) == (2 if boundary == "before" else 1)
+    assert not startup.sending_ready and not ui.window.menuBar().isEnabled()
+    if boundary == "reentrant":
+        startup.title_screen.enter.click()
+        assert not startup._entry_pending and startup.page == "home"
+    assert emergency.open_original()
+    wait_for(lambda: startup.sending_ready)
+    nav, selection, activation = startup._navigation, ui.p.binding.selection, ui.window.chat_activation
+    assert selection.conversation.conversation_id == CID
+    assert selection.conversation.character_id == "test"
+    assert resume(entry) and startup._navigation is nav and ui.p.binding.selection is selection
+    assert ui.window.chat_activation is activation
+    assert entry.record is record and record["submission"] is submission and not sql_replays
+    assert not ui.provider.calls
+    with sqlite3.connect(ui.store.storage_location) as db:
+        assert db.execute("SELECT COUNT(*), MAX(turn_seq) FROM turns").fetchone() == (1, 1)
+
+
 def test_reentry_uses_title_then_exact_original_once_and_keeps_start_failure(backend, startup_product, monkeypatch):
     ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
     failed_start = ui.s._start_result
@@ -50,6 +140,67 @@ def test_reentry_uses_title_then_exact_original_once_and_keeps_start_failure(bac
     assert backend.initial.user_text in ui.window.history_edit.toPlainText()
     assert not ui.provider.calls
     assert resume(entry) and ui.s._navigation is nav and ui.p.binding.selection is selection
+
+
+@pytest.mark.parametrize("fence", ["generation", "view_roundtrip", "rescan", "settings", "close", "core_close"])
+def test_incomplete_accepted_title_cannot_reuse_expired_evidence(
+        backend, startup_product, monkeypatch, fence):
+    ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
+    set_widget = ui.s.stack.setCurrentWidget
+    views = []
+    def before(widget):
+        if widget is ui.s.title_screen:
+            views.append(True)
+            raise RuntimeError("synthetic native failure before title")
+        return set_widget(widget)
+    monkeypatch.setattr(ui.s.stack, "setCurrentWidget", before)
+    assert not resume(entry) and entry.accepted and not entry.completed
+    if fence == "generation": ui.s._navigation = None
+    elif fence == "view_roundtrip":
+        set_widget(ui.s.title_screen)
+        set_widget(ui.s.panel)
+        set_widget(ui.s.title_screen)  # a matching widget is insufficient evidence
+    elif fence == "rescan": assert ui.p.emergency.rescan()
+    elif fence == "settings": monkeypatch.setattr(ui.s, "settings_worker", object())
+    elif fence == "core_close": ui.p.core.latch_shutdown()
+    else: ui.close.request_close()
+    try:
+        assert not resume(entry) and not entry.completed and len(views) == 1
+        ui.s.continue_title()
+        assert ui.s._entry_pending and ui.s._navigation is None and not ui.provider.calls
+    finally:
+        if fence == "settings": monkeypatch.setattr(ui.s, "settings_worker", entry.settings_worker)
+
+
+@pytest.mark.parametrize("title", [False, True])
+@pytest.mark.parametrize("destination", list(StartupDestination))
+def test_recovery_title_and_all_destinations_keep_one_completed_navigation(
+        backend, startup_product, monkeypatch, title, destination):
+    ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
+    ref = ConversationRef(ui.store.store_id, "test", CID)
+    ui.s.settings = replace(ui.s.settings, show_title=title, destination=destination,
+        last_character_id="test", last_conversation=ref, mains=(ref,))
+    enter = ui.s._enter_startup
+    calls = []
+    def return_loss(token=None):
+        calls.append(token)
+        enter(token)
+        raise RuntimeError("synthetic return loss after Startup dispatch")
+    monkeypatch.setattr(ui.s, "_enter_startup", return_loss)
+    with pytest.raises(RuntimeError): resume(entry)
+    assert entry.completed and resume(entry) and calls == [entry]
+    if title:
+        assert ui.s._title_current() and ui.s._entry_pending
+        ui.s.continue_title()
+    if destination in (StartupDestination.LAST_CHARACTER_MAIN, StartupDestination.LAST_CONVERSATION):
+        wait_for(lambda: ui.s.sending_ready)
+        assert ui.p.binding.selection.conversation.conversation_id == CID
+    else:
+        assert ui.s.page == ("home" if destination is StartupDestination.HOME else "characters")
+        assert ui.s._navigation is None and not ui.s.sending_ready
+    nav, selection = ui.s._navigation, ui.p.binding.selection
+    assert resume(entry) and ui.s._navigation is nav and ui.p.binding.selection is selection
+    assert not ui.s._entry_pending and not ui.provider.calls
 
 
 @pytest.mark.parametrize("gate", ["unfinished", "unknown", "evidence_mismatch", "foreign_result",
@@ -106,10 +257,10 @@ def test_reentry_notification_retry_never_repeats_routing_or_sql(backend, startu
     ui, entry, resume = held_reentry(backend, startup_product, monkeypatch)
     routes, calls = [], []
     enter = ui.s._enter_startup
-    def routing():
+    def routing(entry=None):
         routes.append(True)
-        if loss == "reentrant": assert resume(entry)
-        return enter()
+        if loss == "reentrant": assert not resume(entry)
+        return enter(entry)
     monkeypatch.setattr(ui.s, "_enter_startup", routing)
     def delivery(token):
         calls.append(token)
