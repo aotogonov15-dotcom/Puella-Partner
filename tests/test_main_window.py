@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.models.chat_execution import ResponseCompleteness
+
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,6 +106,10 @@ class FakeChatService:
         return self.replies.pop(0)
 
 
+    def generate_reply_with_metrics(self, user_text, instructions=None):
+        return OpenAIChatResult(self.generate_reply(user_text, instructions), ChatTimingMetrics(), ResponseCompleteness.COMPLETE)
+
+
 class FakeStreamingChatService:
     def __init__(
         self,
@@ -140,6 +146,7 @@ class FakeStreamingChatService:
                 output_tokens=4,
                 request_id="req_main_stream",
             ),
+            completeness=ResponseCompleteness.COMPLETE,
         )
 
 

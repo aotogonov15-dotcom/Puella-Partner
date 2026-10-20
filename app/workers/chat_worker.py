@@ -14,7 +14,8 @@ from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 from app.models.character_activation import ActivationId, ExactActivationAdmission
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.chat_context import ChatContextSnapshot
-from app.models.chat_execution import ChatExecutionEvent, ChatExecutionEventKind
+from app.models.chat_execution import ChatExecutionEvent, ChatExecutionEventKind, ResponseCompleteness
+from app.models.model_capacity import CAPACITY, CapacityRejected
 from app.models.persistence import ProviderFailure
 from app.services.openai_chat_service import (
     OpenAIChatService,
@@ -320,6 +321,7 @@ class ChatWorker(QRunnable):
         semantic_event_ready: Callable[[], None] | None = None,
         allocation: ChatWorkerAllocation | None = None,
         retain_stream_preview: bool = False,
+        model_capacity=CAPACITY,
     ) -> None:
         super().__init__()
         if allocation is not None:
@@ -351,6 +353,8 @@ class ChatWorker(QRunnable):
         self._retain_stream_preview = retain_stream_preview
         self._stream_preview = (0, "")
         self._snapshot_invocation = snapshot_invocation
+        self.model_capacity = model_capacity
+        self.capacity_rejection = None
 
     def dispose_unstarted(self) -> None:
         """Settle an exact, never-run allocation; injected resources override this.
@@ -483,7 +487,12 @@ class ChatWorker(QRunnable):
                 terminal_kind = self.control.claim_terminal(
                     ChatWorkerTerminalKind.CANCELLED
                 )
+            except CapacityRejected as exc:
+                self.capacity_rejection = exc.reason
+                error_message = "モデル容量情報を再確認してください。受理済みの入力を保持しています。"
+                terminal_kind = self.control.claim_terminal(ChatWorkerTerminalKind.ERROR)
             except OpenAIChatServiceError as exc:
+                self.capacity_rejection = exc.capacity_reason
                 timing = exc.timing or timing
                 error_message = str(exc)
                 terminal_kind = self.control.claim_terminal(ChatWorkerTerminalKind.ERROR)
@@ -514,6 +523,8 @@ class ChatWorker(QRunnable):
 
     def _generate_reply(self) -> tuple[str, ChatTimingMetrics]:
         self._raise_if_stopped()
+        if isinstance(self.service, OpenAIChatService):
+            self.service.validate_capacity(self.model_capacity)
         self._raise_if_provider_entry_rejected()
         if hasattr(self.service, "stream_reply_with_metrics"):
             accumulated_reply = ""
@@ -551,6 +562,7 @@ class ChatWorker(QRunnable):
                     is_cancelled=self.is_stop_requested,
                 )
             self._raise_if_stopped()
+            self._validate_final(result)
             return result.reply, result.timing
 
         if hasattr(self.service, "generate_reply_with_metrics"):
@@ -563,6 +575,7 @@ class ChatWorker(QRunnable):
                     instructions=self.instructions,
                 )
             self._raise_if_stopped()
+            self._validate_final(result)
             if not self.control.deliver_if_active(
                 lambda: self.signals.raw_delta_ready.emit(
                     self.interaction_id, result.reply
@@ -584,7 +597,19 @@ class ChatWorker(QRunnable):
             lambda: self.signals.raw_delta_ready.emit(self.interaction_id, reply)
         ):
             self._raise_cancelled()
-        return reply, ChatTimingMetrics()
+        raise OpenAIChatServiceError("応答の完成状態を確認できません。")
+
+    @staticmethod
+    def _validate_final(result):
+        if getattr(result, "completeness", None) is not ResponseCompleteness.COMPLETE:
+            raise OpenAIChatServiceError("OpenAIの応答が完成していません。", timing=getattr(result, "timing", None))
+        reply = getattr(result, "reply", None)
+        try:
+            valid = type(reply) is str and bool(reply.strip()) and bool(reply.encode("utf-8"))
+        except UnicodeError:
+            valid = False
+        if not valid:
+            raise OpenAIChatServiceError("応答本文を確認できません。", timing=getattr(result, "timing", None))
 
     def _raise_if_stopped(self) -> None:
         if self.is_stop_requested():

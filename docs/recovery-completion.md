@@ -127,3 +127,6 @@ SUCCEEDED一件、通常AppClose/Qt owner-thread破棄を検証する。enqueue/
 同一起動の断念gate、Store/Settingsの登録と帰還、prune直前の参照／generation検証を独立に確認する。
 DB全体repair/backup restore、一般B1 marker/R5 migration、障害中のprovider会話継続、
 force quit、終了開始後のreactivation、default有効化は範囲外。
+
+
+未upgrade schema v1の限定Recoveryは[Long Character Prompt v2](long-character-prompt-v2.md)でも維持する。復旧完了後はUPGRADE_REQUIREDとし、別の明示maintenance要求まで通常READYへ昇格しない。モデル容量情報の失効は歴史的commandの保存条件へ追加しない。

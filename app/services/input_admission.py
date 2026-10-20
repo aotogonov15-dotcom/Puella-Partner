@@ -14,7 +14,8 @@ from threading import get_ident
 from time import time_ns
 from uuid import uuid4
 
-from app.models.chat_context import MAX_CURRENT_USER_UTF8_BYTES, MAX_PERSONA_UTF8_BYTES
+from app.models.chat_context_v2 import MAX_CURRENT_USER_UTF8_BYTES, MAX_PERSONA_UTF8_BYTES
+from app.models.model_capacity import CapacityRejected, admit_content
 from app.models.chat_submission import ChatSubmission
 from app.models.conversation import TurnState
 from app.models.persistence import LogicalOutcome, Materialization, StopCause
@@ -40,6 +41,11 @@ class InputReason(str, Enum):
     NOT_READY = "not_ready"
     CLOSED = "closed"
     STALE = "stale"
+    MODEL = "unsupported_model"
+    REVISION = "capacity_revision_mismatch"
+    EXPIRED = "capacity_information_expired"
+    CLOCK = "clock_invalid"
+    CONTEXT = "context_capacity"
 
 
 class InputPhase(str, Enum):
@@ -372,8 +378,7 @@ class InputAdmissionOwner:
         object.__setattr__(intent, "_resubmission", fresh)
         return fresh
 
-    @staticmethod
-    def _validate(intent: InputIntent) -> InputReason | None:
+    def _validate(self, intent: InputIntent) -> InputReason | None:
         s = intent.submission
         if (type(s.submission_id) is not int or s.submission_id < 1
                 or type(s.input_revision) is not int or s.input_revision < 0
@@ -386,6 +391,15 @@ class InputAdmissionOwner:
             return InputReason.INVALID
         if len(body) > MAX_CURRENT_USER_UTF8_BYTES or len(persona) > MAX_PERSONA_UTF8_BYTES:
             return InputReason.OVERSIZE
+        try:
+            service = self.adapter.service
+            if hasattr(service, "admit_content"):
+                service.admit_content(intent.activation.plan.instructions, s.user_text)
+            else:
+                admit_content(intent.activation.plan.instructions, s.user_text,
+                              model=getattr(service, "model_name", "gpt-5-mini"))
+        except CapacityRejected as exc:
+            return InputReason(exc.reason.value)
         return None
 
     @contextmanager
@@ -522,6 +536,9 @@ class InputAdmissionOwner:
                 return self._publish(intent, InputDisposition.REJECTED, InputReason.NOT_READY)
             candidate = request
             bound = self.binding.bind(request, intent.selection)
+            reason = self._validate(intent)  # coordinator/bind callbacks may cross expiry
+            if reason is not None:
+                return self._publish(intent, InputDisposition.REJECTED, reason)
             # Both registry acceptance and bind may call coordinator callbacks.
             # Final publication is pure under the existing exact binding guards.
             with self._admission_guard(intent, bound) as ready:

@@ -34,6 +34,12 @@ LONG = ("日本語🌸\r\n記号[]{}\t\u00a0\u2028\u2029" * 4_000)[:50_000]
 
 
 def run(mode, directory):
+    global INITIAL, EDITED
+    long_mode = mode.startswith("long_")
+    if long_mode:
+        mode = mode.removeprefix("long_")
+        INITIAL = LONG
+        EDITED = LONG + "\r\n合成・編集後"
     persistent = mode.startswith("persistent")
     creating = mode.endswith("create")
     directory.mkdir(parents=True, exist_ok=True)
@@ -144,6 +150,10 @@ def run(mode, directory):
                 step = "first_turn"
                 send("synthetic main before editing")
             elif step == "first_turn" and settled_turn(1):
+                if long_mode:
+                    sent = provider.calls[0].instructions if persistent else provider.instructions[0]
+                    assert sent == repo.entries[manifest["character"]].profile.build_instructions()
+                    facts["long_instructions_exact"] = True
                 if persistent:
                     assert provider.calls[0].instructions == repo.entries[manifest["character"]].profile.build_instructions()
                     step = "sub_created"
@@ -206,6 +216,10 @@ def run(mode, directory):
                 send("synthetic after editing and restart")
             elif step == "resumed_turn" and settled_turn(1):
                 profile = repo.entries[manifest["character"]].profile
+                if long_mode:
+                    sent = provider.calls[0].instructions if persistent else provider.instructions[0]
+                    assert sent == profile.build_instructions() and profile.detailed_prompt == EDITED
+                    facts["long_instructions_exact"] = True
                 if persistent:
                     snapshot = provider.calls[0]
                     assert snapshot.instructions == profile.build_instructions()

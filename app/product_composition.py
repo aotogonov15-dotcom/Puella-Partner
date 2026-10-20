@@ -37,6 +37,11 @@ class ProductComposition(QObject):
         if not any(owned is native for owned in self._construction_objects):
             self._construction_objects.append(native)
 
+    def request_schema_upgrade(self, request):
+        if self.building or self._disposing or self._detached:
+            raise RuntimeError("product is not available for maintenance")
+        return self.persistence.request_schema_upgrade(request)
+
     def construct(self, factory, *args, role=None, **kwargs):
         """Retain QObject before __init__, including constructor return loss."""
         if isinstance(factory, type) and issubclass(factory, QObject):

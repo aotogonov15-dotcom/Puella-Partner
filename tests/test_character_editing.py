@@ -55,7 +55,7 @@ def test_long_unicode_source_roundtrip_override_and_unknown_fields(tmp_path, siz
     entry = restored.entries[profile.character_id]
     assert entry.profile.detailed_prompt == raw and entry.data == data
     assert raw in entry.profile.build_instructions()
-    assert "上限" in profile_usage_error(entry.profile)
+    assert profile_usage_error(entry.profile) is None
     assert restored.profiles == (entry.profile,) and entry.profile.character_id == profile.character_id
     assert profile.detailed_prompt == "旧設定"  # bundled data was not mutated
 
@@ -504,7 +504,7 @@ def test_saving_blocks_double_click_navigation_close_and_waits_exact_thread_retu
 def test_oversized_saved_profile_is_unusable_without_truncation(character_product, persistent):
     env = character_product(persistent)
     dialog = open_named(env)
-    text = "日本語\r\n🌸" * 10_000
+    text = "日本語\r\n🌸" * 20_000
     dialog.go(2)
     dialog.fields["detailed_prompt"].setPlainText(text)
     dialog.go(3)

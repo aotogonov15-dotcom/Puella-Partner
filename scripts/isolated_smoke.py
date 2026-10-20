@@ -23,11 +23,14 @@ def compose_smoke(app, paths, *, model, max_output_tokens):
     from app.smoke.budget import RequestBudget
     from app.smoke.fakes import FakeClient, FakeMediaPlayer
     from app.smoke.worker_launch import worker_launch
+    from app.models.model_capacity import CAPACITY
 
     if not isinstance(model, str) or not model.strip():
         raise ValueError("explicit model required")
     if type(max_output_tokens) is not int or max_output_tokens <= 0:
         raise ValueError("explicit positive output token limit required")
+    if model != CAPACITY.model or max_output_tokens != CAPACITY.output_reservation:
+        raise ValueError("smoke requires the current text Responses capacity contract")
     catalogue, voices = load_catalogue(paths)
     launch = worker_launch(paths)
     client = FakeClient()

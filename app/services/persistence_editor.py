@@ -212,6 +212,9 @@ class PersistenceEditor(QObject):
                 if receipt is None or receipt.disposition is InputDisposition.IN_PROGRESS:
                     continue
                 if receipt.disposition is not InputDisposition.ACCEPTED:
+                    from app.models.model_capacity import CapacityReason
+                    if receipt.reason is not None and receipt.reason.value in {r.value for r in CapacityReason}:
+                        self.window.show_capacity_rejection(CapacityReason(receipt.reason.value))
                     self._pending.remove(captured)
                     continue
                 try:

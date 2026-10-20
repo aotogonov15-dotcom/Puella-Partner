@@ -8,7 +8,7 @@ Input/Binding/TurnPersistenceOwner/Bridge、Speech、AppCloseを使う。
 ```powershell
 .\.venv\Scripts\python.exe -B -m scripts.isolated_smoke `
   --root C:\onseiAi\Puella-Smoke\runs\synthetic-001 `
-  --model gpt-5-mini --max-output-tokens 128 --fake
+  --model gpt-5-mini --max-output-tokens 32768 --fake
 ```
 
 モデル名とtoken上限は必須で、環境変数からモデルを補完しない。上のモデル名は
@@ -75,9 +75,9 @@ Launcherは別のStore保存owner、shutdown participant、独自quit barrierを
 
 ## 通算3送信とAPI controls
 
-Smoke serviceは明示model、`store=False`、正の `max_output_tokens` と
-`before_send=RequestBudget.reserve` を持つ。既存serviceの通常呼出しには追加controlを
-強制しない。新規OpenAI clientとstreaming clientは `max_retries=0`、Smokeの
+Smoke serviceはv2対応のexact `gpt-5-mini`、`store=False`、`max_output_tokens=32768` と
+`before_send=RequestBudget.reserve` を持つ。v2モデル容量契約は通常呼出しにも適用し、
+RequestBudgetによる通算回数制御はSmokeだけに適用する。新規OpenAI clientとstreaming clientは `max_retries=0`、Smokeの
 非streaming injected clientにも `with_options(max_retries=0)` を適用する。
 snapshot経路のConversationと歴史pair/current inputは既存のimmutable snapshotから
 組み立て、再構築や別Conversationへのfallbackはしない。

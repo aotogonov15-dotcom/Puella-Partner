@@ -16,7 +16,7 @@ from time import monotonic
 from uuid import uuid4
 
 from app.services.conversation_store import _reject_reparse_components
-from app.services.conversation_schema import verify
+from app.services.conversation_schema_v2 import verify_known as verify
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
@@ -581,7 +581,9 @@ def initial_command(value):
     data = dict(value)
     data["conversation_id"] = ConversationId(data["conversation_id"])
     data["turn_id"] = TurnId(data["turn_id"])
-    return InitialTurnCommand(**data)
+    from app.models.conversation_initial_v2 import InitialTurnCommandV2
+    command_type = InitialTurnCommandV2 if data.get("context_policy_version") == "recent-pairs-v2" else InitialTurnCommand
+    return command_type(**data)
 
 
 def terminal_command(value):

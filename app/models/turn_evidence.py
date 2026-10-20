@@ -7,6 +7,7 @@ confirms a logical commit; unavailable UNKNOWN history remains unavailable.
 """
 
 from enum import Enum
+from app.models.conversation_initial_v2 import INITIAL_COMMAND_TYPES
 
 from app.models.conversation import PersistedTurn, Turn, TurnState
 from app.models.conversation_create import AttemptDurability as D, WriteStage as S
@@ -30,7 +31,7 @@ class HistoryRequirement(str, Enum):
 
 def history_requirement(command, result):
     """The operation determines presence; no C1C path has optional history."""
-    if type(command) is not InitialTurnCommand:
+    if type(command) not in INITIAL_COMMAND_TYPES:
         return HistoryRequirement.NOT_APPLICABLE
     r = result.receipt
     if r.attempt_durability is D.COMMITTED and r.interpretation is II.NEW_COMMIT:
@@ -54,7 +55,7 @@ def validate_turn_result_agreement(result, other, *, mismatch_state=None):
 
 def validate_turn_receipt(command, receipt, owner_session_id, attempt_id=None, *, mismatch_state=None,
                           admission_rejected=False):
-    initial = type(command) is InitialTurnCommand
+    initial = type(command) in INITIAL_COMMAND_TYPES
     expected = InitialReceipt if initial else TerminalReceipt
     # A typed admission rejection can authoritatively observe a different
     # store identity without claiming that target was accessed or committed.
@@ -114,7 +115,7 @@ def validate_initial_history(command, result, history, *, mismatch_state=None):
 
 
 def validate_turn_result(command, result, *, reconciliation=False, mismatch_state=None):
-    initial = type(command) is InitialTurnCommand
+    initial = type(command) in INITIAL_COMMAND_TYPES
     expected = InitialResult if initial else TerminalResult
     observation_type = InitialObservation if initial else TerminalObservation
     if (type(result) is not expected or type(result.observation) is not observation_type

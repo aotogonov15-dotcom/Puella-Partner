@@ -9,7 +9,9 @@ from typing import Any, Callable
 
 from app.models.chat_timing import ChatTimingMetrics, log_chat_timing
 from app.models.chat_context import ChatContextSnapshot
+from app.models.chat_context_v2 import ChatContextSnapshotV2
 from app.models.chat_execution import ResponseCompleteness
+from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK, CapacityRejected, CapacityReason, admit_content
 
 
 DEFAULT_MODEL = "gpt-5-mini"
@@ -33,9 +35,11 @@ class OpenAIChatServiceError(Exception):
         message: str,
         *,
         timing: ChatTimingMetrics | None = None,
+        capacity_reason: CapacityReason | None = None,
     ) -> None:
         super().__init__(message)
         self.timing = timing
+        self.capacity_reason = capacity_reason
 
 
 class OpenAIChatServiceCancelled(Exception):
@@ -71,6 +75,7 @@ class OpenAIChatService:
         store: bool | None = None,
         max_output_tokens: int | None = None,
         before_send: Callable[[], None] | None = None,
+        capacity_clock=CAPACITY_CLOCK,
     ) -> None:
         self._client = client
         self._api_key = api_key
@@ -90,6 +95,17 @@ class OpenAIChatService:
         if max_output_tokens is not None:
             self._response_controls["max_output_tokens"] = max_output_tokens
         self._before_send = before_send
+        self.capacity_clock = capacity_clock
+
+    def validate_capacity(self, captured=CAPACITY):
+        self.capacity_clock.validate(captured, model=self.model_name)
+        if (self.reasoning_effort != captured.reasoning_effort
+                or self._response_controls.get("max_output_tokens", captured.output_reservation) != captured.output_reservation):
+            raise CapacityRejected(CapacityReason.REVISION)
+
+    def admit_content(self, instructions, user):
+        self.validate_capacity()
+        return admit_content(instructions, user, model=self.model_name, clock=self.capacity_clock)
 
     @property
     def accepts_new_requests(self) -> bool:
@@ -106,7 +122,10 @@ class OpenAIChatService:
 
     def generate_reply(self, user_text: str, instructions: str | None = None) -> str:
         """Send user text to OpenAI and return the generated reply."""
-        return self.generate_reply_with_metrics(user_text, instructions=instructions).reply
+        result = self.generate_reply_with_metrics(user_text, instructions=instructions)
+        if result.completeness is not ResponseCompleteness.COMPLETE:
+            raise OpenAIChatServiceError("OpenAIから完成した応答本文を取得できませんでした。", timing=result.timing)
+        return result.reply
 
     def generate_reply_with_metrics(
         self,
@@ -117,6 +136,7 @@ class OpenAIChatService:
         self._raise_if_admission_closed()
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
+        self.admit_content(instructions if instructions is not None else self.instructions, user_text)
 
         client, owns_client = self._acquire_client()
         selected_instructions = instructions if instructions is not None else self.instructions
@@ -131,7 +151,7 @@ class OpenAIChatService:
             response = client.responses.create(
                 **self._build_response_create_kwargs(user_text, selected_instructions)
             )
-        except OpenAIChatServiceError:
+        except (OpenAIChatServiceError, CapacityRejected):
             raise
         except Exception as exc:
             timing = ChatTimingMetrics(
@@ -142,6 +162,7 @@ class OpenAIChatService:
             raise OpenAIChatServiceError(
                 "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
                 timing=timing,
+                capacity_reason=CapacityReason.PROVIDER if getattr(exc, "code", None) == "context_length_exceeded" else None,
             ) from exc
         finally:
             if owns_client:
@@ -154,14 +175,9 @@ class OpenAIChatService:
         log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
         self._log_response_metrics(timing)
 
-        reply = getattr(response, "output_text", None)
-        if not isinstance(reply, str) or not reply.strip():
-            raise OpenAIChatServiceError(
-                "OpenAIから応答本文を取得できませんでした。時間をおいてもう一度お試しください。",
-                timing=timing,
-            )
-
-        return OpenAIChatResult(reply=reply.strip(), timing=timing)
+        reply = self._read_value(response, "output_text")
+        return OpenAIChatResult(reply if type(reply) is str else "", timing,
+                                self._response_completeness(response, reply))
 
     def stream_reply_with_metrics(
         self,
@@ -181,7 +197,7 @@ class OpenAIChatService:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> OpenAIChatResult:
         """Execute only the captured context; never rebuild or fall back."""
-        if type(snapshot) is not ChatContextSnapshot:
+        if type(snapshot) not in (ChatContextSnapshot, ChatContextSnapshotV2):
             raise TypeError("an immutable ChatContextSnapshot is required")
         return self._stream_with_metrics(
             snapshot.current_user_text, snapshot.instructions, on_delta, is_cancelled,
@@ -195,6 +211,7 @@ class OpenAIChatService:
         self._raise_if_admission_closed()
         if not user_text.strip():
             raise OpenAIChatServiceError("メッセージを入力してください。")
+        self.admit_content(instructions if instructions is not None else self.instructions, user_text)
 
         cancellation_requested = is_cancelled or _never_cancelled
         self._raise_if_cancelled(cancellation_requested)
@@ -206,7 +223,6 @@ class OpenAIChatService:
         api_started_at = self._timer()
         first_delta_elapsed: float | None = None
         request_id: str | None = None
-        reply_parts: list[str] = []
 
         try:
             self._raise_if_cancelled(cancellation_requested)
@@ -235,7 +251,6 @@ class OpenAIChatService:
                         first_delta_elapsed = self._timer() - api_started_at
                         log_chat_timing("first_delta", elapsed=first_delta_elapsed)
 
-                    reply_parts.append(delta)
                     self._raise_if_cancelled(cancellation_requested)
                     if on_delta is not None:
                         on_delta(delta)
@@ -254,7 +269,7 @@ class OpenAIChatService:
                 )
             log_chat_timing("api_cancelled", elapsed=exc.timing.api_elapsed_seconds)
             raise
-        except OpenAIChatServiceError:
+        except (OpenAIChatServiceError, CapacityRejected):
             raise
         except Exception as exc:
             timing = ChatTimingMetrics(
@@ -269,6 +284,7 @@ class OpenAIChatService:
             raise OpenAIChatServiceError(
                 "OpenAIへの接続中に問題が発生しました。APIキーや通信状況を確認してください。",
                 timing=timing,
+                capacity_reason=CapacityReason.PROVIDER if getattr(exc, "code", None) == "context_length_exceeded" else None,
             ) from exc
         finally:
             if owns_client:
@@ -283,32 +299,21 @@ class OpenAIChatService:
         log_chat_timing("api_complete", elapsed=timing.api_elapsed_seconds)
         self._log_response_metrics(timing)
 
-        if snapshot is not None:
-            self._raise_if_cancelled(cancellation_requested, timing=timing)
-            reply = self._read_value(response, "output_text")
-            completeness = self._response_completeness(response, reply)
-            return OpenAIChatResult(
-                reply=reply if isinstance(reply, str) else "",
-                timing=timing, completeness=completeness,
-            )
-
-        reply = self._read_string(response, "output_text") or "".join(reply_parts)
-        if not reply.strip():
-            raise OpenAIChatServiceError(
-                "OpenAIから応答本文を取得できませんでした。時間をおいてもう一度お試しください。",
-                timing=timing,
-            )
-
         self._raise_if_cancelled(cancellation_requested, timing=timing)
-        return OpenAIChatResult(reply=reply.strip(), timing=timing)
+        reply = self._read_value(response, "output_text")
+        return OpenAIChatResult(reply if type(reply) is str else "", timing,
+                                self._response_completeness(response, reply))
 
     def _build_snapshot_create_kwargs(self, snapshot: ChatContextSnapshot) -> dict[str, Any]:
+        self.validate_capacity()
+        CAPACITY.check_cost(snapshot.used_units)
         messages = []
         for pair in snapshot.historical_pairs:
             messages.append({"role": "user", "content": pair.user_text})
             messages.append({"role": "assistant", "content": pair.assistant_text})
         messages.append({"role": "user", "content": snapshot.current_user_text})
-        kwargs = {"model": self.model_name, "instructions": snapshot.instructions, "input": messages}
+        kwargs = {"model": CAPACITY.model, "instructions": snapshot.instructions, "input": messages,
+                  "max_output_tokens": CAPACITY.output_reservation, "truncation": CAPACITY.truncation}
         kwargs.update(self._response_controls)
         if self.reasoning_effort == "minimal":
             kwargs["reasoning"] = {"effort": "minimal"}
@@ -374,10 +379,13 @@ class OpenAIChatService:
         user_text: str,
         instructions: str,
     ) -> dict[str, Any]:
+        self.admit_content(instructions, user_text)
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": CAPACITY.model,
             "instructions": instructions,
             "input": self._build_text_input(user_text),
+            "max_output_tokens": CAPACITY.output_reservation,
+            "truncation": CAPACITY.truncation,
         }
         kwargs.update(self._response_controls)
         if self.reasoning_effort == "minimal":

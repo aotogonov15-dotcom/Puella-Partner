@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import pytest
 
+from app.models.model_capacity import CapacityRejected, CapacityReason
 from app.services.openai_chat_service import (
     DEFAULT_MODEL,
     OPENAI_REASONING_EFFORT_ENV,
@@ -44,7 +45,7 @@ class FakeResponses:
         if self.error is not None:
             raise self.error
         return SimpleNamespace(
-            output_text=self.output_text,
+            output_text=self.output_text, status="completed", error=None, incomplete_details=None,
             usage=self.usage,
             model=self.model,
             _request_id=self.request_id,
@@ -53,7 +54,7 @@ class FakeResponses:
     def stream(self, **kwargs: Any) -> FakeStreamManager:
         self.stream_calls.append(kwargs)
         final_response = SimpleNamespace(
-            output_text=self.output_text,
+            output_text=self.output_text, status="completed", error=None, incomplete_details=None,
             usage=self.usage,
             model=self.model,
         )
@@ -181,7 +182,7 @@ def clear_experiment_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_openai_chat_service_passes_input_to_client() -> None:
     responses = FakeResponses()
-    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+    service = OpenAIChatService(client=FakeClient(responses), model_name="gpt-5-mini")
 
     service.generate_reply("今日の調子は？")
 
@@ -190,26 +191,26 @@ def test_openai_chat_service_passes_input_to_client() -> None:
 
 def test_openai_chat_service_adds_minimal_reasoning_by_default() -> None:
     responses = FakeResponses()
-    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+    service = OpenAIChatService(client=FakeClient(responses), model_name="gpt-5-mini")
 
     service.generate_reply("こんにちは")
 
     assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
-    assert "max_output_tokens" not in responses.calls[0]
+    assert responses.calls[0]["max_output_tokens"] == 32768
 
 
 def test_openai_chat_service_adds_minimal_reasoning_when_requested() -> None:
     responses = FakeResponses()
     service = OpenAIChatService(
         client=FakeClient(responses),
-        model_name="test-model",
+        model_name="gpt-5-mini",
         reasoning_effort="minimal",
     )
 
     service.generate_reply("こんにちは")
 
     assert responses.calls[0]["reasoning"] == {"effort": "minimal"}
-    assert "max_output_tokens" not in responses.calls[0]
+    assert responses.calls[0]["max_output_tokens"] == 32768
 
 
 def test_openai_chat_service_uses_minimal_reasoning_from_environment(
@@ -217,7 +218,7 @@ def test_openai_chat_service_uses_minimal_reasoning_from_environment(
 ) -> None:
     monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "minimal")
     responses = FakeResponses()
-    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+    service = OpenAIChatService(client=FakeClient(responses), model_name="gpt-5-mini")
 
     service.generate_reply("こんにちは")
 
@@ -229,12 +230,11 @@ def test_openai_chat_service_allows_default_reasoning_from_environment(
 ) -> None:
     monkeypatch.setenv(OPENAI_REASONING_EFFORT_ENV, "default")
     responses = FakeResponses()
-    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+    service = OpenAIChatService(client=FakeClient(responses), model_name="gpt-5-mini")
 
-    service.generate_reply("こんにちは")
+    with pytest.raises(CapacityRejected):
+        service.generate_reply("こんにちは")
 
-    assert "reasoning" not in responses.calls[0]
-    assert "max_output_tokens" not in responses.calls[0]
 
 
 def test_openai_chat_service_rejects_invalid_reasoning_effort(
@@ -274,16 +274,17 @@ def test_openai_chat_service_logs_default_reasoning_without_user_text(
         timer=SequenceTimer([1.0, 2.0]),
     )
 
-    service.generate_reply("SECRET_USER_MESSAGE")
+    with pytest.raises(CapacityRejected):
+        service.generate_reply("SECRET_USER_MESSAGE")
 
     output = capsys.readouterr().out
-    assert "[ChatTiming] reasoning_effort=default" in output
+    assert "[ChatTiming] api_start" not in output
     assert "SECRET_USER_MESSAGE" not in output
 
 
 def test_openai_chat_service_passes_instructions_to_client() -> None:
     responses = FakeResponses()
-    service = OpenAIChatService(client=FakeClient(responses), model_name="test-model")
+    service = OpenAIChatService(client=FakeClient(responses), model_name="gpt-5-mini")
 
     service.generate_reply("こんにちは", instructions="キャラクターとして返答する")
 
@@ -677,9 +678,10 @@ def test_openai_chat_service_uses_configured_model() -> None:
     responses = FakeResponses()
     service = OpenAIChatService(client=FakeClient(responses), model_name="custom-model")
 
-    service.generate_reply("こんにちは")
+    with pytest.raises(CapacityRejected):
+        service.generate_reply("こんにちは")
 
-    assert responses.calls[0]["model"] == "custom-model"
+    assert responses.calls == []
 
 
 def test_openai_chat_service_uses_default_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -699,9 +701,10 @@ def test_openai_chat_service_uses_model_from_environment(
     responses = FakeResponses()
     service = OpenAIChatService(client=FakeClient(responses))
 
-    service.generate_reply("こんにちは")
+    with pytest.raises(CapacityRejected):
+        service.generate_reply("こんにちは")
 
-    assert responses.calls[0]["model"] == "env-model"
+    assert responses.calls == []
 
 
 def test_openai_chat_service_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

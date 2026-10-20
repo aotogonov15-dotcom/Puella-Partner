@@ -217,8 +217,8 @@ class ChatPanel(QWidget):
 
         input_text = self.message_input.text()
         input_revision = self._input_revision
-        message = input_text.strip()
-        if not message:
+        message = input_text
+        if not message.strip():
             return
 
         message_id = self._allocate_message_id()
@@ -240,7 +240,7 @@ class ChatPanel(QWidget):
         )
         self._render_history()
         self.message_submitted.emit(submission, owner)
-        if self._input_revision == input_revision:
+        if self._input_revision == input_revision and getattr(owner, "accepted", True):
             self.message_input.clear()
 
     def set_submission_owner_capture(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.models.chat_execution import ResponseCompleteness
+
 from collections.abc import Iterator
 from threading import Thread
 from typing import Callable
@@ -50,6 +52,7 @@ class MetricsChatService:
                 total_tokens=14,
                 request_id="req_worker",
             ),
+            completeness=ResponseCompleteness.COMPLETE,
         )
 
 
@@ -78,6 +81,7 @@ class StreamingChatService:
                 api_first_delta_elapsed_seconds=0.25,
                 request_id="req_stream_worker",
             ),
+            completeness=ResponseCompleteness.COMPLETE,
         )
 
 
@@ -107,7 +111,7 @@ class HookedStreamingChatService:
         self.hook()
         if self.fail:
             raise OpenAIChatServiceError("transport closed")
-        return OpenAIChatResult("late success", ChatTimingMetrics())
+        return OpenAIChatResult("late success", ChatTimingMetrics(), completeness=ResponseCompleteness.COMPLETE)
 
 
 def test_chat_worker_emits_reply_with_timing(qapp: QApplication) -> None:

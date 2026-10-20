@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Callable
 
 from app.models.character_activation import ActivationId, ExactActivationAdmission
+from app.models.model_capacity import CAPACITY, ModelCapacity
 from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
@@ -24,6 +25,12 @@ class ActivationOwnedChatSubmission:
     activation: ActivationAttempt = field(repr=False)
     activation_id: ActivationId = field(init=False)
     character_id: str = field(init=False)
+    capacity: ModelCapacity = CAPACITY
+    _accepted: bool = field(init=False, default=False, repr=False)
+
+    @property
+    def accepted(self):
+        return self._accepted
 
     def __post_init__(self) -> None:
         if self.submission_id < 1:
@@ -42,6 +49,7 @@ class ActivationOwnedChatRequest:
 
     request_id: str
     activation: ActivationAttempt = field(repr=False)
+    capacity: ModelCapacity = CAPACITY
     activation_id: ActivationId = field(init=False)
     character_id: str = field(init=False)
     display_name: str = field(init=False)

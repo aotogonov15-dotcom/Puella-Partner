@@ -15,7 +15,7 @@ import tempfile
 from PySide6.QtCore import QLockFile, QStandardPaths
 
 from app.models.character_profile import CharacterProfile
-from app.models.chat_context import MAX_PERSONA_UTF8_BYTES
+from app.models.chat_context_v2 import MAX_PERSONA_UTF8_BYTES
 from app.services.character_profile_loader import CharacterProfileLoader
 
 

@@ -308,7 +308,7 @@ def test_each_old_terminal_path_is_collected_without_mutating_current_b(
     assert window._chat_records[a.interaction_id].result_collected
 
 
-def test_old_raw_delta_is_not_forwarded_to_current_speech_pipeline(
+def test_provisional_raw_deltas_are_not_forwarded_to_speech_pipeline(
     qapp: QApplication,
 ) -> None:
     runner = ManualExecutionRunner()
@@ -325,7 +325,7 @@ def test_old_raw_delta_is_not_forwarded_to_current_speech_pipeline(
     a.signals.raw_delta_ready.emit(a.interaction_id, "late A")
     b.signals.raw_delta_ready.emit(b.interaction_id, "current B")
 
-    assert forwarded == [(b.interaction_id, "current B")]
+    assert forwarded == []
 
 
 def test_user_cancellation_is_not_presented_as_an_error(

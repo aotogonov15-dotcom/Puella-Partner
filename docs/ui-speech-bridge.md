@@ -44,7 +44,7 @@ UIの明示受領がfalseなら同じfinal/projectionを保持して再駆動す
 
 opt-in workerは最新の `(version, cumulative_prefix)` をevent lock内で保持する。raw Qt delta signalは本文handoff証拠にしない。progressが最新prefixを再取得して**暫定**表示する。個別delta再送queueを作らず、最新版へ置換する。semantic mailboxとpreviewは別であり、worker retirement時にpreviewを解放する。
 
-bridgeのSpeechは **final-only**。initial COMMITとimmutable snapshot確定はworker/provider開始の既存必須条件のまま。Speechはさらにcoreが正式受理したfinalを待つ。streamとfinalが違ってもpreviewを成功本文へ昇格させず、UIをcanonical final全文で置換し、Speechへその全文を一回だけfeed/finishする。INCOMPLETE/INVALID/EMPTY/UNVERIFIEDやstreamだけでは発声しない。この独立bridgeの実装選択はlegacy streaming Speechを変更しない。
+bridgeのSpeechは **final-only**。initial COMMITとimmutable snapshot確定はworker/provider開始の既存必須条件のまま。Speechはさらにcoreが正式受理したfinalを待つ。streamとfinalが違ってもpreviewを成功本文へ昇格させず、UIをcanonical final全文で置換し、Speechへその全文を一回だけfeed/finishする。INCOMPLETE/INVALID/EMPTY/UNVERIFIEDやstreamだけでは発声しない。通常モードも[Long Character Prompt v2](long-character-prompt-v2.md)でfinal-only Speechへ変更した。
 
 Speech begin/feed/finishの試行責任はvoice/Qt/TTS callbackより前に予約する。begin return lossは `owns_interaction(id, exact_request)` で受理事実を観測するが、ambiguousな操作を再実行しない。feed/finish failure・return lossはinteractionを停止し、UI finalとsemantic SUCCEEDEDを維持する。cleanupは既存の冪等な取消ownerで再駆動する。二重TTS submissionで回復しない。
 

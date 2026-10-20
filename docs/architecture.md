@@ -1,5 +1,10 @@
 # Puella-Partner アーキテクチャ
 
+[Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
+が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
+新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
+phase 別再開条件は v2 文書を適用する。未 upgrade v1 の ADR-0007 Recovery は維持する。
+
 本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、C1C0 の Turn write 契約、および [ADR-0003](decisions/0003-persistence-orchestration.md) の persistence orchestration 契約を記す。承認済み設計と実装状況は分けて読む。
 
 ## 正本と矛盾の扱い
@@ -70,7 +75,7 @@ storage primitive の照合基準は `d170cbadd2fb3bbc612848f5a6f9d6baebb0d86a`�
 | storage-integrated AppClose | optional participant 実装済み。[終了契約/API](persistence-shutdown.md)、[participant](../app/services/persistence_shutdown.py)、[tests](../tests/test_persistence_shutdown.py)。注入した composition で ticket、adapter、storage close と既存 runtime barrier を合成する。default application の通常送信はlegacy pathを維持し、明示opt-in製品compositionではeditor/Qt lifetimeを含む最終barrierへ接続済み。 |
 | R2 / R3 | delete と依存 ticket 不要化／不可逆discard consent は未実装。R3のclose開始前の継続・警告、開始後の本文確認と安全な待機は[未保存本文保護](unsaved-data-protection.md)で部分実装。schema の tombstone 制約やテスト用 SQL 操作は R2 実装ではない。 |
 | 永続起動 / メインConversation / 起動先設定 | 明示`--persistent`経路で実装済み。[製品起動契約](persistent-startup.md)。既存Storage start、Binding/Activation/Input/Bridge/AppCloseを再利用し、UserSettings、home/selection、明示main create/reopen、保存履歴ページ表示、4起動先を追加。schema/migration/default persistence sendingは変更しない。 |
-| B1 / R5 | B1のvolatile本文の確認・コピーと保存状態表示は[未保存本文保護](unsaved-data-protection.md)で実装済み。marker・abandonment・recovery mutation／migration は未実装。現行 startup は残存 PENDING 等を fail closed とし、inspection-only は mutation を行わない。 |
+| B1 / R5 | B1の本文保護とADR-0007の限定Recoveryを実装済み。R5は[Long Character Prompt v2](long-character-prompt-v2.md)の隔離fixture限定1→2、耐久phase、全値比較、新規test backup cleanup、既存AppClose接続を実装。独立審査待ち。実ユーザーDBのupgradeは未承認。inspection-onlyは無変更。 |
 | C1AX | `StartResult.failure / startup_stage`で一時障害、権限、容量、DB欠落、schema/version、整合不良、復旧待ち、未知を分類。detailをparseせず、旧Store/Settingsの物理帰還後に固定DBを再検証する。[Recovery Completion](recovery-completion.md)。 |
 | Recovery Completion | ADR-0007の限定歴史的復旧、元Turn/seq/凍結command、v2順序証拠、disposition/readback/exact handoff、次回起動限定断念処理、共通file排他、30日retentionを実装。[focused/E2E/process回帰](../tests/test_recovery_completion.py)。独立審査待ち。 |
 | executor post-return receipt | [ADR-0006](decisions/0006-executor-owned-physical-return.md) の A＋D を実装済み。[実装契約](executor-post-return.md)、[backend](../app/workers/chat_delivery_executor.py)、[独立検証](../tests/test_executor_post_return_receipt.py)。専有 Qt pool、exact receipt、上限8、runner/adapter/AppClose 接続、F1/F2/F3 修正。feature branch は独立審査待ち。default persistence sending は disabled。 |
@@ -707,6 +712,8 @@ identity/format、完全な `integrity_check`、`foreign_key_check`、schema の
 C1AXのtyped failure/stageはADR-0007の後続実装に追加した。C1Bとticket coreは非READYをfail closedとし、`StartResult.detail`はparseしない。上記の一般B1 startup mutationは未実装であり、今回許可したのは検証済み凍結payloadの歴史的復旧と、明示断念済みの元PENDINGだけの次回起動中断である。C1Cのinspection-onlyは非変更照合専用のまま。限定writeは別ADR-0007の独立RECOVERY admissionに従う。
 
 ## R5 migration composition
+
+以下の一般契約の再試行条件は[限定v2のphase表](long-character-prompt-v2.md#限定-r5)で限定する。source検出だけでの再migrationは許可しない。
 
 recovery incident と migration maintenance は独立する。app-data の `conversations/maintenance/<maintenance_id>/` に、source store/backup identity、schema versions、ordered SQL/checksum、phase、検証・cleanup 状態を世代/checksum 付き manifest で保存する。`PREPARING`、`BACKUP_READY`、`COMMITTED_UNVERIFIED`、`VERIFIED_CLEANUP_PENDING`、`COMPLETE`、`MAINTENANCE_BLOCKED` を区別し、target schema version だけで通常 admission を開かない。backup は同じ maintenance owner の限定 connection で作成・検証・close し、最後の検証済み copy を retry で上書きしない。commit UNKNOWN は DB の maintenance ID/checksum を照合してから進める。
 

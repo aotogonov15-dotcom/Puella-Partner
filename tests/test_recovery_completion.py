@@ -337,7 +337,7 @@ def test_c1ax_typed_invalid_existing_database_never_bootstraps_replacement(backe
     path = env.store.storage_location
     if mutation in ("version", "schema"):
         with sqlite3.connect(path) as db:
-            db.execute("PRAGMA user_version=2" if mutation == "version" else "CREATE TABLE unauthorized(x)")
+            db.execute("PRAGMA user_version=3" if mutation == "version" else "CREATE TABLE unauthorized(x)")
     elif mutation == "header":
         path.write_bytes(b"synthetic corrupt database")
     else:

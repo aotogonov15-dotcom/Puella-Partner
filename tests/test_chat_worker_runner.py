@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.models.chat_execution import ResponseCompleteness
+
 from threading import Event
 
 from PySide6.QtCore import Qt
@@ -24,7 +26,7 @@ class BlockingChatService:
         self.started.set()
         if not self.release.wait(2.0):
             raise RuntimeError(f"test did not release {user_text}: {instructions}")
-        return OpenAIChatResult("done", ChatTimingMetrics())
+        return OpenAIChatResult("done", ChatTimingMetrics(), completeness=ResponseCompleteness.COMPLETE)
 
 
 def wait_for_runner(runner: ChatWorkerRunner) -> None:

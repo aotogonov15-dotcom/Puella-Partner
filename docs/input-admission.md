@@ -72,3 +72,6 @@ input observation は held、draft、未確定 preparation、stop/rejected-candi
 `progress_pending` はheld、preparation/frame、停止、handoffを示す。draft、未受領ack、recipient retentionだけではprogress timerを回さない。明示ackや外部状態の更新後はparticipantの `notify_progress()` で再確認を要求する。閉鎖後の拒否入力と冪等shutdownは新義務を作らず、quit callbackの再入で終了判定を永久失効させない。受理不明や機械的失敗には最大1sの再観測を使い、未保存責任を解消したと推定しない。未保存本文やdraftを正常終了で破棄・追加保存するpolicyは未承認なので、保持したままBLOCKEDになる。
 
 `tests/test_input_admission.py` は連続送信、initial/terminal保存待ち、held置換、draft更新と明示再送、入力revision、exact identity、切替/shutdown、再入、受理/prepare/handoff/release return loss、UNKNOWN、capacityとの分離を検証する。一時SQLiteの正常保存と recent-pairs context への成功predecessor反映も検証する。実OpenAI API、GPU/TTS、upstream write は使わない。
+
+
+新規送信には[Long Character Prompt v2](long-character-prompt-v2.md)の全文・model revision・期限gateを追加した。受理前のtyped容量拒否ではrequest／ticketを作らず、editor ack／既存request supersedeを行わない。既存READY／binding／Stop／AppClose条件は維持する。

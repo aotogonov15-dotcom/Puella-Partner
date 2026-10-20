@@ -1444,7 +1444,10 @@ class PersistentStartup(QObject):
                         StartupFailure.SCHEMA: "会話DBの形式が一致しません。自動修復は行いません。",
                         StartupFailure.RECOVERY_REQUIRED: "退避データの復旧確認が必要です。復旧画面で確認してください。",
                     }
-                    self._fail(messages.get(self._start_result.failure, "会話の保存先を確認できません。送信を停止し、原文を保護しています。"))
+                    message = ("会話DBのupgrade待ちです。通常送信は停止しています。限定Recovery・原文確認・安全な終了は利用できます。自動upgradeは行いません。"
+                               if self.store.phase is StoragePhase.UPGRADE_REQUIRED else
+                               messages.get(self._start_result.failure, "会話の保存先を確認できません。送信を停止し、原文を保護しています。"))
+                    self._fail(message)
                 location = self.store.storage_location
                 self.panel.location.setText("会話の保存先: " + (str(location) if location else "取得できません"))
             for job in tuple(self._jobs):

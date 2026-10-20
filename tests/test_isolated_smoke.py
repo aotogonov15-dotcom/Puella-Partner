@@ -244,19 +244,19 @@ def test_fake_transport_controls_and_unknown_consumes_slot(paths, capsys):
         raise TimeoutError("synthetic unknown result")
     client.stream = unknown
     service = OpenAIChatService(client=client, model_name="gpt-5-mini", store=False,
-        max_output_tokens=128, before_send=RequestBudget(paths).reserve)
+        max_output_tokens=32768, before_send=RequestBudget(paths).reserve)
     with pytest.raises(OpenAIChatServiceError):
         service.stream_reply_with_metrics("synthetic")
     assert consumed(paths) == 1
     client = FakeClient()
     service = OpenAIChatService(client=client, model_name="gpt-5-mini", store=False,
-        max_output_tokens=128, before_send=RequestBudget(paths).reserve)
+        max_output_tokens=32768, before_send=RequestBudget(paths).reserve)
     service.generate_reply("synthetic")
     service.stream_reply_with_metrics("synthetic")
     with pytest.raises(OpenAIChatServiceError, match="3"):
         service.stream_reply_with_metrics("synthetic")
     assert len(client.calls) == 2
-    assert all(call["store"] is False and call["max_output_tokens"] == 128 for call in client.calls)
+    assert all(call["store"] is False and call["max_output_tokens"] == 32768 for call in client.calls)
     assert all(option["max_retries"] == 0 for option in client.options)
     output = capsys.readouterr()
     assert "synthetic" not in output.out + output.err
@@ -325,7 +325,7 @@ else:
         app.exec = fail
 try:
     entry = compose_smoke if stage in ("sessions", "startup") else run_smoke
-    entry(app, paths, model="gpt-5-mini", max_output_tokens=128)
+    entry(app, paths, model="gpt-5-mini", max_output_tokens=32768)
 except ValueError:
     pass
 else:

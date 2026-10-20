@@ -7,6 +7,8 @@ JSON contains only type/version, attempt ID, canonical P, store ID and INTENT.
 
 from __future__ import annotations
 
+from app.models.conversation_initial_v2 import INITIAL_COMMAND_TYPES
+
 from concurrent.futures import Future
 from contextlib import contextmanager
 import ctypes
@@ -53,7 +55,7 @@ from app.models.turn_evidence import (
     HistoryRequirement, history_requirement, validate_initial_history, validate_turn_receipt, validate_turn_result,
     validate_turn_result_agreement,
 )
-from app.services import conversation_schema as schema
+from app.services import conversation_schema_v2 as schema
 from app.models.recovery import RecoveryAction, RecoveryResult, RecoverySubmission, StartupFailure, StartupStage
 from app.models.conversation_rename import RenameCommand, RenameResult
 
@@ -116,6 +118,7 @@ class StoragePhase(str, Enum):
     READY = "READY"
     INSPECTION = "INSPECTION"
     RECOVERY = "RECOVERY"
+    UPGRADE_REQUIRED = "UPGRADE_REQUIRED"
     FAILED = "FAILED"
     CLOSING = "CLOSING"
     CLOSED = "CLOSED"
@@ -596,7 +599,7 @@ def _identity(path: Path) -> tuple[int, int]:
         raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "target identity unavailable") from exc
 
 
-def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: bool = False) -> Admission:
+def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: bool = False, maintenance=None) -> Admission:
     """Enumerate known canonical control/store locations; unknown means blocked."""
     _reject_reparse_components(target.database)
     anchor_entries = _list(target.anchor)
@@ -629,6 +632,10 @@ def _discover(target: _Target, unrelated: Callable[[Path], bool], *, created_c: 
             raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "conversation directory ambiguous")
         contents = _list(target.conversations)
         for entry in contents:
+            if entry == target.conversations / "maintenance":
+                from app.services.schema_maintenance import classify_inventory
+                classify_inventory(target.database, request=maintenance)
+                continue
             if entry != target.database:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "recovery/journal/migration or unknown evidence")
         p_present = target.database in contents
@@ -710,7 +717,7 @@ def _read_conversation(connection: sqlite3.Connection, conversation_id: Conversa
     connection.execute("BEGIN")
     try:
         meta = connection.execute("SELECT singleton, format_tag, store_id, schema_version FROM store_meta").fetchall()
-        if meta != [(1, schema.FORMAT_TAG, store_id, 1)]:
+        if meta not in ([(1, schema.FORMAT_TAG, store_id, 1)], [(1, schema.FORMAT_TAG, store_id, 2)]):
             raise schema.StoreVerificationError("store identity changed")
         row = connection.execute(
             f"SELECT {schema._CONVERSATION_COLUMNS} FROM conversations WHERE conversation_id=?",
@@ -740,7 +747,7 @@ def _product_read(connection, job, store_id, owner_session_id):
     connection.execute("BEGIN")
     try:
         meta = connection.execute("SELECT singleton, format_tag, store_id, schema_version FROM store_meta").fetchall()
-        if meta != [(1, schema.FORMAT_TAG, store_id, 1)]:
+        if meta not in ([(1, schema.FORMAT_TAG, store_id, 1)], [(1, schema.FORMAT_TAG, store_id, 2)]):
             raise schema.StoreVerificationError("store identity changed")
         where = "character_id=?"
         parameters = (job.character_id,)
@@ -1035,7 +1042,7 @@ def _validated_turn(row: tuple[object, ...], parent: tuple[object, ...]) -> Turn
             or cid != parent[0] or type(seq) is not int or not 1 <= seq < parent[8]
             or type(user) is not str or not user or type(user_bytes) is not int
             or type(accepted) is not int or not 0 <= accepted <= 2**63 - 1
-            or policy != "recent-pairs-v1" or type(persona) is not str
+            or policy not in ("recent-pairs-v1", "recent-pairs-v2") or type(persona) is not str
             or re.fullmatch(r"[0-9a-f]{64}", persona) is None
             or (context is not None and (type(context) is not str or re.fullmatch(r"[0-9a-f]{64}", context) is None))):
         raise schema.StoreVerificationError("turn identity/domain")
@@ -1805,6 +1812,7 @@ class _StorageThread(QThread):
         self._active_job: _StorageJob | None = None
         self.commands = _OwnedCommandQueue(self)
         self._settlement_retry = Event()
+        self._maintenance_connections = []
 
     def _release_active_job(self) -> None:
         with self.commands.mutex:
@@ -1828,7 +1836,23 @@ class _StorageThread(QThread):
             exclusive.acquire()
             startup_stage = StartupStage.DISCOVERY
             anchor_identity = _identity(target.anchor)
-            state = _discover(target, owner._unrelated)
+            state = _discover(target, owner._unrelated, maintenance=owner._maintenance_request)
+            if owner._maintenance_request is not None:
+                from app.services.schema_maintenance import run as run_maintenance
+                if state is not Admission.EXISTING_STORE:
+                    raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "maintenance requires exact existing source")
+                _inspection_header(target)
+                if _read_intent(target)["store_id"] != owner._maintenance_request.store_id:
+                    raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "maintenance store mismatch")
+                def maintenance_check():
+                    exclusive.check()
+                    if owner.phase is StoragePhase.CLOSING or owner._maintenance_cancel.is_set():
+                        raise OSError("maintenance deferred for close")
+                    _discover(target, owner._unrelated, maintenance=owner._maintenance_request)
+                run_maintenance(target.database, owner._maintenance_request,
+                    connections=self._maintenance_connections, owner_check=maintenance_check,
+                    hook=owner._hook, file_call=owner._maintenance_file_call)
+                state = _discover(target, owner._unrelated)
             if owner._recovery_expected_store is not None and state is not Admission.EXISTING_STORE:
                 raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "fixed recovery requires existing database")
             stages = (state,)
@@ -1899,9 +1923,17 @@ class _StorageThread(QThread):
                 raise _AdmissionFailure(state, "conversation evidence requires recovery")
             startup_stage = StartupStage.VERIFY
             if owner._inspection_source is not None:
-                schema.verify(connection, store_id, read_only=True)
+                version = schema.verify_known(connection, store_id, read_only=True)
             else:
-                schema.verify(connection, store_id)
+                version = schema.verify_known(connection, store_id, read_only=True)
+            owner._schema_version = version
+            if state is not Admission.EXISTING_STORE and version == 2:
+                connection.execute("PRAGMA query_only=OFF")
+            if version == 1:
+                from app.services.schema_maintenance import data_digest
+                owner._maintenance_source_digest = data_digest(connection)
+            from app.services.schema_maintenance import verify_complete
+            verify_complete(connection, target.database)
             has_pending = connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is not None
             if has_pending and owner._inspection_source is None and not owner._recovery_enabled:
                 raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
@@ -1911,7 +1943,7 @@ class _StorageThread(QThread):
             identities = tuple(_identity(path) for path in (
                 target.anchor, target.app, target.conversations, target.database, target.intent))
             intent_bytes = target.intent.read_bytes()
-            if state == Admission.EXISTING_STORE and owner._inspection_source is None:
+            if state == Admission.EXISTING_STORE and owner._inspection_source is None and (version == 2 or owner._recovery_enabled):
                 owner._hook("after_existing_verification")
                 _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                 # A close failure leaves the verification connection owned by this
@@ -1924,7 +1956,7 @@ class _StorageThread(QThread):
                 connection = _connect(target, fresh=False, writable_existing=True)
                 _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
                 startup_stage = StartupStage.VERIFY
-                schema.verify(connection, store_id)
+                schema.verify_known(connection, store_id)
                 if connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() and not owner._recovery_enabled:
                     raise _AdmissionFailure(Admission.RECOVERY_REQUIRED, "startup PENDING recovery deferred", StartupFailure.RECOVERY_REQUIRED)
             _check_existing_binding(target, exclusive, identities, intent_bytes, owner._unrelated)
@@ -1933,13 +1965,14 @@ class _StorageThread(QThread):
                 closing = owner._phase == StoragePhase.CLOSING
                 if not closing:
                     owner._phase = (StoragePhase.INSPECTION if owner._inspection_source is not None
-                                    else StoragePhase.RECOVERY if owner._recovery_expected_store is not None or has_pending and owner._recovery_enabled else StoragePhase.READY)
+                                    else StoragePhase.RECOVERY if owner._recovery_expected_store is not None or has_pending and owner._recovery_enabled
+                                    else StoragePhase.UPGRADE_REQUIRED if version == 1 else StoragePhase.READY)
                     owner._store_id = store_id
             owner._start_future.set_result(StartResult(
                 Admission.RECOVERY_REQUIRED if owner._inspection_source is not None else stages[-1],
-                not closing and owner._inspection_source is None and not has_pending and owner._recovery_expected_store is None,
-                "verified residual PENDING inspection" if owner._inspection_source is not None else "verified v1",
-                stages, StartupFailure.RECOVERY_REQUIRED if has_pending else StartupFailure.NONE))
+                not closing and version == 2 and owner._inspection_source is None and not has_pending and owner._recovery_expected_store is None,
+                "verified residual PENDING inspection" if owner._inspection_source is not None else "upgrade required" if version == 1 else "verified v2",
+                stages, StartupFailure.RECOVERY_REQUIRED if has_pending else StartupFailure.VERSION if version == 1 else StartupFailure.NONE))
             while True:
                 command = self.commands.get()
                 if command is None:
@@ -2156,6 +2189,11 @@ class _StorageThread(QThread):
                                 connection.rollback()
                             connection.close()
                             connection = None
+                        for resource in tuple(self._maintenance_connections):
+                            if resource.in_transaction:
+                                resource.rollback()
+                            resource.close()
+                            self._maintenance_connections.remove(resource)
                         # SQLite settlement must precede external worker wait.
                         # The acquiring QThread keeps the native mutex until
                         # Settings' thread (including Future callbacks) returns.
@@ -2192,7 +2230,7 @@ class _StorageThread(QThread):
                 submission.entry_digest, seq, changed, initial_receipt, terminal_receipt)
         def check(db):
             try:
-                schema.verify(db, store_id, read_only=True)
+                schema.verify_known(db, store_id, read_only=True)
             finally:
                 db.execute("PRAGMA query_only=OFF")
             return compare_entry(db, entry, store_id)
@@ -2224,6 +2262,12 @@ class _StorageThread(QThread):
                     if (self._owner._phase is not StoragePhase.RECOVERY
                             or submission.shutdown_gate is not None and submission.shutdown_gate.is_set()):
                         return result("ADMISSION_CLOSED")
+                    if self._owner._schema_version == 1:
+                        from app.services.schema_maintenance import data_digest
+                        self._owner._maintenance_source_digest = data_digest(connection)
+                        self._owner._phase = StoragePhase.UPGRADE_REQUIRED
+                        self._owner._advance_obligation_generation_locked()
+                        return result("UPGRADE_REQUIRED")
                     self._owner._phase = StoragePhase.READY
                     self._owner._advance_obligation_generation_locked()
                 return result("READY")
@@ -2672,6 +2716,11 @@ class ConversationStore:
         self._unknown_rename_results = {}
         self._initial_order_evidence = {}
         self._recovery_candidates = {}
+        self._schema_version = None
+        self._maintenance_request = None
+        self._maintenance_source_digest = None
+        self._maintenance_file_call = lambda call: call()
+        self._maintenance_cancel = Event()
 
     @property
     def storage_location(self) -> Path | None:
@@ -3779,6 +3828,29 @@ class ConversationStore:
         self._recovery_expected_store = expected_store_id
         return self.start(recovery=True)
 
+    @property
+    def maintenance_source_digest(self):
+        return self._maintenance_source_digest
+
+    def start_maintenance(self, request, *, file_call=None):
+        """Explicit isolated 1→2 startup, never ordinary Startup/inspection."""
+        from app.services.schema_maintenance import MaintenanceRequest
+        if type(request) is not MaintenanceRequest or self._app_root is None:
+            raise ValueError("exact isolated maintenance request required")
+        request.validate()
+        if str(Path(self._app_root).absolute() / "conversations" / "conversations.sqlite3") != request.database:
+            raise ValueError("maintenance target mismatch")
+        with self._lock:
+            if self._phase is not StoragePhase.NOT_STARTED or self._inspection_source is not None:
+                raise RuntimeError("maintenance owner already used")
+            self._maintenance_request = request
+            self._maintenance_file_call = file_call or (lambda call: call())
+        return self.start()
+
+    def defer_maintenance(self):
+        """Monotonic shutdown veto; settlement/evidence publication still run."""
+        self._maintenance_cancel.set()
+
     def original_order_evidence(self, attempt_id):
         with self._lock:
             value = self._initial_order_evidence.get(attempt_id)
@@ -4112,7 +4184,7 @@ class ConversationStore:
         return submission
 
     def write_initial_turn(self, command: InitialTurnCommand, *, result_owner=None) -> InitialSubmission:
-        if type(command) is not InitialTurnCommand:
+        if type(command) not in INITIAL_COMMAND_TYPES:
             raise InvalidInitialCommand("invalid command type")
         attempt_id = uuid4().hex
         tracking = _TurnTracking(command.logical_identity, result_owner=result_owner)
@@ -4180,7 +4252,7 @@ class ConversationStore:
 
     def _submit_initial_turn(self, command: InitialTurnCommand,
                              attempt_id: str) -> InitialSubmission:
-        if type(command) is not InitialTurnCommand:
+        if type(command) not in INITIAL_COMMAND_TYPES:
             raise InvalidInitialCommand("command must be InitialTurnCommand")
         self._retry_pending_write_admissions()
         future: Future[InitialResult] = _InitialFuture(
@@ -4366,8 +4438,8 @@ class ConversationStore:
         # Entry into this implementation proves that no job has been accepted
         # yet. All validation/allocation below precedes the queue boundary.
         submission.acceptance_uncertain = False
-        expected = InitialTurnCommand if initial else TerminalTurnCommand
-        if type(command) is not expected:
+        expected = INITIAL_COMMAND_TYPES if initial else (TerminalTurnCommand,)
+        if type(command) not in expected:
             error = InvalidInitialCommand if initial else InvalidTerminalCommand
             raise error("invalid Turn command type")
         if prior_store is self or prior_store.phase is not StoragePhase.CLOSED:

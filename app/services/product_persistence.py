@@ -37,6 +37,7 @@ class ProductPersistence(QObject):
         ], parent=self)
         self._detached = False
         self._store_handoff = None
+        self._maintenance = None
         from app.services.unsaved_data_ux import UnsavedDataUX
         self.ux = UnsavedDataUX(self)
         from app.services.emergency_backup import EmergencyBackup
@@ -77,6 +78,68 @@ class ProductPersistence(QObject):
         for entry in tuple(getattr(self, "_settings_workers", {}).values()):
             entry["worker"].close()
 
+    def request_schema_upgrade(self, request):
+        """Explicit isolated maintenance, using existing close and Store owners."""
+        from app.services.conversation_store import StoragePhase
+        from app.services.persistence_shutdown import _CloseJob
+        request.validate()
+        if self._maintenance is not None or self.shutdown.observe().shutdown_started:
+            raise RuntimeError("maintenance/shutdown already pending")
+        if self.store.phase not in (StoragePhase.UPGRADE_REQUIRED, StoragePhase.FAILED):
+            raise RuntimeError("source is not waiting for maintenance")
+        observation = self.core.observe()
+        if (observation.unresolved_logical_tickets or observation.pending_physical_work
+                or observation.pending_handoffs or observation.pending_private_retention
+                or observation.retry_or_reconciliation_pending or self.adapter.observe_shutdown().progress_pending
+                or self.admission.protected_inputs() or not self.emergency.settled):
+            raise RuntimeError("live/held/recovery/file duties remain")
+        if self.binding.registry._requests:
+            raise RuntimeError("live exact request remains")
+        startup = getattr(self.window, "persistent_startup", None)
+        if startup is not None and startup._jobs:
+            raise RuntimeError("Startup jobs remain")
+        if (str(self.store.storage_location) != request.database
+                or self.store.store_id is not None and self.store.store_id != request.store_id):
+            raise ValueError("maintenance source mismatch")
+        self.binding.clear(expected=self.binding.navigation_identity)
+        job = self.shutdown._jobs.setdefault(self.store, _CloseJob(self.store))
+        self._maintenance = dict(request=request, source=self.store, close=job, replacement=None, done=False)
+        self.close_settings_workers()
+        self.shutdown._launch_close(job)
+        return self._maintenance
+
+    def advance_schema_maintenance(self):
+        from app.services.conversation_store import ConversationStore
+        pending = self._maintenance
+        if pending is None or pending["done"]:
+            return
+        closing = self.shutdown.observe().shutdown_started
+        replacement = pending["replacement"]
+        if replacement is None:
+            job = pending["close"]
+            self.shutdown._settle_close(job)
+            self.shutdown._retry_failed_close(job)
+            if not job.physically_returned or not pending["source"].observe().physically_closed or not self.settings_physically_closed:
+                return
+            if closing:
+                pending["done"] = True
+                return
+            source = pending["source"]
+            replacement = ConversationStore(app_root=source._app_root, unrelated_app_data=source._unrelated,
+                                            _test_hook=source._hook)
+            pending["replacement"] = replacement
+            self.core._stores.add(replacement)  # custody before launch/return loss
+            replacement.prepare_qt_resources()
+            pending["future"] = replacement.start_maintenance(pending["request"], file_call=self.emergency.maintenance_file_call)
+        future = pending.get("future", replacement._start_future)
+        if not future.done():
+            return
+        if closing or not future.result().ready:
+            pending["done"] = True
+            return
+        self.replace_closed_store(replacement)
+        pending["done"] = True
+
     @property
     def settings_physically_closed(self):
         return all(entry["worker"].physically_closed for entry in getattr(self, "_settings_workers", {}).values())
@@ -92,6 +155,8 @@ class ProductPersistence(QObject):
         return VoiceSnapshot.create(reference, voice.neutral.effective_settings())
 
     def latch_shutdown(self):
+        for store in self.core.storage_owners():
+            store.defer_maintenance()
         self.editor.latch_shutdown()
         self.bridge.latch_shutdown()
 

@@ -52,7 +52,7 @@ def run(mode, directory):
     sys.addaudithook(audit)
     app = QApplication([])
     window, close, sessions, orchestrator = compose_smoke(app, paths,
-        model="gpt-5-mini", max_output_tokens=128)
+        model="gpt-5-mini", max_output_tokens=32768)
     startup = window.persistent_startup
     settings_worker = startup.settings_worker
     store = window.conversation_binding.store
@@ -139,7 +139,7 @@ def run(mode, directory):
                     assert len(client.calls) == 2
                 assert voice_requests and playback and playback_ends
                 assert all(end.outcome == "completed" for end in playback_ends)
-                assert all(call["store"] is False and call["max_output_tokens"] == 128
+                assert all(call["store"] is False and call["max_output_tokens"] == 32768
                            and call["model"] == "gpt-5-mini" for call in client.calls)
                 assert all(option == {"max_retries": 0} for option in client.options)
                 close.request_close()

@@ -78,10 +78,12 @@ Qt標準の32,767単位で読み込み時に切り詰められないようにす
 本文が100,000 UTF-16単位を超える欄と、100,000文字を超える確認欄は自動折り返しを止め、横スクロールで
 表示する。これは表示policyであり入力・保存上限ではない。短い本文へ戻した後は折り返しを戻す。
 
-会話への投入は別の上限である。既存の`recent-pairs-v1`は、組立て後の**instructions全体16,384 UTF-8 bytes**、
-context全体65,536 unitsを要求する。fieldだけの文字数制限やサービス側model token上限とは異なる。
-今回はこのローカル投入上限を通常/永続のCharacter選択で明示し、超過した設定からの会話を拒否する。
-保存は可能でも利用できない理由を確認画面・選択時に示し、黙った切詰め、重要設定の脱落、policy緩和をしない。
+会話への投入は保存と別の上限である。新規送信は[Long Character Prompt v2](long-character-prompt-v2.md)の
+組立て後instructions全体262,144 UTF-8 bytes、context全体327,680 unitsを使う。
+既存`recent-pairs-v1`の16,384 bytes／65,536 unitsは歴史的契約として凍結する。
+確認画面・選択時にはv2上限を示す。Character JSONの8 MiB上限は変えない。
+保存が可能でも入力容量・モデル容量情報の期限等により送信できない場合は本文を保持し、理由を示す。
+全文の切詰め・要約・正規化はしない。期限失効はCharacter保存を閉じない。
 
 会話の設定経路は既存の`build_instructions()` → immutable `CharacterActivationPlan` → exact accepted request →
 （永続経路は`ChatContextSnapshot`）→ providerを維持する。既存のservice/context経路を置換しない。

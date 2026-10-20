@@ -1,5 +1,7 @@
 """ADR-0006 + AppClose F1/F2/F3: independent executor/return boundaries."""
 
+from app.models.chat_execution import ResponseCompleteness
+
 from dataclasses import replace
 from threading import Event, Thread, get_ident
 from time import monotonic
@@ -298,7 +300,7 @@ def test_real_main_window_legacy_send_waits_for_executor_cleanup(qapp, monkeypat
         accepts_new_requests = True
         def generate_reply_with_metrics(self, user_text, **kwargs):
             calls.append(user_text)
-            return OpenAIChatResult("legacy synthetic reply", ChatTimingMetrics())
+            return OpenAIChatResult("legacy synthetic reply", ChatTimingMetrics(), completeness=ResponseCompleteness.COMPLETE)
     window = make_activated_window(chat_service=Service())
     runner = window._thread_pool
     backend = runner._get_executor()
@@ -481,7 +483,7 @@ def test_qt_resource_peak_never_exceeds_reservation_capacity(qapp, capacity):
         def generate_reply_with_metrics(self, *args, **kwargs):
             self.started.set()
             assert release.wait(5)
-            return OpenAIChatResult("synthetic final", ChatTimingMetrics())
+            return OpenAIChatResult("synthetic final", ChatTimingMetrics(), completeness=ResponseCompleteness.COMPLETE)
     backend = QtDeliveryExecutor(capacity=capacity)
     runner = ChatWorkerRunner(executor=backend)
     try:

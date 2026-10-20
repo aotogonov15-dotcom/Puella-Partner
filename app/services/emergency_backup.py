@@ -7,6 +7,8 @@ import json
 from threading import Event, Lock, Thread, get_ident
 from time import monotonic
 from uuid import uuid4
+from concurrent.futures import Future
+from queue import Queue, Empty
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QMessageBox
@@ -105,6 +107,7 @@ class EmergencyBackup(QObject):
         self._due = 0
         self._jobs = []
         self._worker = None
+        self._maintenance_files = Queue()
         self._worker_job = None
         self._result = None
         self._result_capacity = False
@@ -172,6 +175,7 @@ class EmergencyBackup(QObject):
     def settled(self):
         self._thread()
         return (self._worker is None and self._pending is None and not self._jobs
+                and self._maintenance_files.empty()
                 and self._worker_job is None
                 and self._notification is None
                 and self._admission_lease is None
@@ -295,6 +299,21 @@ class EmergencyBackup(QObject):
             return
         self._driving = True
         try:
+            self.product.advance_schema_maintenance()
+            while True:
+                try:
+                    operation, future = self._maintenance_files.get_nowait()
+                except Empty:
+                    break
+                def complete(success, value, future=future):
+                    if not future.done():
+                        if success:
+                            future.set_result(value)
+                        else:
+                            from app.services.schema_maintenance import MaintenanceBlocked
+                            error = MaintenanceBlocked if value == "maintenance_evidence_mismatch" else OSError
+                            future.set_exception(error("maintenance file operation failed"))
+                self._jobs.append(("maintenance", operation, complete))
             # The file worker retains its mutex until formal Input publication.
             # This is nonblocking GUI observation, not a worker-return receipt.
             lease = self._admission_lease
@@ -417,7 +436,9 @@ class EmergencyBackup(QObject):
                     success, result = False, None
                     self._result_capacity = False
                     try:
-                        if kind == "backup":
+                        if kind == "maintenance":
+                            result = data()
+                        elif kind == "backup":
                             files = EmergencyFiles(self._files_root, publication=lambda commit: self._publish_current(data, commit))
                             files.writer_version = 2
                             result = files.publish(self.session, data[0], data[1])
@@ -502,6 +523,10 @@ class EmergencyBackup(QObject):
                             data["capacity_failed"] = self._result_capacity
                             result = tuple(data["progress"])
                     except Exception as error:
+                        if kind == "maintenance":
+                            from app.services.schema_maintenance import MaintenanceBlocked
+                            if isinstance(error, MaintenanceBlocked):
+                                result = "maintenance_evidence_mismatch"
                         import errno
                         capacity = isinstance(error, EmergencyQuotaExceeded) or isinstance(error, OSError) and (
                             error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112))
@@ -540,6 +565,16 @@ class EmergencyBackup(QObject):
                         self.status = "failed"
         finally:
             self._driving = False
+
+    def maintenance_file_call(self, operation):
+        """Store QThread rendezvous with the existing serial file worker.
+
+        The Future is published only after native file-worker return; accepted
+        jobs remain exit obligations through the existing emergency barrier.
+        """
+        future = Future()
+        self._maintenance_files.put((operation, future))
+        return future.result()
 
     @_operation
     def show_recovery(self):

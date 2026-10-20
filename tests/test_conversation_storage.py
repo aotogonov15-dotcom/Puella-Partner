@@ -15,7 +15,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QStandardPaths
 
 from app.models.conversation import ConversationId, TurnState
-from app.services import conversation_schema as schema
+from app.services import conversation_schema_v2 as schema
 from app.services import conversation_store as storage
 from app.services.conversation_store import Admission, ConversationStore, StorageClosedError, StoragePhase
 
@@ -464,7 +464,7 @@ def test_sqlite_startup_faults_leave_recovery_evidence(tmp_path: Path, monkeypat
 
 @pytest.mark.parametrize("mutation", [
     "DROP INDEX idx_turns_pending", "ALTER TABLE conversations ADD COLUMN alien TEXT",
-    "DROP TRIGGER trg_turn_tombstone_insert", "PRAGMA user_version=2",
+    "DROP TRIGGER trg_turn_tombstone_insert", "PRAGMA user_version=3",
 ])
 def test_existing_schema_drift_rejected(tmp_path: Path, mutation: str) -> None:
     app = _root(tmp_path)

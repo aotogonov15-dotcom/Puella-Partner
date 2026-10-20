@@ -16,7 +16,10 @@ from time import monotonic, time_ns
 from typing import Callable
 from uuid import uuid4
 
-from app.models.chat_context import ChatContextSnapshot, ContextValidationError, build_recent_pairs_context
+from app.models.chat_context import ChatContextSnapshot, ContextValidationError
+from app.models.chat_context_v2 import build_recent_pairs_context, MAX_PERSONA_UTF8_BYTES
+from app.models.conversation_initial_v2 import InitialTurnCommandV2
+from app.models.model_capacity import CapacityRejected, admit_content
 from app.models.conversation import Conversation, ConversationId, ConversationState, Turn, TurnId, TurnState
 from app.models.conversation_create import AttemptDurability as D, WriteStage
 from app.models.conversation_initial import (
@@ -275,13 +278,14 @@ class TurnPersistenceOwner:
             gate = self._store.observe()
             if self._closed or not gate.write_admission_open or gate.store_id is None:
                 raise PersistenceAdmissionClosed("new durable preparation is closed")
-            if request_owner is None or type(instructions) is not str or len(instructions.encode("utf-8")) > 16384:
+            if request_owner is None or type(instructions) is not str or len(instructions.encode("utf-8")) > MAX_PERSONA_UTF8_BYTES:
                 raise ValueError("accepted owner/persona is invalid")
+            admit_content(instructions, user_text, model=getattr(getattr(request_owner, "capacity", None), "model", "gpt-5-mini"))
             turn_id = TurnId(uuid4().hex)
-            command = InitialTurnCommand(
+            command = InitialTurnCommandV2(
                 gate.store_id, conversation_id, character_id, turn_id,
                 self._utc() if accepted_at_us is None else accepted_at_us,
-                user_text, len(user_text.encode("utf-8")), "recent-pairs-v1",
+                user_text, len(user_text.encode("utf-8")), "recent-pairs-v2",
                 sha256(instructions.encode("utf-8")).hexdigest())
             command.validate()
             # The injected clock may close admission before any responsibility
@@ -1251,6 +1255,11 @@ class TurnPersistenceOwner:
                 current_turn=Turn(command.turn_id, command.conversation_id, history.turn_seq, TurnState.PENDING),
                 current_user_text=command.user_text, instructions=record.data.instructions,
                 conversation_revision=history.snapshot_revision, persisted_turns=history.prior_turns)
+        except CapacityRejected:
+            # Original initial COMMIT still owns terminal persistence. This is
+            # ordinary preparation rejection, never contradictory evidence.
+            self._claim(record, TurnState.REJECTED, "preparation_failed")
+            return
         except ContextValidationError as exc:
             record.evidence_mismatch = True
             record.block = PersistenceBlock.EVIDENCE_MISMATCH

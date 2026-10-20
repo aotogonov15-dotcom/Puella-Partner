@@ -208,6 +208,7 @@ class PersistenceChatExecution:
     handle: ChatWorkerExecutionHandle | None = None
     stop_cause: StopCause | None = None
     preparation_failure: P | None = None
+    capacity_rejection: object = None
     dispatch_attempted: bool = False
     dispatch_returned: bool = False
     retired: bool = False
@@ -573,6 +574,15 @@ class PersistenceChatExecutionAdapter:
             execution.entry_coordinating = True
             try:
                 if self._known_stop(execution):
+                    return False
+                from app.models.model_capacity import CapacityRejected
+                try:
+                    if hasattr(self.service, "validate_capacity"):
+                        self.service.validate_capacity(execution.request.capacity)
+                except CapacityRejected as exc:
+                    execution.capacity_rejection = exc.reason
+                    execution.preparation_failure = P.PREPARATION_FAILED
+                    self.owner.reject_preparation(execution.ticket, execution.preparation_failure)
                     return False
 
                 def evidence_commit(runtime_commit):

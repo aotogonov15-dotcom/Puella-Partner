@@ -24,7 +24,7 @@ PowerShellの例:
 $env:OPENAI_API_KEY="sk-..."
 ```
 
-モデルは環境変数`OPENAI_MODEL`で変更できます。未設定時は`gpt-5-mini`を使用します。
+新規送信は exact `gpt-5-mini` の text-only Responses に対応します。`OPENAI_MODEL`未設定時も同じモデルです。未対応IDへの変更は拒否し、fallbackしません。容量情報の期限と更新手順は[長文Prompt v2](docs/long-character-prompt-v2.md)を参照してください。
 
 ```powershell
 $env:OPENAI_MODEL="gpt-5-mini"
@@ -52,7 +52,7 @@ Phase C以降の音声product設定は、キャラクター側の`voice_profile_
 
 既存のinline `voice`は移行期間中だけ互換入力として読み込み、runtime-onlyの一時VoiceProfileへ変換します。新規設定では`voice_profile_id`を使用してください。起動時のUIはキャラクター未選択です。メニューから選択するとCharacterSessionManagerが設定を解決し、activation orchestratorが選択を確定します。
 
-起動だけではTTS preloadやworker起動は行いません。音声キャラクターを選んだ場合に限り、選択されたactivationのSession準備からTTS Runtimeを開始します。メニューの「テキストのみ」を選べば、静的設定に音声があってもSessionやRuntimeを作らずChatを利用できます。OpenAI Responses APIのraw streaming deltaはlosslessに文章chunkへ分割され、既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）を基準に、最大2 chunk先まで順次TTSへdispatchします。このため、完成したchunkはOpenAIのfinal replyを待たずに音声生成・再生を開始できます。final replyとstream本文の差がouter whitespace以外にある場合、画面にはfinal replyを表示したまま、そのinteractionの未完了TTSと再生だけを停止します。
+起動だけではTTS preloadやworker起動は行いません。音声キャラクターを選んだ場合に限り、選択されたactivationのSession準備からTTS Runtimeを開始します。メニューの「テキストのみ」を選べば、静的設定に音声があってもSessionやRuntimeを作らずChatを利用できます。OpenAI Responses APIのstreaming deltaは暫定表示です。providerのcompleted・完成本文とexact requestの最終受理を確認した後、canonical final全文を一度だけSpeechへ渡します。通常・永続モードともfinal前には音声生成を開始しません。既定の12 / 60 / 100文字（最小 / soft上限 / hard上限）のchunk分割と最大2 chunk先までのTTS dispatchは、完成確認後の本文に適用します。deltaとfinalが異なる場合もfinalだけを発声対象にします。
 
 新しいユーザー入力は前のinteractionの生成待ち・再生待ち・再生中audioを対象指定で中断し、新しいinteractionへ切り替えます。アプリ終了時はchat、TTS、再生の新規受付を閉じ、各ownerが保有する処理と音声sourceの解放を待って安全に終了します。音声Session準備に失敗した場合はREADYへ進まず、メニューから再選択できます。参照音声はproject root基準の相対pathで指定し、private assetは`assets/private/`へ配置してください。
 
@@ -125,7 +125,7 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 日本語に対応し、保存確認後に一覧と現在会話へ反映します。同名はIDで区別します。
 通常起動・明示永続起動の両方で、ホームまたはキャラクター選択画面から[Characterの作成・編集](docs/character-creation-editing.md)ができます。
 名前だけでも作成でき、4段階の確認後に明示保存します。長文の詳細プロンプトは原文を保持し、編集は同じCharacter IDで保存します。
-ユーザーJSONは同梱設定に優先し、会話DBの既定OFFは維持します。保存容量8 MiBと会話への投入上限16,384 UTF-8 bytesは別です。
+ユーザーJSONは同梱設定に優先し、会話DBの既定OFFは維持します。保存容量8 MiBと新規会話のinstructions投入上限262,144 UTF-8 bytesは別です。
 製品の接続状況、Runtime安定性の検証、通常起動の永続化へ進む残条件は[製品準備状況](docs/product-readiness.md)を参照してください。
 
 ```powershell

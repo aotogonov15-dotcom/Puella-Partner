@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QWidget, QPushButton
 from shiboken6 import isValid
 
 from app.models.character_activation import ActivationId, FailedSnapshot
@@ -201,6 +201,10 @@ class MainWindow(QMainWindow):
         self.send_button = self.chat_panel.send_button
 
         self._build_ui()
+        self._capacity_recheck = QPushButton("容量情報を再確認", self)
+        self._capacity_recheck.clicked.connect(self.reconfirm_model_capacity)
+        self.statusBar().addPermanentWidget(self._capacity_recheck)
+        self._capacity_recheck.hide()
         self._connect_signals()
         if persistence_sending:
             from app.services.product_persistence import ProductPersistence
@@ -768,6 +772,17 @@ class MainWindow(QMainWindow):
             or not self._chat_request_registry.can_accept(activation)
         ):
             return None
+        from app.models.model_capacity import CapacityRejected, admit_content
+        try:
+            admission = getattr(self._chat_service, "admit_content", None)
+            if admission is not None:
+                admission(activation.plan.instructions, submission.user_text)
+            else:
+                admit_content(activation.plan.instructions, submission.user_text,
+                              model=getattr(self._chat_service, "model_name", "gpt-5-mini"))
+        except (CapacityRejected, ValueError) as exc:
+            self.show_capacity_rejection(getattr(exc, "reason", None))
+            return None
         latest = self._latest_chat_submission
         # ChatPanel allocates this immutable order before its first document
         # write. It orders submissions within the activation; it is not a
@@ -808,6 +823,14 @@ class MainWindow(QMainWindow):
         ):
             return
 
+        from app.models.model_capacity import CapacityRejected
+        try:
+            if hasattr(self._chat_service, "validate_capacity"):
+                self._chat_service.validate_capacity(submission_owner.capacity)
+        except CapacityRejected as exc:
+            self.show_capacity_rejection(exc.reason)
+            return
+
         begin_generation = submission_owner.submission_id
         interaction_id = uuid4().hex
         ownership = self._chat_request_registry.accept(
@@ -817,9 +840,19 @@ class MainWindow(QMainWindow):
         if ownership is None:
             self._refresh_chat_panel_state()
             return
+        previous_begin_generation = self._chat_begin_generation
         self._chat_begin_generation = begin_generation
         previous = self._current_chat_record()
         started_at = self._timer()
+        try:
+            if hasattr(self._chat_service, "validate_capacity"):
+                self._chat_service.validate_capacity(ownership.capacity)
+        except CapacityRejected as exc:
+            self._chat_request_registry.release(ownership)
+            if self._chat_begin_generation == begin_generation and self._current_chat_record() is previous:
+                self._chat_begin_generation = previous_begin_generation
+            self.show_capacity_rejection(exc.reason)
+            return
         if (
             self._latest_chat_submission is not submission_owner
             or submission_owner.submission_id != submission.submission_id
@@ -840,6 +873,7 @@ class MainWindow(QMainWindow):
             request_started_at=started_at,
         )
         self._chat_records[interaction_id] = record
+        object.__setattr__(submission_owner, "_accepted", True)
         self._set_current_chat_record(record)
         self._current_chat_was_cancelled = False
         log_chat_timing(
@@ -878,6 +912,7 @@ class MainWindow(QMainWindow):
             provider_start_authorized=lambda owned=record.ownership: (
                 self._chat_provider_start_authorized(owned)
             ),
+            model_capacity=record.ownership.capacity,
         )
         record.worker = worker
         self._chat_worker = worker
@@ -885,6 +920,32 @@ class MainWindow(QMainWindow):
         self._connect_chat_worker(record)
         self._admit_or_wait(record)
         self._refresh_chat_panel_state()
+
+    def show_capacity_rejection(self, reason):
+        from app.models.model_capacity import CAPACITY, CapacityReason
+        self.last_capacity_rejection = reason
+        if reason is CapacityReason.EXPIRED:
+            message = ("モデル容量情報の確認期限が切れたため、新規送信を停止しています。"
+                       "管理されたアプリ更新を適用してください。保存・履歴閲覧・復旧・停止・終了は利用できます。")
+        elif reason is CapacityReason.CLOCK:
+            message = "OSの時刻を確認・補正し、容量情報を再確認してください。入力は保持しています。"
+        else:
+            message = f"新規送信を受け付けられません（{getattr(reason, 'value', 'invalid_content')}）。入力は保持しています。"
+        self.statusBar().showMessage(f"{message} 確認日 {CAPACITY.checked_at}／期限 {CAPACITY.expires_at}／{CAPACITY.revision}（アプリ 0.1.0）")
+        self._capacity_recheck.show()
+
+    def reconfirm_model_capacity(self):
+        from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK, CapacityRejected
+        try:
+            clock = getattr(self._chat_service, "capacity_clock", CAPACITY_CLOCK)
+            clock.reconfirm(CAPACITY, model=getattr(self._chat_service, "model_name", CAPACITY.model))
+            if hasattr(self._chat_service, "validate_capacity"):
+                self._chat_service.validate_capacity(CAPACITY)
+        except CapacityRejected as exc:
+            self.show_capacity_rejection(exc.reason)
+            return
+        self._capacity_recheck.hide()
+        self.statusBar().showMessage("容量情報と時刻を再確認しました。明示的な送信で再開してください。")
 
     def _connect_chat_worker(self, record: _ChatInteractionRecord) -> None:
         worker = record.worker
@@ -998,8 +1059,7 @@ class MainWindow(QMainWindow):
             or record.logical_terminal is not None
         ):
             return
-        if self._speech_pipeline is not None:
-            self._speech_pipeline.feed_delta(interaction_id, raw_delta)
+        # Provisional deltas are display-only. Speech receives canonical final.
 
     def _on_partial_reply_ready(
         self,
@@ -1072,6 +1132,10 @@ class MainWindow(QMainWindow):
                     user_submitted_at=record.request_started_at,
                 )
             else:
+                self._speech_pipeline.feed_delta(interaction_id, reply)
+                if not self._owns_current_ui(record) or not self._speech_request_authorized(record):
+                    self._try_reclaim_chat_record(record)
+                    return
                 self._speech_pipeline.finish_interaction(interaction_id, reply)
         if not self._owns_current_ui(record):
             self._try_reclaim_chat_record(record)
