@@ -20,6 +20,7 @@ from app.models.chat_submission import ChatSubmission
 from app.models.conversation import TurnState
 from app.models.persistence import LogicalOutcome, Materialization, StopCause
 from app.services.character_activation_coordinator import ActivationAttempt
+from app.services.openai_chat_service import OpenAIChatServiceError
 from app.services.conversation_binding import (
     ConversationBindingOwner, ConversationRequestBinding, ConversationSelection,
 )
@@ -400,6 +401,12 @@ class InputAdmissionOwner:
                               model=getattr(service, "model_name", "gpt-5-mini"))
         except CapacityRejected as exc:
             return InputReason(exc.reason.value)
+        except OpenAIChatServiceError:
+            # A proven pre-admission provider refusal (including the isolated
+            # trial quota) is rejection, not an uncertain submitted operation.
+            # Publish the normal receipt so the editor retains text without
+            # an unresolvable acknowledgement duty at AppClose.
+            return InputReason.NOT_READY
         return None
 
     @contextmanager

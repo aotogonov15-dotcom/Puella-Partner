@@ -121,7 +121,7 @@ def compose_and_close(app, paths, **kwargs):
     QTimer.singleShot(15000, app, lambda: os._exit(93))
     return result
 launcher.compose_smoke = compose_and_close
-assert launcher.main(['--root',sys.argv[1],'--fake','--model','synthetic-model','--max-output-tokens','37']) == 0
+assert launcher.main(['--root',sys.argv[1],'--fake','--model','gpt-5-mini','--max-output-tokens','32768']) == 0
 assert len(observed) == 1 and observed[0].qt_disposed
 from PySide6.QtWidgets import QApplication
 app = QApplication.instance()

@@ -182,7 +182,9 @@ class SmokePaths:
         check_path(path)
         return path
 
-    def prepare(self):
+    def prepare(self, *, identity=None):
+        if identity is not None and (type(identity) is not str or re.fullmatch("[0-9a-f]{32}", identity) is None):
+            raise IsolationError("explicit identity must be 32 lowercase hex characters")
         # constructorで得た実体表記を使用する。利用前の静的path交換も再検査。
         # handle相対のatomic IOではなく、この検査後の敵対的交換は防げない。
         if _canonical_directory(self.root) != self.root:
@@ -197,13 +199,15 @@ class SmokePaths:
             if not self.budget.is_file():
                 raise IsolationError("missing durable budget; no reset")
             self.identity = marker["id"]
+            if identity is not None and self.identity != identity:
+                raise IsolationError("explicit identity mismatch")
             return self
         self.root.mkdir(parents=True, exist_ok=True)
         check_path(self.root)
         for path in (self.characters, self.voices, self.assets, self.wav, self.temp,
                      self.cwd, self.logs, self.cache):
             path.mkdir()
-        self.identity = uuid4().hex
+        self.identity = identity if identity is not None else uuid4().hex
         from app.smoke.budget import RequestBudget
         RequestBudget.initialize(self)
         character = dict(character_id="smoke-test", display_name="Smoke Test",

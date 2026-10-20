@@ -16,7 +16,7 @@ def configure_environment(paths):
     tempfile.tempdir = str(paths.temp)
 
 
-def compose_smoke(app, paths, *, model, max_output_tokens):
+def compose_smoke(app, paths, *, model, max_output_tokens, trial_service=None):
     from app.main import compose_persistent_application
     from app.services.conversation_store import ConversationStore
     from app.services.openai_chat_service import OpenAIChatService
@@ -33,8 +33,7 @@ def compose_smoke(app, paths, *, model, max_output_tokens):
         raise ValueError("smoke requires the current text Responses capacity contract")
     catalogue, voices = load_catalogue(paths)
     launch = worker_launch(paths)
-    client = FakeClient()
-    service = OpenAIChatService(client=client, model_name=model, store=False,
+    service = trial_service or OpenAIChatService(client=FakeClient(), model_name=model, store=False,
         max_output_tokens=max_output_tokens, before_send=RequestBudget(paths).reserve,
         reasoning_effort="minimal")
     # Runtime construction also stays in the existing composition custody:

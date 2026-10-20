@@ -41,6 +41,11 @@ panel描画も既存世代/Navigation effectを検証し、同期再入後の旧
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
 
+[Current v2限定LLM試験の準備基盤](bounded-real-llm-trial-preparation.md)は同じSmoke paths/
+RequestBudgetと製品compositionを使い、明示初期化・固定plan・耐久3送信・exact Turn重複拒否を
+追加する。現版はoffline Fakeだけで、実API解除経路はない。生成予約を維持した範囲内で
+試験wire出力上限を固定し、資格情報・費用・モデル提供確認は後続の明示承認を必要とする。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

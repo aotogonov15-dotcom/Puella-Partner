@@ -111,6 +111,10 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 [隔離Smoke Launcher](docs/isolated-smoke.md)を追加した。`--fake`、`--root`、
 `--model`、`--max-output-tokens`を明示する。実Smokeは独立レビューと別承認まで無効。
 
+[Current v2の限定LLM試験準備](docs/bounded-real-llm-trial-preparation.md)は、明示root/試験IDと
+永続3送信予算を検証するoffline専用Launcher。50,000文字・履歴継続・Fake Speechを確認でき、
+実API通信を有効にするflagはありません。
+
 [Stage B モデルロード接続](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
 公開cacheと独立load-only診断です。既定はFake。実backendの接続/計測はFake検証済みとし、
 実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。
