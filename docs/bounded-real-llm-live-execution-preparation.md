@@ -85,10 +85,15 @@ client/credentialを扱うのは既存workerの同じ呼出しframeであり、�
 別に持つ。実経路では選択一致するexact leaseを要求する。実値をrequest/INI/SQLite/台帳/ログへ
 保存しない。reprはredactし、leaseの参照をrelease、SDKに渡す一時参照もfinallyで解放する。
 
-所有順序は既存worker→stream/client close→lease release→worker帰還→既存executorの
-外側post-return receipt→既存AppClose barrier。constructor失敗時は作成済みHTTP clientをcloseし、
-成功/例外/Stop/AppCloseでもfinallyでleaseを解放する。source/constructor/cleanup例外の表示chainに
-秘密を出さない。release失敗は新規admissionを閉じる。
+所有順序は既存worker→stream/client closeの正常帰還確認→lease release→worker帰還→既存executorの
+外側post-return receipt→既存AppClose barrier。HTTP/SDK objectはconstructorの副作用前に既存transportの
+exact attemptへ保持し、部分構築時もtransportへの責任を残す。close例外・return loss・lease解放失敗では
+attempt/資源/lease/消費証拠を保持し、新規admissionを閉じる。ContextVarのresetは所有権解消ではない。
+既存adapterのpending_cleanupとgenerationを通じてAppCloseへ合成し、worker帰還/registry retirementを
+client回収の証拠にしない。httpxのis_closedはtransport closeより先に立つため証拠に採用しない。
+不明なcloseの再実行・自動回復・再送・枠返却は追加しない。正常な遅延close帰還だけがlease解放へ進む。
+未完cleanupでも完成応答/保存済みterminalと既決Stop/AppClose winnerは置換しない。
+source/constructor/cleanup例外の表示chainに秘密を出さない。詳細は[cleanup修正記録](bounded-real-llm-cleanup-ownership-correction.md)。
 SDK内部コピー、非表示`__context__`、任意debug dump、Python文字列の完全zeroizationは保証しない。
 SDK closeのOS資源解放は実通信では未検証である。
 

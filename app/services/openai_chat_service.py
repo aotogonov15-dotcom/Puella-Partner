@@ -116,6 +116,10 @@ class OpenAIChatService:
 
         self._accepts_new_requests = False
 
+    def observe_client_cleanup(self) -> tuple[int, int]:
+        """Body-free pending owned-client duties and their monotonic generation."""
+        return 0, 0
+
     def _raise_if_admission_closed(self) -> None:
         if not self._accepts_new_requests:
             raise OpenAIChatServiceCancelled()

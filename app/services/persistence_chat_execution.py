@@ -1415,6 +1415,10 @@ class PersistenceChatExecutionAdapter:
         with self._observation_lock:
             active = tuple(e for e in self._executions.values() if not e.retired)
             executors = self.runner.observe_executor_shutdown()
+            # A returned worker/retired registry entry does not prove that its
+            # provider's owned HTTP resources were physically reclaimed.
+            clients, client_generation = (self.service.observe_client_cleanup()
+                if isinstance(self.service, OpenAIChatService) else (0, 0))
             return ChatExecutionShutdownObservation(
                 self._shutdown and self._gate.closed,
                 sum(e.ticket is None or e.preparation_phase in
@@ -1431,9 +1435,9 @@ class PersistenceChatExecutionAdapter:
                     or (e.handle is not None and e.handle.invocation_continuation_pending) for e in active),
                 sum(len(e.worker.pending_semantic_events()) if e.worker is not None else 0 for e in active),
                 sum(not e.notified or e.notifying for e in active),
-                sum(not e.physical_returned for e in active),
+                sum(not e.physical_returned for e in active) + clients,
                 len(active),
-                self._observation_generation,
+                self._observation_generation + client_generation,
                 sum(o.pending_deliveries for o in executors),
                 sum(o.pending_handoffs for o in executors),
                 sum(o.pending_cleanup for o in executors),

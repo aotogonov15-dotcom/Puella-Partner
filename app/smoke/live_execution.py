@@ -351,8 +351,8 @@ class ProductExecutionObserver:
 class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
     """Sealed real adapter on the existing OpenAIChatService execution stack.
 
-    No extra worker or lifetime owner. Each invocation owns its lease until the
-    inherited service has closed stream/client and returned. Only a test source
+    No extra worker or lifetime owner. This service retains exact attempts and
+    leases until owned resource cleanup is confirmed. Only a test source
     override may call _acquire_execution with a fixed Dummy source + HTTP Mock.
     """
     def __init__(self, contract, authorization, budget, credential_source, observe, *, clock=None):
@@ -367,8 +367,15 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         self._budget_lock = Lock()
         self._known_consumed = len(budget.inspect_trial())
         self._budget_blocked = False
+        # ContextVar is only the invocation cursor. This existing service owns
+        # exact attempts beyond worker return, including failed construction.
+        self._attempt_lock = Lock()
+        self._pending_attempts = {}
+        self._cleanup_generation = 0
 
     def admit_content(self, instructions, user):
+        if not self.accepts_new_requests:
+            raise OpenAIChatServiceError("前の処理の終了を確認できません。入力を保持します。")
         result = super().admit_content(instructions, user)
         with self._budget_lock:
             if self._budget_blocked or self._known_consumed >= 3:
@@ -426,7 +433,6 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             self._known_consumed = max(self._known_consumed, proof.slot)
         state["proof"] = proof
         self._validate_entry()
-        http = client = None
         try:
             if type(auth) is OfflineExecutionAuthorization:
                 lease = source.acquire(OfflineConsumptionEvidence(request,
@@ -442,28 +448,99 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             self._validate_entry()  # Stop/close/selection/expiry changed in acquire.
             wire = self.contract.binding.wire
             from openai import OpenAI
-            http = httpx.Client(**wire.http_options(), **(
-                dict(transport=mock_transport) if mock_transport is not None else {}))
-            client = OpenAI(api_key=key, admin_api_key="", organization="",
+            # Retain each object BEFORE __init__ can acquire resources or
+            # synchronously reenter AppClose. Explicit transport ownership also
+            # covers HTTP construction failing before it publishes _transport.
+            transport = mock_transport
+            if transport is None:
+                transport = self._construct_owned(state, "transport", httpx.HTTPTransport, trust_env=False)
+            else:
+                state["transport"] = transport
+            http = self._construct_owned(state, "http", httpx.Client,
+                                         transport=transport, **wire.http_options())
+            client = self._construct_owned(state, "client", OpenAI, api_key=key, admin_api_key="", organization="",
                 project=selection.project_id, webhook_secret="", http_client=http, **wire.sdk_options())
-            state["client"] = client
             self._validate_entry()  # Constructor may synchronously reenter owners.
             return client, True
         except BaseException as error:
             # Constructor exceptions can contain a secret. Cleanup below has no
             # provider message in logs/traceback; cancellation type is preserved.
-            if client is not None:
-                self._close_client(client)
-            elif http is not None:
-                try:
-                    http.close()
-                except BaseException:
-                    pass
+            self._cleanup_client_attempt(state)
             if isinstance(error, OpenAIChatServiceCancelled):
                 raise OpenAIChatServiceCancelled(timing=error.timing) from None
             raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
         finally:
             key = None
+
+    @staticmethod
+    def _construct_owned(state, name, factory, **options):
+        if isinstance(factory, type):
+            resource = factory.__new__(factory)
+            state[name] = resource
+            factory.__init__(resource, **options)
+        else:
+            # Offline fault probes may replace an SDK constructor with a
+            # function. Its supplied HTTP/transport already belongs to state.
+            resource = factory(**options)
+            state[name] = resource
+        state[name + "_ready"] = True
+        return resource
+
+    def observe_client_cleanup(self):
+        with self._attempt_lock:
+            return len(self._pending_attempts), self._cleanup_generation
+
+    def _close_client(self, client):
+        state = self._attempt.get()
+        if state is None or state.get("client") is not client:
+            self.close_admission()
+            return
+        self._cleanup_client_attempt(state)
+
+    def _cleanup_client_attempt(self, state):
+        with self._attempt_lock:
+            if (self._pending_attempts.get(id(state)) is not state
+                    or state.get("cleanup_started")):
+                return  # duplicate/reentrant notification is not another close
+            state["cleanup_started"] = True
+            self._cleanup_generation += 1
+        try:
+            if state.get("client_ready"):
+                state["client"].close()
+            elif state.get("http_ready"):
+                state["http"].close()
+            elif "transport" in state:
+                state["transport"].close()
+            # A normal synchronous close return is required. is_closed is set
+            # BEFORE transport.close by httpx and cannot prove physical cleanup.
+            state["client_cleanup_confirmed"] = True
+        except BaseException:
+            # Keep exact objects/lease/proof. Do not mask provider success, its
+            # durable terminal, cancellation or an already-decided Stop winner.
+            self.close_admission()
+        finally:
+            with self._attempt_lock:
+                self._cleanup_generation += 1
+
+    def _finish_client_attempt(self, state):
+        self._cleanup_client_attempt(state)
+        if not state.get("client_cleanup_confirmed"):
+            return
+        with self._attempt_lock:
+            if state.get("release_started"):
+                return
+            state["release_started"] = True
+        try:
+            lease = state.get("lease")
+            if lease is not None:
+                lease.release()
+        except BaseException:
+            self.close_admission()
+            return  # lease release return loss is also unresolved ownership
+        with self._attempt_lock:
+            self._pending_attempts.pop(id(state))
+            self._cleanup_generation += 1
+            state.clear()
 
     def _validate_entry(self):
         self._raise_if_admission_closed()
@@ -488,19 +565,17 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
 
     def stream_snapshot_with_metrics(self, snapshot, **kwargs):
         state = dict(entered=False, cancelled=kwargs.get("is_cancelled") or (lambda: False))
+        with self._attempt_lock:
+            if self._pending_attempts:
+                raise OpenAIChatServiceError("前の処理の終了を確認できません。入力を保持します。")
+            self._pending_attempts[id(state)] = state
+            self._cleanup_generation += 1
         token = self._attempt.set(state)
         try:
             return super().stream_snapshot_with_metrics(snapshot, **kwargs)
         finally:
-            # OpenAIChatService closes owned client on all post-acquire paths;
-            # the constructor-failure path above closes it before returning.
-            lease = state.pop("lease", None)
             try:
-                if lease is not None:
-                    lease.release()
-            except BaseException:
-                self.close_admission()
-                raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+                self._finish_client_attempt(state)
             finally:
-                state.clear()
+                # Reset only the frame cursor, never the unresolved owner.
                 self._attempt.reset(token)
