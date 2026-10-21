@@ -81,10 +81,17 @@ if __name__ == "__main__":
         path_type = TrialPaths
         if marker.get("transport") == "sealed-real-responses-v1":
             from app.smoke.live_execution import PreparedRealTrialPaths
+            from app.smoke.scoped_activation import require_scoped_conditions
+            from app.smoke.live_execution import _require_real_issuance
+            _require_real_issuance()
+            scope = require_scoped_conditions()
             path_type = PreparedRealTrialPaths
-        paths = path_type(sys.argv[1], trial_id=sys.argv[2], model="gpt-5-mini", max_output_tokens=int(sys.argv[3]))
+        options = dict(scope=scope) if path_type is not TrialPaths else {}
+        paths = path_type(sys.argv[1], trial_id=sys.argv[2], model=marker["model"],
+                          max_output_tokens=int(sys.argv[3]), **options)
+        environment = paths.environment()
         os.environ.clear()
-        os.environ.update(paths.environment())
+        os.environ.update(environment)
         import tempfile
         tempfile.tempdir = str(paths.temp)
         finish(paths)

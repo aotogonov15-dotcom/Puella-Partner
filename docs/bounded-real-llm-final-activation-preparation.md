@@ -5,6 +5,10 @@
 今回の成果は、既存コードの残存差分の確定、オフライン検証、有効化前の条件・手順の明文化である。
 実認可発行・実資格情報取得・実SDK通信経路の実行は許可しない。
 
+後続の[Scoped Activation Wiring](bounded-real-llm-scoped-activation-wiring.md)では、Astra Final Auditが
+実試験前に必要とした限定bootstrap・承認条件固定・credential identity照合の接続を追加した。
+以下の「今回offline追加なし」はこの文書作成時のscopeを指す。実APIは引き続き未承認である。
+
 ## 残存差分の判定
 
 既存の[設計入口](architecture.md)、[Trial](bounded-real-llm-trial-preparation.md)、

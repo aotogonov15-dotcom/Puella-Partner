@@ -8,14 +8,15 @@ import httpx
 
 import app.smoke.trial as trial
 import bounded_trial_probe as probe
-from app.smoke.live_execution import ExecutionGate, ExecutionIssuer, ProductExecutionObserver, PreparedLiveExecutionTransport
+from app.smoke.live_execution import ExecutionGate, ExecutionIssuer, PreparedLiveExecutionTransport
+from app.smoke.scoped_activation import _compose_execution
+from app.smoke.paths import load_catalogue
 from test_bounded_live_admission import contract
 from test_bounded_live_execution import ExecutionSdkProbe
 from test_bounded_responses_transport import sse
 
 
 def run(mode, root, trial_id):
-    compose = trial.compose_trial
     holders, histories, expected = [], [], []
 
     def factory(paths):
@@ -38,19 +39,17 @@ def run(mode, root, trial_id):
         holders.append(provider)
         return provider
 
-    trial.BoundedTrialService = factory
-
     def observed(app, paths):
-        graph = compose(app, paths)
-        provider = holders[0]
-        expected.append(graph[0].character_profiles[0].build_instructions())
+        paths.reopen()
+        provider = factory(paths)
+        expected.append(load_catalogue(paths)[0][0][0].build_instructions())
         provider.conditions = contract(provider.transport_binding, expected[0])
         provider._admission_contract = provider.conditions
         issuer = ExecutionIssuer(provider.budget)
         auth = (issuer.load_offline(provider.conditions) if mode == "resume"
                 else issuer.issue_offline(provider.conditions))
         provider._execution_gate = ExecutionGate(auth, provider.budget, clock=provider.admission_clock)
-        provider._observe = ProductExecutionObserver(graph[0].persistence_product.adapter)
+        graph = _compose_execution(app, paths, provider)
         if mode == "execution-denied":
             def denied():
                 return PreparedLiveExecutionTransport._acquire_client(provider)

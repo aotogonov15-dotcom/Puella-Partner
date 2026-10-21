@@ -1,0 +1,188 @@
+"""Scoped composition preparation. No approved conditions or credential source.
+
+The source pin below is deliberately empty and is not populated from CLI, INI,
+environment or trial files. The two live_execution source seals also stay shut.
+"""
+
+from dataclasses import asdict, dataclass, fields
+from hashlib import sha256
+from hmac import compare_digest
+import re
+
+from app.models.model_capacity import CAPACITY
+from app.smoke.live_admission import CredentialSelection, LiveAdmissionContract
+from app.smoke.responses_transport import (
+    ResponsesTransportError, ResponsesWirePlan, TransportFailure, TrialTransportBinding,
+)
+
+
+def _deny():
+    raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedTrialConditions:
+    """Explicit proposal, never approval. Fresh Store IDs come from registration.
+
+    credential_sha256 must eventually be enrolled from an independently approved
+    source/project/key association. A self-declared project name is not evidence.
+    No actual credential digest is supplied or enrolled by this preparation.
+    """
+    trial_id: str
+    root: str
+    authorization_id: str
+    instructions_sha256: str
+    credentials: CredentialSelection
+    credential_sha256: str
+    conditions_revision: str
+    not_before: str
+    expires_at: str
+    wire: ResponsesWirePlan
+    api: str
+    request_format: str
+    max_requests: int
+
+    def __post_init__(self):
+        if (type(self.wire) is not ResponsesWirePlan
+                or type(self.credentials) is not CredentialSelection
+                or self.api != "responses" or self.request_format != "text-only-responses"
+                or type(self.max_requests) is not int or self.max_requests != 3
+                or type(self.credential_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", self.credential_sha256) is None):
+            _deny()
+        self.credentials.__post_init__()
+        # Reuse the existing structural/expiry/wire checks, without IO or grants.
+        self.contract_for("unregistered", "smoke-test", "unregistered")
+
+    @classmethod
+    def from_record(cls, record):
+        """Strict parsing: omitted wire fields never inherit Mock/default values."""
+        if type(record) is not dict or set(record) != {f.name for f in fields(cls)}:
+            _deny()
+        wire, credentials = record["wire"], record["credentials"]
+        if (type(wire) is not dict or set(wire) != {f.name for f in fields(ResponsesWirePlan)}
+                or type(credentials) is not dict
+                or set(credentials) != {f.name for f in fields(CredentialSelection)}):
+            _deny()
+        return cls(**{**record, "wire": ResponsesWirePlan(**wire),
+                      "credentials": CredentialSelection(**credentials)})
+
+    def contract_for(self, store_id, character_id, conversation_id):
+        return LiveAdmissionContract(self.authorization_id,
+            TrialTransportBinding(self.trial_id, self.root, store_id, character_id, conversation_id, self.wire),
+            self.instructions_sha256, self.credentials, self.conditions_revision, self.not_before, self.expires_at)
+
+    def validate_contract(self, contract):
+        if type(contract) is not LiveAdmissionContract:
+            _deny()
+        bound = contract.binding
+        if (bound.character_id != "smoke-test"
+                or contract != self.contract_for(bound.store_id, bound.character_id, bound.conversation_id)):
+            _deny()
+        contract.__post_init__()
+
+    def verify_credential(self, selection, value):
+        if (type(selection) is not CredentialSelection or selection != self.credentials
+                or type(value) is not str or not value
+                or not compare_digest(sha256(value.encode("utf-8")).hexdigest(), self.credential_sha256)):
+            _deny()
+
+
+# Must only change in a separately approved/reviewed activation source diff.
+# Neither a candidate object nor a serialized copy can set this pin.
+_APPROVED_SCOPE: ScopedTrialConditions | None = None
+
+
+def require_scoped_conditions():
+    if type(_APPROVED_SCOPE) is not ScopedTrialConditions:
+        _deny()  # Before inspecting arguments, source properties or any filesystem.
+    _APPROVED_SCOPE.__post_init__()
+    return _APPROVED_SCOPE
+
+
+def require_scoped_contract(contract):
+    scope = require_scoped_conditions()
+    scope.validate_contract(contract)
+    return scope
+
+
+def require_scoped_paths(paths):
+    scope = require_scoped_conditions()
+    from app.smoke.live_execution import PreparedRealTrialPaths
+    if (type(paths) is not PreparedRealTrialPaths or paths.scope != scope
+            or paths.identity != scope.trial_id or str(paths.root) != scope.root
+            or paths.contract.get("scoped_conditions") != asdict(scope)):
+        _deny()
+    return scope
+
+
+def scoped_paths():
+    """Select only the source-pinned real domain. Does not initialize or issue."""
+    scope = require_scoped_conditions()
+    from app.smoke.live_execution import PreparedRealTrialPaths
+    paths = PreparedRealTrialPaths(scope.root, trial_id=scope.trial_id, model=scope.wire.model,
+                                  max_output_tokens=scope.wire.max_output_tokens, scope=scope)
+    require_scoped_paths(paths)
+    return paths
+
+
+def initialize_scoped_trial():
+    from app.smoke.live_execution import _require_real_issuance
+    _require_real_issuance()  # Before paths, registry, real slots or Store creation.
+    return scoped_paths().initialize()
+
+
+def scoped_contract(paths):
+    scope = require_scoped_paths(paths)
+    registration = paths.authority().registration()
+    contract = scope.contract_for(*(registration[k] for k in
+        ("store_id", "character_id", "conversation_id")))
+    scope.validate_contract(contract)
+    return contract
+
+
+def issue_scoped_trial():
+    """One-shot issuance is separate from bootstrap and from restart/load."""
+    from app.smoke.budget import RequestBudget
+    from app.smoke.live_execution import ExecutionIssuer, _require_real_issuance
+    _require_real_issuance()
+    paths = scoped_paths().reopen()
+    return ExecutionIssuer(RequestBudget(paths)).issue_real(scoped_contract(paths))
+
+
+def _compose_execution(app, paths, service):
+    """Shared existing composition; the provider entry remains independently sealed."""
+    from scripts.isolated_smoke import compose_smoke
+    from app.smoke.live_execution import ProductExecutionObserver
+    graph = compose_smoke(app, paths, model=service.contract.binding.wire.model,
+        max_output_tokens=CAPACITY.output_reservation, trial_service=service)
+    try:
+        service._observe = ProductExecutionObserver(graph[0].persistence_product.adapter)
+    except BaseException:
+        # The graph already owns Store/runtime resources. Keep factory failure
+        # on the same custody/AppClose path if observer attachment fails.
+        if not graph[0].product_composition.qt_disposed:
+            graph[0].product_composition.abort_factory()
+        raise
+    return graph
+
+
+def compose_scoped_trial(app, credential_source):
+    """Dedicated process restart: exact source pin -> registered root -> load only.
+
+    No automatic issuance, generic OpenAI path, source selection or retry. The
+    dedicated process must configure paths.environment() before Qt composition.
+    """
+    from app.smoke.budget import RequestBudget
+    from app.smoke.live_execution import (
+        ExecutionIssuer, PreparedLiveExecutionTransport, ScopedCredentialAdapter, _require_real_entry,
+    )
+    _require_real_entry()
+    paths = scoped_paths().reopen()
+    contract = scoped_contract(paths)
+    if (type(credential_source) is not ScopedCredentialAdapter
+            or credential_source.selection != contract.credentials):
+        _deny()
+    authorization = ExecutionIssuer(RequestBudget(paths)).load_real(contract)
+    service = PreparedLiveExecutionTransport(contract, authorization, RequestBudget(paths), credential_source, _deny)
+    return _compose_execution(app, paths, service)

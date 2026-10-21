@@ -36,6 +36,7 @@ def _deny():
 
 def _require_real_issuance():
     # No bool, env, file, callback or user-supplied approval object can pass.
+    # Future activation must ALSO populate the exact scoped source pin.
     _deny()
 
 
@@ -54,19 +55,31 @@ class PreparedRealAuthority(OfflineAuthority):
 
     def begin(self):
         _require_real_issuance()
+        from app.smoke.scoped_activation import require_scoped_paths
+        require_scoped_paths(self.paths)
         return super().begin()
 
     def reserve(self, *args):
         _require_real_entry()
+        from app.smoke.scoped_activation import require_scoped_paths
+        require_scoped_paths(self.paths)
         return super().reserve(*args)
 
 
 class PreparedRealTrialPaths(TrialPaths):
-    """No Launcher selects this domain; initialize fails before any writes."""
-    def __init__(self, *args, **kwargs):
+    """Scoped source composition only; initialize is sealed before any writes."""
+    def __init__(self, *args, scope=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.scope = scope
         self.contract.update(authorization_id="real-prepared:" + self.identity,
                              transport="sealed-real-responses-v1")
+        if scope is not None:
+            from app.smoke.scoped_activation import ScopedTrialConditions
+            if (type(scope) is not ScopedTrialConditions or scope.trial_id != self.identity
+                    or scope.root != str(self.root) or scope.wire.model != self.contract["model"]
+                    or scope.wire.max_output_tokens != self.contract["max_output_tokens"]):
+                _deny()
+            self.contract["scoped_conditions"] = asdict(scope)
 
     def authority(self):
         return PreparedRealAuthority(self)
@@ -123,10 +136,14 @@ class ExecutionIssuer:
 
     def issue_real(self, contract):
         _require_real_issuance()
+        from app.smoke.scoped_activation import require_scoped_contract
+        require_scoped_contract(contract)
         return self._issue(contract, RealExecutionAuthorization)
 
     def load_real(self, contract):
         _require_real_entry()
+        from app.smoke.scoped_activation import require_scoped_contract
+        require_scoped_contract(contract)
         return self._load(contract, RealExecutionAuthorization)
 
     def issue_offline(self, contract):
@@ -139,6 +156,8 @@ class ExecutionIssuer:
         paths = self.budget.paths
         if grant_type is RealExecutionAuthorization:
             _require_real_issuance()
+            from app.smoke.scoped_activation import require_scoped_paths
+            require_scoped_paths(paths)
             if type(paths) is not PreparedRealTrialPaths:
                 _deny()
         elif grant_type is not OfflineExecutionAuthorization or type(paths) is not TrialPaths:
@@ -150,6 +169,9 @@ class ExecutionIssuer:
             _deny()
         contract.__post_init__()
         self.clock.validate(contract)
+        if type(self.budget.paths) is PreparedRealTrialPaths:
+            from app.smoke.scoped_activation import require_scoped_contract
+            require_scoped_contract(contract)
         bound, paths = contract.binding, self.budget.paths
         expected_kind = REAL_LEDGER_KIND if type(paths) is PreparedRealTrialPaths else KIND
         if (registration["kind"] != expected_kind or registration["real_api_authorized"] is not False
@@ -280,7 +302,7 @@ class ExecutionGate:
 
 
 class SelectedCredentialSource(Protocol):
-    """Future approved source; no environment/file/key-store adapter is supplied.
+    """Future approved source; scoped adapter has no concrete acquisition source.
 
     Selection is nonsecret metadata. acquire returns a short-lived selected
     lease only after validation AND durable spend. Never log either object.
@@ -291,23 +313,69 @@ class SelectedCredentialSource(Protocol):
 
 
 class SelectedCredentialLease:
-    __slots__ = ("selection", "_value")
+    __slots__ = ("selection", "_value", "_populate", "_scope")
 
     def __init__(self, selection, value):
         if type(selection) is not CredentialSelection or type(value) is not str or not value:
             _deny()
         self.selection, self._value = selection, value
+        self._populate = self._scope = None
+
+    @classmethod
+    def _deferred(cls, scope, populate):
+        lease = cls.__new__(cls)
+        lease.selection, lease._value = scope.credentials, None
+        lease._scope, lease._populate = scope, populate
+        return lease
 
     def __repr__(self):
         return "<SelectedCredentialLease redacted>"
 
     def for_sdk(self):
+        if self._populate is not None:
+            scope = self._scope
+            populate, self._populate = self._populate, None  # Never retry acquisition.
+            value = populate()
+            if self._scope is not scope:
+                _deny()  # A reentrant release must never resurrect the value.
+            self._value = value
+        if self._scope is not None:
+            self._scope.verify_credential(self.selection, self._value)
         if self._value is None:
             _deny()
         return self._value
 
     def release(self):
         self._value = None  # Reference release, not a claim of string zeroization.
+        self._populate = self._scope = None
+
+
+class ScopedCredentialAdapter:
+    """SelectedCredentialSource adapter, with no concrete key acquisition source.
+
+    The separately approved callback returns a value in memory only. Acquisition
+    is deferred until the exact lease belongs to the transport attempt, so a
+    mismatch/exception cannot orphan its lease or replace cleanup ownership.
+    """
+    def __init__(self, selection, acquire_value):
+        if type(selection) is not CredentialSelection or not callable(acquire_value):
+            _deny()
+        self.selection, self._acquire_value = selection, acquire_value
+
+    def __repr__(self):
+        return "<ScopedCredentialAdapter redacted>"
+
+    def acquire(self, proof):
+        _require_real_entry()  # Even direct callback use is sealed.
+        from app.smoke.scoped_activation import require_scoped_contract
+        if (type(proof) is not ExecutionSpend
+                or type(proof.authorization) is not RealExecutionAuthorization
+                or proof.authorization.contract != proof.request.contract):
+            _deny()
+        scope = require_scoped_contract(proof.request.contract)
+        if self.selection != scope.credentials:
+            _deny()
+        return SelectedCredentialLease._deferred(scope, lambda: self._acquire_value(proof))
 
 
 class ProductExecutionObserver:
@@ -410,8 +478,11 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         # Validate authority before looking at even the credential selection.
         if type(auth) is RealExecutionAuthorization:
             _require_real_entry()
+            from app.smoke.scoped_activation import require_scoped_contract
+            require_scoped_contract(self.contract)
             self._execution_gate.issuer.load_real(self.contract)
-            if mock_transport is not None or type(self._observe) is not ProductExecutionObserver:
+            if (mock_transport is not None or type(self._observe) is not ProductExecutionObserver
+                    or type(source) is not ScopedCredentialAdapter):
                 _deny()
         elif (type(auth) is not OfflineExecutionAuthorization
                 or type(mock_transport) is not httpx.MockTransport
