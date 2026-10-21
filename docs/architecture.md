@@ -98,6 +98,11 @@ Project ID入力とignored outputsへの未承認候補保存だけを追加す�
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。
 実identity登録と二つのseal解除は後続承認のまま。既存台帳・cleanup・終了ownerは変更しない。
 
+[Credential Enrollment Preparation](bounded-real-llm-credential-enrollment-preparation.md)は、取得済み値と
+完全条件から既存scopeをメモリ内だけで組み立てる純粋な準備処理を追加する。実getter・CLI・保存・
+source pin設定へ接続せず、正式登録/再起動pin供給/二つのseal変更は別途レビュー・承認を要する。
+認可・耐久3枠・Transport・cleanup/AppClose ownerと保存先は変更しない。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

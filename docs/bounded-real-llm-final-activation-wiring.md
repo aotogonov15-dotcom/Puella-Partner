@@ -1,5 +1,9 @@
 # Current v2 — Live Trial Final Activation Wiring
 
+後続2026-10-22の [Credential Enrollment Preparation](bounded-real-llm-credential-enrollment-preparation.md)で、
+取得済み値から未認可scopeを組み立てる純粋関数と本人操作の契約を追加した。
+実取得・正式登録・再起動時pin供給の最終接続は未実装・別承認で、二つのsealは閉鎖のまま。
+
 後続2026-10-22の [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md) で、
 offline pin比較を `require_scoped_conditions` に追加した。完全source scopeがなければ候補も読まず拒否。
 実identity登録方式と二つのseal解除は別承認。下記の追加実装不要は2026-10-21時点の判断である。

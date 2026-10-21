@@ -1,5 +1,9 @@
 # Current v2 — Live Trial Local Identity Preparation
 
+後続2026-10-22の [Credential Enrollment Preparation](bounded-real-llm-credential-enrollment-preparation.md)に
+credential identity/digestの準備と将来の本人操作を記す。既存Project候補は変更せず、
+実キー取得・digest登録・source pin設定を通常CLIから有効にする接続は追加していない。
+
 後続2026-10-22の [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md) では、
 完全source scopeが独立して存在する場合だけ、既存readerによる候補とoffline pinの比較も要求する。
 候補からsource scopeは自動設定しない。下記の読取り元・未接続の説明は本工程時点の履歴である。
