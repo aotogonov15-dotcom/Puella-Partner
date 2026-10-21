@@ -67,6 +67,10 @@ source sealで拒否し、実キー取得adapterと通常起動への有効化�
 recognized発行artifactにも厳密な構造/identity照合を要求し、partial/未知記録では停止する。
 実API試験は独立レビューと条件・資格情報取得元・有効化・実行への別途明示承認まで未認可である。
 
+[Final Activation準備](bounded-real-llm-final-activation-preparation.md)は既存offline接続を再利用し、
+追加製品コードが不要である根拠と、将来の限定bootstrap・承認済み資格情報取得元・二つのsource sealの
+有効化差分、承認条件・実行時手順を区分する。現commitの実認可・実entry拒否は維持する。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。
