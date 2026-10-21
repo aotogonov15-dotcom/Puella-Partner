@@ -84,6 +84,10 @@ recognized発行artifactにも厳密な構造/identity照合を要求し、parti
 関数ごとの根拠、実identity登録方法の未承認部分、費用前提、承認後の2＋1実行手順を確定する。
 製品コードの重複実装・実pin設定・seal解除は行わず、実API限定試験は別途承認と独立レビューを要する。
 
+[Local Identity Preparation](bounded-real-llm-local-identity-preparation.md)は、ユーザー自身による非表示の
+Project ID入力とignored outputsへの未承認候補保存だけを追加する。既存issuer/台帳/transportは
+候補を読み込まず、完全pin未設定・二つのseal閉鎖を維持する。実入力操作はMock検証から分離する。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

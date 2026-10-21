@@ -123,7 +123,14 @@ API framing、料金/tier、税/為替、並行利用、Project 課金制御、�
 5. exact Stop と正常 AppClose を確認する。terminal 保存、client/HTTP/lease/Store/Settings/worker/
    executor/Qt の帰還を確認してから、別 PID で同じ登録・認可・残枠を load する。
 6. 履歴2の3送信目を実施し、同一 Store/Conversation、3件消費、4回目の provider 拒否と draft 保持、
-   final-only Speech、terminal 保存と正常 AppClose/物理帰還を確認する。
+   final-only Speech と terminal 保存を確認する。保持した draft は試験担当者が内容を確認し、
+   自分の合成・未送信 draft を明示的に取り下げる。既存の
+   `tests/bounded_trial_probe.py` の resume 手順は、保持を assert した後に
+   `window.message_input.clear()` でその合成 draft を取り下げている。
+   実施時も担当者自身の明示操作で入力欄を空にし、draft/held/未保存本文と既存保存責任の
+   解消を確認してから正常 AppClose/物理帰還へ進む。draft を保持する場合は既存の
+   [未保存本文保護](unsaved-data-protection.md)に従い、解消するまで終了を待つ。
+   拒否や close を契機に暗黙破棄しない。受理済み Turn の保存責任を取下げで消さない。
 
 COMMIT UNKNOWN、発行/消費 return loss、kill、pending publication、登録不一致、期限切れ、
 close/release 不明では停止する。再発行・枠返却・root 巻戻し・自動 retry・再送・不明 close の再実行をしない。
