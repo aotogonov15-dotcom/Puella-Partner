@@ -93,6 +93,11 @@ Project ID入力とignored outputsへの未承認候補保存だけを追加す�
 一致を純粋に照合する。候補ファイルは不変、永続先は追加せず、issuer/bootstrapへの自動loadもない。
 正式な完全pinは未設定で、二つのseal・実キー未取得・実API未認可を維持する。
 
+[Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
+型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
+既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。
+実identity登録と二つのseal解除は後続承認のまま。既存台帳・cleanup・終了ownerは変更しない。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

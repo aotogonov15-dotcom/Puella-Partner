@@ -1,5 +1,9 @@
 # Current v2 — Live Trial Final Activation Wiring
 
+後続2026-10-22の [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md) で、
+offline pin比較を `require_scoped_conditions` に追加した。完全source scopeがなければ候補も読まず拒否。
+実identity登録方式と二つのseal解除は別承認。下記の追加実装不要は2026-10-21時点の判断である。
+
 2026-10-21 JST。調査対象は `427954ec6e9cbfe7b7a5cfe0e8d22383fb32b69a`。
 **Final Activation Wiring Prepared / Independent Review Pending / Real API Not Authorized**。
 

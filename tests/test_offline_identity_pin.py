@@ -168,10 +168,9 @@ def test_validating_pin_does_not_verify_credentials_or_access_real_boundaries(mo
     monkeypatch.setattr(live, "ExecutionIssuer", boundary)
     pin.validate_contract(scope, scope.contract_for("s", "smoke-test", "c"))
     boundary.assert_not_called()
-    # No runtime module imports this offline helper, so comparison is never an
-    # automatic candidate load or a replacement for the sealed source pin.
-    for module in (live, scoped):
-        assert "offline_identity_pin" not in inspect.getsource(module)
+    # Only the existing source scope validator connects the comparison. The
+    # issuer still cannot import/load a candidate or replace the source pin.
+    assert "offline_identity_pin" not in inspect.getsource(live)
 
 
 def test_incomplete_pin_and_records_cannot_be_a_complete_scope():

@@ -1,5 +1,9 @@
 # Current v2 — Live Trial Offline Identity Pinning
 
+後続2026-10-22の [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md) で、
+完全source scopeの型検査後だけ本helperを追加の拒否条件として接続した。
+下記の未接続説明は本工程時点の履歴。source scope未設定と二つのseal閉鎖は維持する。
+
 2026-10-22 JST。対象は非秘密条件のオフライン固定と既存契約との照合。
 **Offline Identity Pinning Complete / Independent Review Pending / Real API Not Authorized**。
 オフライン非秘密identity固定は READY。完全な実認可pinと実API実証は

@@ -1,5 +1,9 @@
 # Current v2 — Live Trial Local Identity Preparation
 
+後続2026-10-22の [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md) では、
+完全source scopeが独立して存在する場合だけ、既存readerによる候補とoffline pinの比較も要求する。
+候補からsource scopeは自動設定しない。下記の読取り元・未接続の説明は本工程時点の履歴である。
+
 2026-10-21 JST。ローカル入力の実装と合成IDによる検証だけが対象。
 **Local Identity Preparation Complete / Independent Review Pending / Real API Not Authorized**。
 

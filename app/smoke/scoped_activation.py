@@ -7,6 +7,7 @@ User source adapter can open either of the live_execution source seals.
 from dataclasses import asdict, dataclass, field, fields
 from hashlib import sha256
 from hmac import compare_digest
+from pathlib import Path
 import re
 
 from app.models.model_capacity import CAPACITY
@@ -146,7 +147,15 @@ def require_scoped_conditions():
     if type(_APPROVED_SCOPE) is not ScopedTrialConditions:
         _deny()  # Before inspecting arguments, source properties or any filesystem.
     _APPROVED_SCOPE.__post_init__()
-    APPROVED_CONFIGURATION.validate_scope(_APPROVED_SCOPE)
+    # This read is an additional restriction on an independently source-pinned
+    # complete scope, never a candidate loader that can populate/approve it.
+    # Keep the import local: the offline helper reuses these contract types.
+    from app.smoke.local_identity_candidate import CandidateError
+    from app.smoke.offline_identity_pin import OfflinePinError, read_offline_pin
+    try:
+        read_offline_pin(Path(__file__).resolve().parents[2]).validate_scope(_APPROVED_SCOPE)
+    except (CandidateError, OfflinePinError):
+        raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
     return _APPROVED_SCOPE
 
 

@@ -93,7 +93,7 @@ def test_missing_real_identity_fields_cannot_inherit_candidate_defaults():
             scoped.ScopedTrialConditions.from_record({**record, "credentials": {**record["credentials"], name: ""}})
 
 
-def test_even_matching_candidate_pin_cannot_open_seals_or_access_user_key(monkeypatch):
+def test_even_matching_candidate_pin_cannot_open_seals_or_access_user_key(monkeypatch, tmp_path):
     import openai
     import httpx
     from app.smoke import live_execution as live
@@ -105,7 +105,11 @@ def test_even_matching_candidate_pin_cannot_open_seals_or_access_user_key(monkey
     monkeypatch.setattr(httpx, "HTTPTransport", calls)
     monkeypatch.setenv("PUELLA_REAL_API_AUTHORIZED", "1")
     monkeypatch.setenv("PUELLA_TRIAL_TIMEOUT", "60")
-    assert scoped.require_scoped_conditions() == candidate_scope()
+    # Old proposals lack the offline revision/24h/registered-candidate match.
+    # A complete-looking synthetic source object no longer skips that check.
+    monkeypatch.setattr(scoped, "__file__", str(tmp_path / "app/smoke/scoped_activation.py"))
+    with pytest.raises(ResponsesTransportError):
+        scoped.require_scoped_conditions()
     for call in (live._require_real_entry, live._require_real_issuance,
                  scoped.initialize_scoped_trial, scoped.issue_scoped_trial, selected_credential_source):
         with pytest.raises(ResponsesTransportError):
