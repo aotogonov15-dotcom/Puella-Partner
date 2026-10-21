@@ -80,6 +80,10 @@ recognized発行artifactにも厳密な構造/identity照合を要求し、parti
 60秒などの不変候補とWindows User環境変数adapterを追加した。実identity pinは未設定、二つのsealは
 閉鎖を維持する。実キー未アクセスのMockだけで検証し、実認可/実通信の許可は発行しない。
 
+[Final Activation Wiring](bounded-real-llm-final-activation-wiring.md)は上記の既存接続を再利用し、
+関数ごとの根拠、実identity登録方法の未承認部分、費用前提、承認後の2＋1実行手順を確定する。
+製品コードの重複実装・実pin設定・seal解除は行わず、実API限定試験は別途承認と独立レビューを要する。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

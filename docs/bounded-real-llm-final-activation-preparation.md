@@ -1,5 +1,10 @@
 # Current v2 — Live Trial Final Activation Preparation
 
+現時点の接続判断と承認後の具体的手順は後続の
+[Final Activation Wiring](bounded-real-llm-final-activation-wiring.md)を参照する。
+既存offline接続を再利用し、実identityの登録方法・完全pin・二つのsealの限定変更は後続承認対象。
+本書の準備時点UNKNOWNは履歴であり、wire4096/60等の確定条件とは分ける。
+
 後続の[Approved Configuration Wiring](bounded-real-llm-approved-configuration-wiring.md)で、wire上限
 4,096 tokens、timeout 60秒、Windows User取得元、USD 1計画目標等を候補として固定した。
 以下の該当UNKNOWNは準備時点の履歴である。実Project/credential identity・digest・試験/root/認可ID・
