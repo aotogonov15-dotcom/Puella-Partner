@@ -16,7 +16,7 @@ from test_bounded_live_execution import ExecutionSdkProbe
 from test_bounded_responses_transport import sse
 
 
-def run(mode, root, trial_id):
+def run(mode, root, trial_id, *, wire=None):
     holders, histories, expected = [], [], []
 
     def factory(paths):
@@ -28,6 +28,7 @@ def run(mode, root, trial_id):
             assert str(request.url) == provider.contract.binding.wire.endpoint
             assert body["model"] == "gpt-5-mini" and body["max_output_tokens"] == 4096
             assert body["store"] is False and body["truncation"] == "disabled"
+            assert provider.closed_clients[-1].timeout == provider.contract.binding.wire.timeout_seconds
             assert request.headers["openai-project"] == provider.contract.credentials.project_id
             assert len(provider.budget.inspect_trial()) == provider.evidence[-1].slot
             assert provider.leases[-1].released is False
@@ -35,7 +36,7 @@ def run(mode, root, trial_id):
             histories.append((len(body["input"]) - 1) // 2)
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                 content=sse(delta="これは発声しない未完成delta。", final="合成の完成応答です。"))
-        provider = ExecutionSdkProbe(paths, handler, issue=False)
+        provider = ExecutionSdkProbe(paths, handler, issue=False, wire=wire)
         holders.append(provider)
         return provider
 
@@ -64,6 +65,7 @@ def run(mode, root, trial_id):
     assert all(lease.released for lease in provider.leases)
     facts = json.loads((root / "diagnostics" / f"bounded-{product_mode}.json").read_text())
     facts.update(offline_execution=True, sdk_mock=True, exact_product_observer=True,
+                 wire_timeout_seconds=provider.contract.binding.wire.timeout_seconds,
                  request_history=histories, leases_released=len(provider.leases), clients_closed=len(provider.closed_clients))
     with (root / "diagnostics" / f"execution-{mode}.json").open("x", encoding="utf-8") as file:
         json.dump(facts, file)

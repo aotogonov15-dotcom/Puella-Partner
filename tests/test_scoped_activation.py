@@ -32,7 +32,9 @@ def proposal(root="C:/unapproved-synthetic-only/trial"):
             capacity_revision="gpt-5-mini-text-responses-20261020-r1",
             capacity_expires_at="2026-11-19T00:00:00Z", reasoning_effort="minimal",
             truncation="disabled", store=False, sdk_retry=0),
-        api="responses", request_format="text-only-responses", max_requests=3)
+        api="responses", request_format="text-only-responses", max_requests=3,
+        configuration_revision=scoped.APPROVED_CONFIGURATION.revision,
+        credential_source=scoped.WINDOWS_USER_SOURCE)
 
 
 def test_explicit_complete_conditions_and_request_without_mock_defaults():

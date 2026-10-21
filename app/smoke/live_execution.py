@@ -2,7 +2,7 @@
 
 The two real permission functions are source seals, not configuration switches.
 They must remain closed until a separately approved, reviewed activation change.
-No key lookup implementation, CLI live flag or new execution owner lives here.
+No CLI live flag or new execution owner lives here.
 """
 
 from contextvars import ContextVar
@@ -302,7 +302,7 @@ class ExecutionGate:
 
 
 class SelectedCredentialSource(Protocol):
-    """Future approved source; scoped adapter has no concrete acquisition source.
+    """Selected source metadata is distinct from the acquired secret value.
 
     Selection is nonsecret metadata. acquire returns a short-lived selected
     lease only after validation AND durable spend. Never log either object.
@@ -313,19 +313,21 @@ class SelectedCredentialSource(Protocol):
 
 
 class SelectedCredentialLease:
-    __slots__ = ("selection", "_value", "_populate", "_scope")
+    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource")
 
     def __init__(self, selection, value):
         if type(selection) is not CredentialSelection or type(value) is not str or not value:
             _deny()
         self.selection, self._value = selection, value
         self._populate = self._scope = None
+        self._source_resource = None
 
     @classmethod
     def _deferred(cls, scope, populate):
         lease = cls.__new__(cls)
         lease.selection, lease._value = scope.credentials, None
         lease._scope, lease._populate = scope, populate
+        lease._source_resource = None
         return lease
 
     def __repr__(self):
@@ -335,7 +337,14 @@ class SelectedCredentialLease:
         if self._populate is not None:
             scope = self._scope
             populate, self._populate = self._populate, None  # Never retry acquisition.
-            value = populate()
+            try:
+                value = populate()
+            except OpenAIChatServiceCancelled as error:
+                raise OpenAIChatServiceCancelled(timing=error.timing) from None
+            except BaseException:
+                # Accessor exceptions can contain the secret. Never retry or
+                # expose their message through even direct lease use.
+                raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
             if self._scope is not scope:
                 _deny()  # A reentrant release must never resurrect the value.
             self._value = value
@@ -346,21 +355,43 @@ class SelectedCredentialLease:
         return self._value
 
     def release(self):
+        self._close_source_resource()
         self._value = None  # Reference release, not a claim of string zeroization.
         self._populate = self._scope = None
 
+    def _retain_source_resource(self, resource, close):
+        # The transport already owns this exact lease. Source handles therefore
+        # use its existing attempt/AppClose custody, without another owner.
+        if self._source_resource is not None or not callable(close):
+            _deny()
+        self._source_resource = [resource, close, False]
+
+    def _close_source_resource(self):
+        held = self._source_resource
+        if held is None:
+            return
+        if held[2]:
+            _deny()  # Unknown close is never retried or inferred from disposal.
+        held[2] = True
+        try:
+            held[1](held[0])
+        except BaseException:
+            raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+        self._source_resource = None
+
 
 class ScopedCredentialAdapter:
-    """SelectedCredentialSource adapter, with no concrete key acquisition source.
+    """Source-selected adapter. It does not itself grant acquisition permission.
 
-    The separately approved callback returns a value in memory only. Acquisition
-    is deferred until the exact lease belongs to the transport attempt, so a
+    The callback takes (proof, owned lease) and returns only in memory.
+    Acquisition is deferred until the exact lease belongs to the transport attempt, so a
     mismatch/exception cannot orphan its lease or replace cleanup ownership.
     """
-    def __init__(self, selection, acquire_value):
+    def __init__(self, selection, acquire_value, *, source_id=None):
         if type(selection) is not CredentialSelection or not callable(acquire_value):
             _deny()
         self.selection, self._acquire_value = selection, acquire_value
+        self.source_id = source_id
 
     def __repr__(self):
         return "<ScopedCredentialAdapter redacted>"
@@ -373,9 +404,11 @@ class ScopedCredentialAdapter:
                 or proof.authorization.contract != proof.request.contract):
             _deny()
         scope = require_scoped_contract(proof.request.contract)
-        if self.selection != scope.credentials:
+        if self.selection != scope.credentials or self.source_id != scope.credential_source:
             _deny()
-        return SelectedCredentialLease._deferred(scope, lambda: self._acquire_value(proof))
+        lease = SelectedCredentialLease._deferred(scope, None)
+        lease._populate = lambda: self._acquire_value(proof, lease)
+        return lease
 
 
 class ProductExecutionObserver:
@@ -479,10 +512,11 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         if type(auth) is RealExecutionAuthorization:
             _require_real_entry()
             from app.smoke.scoped_activation import require_scoped_contract
-            require_scoped_contract(self.contract)
+            scope = require_scoped_contract(self.contract)
             self._execution_gate.issuer.load_real(self.contract)
             if (mock_transport is not None or type(self._observe) is not ProductExecutionObserver
-                    or type(source) is not ScopedCredentialAdapter):
+                    or type(source) is not ScopedCredentialAdapter
+                    or source.source_id != scope.credential_source):
                 _deny()
         elif (type(auth) is not OfflineExecutionAuthorization
                 or type(mock_transport) is not httpx.MockTransport
@@ -623,6 +657,12 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         if (request.contract != self.contract or request.wire_request is not self._wire_request.get()
                 or self.transport_binding != self.contract.binding):
             _deny()
+        if type(self._execution_gate.authorization) is RealExecutionAuthorization:
+            from app.smoke.scoped_activation import require_scoped_contract
+            scope = require_scoped_contract(request.contract)
+            if (type(self._credential_source) is not ScopedCredentialAdapter
+                    or self._credential_source.source_id != scope.credential_source):
+                _deny()
         self._execution_gate.validate_spent(state["proof"], self._observe(request), self._credential_source.selection)
         # Ledger locking/readback can take time. Never reuse owner facts from
         # before that work as the final credential/client/network entry check.

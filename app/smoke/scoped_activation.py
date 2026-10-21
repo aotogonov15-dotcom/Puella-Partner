@@ -1,10 +1,10 @@
-"""Scoped composition preparation. No approved conditions or credential source.
+"""Approved configuration candidate, without permission to issue or send.
 
-The source pin below is deliberately empty and is not populated from CLI, INI,
-environment or trial files. The two live_execution source seals also stay shut.
+The real identity pin remains empty. Neither this candidate nor the Windows
+User source adapter can open either of the live_execution source seals.
 """
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from hashlib import sha256
 from hmac import compare_digest
 import re
@@ -18,6 +18,46 @@ from app.smoke.responses_transport import (
 
 def _deny():
     raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
+
+
+WINDOWS_USER_SOURCE = "windows-user-environment:OPENAI_API_KEY"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedTrialConfiguration:
+    """User-agreed plan, never an authorization or a completed identity pin."""
+    revision: str = field(init=False, default="approved-trial-configuration-20261021-r1")
+    provider: str = field(init=False, default="OpenAI")
+    api: str = field(init=False, default="responses")
+    request_format: str = field(init=False, default="text-only-responses")
+    wire: ResponsesWirePlan = field(init=False, default_factory=lambda: ResponsesWirePlan(4096, 60.0))
+    max_requests: int = field(init=False, default=3)
+    character_characters: int = field(init=False, default=50_000)
+    conversation: str = field(init=False, default="same-registered-conversation")
+    restart_after_sends: int = field(init=False, default=2)
+    restart: str = field(init=False, default="normal-appclose-then-distinct-pid")
+    speech: str = field(init=False, default="fake-tts-fake-media")
+    planning_budget_usd: int = field(init=False, default=1)
+    project_display_name: str = field(init=False, default="Default project")
+    credential_source: str = field(init=False, default=WINDOWS_USER_SOURCE)
+
+    def validate_scope(self, scope):
+        # Compare the eventual real pin with the agreed candidate. All actual
+        # identities/digest/window still have to be supplied independently.
+        from app.models.character_profile import CharacterProfile
+        from app.smoke.trial import TrialPaths
+        instructions = CharacterProfile(**TrialPaths.character()).build_instructions()
+        if (type(scope) is not ScopedTrialConditions
+                or scope.configuration_revision != self.revision
+                or scope.credential_source != self.credential_source
+                or scope.wire != self.wire or scope.api != self.api
+                or scope.request_format != self.request_format
+                or scope.max_requests != self.max_requests
+                or scope.instructions_sha256 != sha256(instructions.encode("utf-8")).hexdigest()):
+            _deny()
+
+
+APPROVED_CONFIGURATION = ApprovedTrialConfiguration()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,12 +81,16 @@ class ScopedTrialConditions:
     api: str
     request_format: str
     max_requests: int
+    configuration_revision: str
+    credential_source: str
 
     def __post_init__(self):
         if (type(self.wire) is not ResponsesWirePlan
                 or type(self.credentials) is not CredentialSelection
                 or self.api != "responses" or self.request_format != "text-only-responses"
                 or type(self.max_requests) is not int or self.max_requests != 3
+                or type(self.configuration_revision) is not str or not self.configuration_revision
+                or type(self.credential_source) is not str or not self.credential_source
                 or type(self.credential_sha256) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", self.credential_sha256) is None):
             _deny()
@@ -83,8 +127,13 @@ class ScopedTrialConditions:
 
     def verify_credential(self, selection, value):
         if (type(selection) is not CredentialSelection or selection != self.credentials
-                or type(value) is not str or not value
-                or not compare_digest(sha256(value.encode("utf-8")).hexdigest(), self.credential_sha256)):
+                or type(value) is not str or not value):
+            _deny()
+        try:
+            digest = sha256(value.encode("utf-8")).hexdigest()
+        except UnicodeError:
+            raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+        if not compare_digest(digest, self.credential_sha256):
             _deny()
 
 
@@ -97,6 +146,7 @@ def require_scoped_conditions():
     if type(_APPROVED_SCOPE) is not ScopedTrialConditions:
         _deny()  # Before inspecting arguments, source properties or any filesystem.
     _APPROVED_SCOPE.__post_init__()
+    APPROVED_CONFIGURATION.validate_scope(_APPROVED_SCOPE)
     return _APPROVED_SCOPE
 
 
@@ -181,7 +231,8 @@ def compose_scoped_trial(app, credential_source):
     paths = scoped_paths().reopen()
     contract = scoped_contract(paths)
     if (type(credential_source) is not ScopedCredentialAdapter
-            or credential_source.selection != contract.credentials):
+            or credential_source.selection != contract.credentials
+            or credential_source.source_id != require_scoped_conditions().credential_source):
         _deny()
     authorization = ExecutionIssuer(RequestBudget(paths)).load_real(contract)
     service = PreparedLiveExecutionTransport(contract, authorization, RequestBudget(paths), credential_source, _deny)

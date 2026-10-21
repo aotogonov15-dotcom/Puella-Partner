@@ -1,5 +1,9 @@
 # Current v2 — Bounded Real LLM Live Execution Enablement
 
+後続の[Approved Configuration Wiring](bounded-real-llm-approved-configuration-wiring.md)でWindows User
+adapterと合意済み設定候補を接続した。以下の「実取得adapter未導入」は本準備時点の記録である。
+現在も実identity pin未設定・二つのseal閉鎖を維持し、実取得元へのアクセスはMockでのみ検証する。
+
 2026-10-21。実認可発行処理・資格情報受渡し・SDK接続の**オフライン実装**。
 **Live Execution Enablement Prepared / Independent Review Pending / Real API Not Authorized**。
 実認可発行、実キー取得・存在確認、実API/token counting通信、課金、実GPU/TTSは行わない。

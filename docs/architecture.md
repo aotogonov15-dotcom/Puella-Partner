@@ -73,8 +73,12 @@ recognized発行artifactにも厳密な構造/identity照合を要求し、parti
 
 [Scoped Activation Wiring](bounded-real-llm-scoped-activation-wiring.md)は、後続Astra監査が挙げた
 限定real bootstrap/composition、明示条件のsource pin照合、選択credentialのdigest照合を既存trialへ
-接続するオフライン実装である。2つのsource seal、空の承認条件pin、未選択の実取得元を維持し、
+接続するオフライン実装である。2つのsource sealと未設定の実identity pinを維持し、
 実APIは引き続き未承認。既存台帳・保存・cleanup・AppClose ownerは再利用する。
+
+[Approved Configuration Wiring](bounded-real-llm-approved-configuration-wiring.md)で合意済み4,096 tokens/
+60秒などの不変候補とWindows User環境変数adapterを追加した。実identity pinは未設定、二つのsealは
+閉鎖を維持する。実キー未アクセスのMockだけで検証し、実認可/実通信の許可は発行しない。
 
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。

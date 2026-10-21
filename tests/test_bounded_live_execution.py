@@ -32,9 +32,10 @@ from test_bounded_responses_transport import binding, no_network_or_credentials,
 
 class ExecutionSdkProbe(PreparedLiveExecutionTransport):
     """Explicit test-source override: fixed Dummy + in-memory HTTP Mock only."""
-    def __init__(self, paths, handler, *, issue=True):
+    def __init__(self, paths, handler, *, issue=True, wire=None):
         self.paths, self.budget = paths, RequestBudget(paths)
-        self.conditions = contract(binding(paths))
+        bound = binding(paths)
+        self.conditions = contract(replace(bound, wire=wire) if wire is not None else bound)
         self.source = DummyCredentialSource(SELECTION)
         self.observation = READY
         self.handler = handler

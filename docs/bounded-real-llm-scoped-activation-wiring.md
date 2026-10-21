@@ -1,5 +1,10 @@
 # Current v2 — Live Trial Scoped Activation Wiring
 
+後続の[Approved Configuration Wiring](bounded-real-llm-approved-configuration-wiring.md)で、合意済み
+4,096 tokens/60秒とWindows User取得元の候補を固定した。以下は導入時点の記録であり、
+「具体取得元未選択」「wire/timeout未承認」の現在状態は後続文書を適用する。実identity pin未設定・
+二つのseal閉鎖・Real API Not Authorizedは継続する。
+
 2026-10-21 JST。Astra Final Activation Readiness Audit
 `outputs/fa-audit-20261021/review-report.txt` のE/Lを対象とするオフライン接続実装。
 **Scoped Activation Wiring Complete / Independent Review Pending / Real API Not Authorized**。

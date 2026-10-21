@@ -1,5 +1,10 @@
 # Current v2 — Live Trial Final Activation Preparation
 
+後続の[Approved Configuration Wiring](bounded-real-llm-approved-configuration-wiring.md)で、wire上限
+4,096 tokens、timeout 60秒、Windows User取得元、USD 1計画目標等を候補として固定した。
+以下の該当UNKNOWNは準備時点の履歴である。実Project/credential identity・digest・試験/root/認可ID・
+実行期間は未確定で、実認可/実キー/実通信の未承認と二つのseal閉鎖は継続する。
+
 2026-10-21 JST。対象の開始commitは`25e6766abe2a5ece117cc256bc99e1e6b766bb65`。
 **Final Activation Preparation Complete / Independent Review Pending / Real API Not Authorized**。
 今回の成果は、既存コードの残存差分の確定、オフライン検証、有効化前の条件・手順の明文化である。

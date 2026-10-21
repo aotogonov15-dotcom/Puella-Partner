@@ -5,10 +5,8 @@ import os
 
 
 def selected_credential_source():
-    # Concrete acquisition source and independent identity enrollment have not
-    # been approved. Do not infer env/file/key-store sources or inspect keys.
-    from app.smoke.scoped_activation import _deny
-    _deny()
+    from app.smoke.windows_user_credential import windows_user_credential_source
+    return windows_user_credential_source()  # Sealed; selecting never reads a key.
 
 
 def main(argv=None):
