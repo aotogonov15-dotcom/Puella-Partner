@@ -13,12 +13,14 @@ from contextlib import closing
 from pathlib import Path
 
 from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK
-from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServiceError
+from app.services.openai_chat_service import OpenAIChatServiceError
 from app.smoke.budget import RequestBudget
 from app.smoke.paths import IsolationError, SmokePaths
+from app.smoke.responses_transport import (
+    ENDPOINT, PreparedResponsesTransport, ResponsesWirePlan, TrialTransportBinding,
+)
 
 
-ENDPOINT = "https://api.openai.com/v1/responses"
 LONG_TEXT = "合成試験の設定です。" * 5000  # exactly 50,000 Japanese characters
 
 
@@ -200,7 +202,7 @@ class TrialPaths(SmokePaths):
 
 
 
-class BoundedTrialService(OpenAIChatService):
+class BoundedTrialService(PreparedResponsesTransport):
     """Product capacity reservation stays fixed; explicit trial wire cap may be lower.
 
     Only immutable persistent v2 snapshots can invoke the offline transport.
@@ -213,11 +215,18 @@ class BoundedTrialService(OpenAIChatService):
         self.store = None
         self._budget_lock = Lock()
         self._known_consumed = len(self.budget.inspect_trial())
+        from app.smoke.authority import OfflineAuthority
+        registration = OfflineAuthority(paths).registration()
+        # Fake fixture values only. This is not a real authorization or an
+        # approved real timeout/cap. Capture once, never narrow/raise at send.
+        binding = TrialTransportBinding(paths.identity, str(paths.root), registration["store_id"],
+            registration["character_id"], registration["conversation_id"],
+            ResponsesWirePlan(max_output_tokens=paths.contract["max_output_tokens"], timeout_seconds=30.0))
         self._budget_blocked = False
         self._snapshot = ContextVar("bounded_trial_snapshot", default=None)
-        super().__init__(client=FakeClient(), model_name=CAPACITY.model, store=False,
-                         max_output_tokens=CAPACITY.output_reservation, reasoning_effort="minimal",
-                         before_send=self._reserve)
+        super().__init__(binding)
+        self._client = FakeClient()
+        self._before_send = self._reserve
 
     def _acquire_client(self):
         from app.smoke.fakes import FakeClient
@@ -244,6 +253,11 @@ class BoundedTrialService(OpenAIChatService):
         if self.store is None or not self.store.store_id:
             raise OpenAIChatServiceError("Trial Store identityが未確定です。")
         store = self.store.store_id
+        binding = self.transport_binding
+        if (store != binding.store_id or str(self.paths.root) != binding.root
+                or self.paths.identity != binding.trial_id
+                or self.paths.contract["max_output_tokens"] != binding.wire.max_output_tokens):
+            raise OpenAIChatServiceError("Trial受理済みTransport条件が一致しません。")
         request = sha256((snapshot.conversation_id.value + ":" + snapshot.turn_id.value).encode()).hexdigest()
         try:
             from app.smoke.authority import OfflineAuthority
@@ -271,13 +285,6 @@ class BoundedTrialService(OpenAIChatService):
             return super().stream_snapshot_with_metrics(snapshot, **kwargs)
         finally:
             self._snapshot.reset(token)
-
-    def _build_snapshot_create_kwargs(self, snapshot):
-        kwargs = super()._build_snapshot_create_kwargs(snapshot)
-        # Admission and context calculations still reserve the full product
-        # allowance. The narrower wire limit cannot enlarge that contract.
-        kwargs["max_output_tokens"] = self.paths.contract["max_output_tokens"]
-        return kwargs
 
     def estimate(self, *, input_usd_per_million, output_usd_per_million):
         """Unapproved rate inputs; conservative local units, not a billing guarantee."""

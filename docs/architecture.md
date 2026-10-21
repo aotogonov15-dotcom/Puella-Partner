@@ -49,6 +49,11 @@ F1/F2修正では承認された固定root外のoffline認可・消費台帳を�
 世代照合で拒否する。新規Storeを既存ownerで作成して初期登録し、消費0件でもidentityを照合する。
 このFake認可は実API権限へ昇格せず、製品の保存・Recovery・Stop・AppClose責任を代替しない。
 
+[Bounded Responses Transport準備](bounded-real-llm-transport-preparation.md)は不変wire planと
+登録identity/snapshotからのSDK request組立てを提供する。実client境界は常に拒否し、
+実認可issuer・資格情報取得・解除設定はない。Fake Launcherだけが既存外部台帳を使用し、
+実SDK serializationはテスト内HTTP Mockとdummy資格情報だけで検証する。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

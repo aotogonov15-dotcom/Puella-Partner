@@ -117,6 +117,10 @@ Fake専用のJSONL・process帰還診断です。実worker・モデル・GPU・�
 F1/F2修正では固定root外のoffline認可台帳と初期Store登録を必須にし、root巻戻しと
 予算0件での未登録Store混入を拒否します。既存台帳の再初期化・自動修復は行いません。
 
+[Bounded Responses Transport準備](docs/bounded-real-llm-transport-preparation.md)では
+送信設定・出力上限を不変planへ固定し、実SDKをHTTP Mockだけで検証します。
+実client境界は認可未実装として常に拒否し、実APIを有効化する設定や認可発行機能はありません。
+
 [Stage B モデルロード接続](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
 公開cacheと独立load-only診断です。既定はFake。実backendの接続/計測はFake検証済みとし、
 実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。
