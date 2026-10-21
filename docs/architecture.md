@@ -59,6 +59,14 @@ F1/F2修正では承認された固定root外のoffline認可・消費台帳を�
 検査順序を追加する。既存Fake耐久消費後のdummy lease受渡しをMockで検証し、実issuer・
 実資格情報取得・実clientは引き続き未実装/無条件拒否。保存/Recovery/終了ownerは変更しない。
 
+[Live Execution Enablement準備](bounded-real-llm-live-execution-preparation.md)は一度限りの発行処理、
+固定外部台帳のexact identity結合、正規adapter/core/Storeの同一snapshot観測、耐久消費後の
+短期credential leaseとSDK構築の接続をオフライン実装する。実domainの新規登録/実発行/実entryは
+source sealで拒否し、実キー取得adapterと通常起動への有効化接続は追加しない。
+新規offline疑似認可だけを別型・別kindで発行し、既存登録/予算/排他/schema/保存/終了ownerを再利用する。
+recognized発行artifactにも厳密な構造/identity照合を要求し、partial/未知記録では停止する。
+実API試験は独立レビューと条件・資格情報取得元・有効化・実行への別途明示承認まで未認可である。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

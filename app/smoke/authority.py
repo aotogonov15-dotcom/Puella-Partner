@@ -30,6 +30,8 @@ def identity(path):
 
 
 class OfflineAuthority:
+    kind = KIND
+
     def __init__(self, paths):
         self.paths = paths
         self.directory = AUTHORITY_ROOT / paths.identity
@@ -76,8 +78,14 @@ class OfflineAuthority:
     def registry(cls):
         cls._base()
         with closing(sqlite3.connect((AUTHORITY_ROOT / "registry.sqlite3").as_uri() + "?mode=rw", uri=True, timeout=5)) as connection:
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                # Contention/lock timeout is a definitive closed pre-entry,
+                # not an unclassified process failure or a reason to retry.
+                from app.services.openai_chat_service import OpenAIChatServiceError
+                raise OpenAIChatServiceError("Trial台帳の排他検証に失敗しました。自動再試行しません。") from None
             objects = connection.execute("SELECT type,name FROM sqlite_master ORDER BY type,name").fetchall()
             if (objects != [("index", "sqlite_autoindex_trials_1"), ("index", "sqlite_autoindex_trials_2"), ("table", "trials")]
                     or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]
@@ -100,7 +108,7 @@ class OfflineAuthority:
         if (p.root.exists() or p.root == AUTHORITY_ROOT or p.root.is_relative_to(AUTHORITY_ROOT)
                 or AUTHORITY_ROOT.is_relative_to(p.root)):
             raise IsolationError("new separate trial root required")
-        preparation = dict(kind=KIND, state="PREPARING", contract=p.contract,
+        preparation = dict(kind=self.kind, state="PREPARING", contract=p.contract,
                            parent_identity=identity(p.root.parent), new_store=NEW_STORE)
         with self.registry() as connection:
             if connection.execute("SELECT 1 FROM trials WHERE trial_id=? OR root=?", (p.identity, str(p.root))).fetchone():
@@ -123,7 +131,7 @@ class OfflineAuthority:
             if self.preparing.read_bytes() != row[0].encode():
                 raise IsolationError("registry preparation mismatch")
             result = json.loads(row[0])
-        if (result != dict(kind=KIND, state="PREPARING", contract=self.paths.contract,
+        if (result != dict(kind=self.kind, state="PREPARING", contract=self.paths.contract,
                           parent_identity=identity(self.paths.root.parent), new_store=NEW_STORE)):
             raise IsolationError("trial preparation changed")
         return result
@@ -131,7 +139,7 @@ class OfflineAuthority:
     def registration(self, registry=None):
         self.preparation(registry)
         expected = {"preparing.json", "prepared-root.json", "registered.json", "request-budget.sqlite3", "quota",
-                    "request-budget.sqlite3-journal"}
+                    "request-budget.sqlite3-journal", "execution-authorization.json", "execution-authorization.pending"}
         if any(p.name not in expected for p in self.directory.iterdir()):
             raise IsolationError("unknown authority artifact")
         for path in self.directory.rglob("*"):
@@ -139,7 +147,7 @@ class OfflineAuthority:
         raw = self.registered.read_bytes()
         result = json.loads(raw)
         prepared = dict(root_identity=result["binding"]["filesystem"][str(self.paths.root)])
-        if (raw != RequestBudget._bytes(result) or result["kind"] != KIND or result["state"] != "REGISTERED"
+        if (raw != RequestBudget._bytes(result) or result["kind"] != self.kind or result["state"] != "REGISTERED"
                 or result["contract"] != self.paths.contract or result["real_api_authorized"] is not False
                 or result["authority_identity"] != identity(self.directory)
                 or result["external_budget_identity"] != identity(self.external.budget)
@@ -147,6 +155,12 @@ class OfflineAuthority:
                 or (self.paths.root / self.paths.REGISTRATION).read_bytes() != raw):
             raise IsolationError("trial registration mismatch")
         self.paths.verify_registration(result)
+        # New recognized issuance evidence must not weaken unknown/partial
+        # artifact rejection for existing Fake entry and Store startup either.
+        if ((self.directory / "execution-authorization.json").exists()
+                or (self.directory / "execution-authorization.pending").exists()):
+            from app.smoke.live_execution import validate_execution_record
+            validate_execution_record(self, result)
         return result
 
     @contextmanager

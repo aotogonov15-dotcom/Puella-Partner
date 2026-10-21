@@ -1,0 +1,506 @@
+"""Sealed live execution preparation, exercised only with offline grants/HTTP Mock.
+
+The two real permission functions are source seals, not configuration switches.
+They must remain closed until a separately approved, reviewed activation change.
+No key lookup implementation, CLI live flag or new execution owner lives here.
+"""
+
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+import json
+from threading import Lock
+from typing import Protocol
+
+from app.services.openai_chat_service import OpenAIChatServiceCancelled, OpenAIChatServiceError
+
+from app.smoke.authority import AUTHORITY_ROOT, KIND, OfflineAuthority, identity
+from app.smoke.budget import RequestBudget
+from app.smoke.live_admission import (
+    AcceptedAdmissionRequest, AdmissionClock, CredentialSelection,
+    DummyCredentialSource, LiveAdmissionContract, OfflineConsumptionEvidence,
+    PreparedLiveAdmissionTransport, ProductAdmissionObservation,
+)
+from app.smoke.responses_transport import (
+    ResponsesTransportError, TransportFailure, ResponsesWirePlan, TrialTransportBinding,
+)
+from app.smoke.trial import TrialPaths
+
+
+REAL_LEDGER_KIND = "puella-sealed-real-trial-v1"
+
+
+def _deny():
+    raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
+
+
+def _require_real_issuance():
+    # No bool, env, file, callback or user-supplied approval object can pass.
+    _deny()
+
+
+def _require_real_entry():
+    _deny()
+
+
+class PreparedRealAuthority(OfflineAuthority):
+    """Same registry/locks/publication, separate inert real-preparation domain.
+
+    Registration itself still has real_api_authorized=False. Only a separately
+    issued real grant could activate these slots, and issuance is sealed.
+    The offline authority can neither read nor issue this record kind.
+    """
+    kind = REAL_LEDGER_KIND
+
+    def begin(self):
+        _require_real_issuance()
+        return super().begin()
+
+    def reserve(self, *args):
+        _require_real_entry()
+        return super().reserve(*args)
+
+
+class PreparedRealTrialPaths(TrialPaths):
+    """No Launcher selects this domain; initialize fails before any writes."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.contract.update(authorization_id="real-prepared:" + self.identity,
+                             transport="sealed-real-responses-v1")
+
+    def authority(self):
+        return PreparedRealAuthority(self)
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerIdentity:
+    directory: str
+    registry_identity: tuple
+    directory_identity: tuple
+    external_budget_identity: tuple
+    root_budget_identity: tuple
+    registration_sha256: str
+    genesis_sha256: str
+
+    @classmethod
+    def capture(cls, authority):
+        return cls(str(authority.directory), tuple(identity(AUTHORITY_ROOT / "registry.sqlite3")),
+                   tuple(identity(authority.directory)), tuple(identity(authority.external.budget)),
+                   tuple(identity(authority.paths.budget)),
+                   sha256(authority.registered.read_bytes()).hexdigest(),
+                   sha256((authority.external.quota / "0000.json").read_bytes()).hexdigest())
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineExecutionAuthorization:
+    contract: LiveAdmissionContract
+    ledger: LedgerIdentity
+    kind: str = field(init=False, default="offline-execution-rehearsal-v1")
+    real_api_authorized: bool = field(init=False, default=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RealExecutionAuthorization:
+    """Data alone is no authority: sealed verification + durable record required."""
+    contract: LiveAdmissionContract
+    ledger: LedgerIdentity
+    kind: str = field(init=False, default="real-execution-grant-v1")
+    real_api_authorized: bool = field(init=False, default=True)
+
+
+class ExecutionIssuer:
+    """One-shot publication in the existing fixed authority, never a service.
+
+    Real methods deny before inspecting arguments/records. Offline methods run
+    the same publication algorithm but can only produce the false/offline kind.
+    A lost publication return is not permission to issue again or reset slots.
+    """
+    def __init__(self, budget, *, clock=None):
+        if type(budget) is not RequestBudget:
+            _deny()
+        self.budget = budget
+        self.clock = clock if clock is not None else AdmissionClock()
+
+    def issue_real(self, contract):
+        _require_real_issuance()
+        return self._issue(contract, RealExecutionAuthorization)
+
+    def load_real(self, contract):
+        _require_real_entry()
+        return self._load(contract, RealExecutionAuthorization)
+
+    def issue_offline(self, contract):
+        return self._issue(contract, OfflineExecutionAuthorization)
+
+    def load_offline(self, contract):
+        return self._load(contract, OfflineExecutionAuthorization)
+
+    def _authority(self, grant_type):
+        paths = self.budget.paths
+        if grant_type is RealExecutionAuthorization:
+            _require_real_issuance()
+            if type(paths) is not PreparedRealTrialPaths:
+                _deny()
+        elif grant_type is not OfflineExecutionAuthorization or type(paths) is not TrialPaths:
+            _deny()
+        return paths.authority()
+
+    def _conditions(self, contract, authority, registration):
+        if type(contract) is not LiveAdmissionContract:
+            _deny()
+        contract.__post_init__()
+        self.clock.validate(contract)
+        bound, paths = contract.binding, self.budget.paths
+        expected_kind = REAL_LEDGER_KIND if type(paths) is PreparedRealTrialPaths else KIND
+        if (registration["kind"] != expected_kind or registration["real_api_authorized"] is not False
+                or str(paths.root) != bound.root or paths.identity != bound.trial_id
+                or any(registration[k] != getattr(bound, k) for k in
+                       ("store_id", "conversation_id", "character_id"))
+                or paths.contract["model"] != bound.wire.model
+                or paths.contract["endpoint"] != bound.wire.endpoint
+                or paths.contract["max_output_tokens"] != bound.wire.max_output_tokens
+                or paths.contract["max_requests"] != bound.max_requests):
+            _deny()
+
+    @staticmethod
+    def _record(grant):
+        data = asdict(grant)
+        data["authorization_id"] = ("real-api:" if type(grant) is RealExecutionAuthorization
+                                     else "offline-execution:") + grant.contract.binding.trial_id
+        return data
+
+    def _issue(self, contract, grant_type):
+        authority = self._authority(grant_type)
+        with authority.locked() as (_, __, registration, rows, ___, ____):
+            self._conditions(contract, authority, registration)
+            target = authority.directory / "execution-authorization.json"
+            if rows or target.exists() or target.with_suffix(".pending").exists():
+                _deny()  # Never reissue, refund, complete partial publication or adopt.
+            grant = grant_type(contract, LedgerIdentity.capture(authority))
+            RequestBudget._publish(target, self._record(grant))
+            self.clock.validate(contract)
+            if (target.read_bytes() != RequestBudget._bytes(self._record(grant))
+                    or grant.ledger != LedgerIdentity.capture(authority)):
+                _deny()
+            return grant
+
+    def _load(self, contract, grant_type):
+        authority = self._authority(grant_type)
+        with authority.locked() as (_, __, registration, ___, ____, _____):
+            self._conditions(contract, authority, registration)
+            grant = grant_type(contract, LedgerIdentity.capture(authority))
+            target = authority.directory / "execution-authorization.json"
+            if (target.with_suffix(".pending").exists()
+                    or target.read_bytes() != RequestBudget._bytes(self._record(grant))):
+                _deny()
+            return grant
+
+
+def validate_execution_record(authority, registration):
+    """Structural read only, without nested registry locks or expiry side effects.
+
+    Viewing/terminal cleanup is not authorized by this record and must not start
+    depending on its live time window. The execution gate checks time separately.
+    """
+    from app.smoke.paths import IsolationError
+    try:
+        target = authority.directory / "execution-authorization.json"
+        if target.with_suffix(".pending").exists():
+            _deny()
+        raw = target.read_bytes()
+        data = json.loads(raw)
+        c = data["contract"]
+        b = c["binding"]
+        bound = TrialTransportBinding(**{k: v for k, v in b.items() if k not in {"wire", "max_requests"}},
+                                      wire=ResponsesWirePlan(**b["wire"]))
+        contract = LiveAdmissionContract(**{k: v for k, v in c.items() if k not in
+            {"binding", "credentials", "request_format"}}, binding=bound, credentials=CredentialSelection(**c["credentials"]))
+        paths = authority.paths
+        grant_type = OfflineExecutionAuthorization if authority.kind == KIND else RealExecutionAuthorization
+        grant = grant_type(contract, LedgerIdentity.capture(authority))
+        if (raw != RequestBudget._bytes(ExecutionIssuer._record(grant))
+                or bound.root != str(paths.root) or bound.trial_id != paths.identity
+                or any(registration[k] != getattr(bound, k) for k in
+                       ("store_id", "conversation_id", "character_id"))
+                or paths.contract["max_output_tokens"] != bound.wire.max_output_tokens):
+            _deny()
+    except Exception:
+        raise IsolationError("execution issuance evidence unknown or changed") from None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionSpend:
+    authorization: object
+    request: AcceptedAdmissionRequest = field(repr=False)
+    slot: int
+    quota_sha256: str
+
+
+class ExecutionGate:
+    """Grant -> exact request/owners -> durable spend -> credential eligibility."""
+    def __init__(self, authorization, budget, *, clock=None):
+        self.authorization = authorization
+        self.issuer = ExecutionIssuer(budget, clock=clock)
+
+    def _validate(self, request, observation, selection):
+        auth = self.authorization
+        if type(auth) is RealExecutionAuthorization:
+            _require_real_entry()
+            verified = self.issuer.load_real(auth.contract)
+        elif type(auth) is OfflineExecutionAuthorization:
+            verified = self.issuer.load_offline(auth.contract)
+        else:
+            _deny()
+        if (auth != verified or type(request) is not AcceptedAdmissionRequest
+                or request.contract != auth.contract
+                or type(selection) is not CredentialSelection or selection != auth.contract.credentials
+                or type(observation) is not ProductAdmissionObservation):
+            _deny()
+        request.validate(self.issuer.clock)
+        observation.validate()
+
+    def consume(self, request, observation, selection):
+        self._validate(request, observation, selection)
+        budget, bound = self.issuer.budget, request.contract.binding
+        slot = budget.reserve_trial(request.request_id, bound.conversation_id, bound.store_id)
+        proof = ExecutionSpend(self.authorization, request, slot,
+            sha256((budget.paths.quota / f"{slot:04}.json").read_bytes()).hexdigest())
+        self.validate_spent(proof, observation, selection)
+        return proof
+
+    def validate_spent(self, proof, observation, selection):
+        if type(proof) is not ExecutionSpend or proof.authorization != self.authorization:
+            _deny()
+        self._validate(proof.request, observation, selection)
+        bound, budget = proof.request.contract.binding, self.issuer.budget
+        rows = budget.inspect_trial()
+        if ((proof.slot, proof.request.request_id, bound.conversation_id, bound.store_id) not in rows
+                or sha256((budget.paths.quota / f"{proof.slot:04}.json").read_bytes()).hexdigest() != proof.quota_sha256):
+            _deny()
+
+
+class SelectedCredentialSource(Protocol):
+    """Future approved source; no environment/file/key-store adapter is supplied.
+
+    Selection is nonsecret metadata. acquire returns a short-lived selected
+    lease only after validation AND durable spend. Never log either object.
+    """
+    selection: CredentialSelection
+
+    def acquire(self, proof: ExecutionSpend): ...
+
+
+class SelectedCredentialLease:
+    __slots__ = ("selection", "_value")
+
+    def __init__(self, selection, value):
+        if type(selection) is not CredentialSelection or type(value) is not str or not value:
+            _deny()
+        self.selection, self._value = selection, value
+
+    def __repr__(self):
+        return "<SelectedCredentialLease redacted>"
+
+    def for_sdk(self):
+        if self._value is None:
+            _deny()
+        return self._value
+
+    def release(self):
+        self._value = None  # Reference release, not a claim of string zeroization.
+
+
+class ProductExecutionObserver:
+    """Read existing adapter/core/Store facts for the exact invoked snapshot.
+
+    No new READY state, entry commitment, SQL, dispatch or lifetime ownership.
+    Lock order follows the adapter's existing adapter -> registry/core/Store
+    observation path. A current request and its immutable snapshot must coexist.
+    """
+    def __init__(self, adapter):
+        from app.services.persistence_chat_execution import PersistenceChatExecutionAdapter
+        if type(adapter) is not PersistenceChatExecutionAdapter:
+            _deny()
+        self.adapter = adapter
+
+    def __call__(self, accepted):
+        from app.models.persistence import Materialization
+        adapter = self.adapter
+        with adapter._lock:
+            matches = [e for e in adapter._executions.values()
+                       if e.snapshot is accepted.wire_request.snapshot]
+            if len(matches) != 1:
+                _deny()
+            execution = matches[0]
+            ticket = execution.ticket
+            if ticket is None or ticket.store_id != accepted.contract.binding.store_id:
+                _deny()
+            current = adapter._live(execution)
+            initial = adapter.owner.inspect(ticket)
+            store = adapter.owner._store.observe()
+            return ProductAdmissionObservation(
+                ready=store.write_admission_open,
+                initial_committed=(initial.materialization is Materialization.CONFIRMED
+                    and execution.entry_evidence_confirmed and execution.control.provider_entry_committed),
+                recovery_clear=store.write_admission_open,
+                appclose_open=not adapter._shutdown,
+                request_current=current,
+            )
+
+
+class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
+    """Sealed real adapter on the existing OpenAIChatService execution stack.
+
+    No extra worker or lifetime owner. Each invocation owns its lease until the
+    inherited service has closed stream/client and returned. Only a test source
+    override may call _acquire_execution with a fixed Dummy source + HTTP Mock.
+    """
+    def __init__(self, contract, authorization, budget, credential_source, observe, *, clock=None):
+        super().__init__(contract, clock=clock)
+        self._execution_gate = ExecutionGate(authorization, budget, clock=self.admission_clock)
+        self._credential_source = credential_source
+        self._observe = observe
+        self._attempt = ContextVar("bounded_execution_attempt", default=None)
+        self._before_send = self._validate_entry
+        # Same monotonic UI preflight as BoundedTrialService. Filesystem/SQL work
+        # stays in construction/worker entry, never the UI's send preflight.
+        self._budget_lock = Lock()
+        self._known_consumed = len(budget.inspect_trial())
+        self._budget_blocked = False
+
+    def admit_content(self, instructions, user):
+        result = super().admit_content(instructions, user)
+        with self._budget_lock:
+            if self._budget_blocked or self._known_consumed >= 3:
+                raise OpenAIChatServiceError("Trial送信枠がありません。入力を保持します。")
+        return result
+
+    def check_real_authorization(self, authorization, credential_source=None):
+        _require_real_entry()
+        if (type(authorization) is not RealExecutionAuthorization
+                or authorization != self._execution_gate.authorization
+                or authorization.contract != self.contract):
+            _deny()
+        return self._execution_gate.issuer.load_real(authorization.contract)
+
+    def _acquire_client(self):
+        try:
+            _require_real_entry()  # Before source properties, owner callbacks or SDK.
+        except ResponsesTransportError:
+            with self._budget_lock:
+                self._budget_blocked = True
+            raise  # Accepted terminal duties remain with their existing owner.
+        return self._acquire_execution()
+
+    def _create_client(self):
+        _deny()  # No generic/unscoped client path, even after future activation.
+
+    def _acquire_execution(self, *, mock_transport=None):
+        import httpx
+        state = self._attempt.get()
+        request = AcceptedAdmissionRequest(self.contract, self._wire_request.get())
+        auth, source = self._execution_gate.authorization, self._credential_source
+        # Validate authority before looking at even the credential selection.
+        if type(auth) is RealExecutionAuthorization:
+            _require_real_entry()
+            self._execution_gate.issuer.load_real(self.contract)
+            if mock_transport is not None or type(self._observe) is not ProductExecutionObserver:
+                _deny()
+        elif (type(auth) is not OfflineExecutionAuthorization
+                or type(mock_transport) is not httpx.MockTransport
+                or type(source) is not DummyCredentialSource):
+            _deny()
+        if state is None or state["entered"]:
+            _deny()
+        state["entered"] = True  # Reentry cannot replace or lose the original lease.
+        selection = source.selection
+        try:
+            proof = self._execution_gate.consume(request, self._observe(request), selection)
+        except BaseException:
+            # No attempt to infer a refund from a failed/unknown return. Existing
+            # accepted terminal duties continue; new drafts stay unaccepted.
+            with self._budget_lock:
+                self._budget_blocked = True
+            raise
+        with self._budget_lock:
+            self._known_consumed = max(self._known_consumed, proof.slot)
+        state["proof"] = proof
+        self._validate_entry()
+        http = client = None
+        try:
+            if type(auth) is OfflineExecutionAuthorization:
+                lease = source.acquire(OfflineConsumptionEvidence(request,
+                    "offline-fake:" + request.contract.binding.trial_id, proof.slot, proof.quota_sha256))
+                state["lease"] = lease
+                key = lease.for_http_mock()
+            else:
+                lease = source.acquire(proof)
+                state["lease"] = lease
+                if type(lease) is not SelectedCredentialLease or lease.selection != selection:
+                    _deny()
+                key = lease.for_sdk()
+            self._validate_entry()  # Stop/close/selection/expiry changed in acquire.
+            wire = self.contract.binding.wire
+            from openai import OpenAI
+            http = httpx.Client(**wire.http_options(), **(
+                dict(transport=mock_transport) if mock_transport is not None else {}))
+            client = OpenAI(api_key=key, admin_api_key="", organization="",
+                project=selection.project_id, webhook_secret="", http_client=http, **wire.sdk_options())
+            state["client"] = client
+            self._validate_entry()  # Constructor may synchronously reenter owners.
+            return client, True
+        except BaseException as error:
+            # Constructor exceptions can contain a secret. Cleanup below has no
+            # provider message in logs/traceback; cancellation type is preserved.
+            if client is not None:
+                self._close_client(client)
+            elif http is not None:
+                try:
+                    http.close()
+                except BaseException:
+                    pass
+            if isinstance(error, OpenAIChatServiceCancelled):
+                raise OpenAIChatServiceCancelled(timing=error.timing) from None
+            raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+        finally:
+            key = None
+
+    def _validate_entry(self):
+        self._raise_if_admission_closed()
+        state = self._attempt.get()
+        if state is None or "proof" not in state:
+            _deny()
+        self._raise_if_cancelled(state["cancelled"])
+        request = state["proof"].request
+        if (request.contract != self.contract or request.wire_request is not self._wire_request.get()
+                or self.transport_binding != self.contract.binding):
+            _deny()
+        self._execution_gate.validate_spent(state["proof"], self._observe(request), self._credential_source.selection)
+        # Ledger locking/readback can take time. Never reuse owner facts from
+        # before that work as the final credential/client/network entry check.
+        self._observe(request).validate()
+        request.validate(self.admission_clock)
+        if self._credential_source.selection != request.contract.credentials:
+            _deny()
+        # Observation/selection boundaries may synchronously trigger Stop/close.
+        self._raise_if_admission_closed()
+        self._raise_if_cancelled(state["cancelled"])
+
+    def stream_snapshot_with_metrics(self, snapshot, **kwargs):
+        state = dict(entered=False, cancelled=kwargs.get("is_cancelled") or (lambda: False))
+        token = self._attempt.set(state)
+        try:
+            return super().stream_snapshot_with_metrics(snapshot, **kwargs)
+        finally:
+            # OpenAIChatService closes owned client on all post-acquire paths;
+            # the constructor-failure path above closes it before returning.
+            lease = state.pop("lease", None)
+            try:
+                if lease is not None:
+                    lease.release()
+            except BaseException:
+                self.close_admission()
+                raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+            finally:
+                state.clear()
+                self._attempt.reset(token)

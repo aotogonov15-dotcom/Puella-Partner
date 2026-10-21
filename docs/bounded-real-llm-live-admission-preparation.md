@@ -1,5 +1,9 @@
 # Current v2 — Bounded Real LLM Live Admission Preparation
 
+後続の[Live Execution Enablement準備](bounded-real-llm-live-execution-preparation.md)で
+発行処理・ledger結合・owner観測・SDK接続のオフライン実装を追加した。以下は本段階の記録であり、
+現行でも実発行/実entryのsource sealは閉鎖、実キー取得・実通信は未認可である。
+
 2026-10-21。**Live Admission Preparation Complete / Independent Review Pending / Real API Not Authorized**。
 今回の対象は実装、offline検証、文書、local commitまで。実API認可発行、実キー読取り、
 実SDK client有効化、API/token counting通信、課金、実GPU/TTSは未承認。

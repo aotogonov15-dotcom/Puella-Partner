@@ -125,6 +125,11 @@ F1/F2修正では固定root外のoffline認可台帳と初期Store登録を必�
 offline疑似認可を分離し、耐久Fake消費後のdummy資格情報受渡しを検証します。
 実認可の発行・実キー取得・実clientの有効化には、後続実装・独立レビュー・別承認が必要です。
 
+[Live Execution Enablement準備](docs/bounded-real-llm-live-execution-preparation.md)では、
+一度限りの認可発行処理、exact台帳結合、正規owner観測、短期leaseとSDK構築の接続を
+オフライン実装しています。実発行と実entryのsource sealは常に拒否し、Fakeとは別型・別domainです。
+実キー取得元・実試験条件・有効化・通信には、後続の明示承認と独立レビューが必要です。
+
 [Stage B モデルロード接続](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
 公開cacheと独立load-only診断です。既定はFake。実backendの接続/計測はFake検証済みとし、
 実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。

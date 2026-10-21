@@ -102,8 +102,7 @@ class RequestBudget:
     def inspect_trial(self):
         """同じSQLite排他でDBとjournalを読む。観測で初期化・修復しない。"""
         self.paths.validate_trial()
-        from app.smoke.authority import OfflineAuthority
-        return OfflineAuthority(self.paths).inspect()
+        return self.paths.authority().inspect()
 
     def reserve_trial(self, request_id, conversation_id, store_id):
         """固定external authorityとrootの二つの消費証拠が一致した実行だけを返す。"""
@@ -112,8 +111,7 @@ class RequestBudget:
                     or any(type(v) is not str or re.fullmatch("[0-9a-f]{32}", v) is None for v in (conversation_id, store_id))):
                 raise ValueError("exact trial request identity required")
             self.paths.validate_trial()
-            from app.smoke.authority import OfflineAuthority
-            return OfflineAuthority(self.paths).reserve(request_id, conversation_id, store_id, self._publish)
+            return self.paths.authority().reserve(request_id, conversation_id, store_id, self._publish)
         except Exception:
             raise OpenAIChatServiceError("Trial送信枠を安全に確保できません。枠は返却しません。") from None
 

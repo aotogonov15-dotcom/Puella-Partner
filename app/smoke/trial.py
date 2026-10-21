@@ -28,6 +28,10 @@ class TrialPaths(SmokePaths):
     TRIAL_MARKER = ".puella-bounded-trial.json"
     REGISTRATION = ".puella-trial-registration.json"
 
+    def authority(self):
+        from app.smoke.authority import OfflineAuthority
+        return OfflineAuthority(self)
+
     def __init__(self, root, *, trial_id, model, max_output_tokens):
         if type(trial_id) is not str or re.fullmatch("[0-9a-f]{32}", trial_id) is None:
             raise IsolationError("explicit trial id required")
@@ -54,12 +58,12 @@ class TrialPaths(SmokePaths):
                     detailed_prompt=LONG_TEXT)
 
     def initialize(self):
-        from app.smoke.authority import OfflineAuthority, identity
+        from app.smoke.authority import identity
         import subprocess
         import sys
         if self.root.exists():
             raise IsolationError("trial initialization requires a nonexistent root; never reset")
-        authority = OfflineAuthority(self)
+        authority = self.authority()
         authority.begin()
         super().prepare(identity=self.identity)
         (self.characters / "smoke-test.json").write_text(json.dumps(self.character()), encoding="utf-8")
@@ -183,8 +187,7 @@ class TrialPaths(SmokePaths):
 
     def store_boundary(self):
         # 既存ownerの排他取得後・READY前。Store threadから他workerを待たない。
-        from app.smoke.authority import OfflineAuthority
-        OfflineAuthority(self).registration()
+        self.authority().registration()
 
     def settings_snapshot(self):
         if self.settings.stat().st_size == 0:

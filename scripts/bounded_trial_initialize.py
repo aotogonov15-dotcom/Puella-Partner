@@ -6,10 +6,10 @@ from uuid import uuid4
 
 
 def finish(paths):
-    from app.smoke.authority import OfflineAuthority, KIND, identity
+    from app.smoke.authority import identity
     from app.smoke.budget import RequestBudget
     from app.smoke.paths import IsolationError
-    authority = OfflineAuthority(paths)
+    authority = paths.authority()
     authority.preparation()
     if (authority.registered.exists() or (paths.root / paths.REGISTRATION).exists()
             or paths.app.exists() or paths.settings.stat().st_size != 0
@@ -60,7 +60,7 @@ def finish(paths):
     with paths.settings.open("r+b") as file:
         os.fsync(file.fileno())
     binding = paths.registration_snapshot(empty=True)
-    registered = dict(kind=KIND, state="REGISTERED", real_api_authorized=False, contract=paths.contract,
+    registered = dict(kind=authority.kind, state="REGISTERED", real_api_authorized=False, contract=paths.contract,
         authority_identity=identity(authority.directory), external_budget_identity=identity(authority.external.budget),
         binding=binding, store_id=binding["store_id"], conversation_id=binding["conversation_id"], character_id="smoke-test")
     RequestBudget._publish(authority.registered, registered)
@@ -73,7 +73,16 @@ if __name__ == "__main__":
         from scripts.bounded_real_llm_trial import offline_guard
         offline_guard()
         from app.smoke.trial import TrialPaths
-        paths = TrialPaths(sys.argv[1], trial_id=sys.argv[2], model="gpt-5-mini", max_output_tokens=int(sys.argv[3]))
+        # A real preparation domain can only have been created past the source
+        # seal. A marker/CLI change cannot create its fixed registry entry.
+        from pathlib import Path
+        import json
+        marker = json.loads((Path(sys.argv[1]) / TrialPaths.TRIAL_MARKER).read_bytes())
+        path_type = TrialPaths
+        if marker.get("transport") == "sealed-real-responses-v1":
+            from app.smoke.live_execution import PreparedRealTrialPaths
+            path_type = PreparedRealTrialPaths
+        paths = path_type(sys.argv[1], trial_id=sys.argv[2], model="gpt-5-mini", max_output_tokens=int(sys.argv[3]))
         os.environ.clear()
         os.environ.update(paths.environment())
         import tempfile
