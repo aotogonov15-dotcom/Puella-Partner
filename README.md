@@ -121,6 +121,10 @@ F1/F2修正では固定root外のoffline認可台帳と初期Store登録を必�
 送信設定・出力上限を不変planへ固定し、実SDKをHTTP Mockだけで検証します。
 実client境界は認可未実装として常に拒否し、実APIを有効化する設定や認可発行機能はありません。
 
+[Live Admission準備](docs/bounded-real-llm-live-admission-preparation.md)では、承認候補条件と
+offline疑似認可を分離し、耐久Fake消費後のdummy資格情報受渡しを検証します。
+実認可の発行・実キー取得・実clientの有効化には、後続実装・独立レビュー・別承認が必要です。
+
 [Stage B モデルロード接続](docs/stage-b-model-load.md)はSilentCipher checkpointを除外した
 公開cacheと独立load-only診断です。既定はFake。実backendの接続/計測はFake検証済みとし、
 実モデル/GPUロードは独立レビューとユーザーの別承認後だけに実行します。

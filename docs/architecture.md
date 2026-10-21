@@ -54,6 +54,11 @@ F1/F2修正では承認された固定root外のoffline認可・消費台帳を�
 実認可issuer・資格情報取得・解除設定はない。Fake Launcherだけが既存外部台帳を使用し、
 実SDK serializationはテスト内HTTP Mockとdummy資格情報だけで検証する。
 
+[Live Admission準備](bounded-real-llm-live-admission-preparation.md)はimmutableな承認候補条件と
+実権限を持たない別型のoffline疑似認可、登録/容量/期限/予算/既存owner観測/資格情報選択の
+検査順序を追加する。既存Fake耐久消費後のdummy lease受渡しをMockで検証し、実issuer・
+実資格情報取得・実clientは引き続き未実装/無条件拒否。保存/Recovery/終了ownerは変更しない。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

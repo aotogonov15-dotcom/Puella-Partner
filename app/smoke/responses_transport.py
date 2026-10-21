@@ -13,7 +13,9 @@ import re
 
 from app.models.chat_context_v2 import ChatContextSnapshotV2
 from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK, CapacityReason
-from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServiceError
+from app.services.openai_chat_service import (
+    OpenAIChatService, OpenAIChatServiceCancelled, OpenAIChatServiceError,
+)
 
 
 ENDPOINT = "https://api.openai.com/v1/responses"
@@ -177,6 +179,10 @@ class PreparedResponsesTransport(OpenAIChatService):
     def _stream_with_metrics(self, *args, **kwargs):
         try:
             return super()._stream_with_metrics(*args, **kwargs)
+        except OpenAIChatServiceCancelled as error:
+            # A transport failure racing Stop/AppClose can carry an SDK cause.
+            # Preserve cancellation/timing without exposing that message chain.
+            raise OpenAIChatServiceCancelled(timing=error.timing) from None
         except ResponsesTransportError:
             raise
         except OpenAIChatServiceError as error:

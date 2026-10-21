@@ -255,12 +255,13 @@ os._exit(32)
 '''
     def launch(number):
         return subprocess.run([sys.executable, "-B", "-c", code, str(trial.root), str(number), trial.identity, trial.conversation_id, trial.store_id],
-                              cwd=REPO, capture_output=True, timeout=30).returncode
+                              cwd=REPO, capture_output=True, timeout=30)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(launch, range(1, 7)))
-    assert sorted(results) == [7] * 3 + [32] * 3
+        children = list(pool.map(launch, range(1, 7)))
+    assert sorted(child.returncode for child in children) == [7] * 3 + [32] * 3, [
+        (child.returncode, child.stderr.decode("utf-8", errors="replace")[-2500:]) for child in children]
     assert len(RequestBudget(trial).inspect_trial()) == 3
-    assert launch(8) == 7
+    assert launch(8).returncode == 7
 
 
 def test_external_kill_after_reservation_has_no_refund(trial):
