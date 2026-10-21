@@ -64,7 +64,7 @@ Project ID は非空の `proj_`＋1〜128文字の ASCII 英数字・`_`・`-` �
 
 ## 既存認可との分離と残作業
 
-候補 reader は新 CLI と専用 tests からだけ呼ぶ。既存 issuer/bootstrap/transport はこれを import・load
+候補 reader は入力 CLI、専用オフライン固定 helper と専用 tests からだけ呼ぶ。既存 issuer/bootstrap/transport はこれを import・load
 せず、候補を `ScopedTrialConditions` や実 grant として受理しない。
 候補から外部正本台帳を初期化・修復・再発行する経路はない。
 `_APPROVED_SCOPE=None`、`_require_real_issuance`／`_require_real_entry` の無条件拒否を維持する。
@@ -77,6 +77,9 @@ USD1は課金の絶対上限ではなく、60秒は stream 全体の絶対 deadl
 
 最大24時間は**認可発行時点からの暫定候補**であり、今回その window を発行・確定しない。
 開始/終了日時を補完せず最終承認を待つ。
+後続2026-10-22 Taskで、発行から最大24時間かつ容量期限以内という条件が承認された。
+既存候補のbytesは変更せず、[Offline Identity Pinning](bounded-real-llm-offline-identity-pinning.md)で
+メモリ上に条件を固定する。windowの開始/終了日時と実認可は引き続き未発行である。
 容量 revision は `gpt-5-mini-text-responses-20261020-r1`、期限は
 **2026-11-19 09:00 JST**。既存 `LiveAdmissionContract`／`AdmissionClock` は期間がこの期限を
 超える条件や期限切れを拒否する。候補の24時間を理由に延長しない。

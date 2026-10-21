@@ -88,6 +88,11 @@ recognized発行artifactにも厳密な構造/identity照合を要求し、parti
 Project ID入力とignored outputsへの未承認候補保存だけを追加する。既存issuer/台帳/transportは
 候補を読み込まず、完全pin未設定・二つのseal閉鎖を維持する。実入力操作はMock検証から分離する。
 
+[Offline Identity Pinning](bounded-real-llm-offline-identity-pinning.md)は、明示許可された既存候補の
+安全なreaderから非秘密条件をメモリ上に固定し、将来の完全契約とのProject/設定/最大24時間の
+一致を純粋に照合する。候補ファイルは不変、永続先は追加せず、issuer/bootstrapへの自動loadもない。
+正式な完全pinは未設定で、二つのseal・実キー未取得・実API未認可を維持する。
+
 [Stage B接続](stage-b-model-load.md)は製品graph外の既定Fake診断と固定公開cacheを提供する。
 SilentCipher checkpointを除外し、製品TTS/Runtime/Startup/AppClose ownerを追加・変更しない。
 明示real backendと計測を接続したが検証はFakeのみ。GPUモデルロードの実行は独立レビューとユーザーの別承認を要する。

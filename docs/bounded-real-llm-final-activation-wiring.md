@@ -9,6 +9,11 @@
 実 identity 登録、有効実認可・real 枠発行、実キーの存在・値・長さ・digest の取得は行わない。
 二つの source seal と空の実 pin を維持する。この文書は実行承認書ではない。
 
+後続2026-10-22の [Offline Identity Pinning](bounded-real-llm-offline-identity-pinning.md) では、
+既存ローカル候補のProjectと合意条件をメモリ上だけに固定し、最大24時間の条件を承認済みとして照合する。
+本書の「実identity未設定」は正式なsource完全pinについてであり、ローカル候補の存在と区別する。
+既存候補は変更せず、実credential identity/digest、実window、認可、real枠は引き続き未発行である。
+
 ## 合意条件と固定先
 
 | 項目 | 固定値と根拠 |
