@@ -103,6 +103,10 @@ lease作成元token・exact request・gate/ownerの前後照合を追加する�
 同じtrial rowからloadし、そこへ一度だけ結合した発行recordで元時刻・grant・消費世代を照合する。
 保存先・schema・cleanup ownerを追加せず、実登録・real domainへの正式供給と実APIは未承認のまま。
 
+[Credential Release Ownership修正](bounded-real-llm-credential-release-ownership-correction.md)では、
+登録準備と外側cleanupのrelease開始・正常帰還・UNKNOWNを既存exact attemptで共有する。
+未確認releaseを再実行せず、同じleaseとAppClose責任を保持する。既存の所有者と終了条件は維持する。
+
 [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
 型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。

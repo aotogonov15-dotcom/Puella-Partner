@@ -634,7 +634,9 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                     or state.get("lease") is not lease or not state.get("enrollment_active")
                     or lease._enrollment_owner != (id(self), state.get("identity"))
                     or state.get("entered") or state.get("cleanup_started")
-                    or state.get("enrollment_cleanup_requested") or state.get("release_started")
+                    or state.get("enrollment_cleanup_requested") or state.get("release_unknown")
+                    or (not complete and state.get("release_started"))
+                    or (complete and not (state.get("release_started") and state.get("release_confirmed")))
                     or request.wire_request is not self._wire_request.get()
                     or request.wire_request.snapshot is not state.get("snapshot")
                     or source is not self._credential_source or request.contract != self.contract
@@ -807,22 +809,44 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             with self._attempt_lock:
                 self._cleanup_generation += 1
 
+    def _release_attempt_lease(self, state):
+        """Share one release and its retained outcome with enrollment/cleanup.
+
+        A started call is not completion evidence. Reentry only observes the
+        same attempt; an exception/return loss is never repaired by re-release.
+        """
+        with self._attempt_lock:
+            if self._pending_attempts.get(id(state)) is not state:
+                return False
+            if state.get("release_started"):
+                return bool(state.get("release_confirmed"))
+            lease = state.get("lease")
+            state["release_started"] = True
+            self._cleanup_generation += 1
+        try:
+            if lease is not None:
+                lease.release()
+        except BaseException:
+            with self._attempt_lock:
+                state["release_unknown"] = True
+                self._cleanup_generation += 1
+            self.close_admission()
+            return False
+        with self._attempt_lock:
+            state["release_confirmed"] = True  # Normal return of this exact call only.
+            self._cleanup_generation += 1
+        return True
+
     def _finish_client_attempt(self, state):
         self._cleanup_client_attempt(state)
         if not state.get("client_cleanup_confirmed"):
             return
+        if not self._release_attempt_lease(state):
+            return
         with self._attempt_lock:
-            if state.get("release_started"):
+            if (self._pending_attempts.get(id(state)) is not state
+                    or state.get("enrollment_active")):
                 return
-            state["release_started"] = True
-        try:
-            lease = state.get("lease")
-            if lease is not None:
-                lease.release()
-        except BaseException:
-            self.close_admission()
-            return  # lease release return loss is also unresolved ownership
-        with self._attempt_lock:
             self._pending_attempts.pop(id(state))
             self._cleanup_generation += 1
             state.clear()

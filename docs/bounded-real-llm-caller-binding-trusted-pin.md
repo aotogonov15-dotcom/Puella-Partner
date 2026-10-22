@@ -3,6 +3,10 @@
 2026-10-22 JST。合成 identity / Dummy credential / Mock clock・認可だけの準備。
 **Caller Binding & Trusted Pin Prepared / Independent Review Pending / Real API Not Authorized**。
 
+後続の独立レビューF1/P2に対する[Release Ownership修正](bounded-real-llm-credential-release-ownership-correction.md)で、
+登録準備と外側cleanupの同じleaseの二重releaseを防止した。現在はその重点独立再レビュー待ち。
+下記の原文未確認・検証結果・READYは当初Task時点の記録であり、今回の修正報告を併せて読む。
+
 正本は [architecture](architecture.md)、ADR-0001/0002/0003/0006/0009、
 [Final Offline Wiring](bounded-real-llm-credential-enrollment-final-offline.md)、
 [Cleanup Ownership](bounded-real-llm-cleanup-ownership-correction.md) を維持する。

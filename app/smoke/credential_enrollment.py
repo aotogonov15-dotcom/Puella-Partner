@@ -109,7 +109,8 @@ def prepare_owned_credential_scope(pin, record, source, lease, *,
         scope = prepare_credential_scope(pin, record, source.selection, lease._value)
         admission_clock.validate(contract)
         caller._check_enrollment_owner(request, attempt, source, lease, proposal)
-        lease.release()  # No publication on failure/return loss; owner keeps lease.
+        if not caller._release_attempt_lease(attempt):
+            raise ValueError()  # Unknown release remains with the same attempt.
         admission_clock.validate(contract)
         caller._check_enrollment_owner(request, attempt, source, lease, proposal, complete=True)
         return scope
