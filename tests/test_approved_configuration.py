@@ -1,5 +1,6 @@
 """No real key lookup, grants, client or network: dummy values + Mock accessor."""
 from dataclasses import asdict, FrozenInstanceError, replace
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -60,7 +61,8 @@ def test_agreed_candidate_is_immutable_complete_and_does_not_fill_real_identitie
         snapshot=replace(request.wire_request.snapshot,
                          instructions=CharacterProfile(**TrialPaths.character()).build_instructions())))
     from app.smoke.live_admission import AdmissionClock
-    request.validate(AdmissionClock())
+    now = datetime.fromisoformat("2026-10-21T09:00:00+09:00").timestamp()
+    request.validate(AdmissionClock(wall=lambda: now, steady=lambda: 100))
     assert request.wire_request.create_kwargs()["max_output_tokens"] == 4096
     assert LONG_TEXT in request.wire_request.create_kwargs()["instructions"]
     assert request.wire_request.binding.wire == config.wire

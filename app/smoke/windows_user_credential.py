@@ -48,3 +48,15 @@ def windows_user_credential_source():
         raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
     return ScopedCredentialAdapter(scope.credentials, lambda _, lease: _read_windows_user_value(lease),
                                    source_id=WINDOWS_USER_SOURCE)
+
+
+def windows_user_enrollment_source(selection):
+    """Future enrollment source selection; no grant and no acquisition here.
+
+    Separate approval/source change is required even to select this source.
+    The accessor independently denies before actual User/registry access.
+    """
+    from app.smoke.live_execution import ScopedCredentialAdapter, _require_real_issuance
+    _require_real_issuance()
+    return ScopedCredentialAdapter(selection, lambda _, lease: _read_windows_user_value(lease),
+                                   source_id=WINDOWS_USER_SOURCE)

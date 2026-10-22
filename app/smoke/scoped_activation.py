@@ -196,8 +196,31 @@ def scoped_contract(paths):
     registration = paths.authority().registration()
     contract = scope.contract_for(*(registration[k] for k in
         ("store_id", "character_id", "conversation_id")))
-    scope.validate_contract(contract)
+    from app.smoke.offline_identity_pin import read_offline_pin
+    pin = read_offline_pin(Path(__file__).resolve().parents[2])
+    validate_resume_pin(pin, scope, paths.contract["scoped_conditions"], contract)
     return contract
+
+
+def validate_resume_pin(offline_pin, source_scope, registered_record, contract, *, clock=None):
+    """Compare an independently supplied full pin; never load it from a record.
+
+    Registered data/candidate cannot supply missing source fields or authority.
+    Store/Conversation are subsequently authenticated by the existing issuer's
+    exact durable grant/ledger load. This comparison issues/spends nothing.
+    """
+    from app.smoke.live_admission import AdmissionClock
+    from app.smoke.offline_identity_pin import OfflineIdentityPin
+    try:
+        if (type(offline_pin) is not OfflineIdentityPin
+                or type(source_scope) is not ScopedTrialConditions
+                or ScopedTrialConditions.from_record(registered_record) != source_scope):
+            _deny()
+        offline_pin.validate_contract(source_scope, contract)
+        (clock if clock is not None else AdmissionClock()).validate(contract)
+        return source_scope
+    except BaseException:
+        raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
 
 
 def issue_scoped_trial():

@@ -1,11 +1,12 @@
-"""取得済み値から未認可scopeを組み立てる純粋な準備処理。IO・登録・pin設定はしない。
+"""取得済み値・所有済みleaseから未認可scopeを準備する。登録・pin設定はしない。
 
 実credentialを渡す操作は別途承認・review済みの取得経路を必要とする。
-このmoduleはgetter、CLI、issuer、永続化、cleanup ownerを追加しない。
+実getterは引き続きsealで拒否。CLI、issuer、永続化、cleanup ownerを追加しない。
 """
 
 from dataclasses import asdict, fields
 from hashlib import sha256
+import re
 
 from app.smoke.live_admission import CredentialSelection
 from app.smoke.offline_identity_pin import OfflineIdentityPin
@@ -40,4 +41,65 @@ def prepare_credential_scope(pin, record, selection, value):
     except BaseException:
         # Do not expose source values, identity, codec errors or display chains.
         # Failure/interruption publishes nothing and never repairs/retries.
+        raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+
+
+def enrollment_proposal(pin, record, selection):
+    """Validate all metadata before acquisition, without computing any digest."""
+    try:
+        if (type(pin) is not OfflineIdentityPin or type(record) is not dict
+                or set(record) != {f.name for f in fields(ScopedTrialConditions)} - {"credential_sha256"}
+                or type(selection) is not CredentialSelection
+                or record["credentials"] != asdict(selection)):
+            raise ValueError()
+        proposal = ScopedTrialConditions.from_record({**record, "credential_sha256": "0" * 64})
+        pin.validate_scope(proposal)
+        return proposal  # Placeholder only, never an enrolled credential.
+    except BaseException:
+        raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+
+
+def prepare_owned_credential_scope(pin, record, source, lease, *,
+                                   approved_windows_user, observed_windows_user, clock=None):
+    """Offline wiring: independently observed SID + selected source + exact lease.
+
+    The existing caller owns lease BEFORE this call and retains it on every
+    failure, including unknown close. No issuer or registration is invoked.
+    User metadata is a comparison, not permission. Real acquisition is sealed.
+    Tests supply Mock observations and Dummy callbacks only.
+    """
+    from app.smoke.live_execution import ScopedCredentialAdapter, SelectedCredentialLease
+    from app.smoke.live_admission import AdmissionClock
+    from app.smoke.scoped_activation import WINDOWS_USER_SOURCE
+    try:
+        if (type(source) is not ScopedCredentialAdapter
+                or type(lease) is not SelectedCredentialLease
+                or source.source_id != WINDOWS_USER_SOURCE
+                or type(approved_windows_user) is not str
+                or re.fullmatch(r"S-1-(?:[0-9]+-)+[0-9]+", approved_windows_user) is None
+                or type(observed_windows_user) is not str
+                or observed_windows_user != approved_windows_user):
+            raise ValueError()
+        proposal = enrollment_proposal(pin, record, source.selection)
+        admission_clock = clock if clock is not None else AdmissionClock()
+        contract = proposal.contract_for("unregistered", "smoke-test", "unregistered")
+        admission_clock.validate(contract)
+        if (lease._enrollment_source is not source
+                or lease._scope != proposal or lease.selection != source.selection
+                or lease._value is not None or not callable(lease._populate)
+                or lease._source_resource is not None):
+            raise ValueError()
+        # Consume the existing deferred callback once, without comparing a new
+        # value to the placeholder digest. Never treat a proposal as a spend.
+        lease._populate_once()
+        if (lease._source_resource is not None or source.source_id != WINDOWS_USER_SOURCE
+                or source.selection != proposal.credentials
+                or enrollment_proposal(pin, record, source.selection) != proposal):
+            raise ValueError()  # No result before source-close acknowledgement.
+        scope = prepare_credential_scope(pin, record, source.selection, lease._value)
+        admission_clock.validate(contract)
+        lease.release()  # No publication on failure/return loss; owner keeps lease.
+        admission_clock.validate(contract)
+        return scope
+    except BaseException:
         raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None

@@ -313,7 +313,7 @@ class SelectedCredentialSource(Protocol):
 
 
 class SelectedCredentialLease:
-    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource")
+    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource", "_enrollment_source")
 
     def __init__(self, selection, value):
         if type(selection) is not CredentialSelection or type(value) is not str or not value:
@@ -321,6 +321,7 @@ class SelectedCredentialLease:
         self.selection, self._value = selection, value
         self._populate = self._scope = None
         self._source_resource = None
+        self._enrollment_source = None
 
     @classmethod
     def _deferred(cls, scope, populate):
@@ -328,12 +329,14 @@ class SelectedCredentialLease:
         lease.selection, lease._value = scope.credentials, None
         lease._scope, lease._populate = scope, populate
         lease._source_resource = None
+        lease._enrollment_source = None
         return lease
 
     def __repr__(self):
         return "<SelectedCredentialLease redacted>"
 
-    def for_sdk(self):
+    def _populate_once(self):
+        """Shared acquisition only; the caller separately checks digest/purpose."""
         if self._populate is not None:
             scope = self._scope
             populate, self._populate = self._populate, None  # Never retry acquisition.
@@ -348,6 +351,9 @@ class SelectedCredentialLease:
             if self._scope is not scope:
                 _deny()  # A reentrant release must never resurrect the value.
             self._value = value
+
+    def for_sdk(self):
+        self._populate_once()
         if self._scope is not None:
             self._scope.verify_credential(self.selection, self._value)
         if self._value is None:
@@ -358,6 +364,7 @@ class SelectedCredentialLease:
         self._close_source_resource()
         self._value = None  # Reference release, not a claim of string zeroization.
         self._populate = self._scope = None
+        self._enrollment_source = None
 
     def _retain_source_resource(self, resource, close):
         # The transport already owns this exact lease. Source handles therefore
@@ -395,6 +402,18 @@ class ScopedCredentialAdapter:
 
     def __repr__(self):
         return "<ScopedCredentialAdapter redacted>"
+
+    def _enrollment_lease(self, proposal):
+        """Unapproved preparation seam. Caller must retain before populating.
+
+        proposal is structural metadata with a placeholder digest. It is never
+        a grant/spend proof; None explicitly distinguishes enrollment callbacks.
+        Actual Windows access remains independently sealed in the accessor.
+        """
+        lease = SelectedCredentialLease._deferred(proposal, None)
+        lease._enrollment_source = self
+        lease._populate = lambda: self._acquire_value(None, lease)
+        return lease
 
     def acquire(self, proof):
         _require_real_entry()  # Even direct callback use is sealed.

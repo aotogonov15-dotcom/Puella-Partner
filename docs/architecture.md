@@ -93,6 +93,11 @@ Project ID入力とignored outputsへの未承認候補保存だけを追加す�
 一致を純粋に照合する。候補ファイルは不変、永続先は追加せず、issuer/bootstrapへの自動loadもない。
 正式な完全pinは未設定で、二つのseal・実キー未取得・実API未認可を維持する。
 
+[Credential Enrollment Final Offline Wiring](bounded-real-llm-credential-enrollment-final-offline.md)は、
+既存の所有済みleaseから未認可scopeを準備し、別PIDで独立に供給する完全Mock pinと登録条件・
+期限を既存loadへ照合する接続を追加する。実Windowsユーザー観測・実取得/登録・本物の完全pin供給は
+後続承認のまま。既存台帳・保存・cleanup owner、二つの無条件source sealを維持する。
+
 [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
 型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。

@@ -3,6 +3,9 @@
 2026-10-22 JST。実credentialの取得・登録を有効にしないオフライン準備。
 **Credential Enrollment Preparation Complete / Independent Review Pending / Real API Not Authorized**。
 
+本書の未実装接続は後続の [Final Offline Wiring](bounded-real-llm-credential-enrollment-final-offline.md)
+でMock/Dummyに限定して追加した。本書は準備段階の記録であり、実取得・正式登録・本物のpin供給は引き続き未承認。
+
 ## 調査結果と最小差分
 
 | 区分 | 実コード・既存レビューからの判断 |
