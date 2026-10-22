@@ -26,6 +26,11 @@ bootstrap子、発行を行う親、再開PIDはtrial/root/fixed planだけをlo
 最大24時間、時刻、容量、canonical root、preparation原本と独立source pinの**全条件**を照合する。
 CLI/環境/markerからsource scopeを設定・補完せず、markerはdomain選択だけに使う。
 `_APPROVED_SCOPE`は復元結果で書き換えない。同じreview済みsource条件が各PIDでも必要になる。
+独立candidateの追加拒否条件も維持する。隔離PATHはSystem32だけなので、既存readerの
+Git検査は固定の既存Windows Git（`C:/Program Files/Git/cmd/git.exe`）を絶対pathで呼ぶ。
+PATH拡張/環境によるexecutable選択/検査省略は行わず、不在/reparse/実行失敗では拒否する。
+既存Git binaryの正規hardlinkは許容する。candidate/root/台帳のsingle-link条件は変更しない。
+実候補を読まず、合成candidateとprocess Mockで隔離後の三つのGit検査を確認する。
 
 bootstrapはPREPARINGだけを読み、grant anchorがあれば拒否する。既存初期inventoryが
 既存Store/登録を拒否し、fresh Store/Settingsのownerが正常に帰還してからREGISTEREDを公開する。
@@ -102,9 +107,11 @@ guardのphase別拒否、SQLite二重耐久readback/root巻戻しを扱う。
 command/JUnit/PID別boundary/Job帰還/途中失敗は`outputs/live-scoped-activation-20261023/`に保存する。
 途中focused-1は137 PASS/1 FAIL（合成環境変数設定時のcredential禁止fixtureへの抵触）、
 focused-2は156 PASS/1 FAIL（正常な受付閉鎖での専用Cancelled例外をtestが拾っていなかった）。
+隔離readerの初回は161 PASS/3 FAIL（新設したbinary検査にprivate-data用single-link規則を
+誤適用し、既存Gitの正規hardlinkを拒否）。binaryとprivate-dataの検査を分けて修正した。
 後続PASSでこれらを消去しない。最終集計とGit SHAは同directoryのtask-reportを参照する。
 採用結果は関連回帰366 PASS、最後のroot事前検査/入口補強後のfocused 176 PASS、
-handle返却/close UNKNOWNの追加2 PASSで、重複を除いた369件がPASS。
+handle返却/close UNKNOWNの追加2 PASS、隔離reader修正後164 PASSで、重複を除いた372件がPASS。
 FAIL/ERROR/TIMEOUT/SKIPは採用runで0。16 deselectedはPASSに含めない。
 関連回帰の親1+子12 PIDはready/finished各1回、禁止到達0、外側Job残存0/physical return true。
 最後のfocusedは親1+子4 PID、追加handle回帰は親1 PIDで同じ境界条件を満たす。

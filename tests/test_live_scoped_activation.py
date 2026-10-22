@@ -439,3 +439,41 @@ def test_open_result_handoff_retains_handle_before_revalidation_or_unknown_close
             f.caller._finish_client_attempt(state)
         assert closed == [123]
     f.bootstrap.assert_not_called()
+
+
+def test_candidate_reader_keeps_git_checks_in_isolated_parent_and_child_environment(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.smoke import local_identity_candidate as local
+    # New synthetic candidate only; no real candidate/Registry/git process.
+    path = tmp_path / local.RELATIVE_PATH
+    path.parent.mkdir(parents=True)
+    candidate = local.LocalIdentityCandidate("proj_SYNTHETIC_isolated_reader")
+    path.write_bytes(local._bytes(candidate.record()))
+    windir = os.environ["SystemRoot"]
+    monkeypatch.setattr(os, "environ", {"SystemRoot": windir, "PATH": str(Path(windir) / "System32")})
+    calls = []
+    def invoke(command, **options):
+        assert command[0] == str(Path("C:/Program Files/Git/cmd/git.exe"))
+        assert command[1:3] == ["-C", str(tmp_path)]
+        assert options == dict(env=dict(os.environ), capture_output=True, timeout=10)
+        calls.append(command[3:])
+        answers = {
+            ("rev-parse", "--show-toplevel"): (0, str(tmp_path).encode()),
+            ("check-ignore", "-v", "--", local.RELATIVE_PATH): (0, b".gitignore:1:outputs/\t" + local.RELATIVE_PATH.encode() + b"\r\n"),
+            ("ls-files", "--error-unmatch", "--", local.RELATIVE_PATH): (1, b""),
+        }
+        code, output = answers[tuple(command[3:])]
+        return SimpleNamespace(returncode=code, stdout=output)
+    monkeypatch.setattr(subprocess, "run", invoke)
+    assert local.read_candidate(tmp_path) == candidate
+    assert len(calls) == 3  # No Git check skipped by the isolated environment.
+
+
+def test_missing_fixed_git_refuses_candidate_without_path_fallback(tmp_path, monkeypatch):
+    from app.smoke import local_identity_candidate as local
+    invoke = Mock(side_effect=FileNotFoundError("synthetic missing Git"))
+    monkeypatch.setattr(subprocess, "run", invoke)
+    with pytest.raises(local.CandidateError):
+        local.read_candidate(tmp_path)
+    invoke.assert_called_once()
+    assert Path(invoke.call_args.args[0][0]).is_absolute()

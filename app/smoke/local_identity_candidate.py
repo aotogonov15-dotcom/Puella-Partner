@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 
 from app.smoke.paths import check_path
 from app.smoke.scoped_activation import APPROVED_CONFIGURATION
@@ -80,8 +81,22 @@ def _decode(raw):
 
 def _git(root, *args):
     # Git needs no credential or inherited application environment.
+    # The scoped launcher/bootstrap deliberately removes Git from PATH. Keep
+    # the same checks through the existing Windows installation, without a
+    # configurable executable, inherited PATH extension or weaker fallback.
+    executable = "git"
+    if os.name == "nt":
+        binary = Path("C:/Program Files/Git/cmd/git.exe")
+        check_path(binary.parent)
+        info = binary.lstat()
+        # Installed Git executables can legitimately be hardlinked. The
+        # private-data single-link rule still applies to every candidate/root/
+        # authority artifact; here require a regular, non-reparse executable.
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise CandidateError()
+        executable = str(binary)
     env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "PATH") if key in os.environ}
-    return subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, timeout=10)
+    return subprocess.run([executable, "-C", str(root), *args], env=env, capture_output=True, timeout=10)
 
 
 def candidate_path(repo_root):
