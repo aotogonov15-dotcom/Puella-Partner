@@ -141,4 +141,8 @@ def mock_execution(scope, issuer, grant, fixture):
     provider = MockExecution(grant.contract, grant, budget, source,
         lambda _: ProductAdmissionObservation(True, True, True, True, True), clock=fixture.clock)
     provider.clients = []
+    # This subclass constructs FakeClient + DummyCredentialLease, never an SDK
+    # or native IO. Keep its explicit offline seam separate from the exact-type
+    # production scoped entry guard (tested with the real transport elsewhere).
+    provider._before_send = provider._validate_entry
     return provider

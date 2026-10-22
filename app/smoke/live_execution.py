@@ -7,11 +7,13 @@ No CLI live flag or new execution owner lives here.
 """
 
 from contextvars import ContextVar
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from threading import Lock
+from time import monotonic
 from typing import Protocol
 
 from app.services.openai_chat_service import OpenAIChatServiceCancelled, OpenAIChatServiceError
@@ -597,6 +599,43 @@ class ProductExecutionObserver:
                 request_current=current,
             )
 
+    @contextmanager
+    def _scoped_entry_guard(self, accepted, prepare):
+        """Compose the existing owner locks around a pure IO-entry leaf.
+
+        Same order as adapter allocation/provider entry. Clock/cancellation
+        callbacks finish before the non-reentrant Store guard; no source,
+        ledger, SDK or IO call is permitted inside that guard.
+        """
+        from app.models.persistence import Materialization
+        adapter = self.adapter
+        # Use the raw observation lock: releasing it must not drive callbacks
+        # between the final leaf and the audit event's return to its caller.
+        with adapter._observation_lock:
+            matches = [e for e in adapter._executions.values()
+                       if e.snapshot is accepted.wire_request.snapshot]
+            if len(matches) != 1:
+                _deny()
+            execution = matches[0]
+            with (execution.fence._lock, adapter.registry._lock, execution.control._state_lock,
+                  adapter._gate._state_lock, adapter.owner._lock):
+                record = adapter.owner._record(execution.ticket)
+                deadline = prepare()  # May synchronously invalidate any owner.
+                with record.store.provider_entry_guard(execution.ticket.store_id, (), mismatch_state=record) as ready:
+                    with execution.request.admission._scoped_start_guard(execution.request.activation_id) as admitted:
+                        def current():
+                            return (ready and admitted and adapter._executions.get(execution.request) is execution
+                                and execution.snapshot is accepted.wire_request.snapshot
+                                and execution.ticket.store_id == accepted.contract.binding.store_id
+                                and adapter._live_leaf(execution) and not adapter._gate._closed
+                                and record.request_owner is execution.request and record.snapshot is execution.snapshot
+                                and record.materialization is Materialization.CONFIRMED and record.initial.confirmed
+                                and record.semantic is None and not record.retired and not adapter.owner._shutdown
+                                and record.block is None and not record.evidence_mismatch
+                                and execution.entry_evidence_confirmed and execution.control._provider_entry_committed
+                                and execution.request.admission.is_open)
+                        yield current, deadline
+
 
 class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
     """Sealed real adapter on the existing OpenAIChatService execution stack.
@@ -611,7 +650,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         self._credential_source = credential_source
         self._observe = observe
         self._attempt = ContextVar("bounded_execution_attempt", default=None)
-        self._before_send = self._validate_entry
+        self._before_send = self._validate_provider_entry
         # Same monotonic UI preflight as BoundedTrialService. Filesystem/SQL work
         # stays in construction/worker entry, never the UI's send preflight.
         self._budget_lock = Lock()
@@ -626,6 +665,18 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         self._attempt_lock = Lock()
         self._pending_attempts = {}
         self._cleanup_generation = 0
+
+    def close_admission(self):
+        # Same final lock as IO entry and cleanup. No owner lock is acquired
+        # here: AppClose may already hold the adapter/owner coordination locks.
+        with self._attempt_lock:
+            self._accepts_new_requests = False
+
+    def _validate_provider_entry(self):
+        if type(self._execution_gate.authorization) is RealExecutionAuthorization:
+            self._validate_scoped_io()
+        else:
+            self._validate_entry()
 
     @classmethod
     def credential_registration_caller(cls, pin, record, credential_source, *, clock=None):
@@ -661,7 +712,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         caller._execution_gate = None
         caller._credential_source, caller._observe = credential_source, None
         caller._attempt = ContextVar("bounded_registration_attempt", default=None)
-        caller._before_send = caller._validate_entry
+        caller._before_send = caller._validate_provider_entry
         caller._budget_lock = Lock()
         caller._known_consumed, caller._budget_blocked = 0, True
         caller._registration_proposal = proposal
@@ -918,7 +969,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                     _deny()
                 lease._execution_owner = (id(self), state["identity"])
                 key = lease.for_sdk()
-            self._validate_entry()  # Stop/close/selection/expiry changed in acquire.
+            self._validate_provider_entry()  # Includes final pin/owner commit for real entry.
             wire = self.contract.binding.wire
             from openai import OpenAI
             # Retain each object BEFORE __init__ can acquire resources or
@@ -926,11 +977,14 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             # covers HTTP construction failing before it publishes _transport.
             transport = mock_transport
             if transport is None:
+                self._validate_provider_entry()
                 transport = self._construct_owned(state, "transport", httpx.HTTPTransport, trust_env=False)
             else:
                 state["transport"] = transport
+            self._validate_provider_entry()
             http = self._construct_owned(state, "http", httpx.Client,
                                          transport=transport, **wire.http_options())
+            self._validate_provider_entry()
             client = self._construct_owned(state, "client", OpenAI, api_key=key, admin_api_key="", organization="",
                 project=selection.project_id, webhook_secret="", http_client=http, **wire.sdk_options())
             self._validate_entry()  # Constructor may synchronously reenter owners.
@@ -1087,6 +1141,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         state = self._attempt.get()
         if state is None:
             _deny()
+        proof, observer, credential_source = state.get("proof"), self._observe, self._credential_source
         lease = state.get("lease")
         if (type(self._credential_source) is not ScopedCredentialAdapter
                 or type(lease) is not SelectedCredentialLease or lease._scope is None
@@ -1098,6 +1153,12 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                 _deny()  # Registration has neither grant nor provider authority.
             self._check_enrollment_owner(state.get("request"), state, self._credential_source,
                                          lease, self._registration_proposal)
+            operation, request = "initialize", state.get("request")
+            _require_real_entry(operation)
+            from app.smoke.scoped_activation import require_scoped_conditions
+            scope = require_scoped_conditions()
+            if scope != self._registration_scope:
+                _deny()
         else:
             if (type(self._execution_gate.authorization) is not RealExecutionAuthorization
                     or type(self._observe) is not ProductExecutionObserver):
@@ -1108,18 +1169,72 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             if lease._execution_owner != (id(self), state.get("identity")):
                 _deny()
             self._validate_entry()
+            operation, request = "resume", proof.request
             _require_real_entry()
-            if lease._scope != require_scoped_conditions():
+            scope = require_scoped_conditions()
+            if lease._scope != scope:
                 _deny()
-            with self._attempt_lock:
-                if (self._pending_attempts.get(id(state)) is not state
-                        or _SCOPED_CALLER.get() is not self or self._attempt.get() is not state
-                        or state.get("lease") is not lease
-                        or lease._execution_owner != (id(self), state.get("identity"))
-                        or type(self._credential_source) is not ScopedCredentialAdapter
-                        or self._credential_source.source_id != lease._scope.credential_source):
-                    _deny()
+        self._commit_scoped_io(state, lease, request, scope, operation, proof, observer, credential_source)
         return lease
+
+    def _commit_scoped_io(self, state, lease, request, scope, operation, proof, observer, credential_source):
+        from app.smoke import scoped_activation as source
+
+        def prepare():
+            # Conservative deadline includes validation and all subsequent lock
+            # waits. The final leaf reads only the builtin monotonic clock.
+            started = monotonic()
+            if operation == "resume":
+                request.validate(self.admission_clock)
+            else:
+                self.admission_clock.validate(self.contract)
+            self._raise_if_cancelled(state["cancelled"])
+            return started + min(_utc(self.contract.expires_at),
+                _utc(self.contract.binding.wire.capacity_expires_at)) - self.admission_clock._now
+
+        guard = (observer._scoped_entry_guard(request, prepare) if operation == "resume"
+                 else nullcontext((lambda: True, prepare())))
+        with guard as (owner_current, deadline):
+            # Product locks -> Store -> admission -> attempt. No callback or IO
+            # follows these checks before publication. close_admission/cleanup
+            # use this same attempt lock; Stop/revoke use the outer owner locks.
+            with self._attempt_lock:
+                if (not owner_current() or not self._accepts_new_requests or monotonic() >= deadline
+                        or source._APPROVED_SCOPE != scope
+                        or type(source._APPROVED_OPERATIONS) is not frozenset
+                        or not source._APPROVED_OPERATIONS <= {"initialize", "issue", "resume"}
+                        or operation not in source._APPROVED_OPERATIONS
+                        or self._pending_attempts.get(id(state)) is not state or len(self._pending_attempts) != 1
+                        or _SCOPED_CALLER.get() is not self or self._attempt.get() is not state
+                        or state.get("lease") is not lease or type(lease) is not SelectedCredentialLease
+                        or state.get("cleanup_started") or state.get("release_started")
+                        or state.get("release_unknown") or state.get("enrollment_cleanup_requested")
+                        or self._credential_source is not credential_source or self._observe is not observer
+                        or type(self._credential_source) is not ScopedCredentialAdapter
+                        or self._credential_source.source_id != scope.credential_source
+                        or self._credential_source.selection != self.contract.credentials
+                        or lease.selection != self.contract.credentials or self.transport_binding != self.contract.binding):
+                    _deny()
+                if operation == "resume":
+                    if (not state.get("entered") or state.get("enrollment_started")
+                            or state.get("proof") is not proof or proof.request is not request
+                            or state["proof"].authorization != self._execution_gate.authorization
+                            or type(self._execution_gate.authorization) is not RealExecutionAuthorization
+                            or request.contract != self.contract or request.wire_request is not self._wire_request.get()
+                            or request.wire_request.snapshot is not state.get("snapshot") or lease._scope != scope
+                            or lease._execution_owner != (id(self), state.get("identity"))):
+                        _deny()
+                elif (state.get("request") is not request or request is not self._registration_proposal
+                        or not state.get("registration_active") or not state.get("enrollment_active")
+                        or state.get("entered") or self._execution_gate is not None or self._wire_request.get() is not None
+                        or lease._scope != self._registration_proposal
+                        or lease._enrollment_owner != (id(self), state.get("identity"))):
+                    _deny()
+                # Linearization point: this IO belongs to the already retained
+                # exact attempt. Later Stop/close cannot erase its cleanup duty.
+                # This count is evidence only, never a reusable IO permit.
+                state["io_entries"] = state.get("io_entries", 0) + 1
+                self._cleanup_generation += 1
 
     def stream_snapshot_with_metrics(self, snapshot, **kwargs):
         if self._registration_proposal is not None:

@@ -4,6 +4,8 @@
 `_APPROVED_SCOPE=None`、`_APPROVED_OPERATIONS=frozenset()`を維持し、
 実Windows SID/ACL、User credential、正式登録、実認可/枠、実SDK/通信は許可しない。
 本変更のAstra独立レビューは未実施。
+後続AstraレビューのF1/P1（最終pin読取り中の失効見落とし）は
+[F1修正](bounded-real-llm-final-pin-race-correction.md)で対応した。修正は独立再レビュー待ち。
 
 正本は[architecture](architecture.md)、ADR-0001/0002/0003/0006/0009、
 [Final Scoped Registration](bounded-real-llm-final-scoped-registration.md)、

@@ -323,12 +323,12 @@ def scoped_runtime_guard(operation):
         if network:
             if operation != "resume" or event == "socket.sendto":
                 _deny()
-            caller._validate_scoped_io()
             if event == "socket.getaddrinfo":
                 if arguments[0] not in ("api.openai.com", b"api.openai.com") or arguments[1] not in (443, "443"):
                     _deny()
             elif len(arguments[1]) not in (2, 4) or arguments[1][1] != 443:
                 _deny()
+            caller._validate_scoped_io()
         else:
             if operation == "issue":
                 _deny()

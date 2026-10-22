@@ -118,6 +118,8 @@ def test_both_seals_deny_before_native_identity_key_or_candidate_observation(mon
 @pytest.mark.parametrize("identity", ["match", "other", "changed", "exception"])
 def test_owned_registration_checks_native_mock_before_key_and_before_digest(tmp_path, monkeypatch, identity):
     f = registration_fixture(monkeypatch, tmp_path, lambda _c, _s, lease: user._read_windows_user_value(lease))
+    from test_live_scoped_activation import source_policy
+    source_policy(monkeypatch, f.caller._registration_scope, ("initialize",))
     registry = Mock(HKEY_CURRENT_USER=object(), KEY_QUERY_VALUE=1, REG_SZ=1)
     registry.QueryValueEx.return_value = (VALUE, 1)
     monkeypatch.setitem(sys.modules, "winreg", registry)

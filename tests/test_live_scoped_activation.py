@@ -276,6 +276,11 @@ def test_guard_requires_real_grant_exact_spend_lease_and_current_product_owners(
     observer = live.ProductExecutionObserver.__new__(live.ProductExecutionObserver)
     monkeypatch.setattr(live.ProductExecutionObserver, "__call__", lambda *_: ProductAdmissionObservation(
         True, True, True, fault != "owners", True))
+    from contextlib import contextmanager
+    @contextmanager
+    def synthetic_guard(_, request, prepare):
+        yield lambda: fault != "owners", prepare()
+    monkeypatch.setattr(live.ProductExecutionObserver, "_scoped_entry_guard", synthetic_guard)
     source = live.ScopedCredentialAdapter(scope.credentials, Mock(), source_id=scope.credential_source)
     caller = live.PreparedLiveExecutionTransport(grant.contract, grant, budget, source, observer, clock=f.clock)
     snap = replace(snapshot(grant.contract.binding),
