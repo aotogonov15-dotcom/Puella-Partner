@@ -6,7 +6,6 @@
 
 from dataclasses import asdict, fields
 from hashlib import sha256
-import re
 
 from app.smoke.live_admission import CredentialSelection
 from app.smoke.offline_identity_pin import OfflineIdentityPin
@@ -80,12 +79,11 @@ def prepare_owned_credential_scope(pin, record, source, lease, *,
                 or type(source) is not ScopedCredentialAdapter
                 or type(lease) is not SelectedCredentialLease
                 or source.source_id != WINDOWS_USER_SOURCE
-                or type(approved_windows_user) is not str
-                or re.fullmatch(r"S-1-(?:[0-9]+-)+[0-9]+", approved_windows_user) is None
-                or type(observed_windows_user) is not str
-                or observed_windows_user != approved_windows_user):
+                or type(approved_windows_user) is not str or type(observed_windows_user) is not str):
             raise ValueError()
         proposal = enrollment_proposal(pin, record, source.selection)
+        if not (approved_windows_user == observed_windows_user == proposal.windows_user_identity):
+            raise ValueError()  # Caller metadata cannot replace the independent source pin.
         # The pending-attempt registry, invocation cursor and product observer
         # are the owner evidence. Matching lease metadata alone is insufficient.
         caller._begin_credential_enrollment(request, attempt, source, lease, proposal)

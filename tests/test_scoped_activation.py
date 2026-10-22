@@ -34,7 +34,8 @@ def proposal(root="C:/unapproved-synthetic-only/trial"):
             truncation="disabled", store=False, sdk_retry=0),
         api="responses", request_format="text-only-responses", max_requests=3,
         configuration_revision=scoped.APPROVED_CONFIGURATION.revision,
-        credential_source=scoped.WINDOWS_USER_SOURCE)
+        credential_source=scoped.WINDOWS_USER_SOURCE,
+        windows_user_identity="S-1-5-21-100-200-300-1001")
 
 
 def test_explicit_complete_conditions_and_request_without_mock_defaults():

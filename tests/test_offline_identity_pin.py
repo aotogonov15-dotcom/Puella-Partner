@@ -1,7 +1,6 @@
 """新規合成IDだけ。実候補をfixture/ログ/認可へコピーしない。"""
 
 from dataclasses import asdict, FrozenInstanceError, replace
-import inspect
 from unittest.mock import Mock
 
 import pytest
@@ -166,11 +165,11 @@ def test_validating_pin_does_not_verify_credentials_or_access_real_boundaries(mo
     boundary = Mock(side_effect=AssertionError("must remain offline"))
     monkeypatch.setattr(scoped.ScopedTrialConditions, "verify_credential", boundary)
     monkeypatch.setattr(live, "ExecutionIssuer", boundary)
+    monkeypatch.setattr(offline, "read_offline_pin", boundary)
+    monkeypatch.setattr(local, "read_candidate", boundary)
     pin.validate_contract(scope, scope.contract_for("s", "smoke-test", "c"))
     boundary.assert_not_called()
-    # Only the existing source scope validator connects the comparison. The
-    # issuer still cannot import/load a candidate or replace the source pin.
-    assert "offline_identity_pin" not in inspect.getsource(live)
+    assert scoped._APPROVED_SCOPE is None
 
 
 def test_incomplete_pin_and_records_cannot_be_a_complete_scope():

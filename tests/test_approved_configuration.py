@@ -110,6 +110,11 @@ def test_even_matching_candidate_pin_cannot_open_seals_or_access_user_key(monkey
     # Old proposals lack the offline revision/24h/registered-candidate match.
     # A complete-looking synthetic source object no longer skips that check.
     monkeypatch.setattr(scoped, "__file__", str(tmp_path / "app/smoke/scoped_activation.py"))
+    # Model this fixture's missing independent candidate without launching an
+    # unguarded Git process or reading the actual protected candidate.
+    from app.smoke import offline_identity_pin as pinning
+    missing = Mock(side_effect=pinning.OfflinePinError())
+    monkeypatch.setattr(pinning, "read_offline_pin", missing)
     with pytest.raises(ResponsesTransportError):
         scoped.require_scoped_conditions()
     for call in (live._require_real_entry, live._require_real_issuance,
@@ -121,6 +126,7 @@ def test_even_matching_candidate_pin_cannot_open_seals_or_access_user_key(monkey
             main([operation])
         assert result.value.code == 2
     calls.assert_not_called()
+    missing.assert_called_once_with(tmp_path)
 
 
 def test_actual_user_accessor_direct_entry_is_sealed_before_registry_import(monkeypatch):

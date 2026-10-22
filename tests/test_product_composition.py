@@ -25,6 +25,7 @@ from app.services.openai_chat_service import OpenAIChatResult
 from app.services.tts_service import TtsService
 from test_main import make_profile
 from test_persistence_chat_execution import Provider
+from synthetic_windows_privacy import privacy_for_root
 
 
 CID = ConversationId("a" * 32)
@@ -43,8 +44,21 @@ def wait_for(predicate, timeout=6):
     assert predicate(), "product progress did not complete"
 
 
+def _install_synthetic_privacy(tmp_path, monkeypatch):
+    # Before Store/composition/scan worker creation. Recovery itself remains
+    # real; only native identity/ACL privacy is synthetic and root-bounded.
+    from app.services import emergency_files
+    monkeypatch.setattr(emergency_files, "WindowsPrivacy", privacy_for_root(tmp_path))
+
+
+@pytest.fixture
+def synthetic_privacy(tmp_path, monkeypatch):
+    _install_synthetic_privacy(tmp_path, monkeypatch)
+
+
 @pytest.fixture
 def product(qapp, tmp_path, monkeypatch):
+    _install_synthetic_privacy(tmp_path, monkeypatch)
     made = []
 
     def make(*, hook=None, provider=None):
@@ -501,7 +515,7 @@ def test_storage_native_disposal_requires_physical_close_and_qt_owner_thread(pro
     assert env.store.dispose_qt_resources()  # exact wrapper return-loss recovery
 
 
-def test_product_factory_rejects_unstarted_and_foreign_storage_owner(qapp, tmp_path, monkeypatch):
+def test_product_factory_rejects_unstarted_and_foreign_storage_owner(qapp, tmp_path, monkeypatch, synthetic_privacy):
     import app.main as entry
 
     # No partial Qt product graph or default runtime owner may be allocated.
@@ -604,7 +618,7 @@ def test_persistent_ack_return_loss_uses_exact_retained_custody(product, monkeyp
     assert len(env.provider.calls) == 1 and len(rows(env)) == 1
 
 
-def test_real_mainwindow_final_only_speech_receives_exact_final(qapp, tmp_path, monkeypatch):
+def test_real_mainwindow_final_only_speech_receives_exact_final(qapp, tmp_path, monkeypatch, synthetic_privacy):
     from app.services.character_activation_coordinator import CharacterActivationCoordinator
     from test_assistant_speech_pipeline import FakeTtsService, committed_voice, SENTENCES
 

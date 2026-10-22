@@ -2,6 +2,27 @@
 
 import argparse
 import os
+import time
+
+
+def _await_registration_cleanup(caller):
+    """Keep this same caller/frame alive until its existing custody is settled.
+
+    UNKNOWN is never retried, released again, or reported as a normal exit.
+    The standalone initializer has no Qt graph yet. No additional resource owner
+    or persistent recovery state is created by this observation-only barrier.
+    """
+    while True:
+        try:
+            caller.close_admission()
+            if caller.observe_client_cleanup()[0] == 0:
+                return
+        except (KeyboardInterrupt, Exception):
+            pass  # Failed/interrupted observation cannot retire this caller.
+        try:
+            time.sleep(0.05)
+        except KeyboardInterrupt:
+            continue  # Cancellation is not physical-return evidence.
 
 
 def selected_credential_source():
@@ -22,7 +43,15 @@ def main(argv=None):
         if args.operation == "initialize":
             from scripts.bounded_real_llm_trial import offline_guard
             offline_guard()
-            initialize_scoped_trial()
+            from app.smoke.scoped_activation import scoped_registration_inputs
+            from app.smoke.windows_user_credential import _read_windows_user_identity
+            caller, pin, record = scoped_registration_inputs()
+            try:
+                initialize_scoped_trial(caller=caller, pin=pin, record=record,
+                    approved_windows_user=record["windows_user_identity"],
+                    observed_windows_user=_read_windows_user_identity())
+            finally:
+                _await_registration_cleanup(caller)
             return 0
         paths = scoped_paths().reopen()
         # Configure before constructing Qt owners; preserve only approved isolated

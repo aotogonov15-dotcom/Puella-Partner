@@ -1,0 +1,99 @@
+"""必ず -I -S で起動し、guard成立後だけ検証対象をimportする。"""
+
+import os
+from pathlib import Path
+import sys
+
+# -I removes the script directory as well; this one reviewed stdlib-only module
+# is loaded explicitly before any third-party or application code.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_test_guard import NativeTestGuard
+
+
+def main():
+    if not sys.flags.isolated or not sys.flags.no_site:
+        raise RuntimeError("-I -S required")
+    guard = NativeTestGuard(sys.argv[1])
+    if os.environ.get("PUELLA_NATIVE_TEST_ROOT") != str(guard.root):
+        raise RuntimeError("isolated environment required")
+    guard.install()
+    mode, arguments = sys.argv[2], sys.argv[3:]
+    if mode != "exec":
+        sys.stdout = (guard.root / ("process-%s.log" % os.getpid())).open("x", encoding="utf-8", buffering=1)
+        sys.stderr = sys.stdout
+    code = 0
+    try:
+        if mode == "probe":
+            import ctypes
+            if arguments == ["clean"]:
+                assert "pytest" not in sys.modules and "app" not in sys.modules
+            elif arguments == ["sid"]:
+                try:
+                    ctypes.WinDLL("advapi32.dll").OpenProcessToken
+                except RuntimeError:
+                    pass  # Must still produce exit 86.
+            elif arguments == ["acl"]:
+                try:
+                    ctypes.WinDLL("advapi32.dll").GetNamedSecurityInfoW
+                except RuntimeError:
+                    pass
+            elif arguments[0] in {"symbol", "ordinal"}:
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                borrowed = ctypes.WinDLL("synthetic-borrowed-handle", handle=kernel._handle)
+                try:
+                    borrowed[7 if arguments[0] == "ordinal" else arguments[1]]
+                except RuntimeError:
+                    pass
+            elif arguments == ["raw-library"]:
+                import _ctypes
+                try:
+                    _ctypes.LoadLibrary("advapi32.dll")
+                except RuntimeError:
+                    pass
+            elif arguments == ["child"]:
+                import subprocess
+                child = subprocess.run([sys.executable, "-B", "-c",
+                    "import ctypes;\ntry: ctypes.WinDLL('advapi32.dll').GetTokenInformation\nexcept RuntimeError: pass"],
+                    capture_output=True, timeout=15)
+                assert child.returncode == 86, child.stderr
+            elif arguments == ["unguarded-child"]:
+                import subprocess
+                try:
+                    subprocess.run([sys.executable, "-c", "raise SystemExit(0)"], env={})
+                except RuntimeError:
+                    pass
+            elif arguments == ["raw-child"]:
+                import _winapi
+                try:
+                    _winapi.CreateProcess(None, "synthetic-unapproved-command", None, None, 0, 0, None, None, None)
+                except RuntimeError:
+                    pass
+            else:
+                raise ValueError("unknown probe")
+        else:
+            guard.prepare_offline()
+            if mode == "pytest":
+                import pytest
+                code = pytest.main(arguments, plugins=[guard])
+            elif mode == "exec":
+                import runpy
+                if arguments[0] == "-c":
+                    sys.argv = ["-c", *arguments[2:]]
+                    exec(compile(arguments[1], "<guarded-child>", "exec"), {"__name__": "__main__"})
+                elif arguments[0] == "-m":
+                    sys.argv = arguments[1:]
+                    runpy.run_module(arguments[1], run_name="__main__", alter_sys=True)
+                else:
+                    sys.argv = arguments
+                    runpy.run_path(arguments[0], run_name="__main__")
+            else:
+                raise ValueError("unknown mode")
+    except SystemExit as result:
+        code = result.code if isinstance(result.code, int) else 1
+    finally:
+        guard.record("finished", violations=len(guard.violations))
+    return 86 if guard.violations else code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

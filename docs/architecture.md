@@ -113,6 +113,16 @@ real pinも既存registryの同じrowから完全条件を復元し、本来のl
 登録呼出しは送信できず、既存台帳・release UNKNOWN・cleanup/AppClose ownerを維持する。
 検証は合成identity/Mockだけで、二つのsource sealと空の実source pinは閉鎖を維持する。
 
+[Final Scoped Registration & Activation](bounded-real-llm-final-scoped-registration.md)は、必須Windows
+ユーザーidentityを同じimmutable scope/registry pinへ結合し、既存User adapterのキー取得前後に
+封鎖されたnative観測照合を接続する。専用launcherは同じ登録callerを保持してbootstrapへ渡し、
+UNKNOWN cleanupの間も保持する。この接続による実SID/HKCU/キー/digest/登録・発行・SDK・通信は未実行/未承認。
+新しい保存先/authority/cleanup ownerは追加せず、空の実pin・二つのseal・offline guardを維持する。
+2026-10-22の既存editor回帰では別のEmergencyFiles経路で実SID取得が発生し、当時のTaskをBLOCKEDとした。
+再開Taskではcomposition前のroot限定合成privacyと、収集/import前・子PIDのnative拒否guardを追加する。
+Recovery scan/inventory/排他/証明書照合と既存終了ownerは維持する。過去runの取得回数・ACL永続記録はUNKNOWN。
+現在の検証結果・オフライン判定・独立レビュー待ちと再実行手順は同文書の再開記録を参照する。
+
 [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
 型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。

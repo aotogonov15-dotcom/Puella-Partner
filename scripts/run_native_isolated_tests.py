@@ -1,0 +1,104 @@
+"""SID/ACL隔離の自己検証に成功した場合だけ限定pytestを起動する。"""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    repo = Path(__file__).resolve().parents[1]
+    root = Path(sys.argv[1]).resolve()
+    fixture_root = Path(sys.argv[2]).resolve()
+    if (not root.is_relative_to(repo / "outputs") or root.exists()
+            or fixture_root.is_relative_to(repo) or fixture_root.exists()):
+        raise ValueError("new outputs evidence and outside-repository fixture directories required")
+    root.mkdir(parents=True)
+    fixture_root.mkdir(parents=True)
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    for key, name in dict(HOME="home", USERPROFILE="home", LOCALAPPDATA="local", APPDATA="roaming",
+                          TEMP="tmp", TMP="tmp", TMPDIR="tmp").items():
+        path = root / name
+        path.mkdir(exist_ok=True)
+        env[key] = str(path)
+    env.update(PUELLA_NATIVE_TEST_ROOT=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
+               PUELLA_NATIVE_FIXTURE_ROOT=str(fixture_root),
+               PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", QT_QPA_PLATFORM="offscreen")
+    env["PATH"] = str(Path(env["SystemRoot"]) / "System32")
+    sys.path.insert(0, str(repo))
+    from scripts.observe_worker_verification import VerificationHost
+    bootstrap = repo / "scripts/native_test_bootstrap.py"
+    reports = []
+
+    def run(label, mode, arguments, expected, denial=None):
+        # Each host owns and physically reaps the complete test process tree.
+        before = {path: len(path.read_text(encoding="utf-8").splitlines())
+                  for path in root.glob("boundary-*.jsonl")}
+        command = [sys.executable, "-I", "-S", "-B", str(bootstrap), str(root), mode, *arguments]
+        host = VerificationHost()
+        result = host.run(command, repo, env, timeout=180)
+        reports.append(dict(label=label, command=command, expected_exit=expected, host=result))
+        (root / "runs.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
+        print(json.dumps(dict(label=label, host=result)), flush=True)
+        if (result["status"] != "exited" or result["exit_code"] != expected or not result["physical_return"]
+                or result["job_active"] or result["host_error"] or result["observation_errors"]):
+            raise RuntimeError("isolation precondition/verification failed: " + label)
+        events = [json.loads(line) for path in root.glob("boundary-*.jsonl")
+                  for line in path.read_text(encoding="utf-8").splitlines()[before.get(path, 0):]]
+        denied = [(event["boundary"], event.get("target")) for event in events if event["kind"] == "violation"]
+        ready = [event for event in events if event["kind"] == "ready"]
+        finished = [event for event in events if event["kind"] == "finished"]
+        children = sum(event["kind"] == "child-launched" for event in events)
+        if (denied != ([] if denial is None else [denial]) or len(ready) != len(finished)
+                or len(ready) != children + 1 or any(not all(event[key] for key in
+                    ("before_pytest", "before_app", "before_ctypes", "isolated", "no_site")) for event in ready)):
+            raise RuntimeError("exact boundary/process evidence mismatch: " + label)
+
+    run("before-import", "probe", ["clean"], 0)
+    for label in ("sid", "acl", "ordinal", "raw-library", "unguarded-child", "raw-child"):
+        expected = {"sid": ("native-library", "advapi32.dll"), "acl": ("native-library", "advapi32.dll"),
+                    "raw-library": ("native-library", "advapi32.dll"), "ordinal": ("native-symbol", "#ordinal"),
+                    "unguarded-child": ("child-environment", None), "raw-child": ("unguarded-child", None)}
+        run("reject-" + label, "probe", [label], 86, expected[label])
+    for symbol in ("OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSidW",
+                   "GetNamedSecurityInfoW", "SetNamedSecurityInfoW", "GetSecurityInfo", "SetSecurityInfo",
+                   "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetProcAddress", "CreateProcessW"):
+        run("reject-symbol-" + symbol, "probe", ["symbol", symbol], 86, ("native-symbol", symbol))
+    run("guarded-child", "probe", ["child"], 0, ("native-library", "advapi32.dll"))
+    probe = root / "collection_probe.py"
+    probe.write_text("import ctypes\ntry:\n    ctypes.WinDLL('advapi32.dll').GetNamedSecurityInfoW\n"
+                     "except RuntimeError:\n    pass\ndef test_caught_import_violation():\n    assert True\n",
+                     encoding="utf-8")
+    run("caught-import-in-pytest", "pytest", ["-p", "no:cacheprovider", "-q",
+        "--log-file=" + str(root / "preflight-pytest.log"), str(probe)], 86, ("native-library", "advapi32.dll"))
+    events = [json.loads(line) for path in root.glob("boundary-*.jsonl")
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert sum(event["kind"] == "ready" for event in events) == len(reports) + 1
+    assert sum(event["kind"] == "finished" for event in events) == len(reports) + 1
+    (root / "preflight.json").write_text(json.dumps(dict(ready=True, processes=len(reports) + 1,
+        expected_rejections=True, target_collection_started=False)), encoding="utf-8")
+    if sys.argv[3:] == ["--preflight-only"]:
+        return 0
+    preflight_files = set(root.glob("boundary-*.jsonl"))
+    # Separate evidence paths for intentional-denial probes and the real run.
+    arguments = ["-p", "no:cacheprovider", "-vv", "--durations=10",
+                 "--log-file=" + str(root / "pytest.log"),
+                 "--basetemp=" + str(fixture_root / "pytest-tmp"),
+                 "--junitxml=" + str(root / "result.xml"), *sys.argv[3:]]
+    run("pytest", "pytest", arguments, 0)
+    evidence = [json.loads(line) for path in set(root.glob("boundary-*.jsonl")) - preflight_files
+                for line in path.read_text(encoding="utf-8").splitlines()]
+    ready = sum(event["kind"] == "ready" for event in evidence)
+    finished = sum(event["kind"] == "finished" for event in evidence)
+    launched = sum(event["kind"] == "child-launched" for event in evidence)
+    violations = sum(event["kind"] == "violation" for event in evidence)
+    valid = ready == finished == launched + 1 and violations == 0
+    (root / "verification.json").write_text(json.dumps(dict(ready=ready, finished=finished,
+        children=launched, violations=violations, valid=valid)), encoding="utf-8")
+    if not valid:
+        raise RuntimeError("descendant isolation evidence incomplete or violated")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

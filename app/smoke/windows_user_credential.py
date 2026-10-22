@@ -13,8 +13,71 @@ def _read_windows_user_value(lease):
     from app.smoke.live_execution import _require_real_entry
     _require_real_entry()  # Direct use also denies before importing actual winreg.
     try:
+        from app.smoke.scoped_activation import require_scoped_conditions
+        from dataclasses import replace
+        scope = require_scoped_conditions()
+        if (lease.selection != scope.credentials or lease._scope not in
+                (scope, replace(scope, credential_sha256="0" * 64))):
+            raise ValueError()
+        if _read_windows_user_identity() != scope.windows_user_identity:
+            raise ValueError()  # Before HKCU/key IO, independently of caller SID arguments.
         import winreg
-        return _query_user_value(lease, winreg)
+        value = _query_user_value(lease, winreg)
+        if _read_windows_user_identity() != scope.windows_user_identity:
+            raise ValueError()  # Do not publish a value across an identity change.
+        return value
+    except BaseException:
+        raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+
+
+def _read_windows_user_identity():
+    """Sealed native observation; never use names, environment or caller IDs.
+
+    No token handles are opened. The effective-token pseudo-handle needs no
+    close. Only a primary token is accepted, so impersonation cannot select HKCU.
+    Tests substitute the native call with synthetic buffers; no actual SID IO.
+    """
+    from app.smoke.live_execution import _require_real_entry
+    _require_real_entry()  # Before loading a native DLL or observing the user.
+    try:
+        import ctypes
+        from ctypes import wintypes
+        api = ctypes.WinDLL("advapi32.dll", use_last_error=True, winmode=0x800)
+        query = api.GetTokenInformation
+        query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                          wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        query.restype = wintypes.BOOL
+        return _query_windows_user_identity(query)
+    except BaseException:
+        raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
+
+
+def _query_windows_user_identity(query):
+    """Bounded TokenType/TokenUser parsing, with an explicit native Mock seam."""
+    import ctypes
+    from ctypes import wintypes
+    try:
+        class TokenUser(ctypes.Structure):
+            _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+        # GetCurrentThreadEffectiveToken() is the constant pseudo-handle -6.
+        token, size, kind = wintypes.HANDLE(-6), wintypes.DWORD(), wintypes.DWORD()
+        if (not query(token, 8, ctypes.byref(kind), ctypes.sizeof(kind), ctypes.byref(size))
+                or size.value != ctypes.sizeof(kind) or kind.value != 1):
+            raise ValueError()  # TokenPrimary only, never an impersonation token.
+        data = ctypes.create_string_buffer(256)  # TOKEN_USER + maximum 68-byte SID.
+        if not query(token, 1, data, len(data), ctypes.byref(size)) or not 16 <= size.value <= len(data):
+            raise ValueError()
+        start = ctypes.c_void_p.from_buffer(data).value
+        offset = start - ctypes.addressof(data) if start is not None else -1
+        if not ctypes.sizeof(TokenUser) <= offset <= size.value - 8:
+            raise ValueError()
+        sid = data.raw[offset:size.value]
+        count = sid[1]
+        if sid[0] != 1 or not 1 <= count <= 15 or len(sid) < 8 + count * 4:
+            raise ValueError()
+        authority = int.from_bytes(sid[2:8], "big")
+        parts = [int.from_bytes(sid[n:n + 4], "little") for n in range(8, 8 + count * 4, 4)]
+        return "S-1-" + "-".join(map(str, (authority, *parts)))
     except BaseException:
         raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
 

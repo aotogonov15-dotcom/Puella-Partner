@@ -84,6 +84,7 @@ class ScopedTrialConditions:
     max_requests: int
     configuration_revision: str
     credential_source: str
+    windows_user_identity: str = field(repr=False)
 
     def __post_init__(self):
         if (type(self.wire) is not ResponsesWirePlan
@@ -92,6 +93,12 @@ class ScopedTrialConditions:
                 or type(self.max_requests) is not int or self.max_requests != 3
                 or type(self.configuration_revision) is not str or not self.configuration_revision
                 or type(self.credential_source) is not str or not self.credential_source
+                or type(self.windows_user_identity) is not str
+                or len(self.windows_user_identity) > 184
+                or re.fullmatch(r"S-1-(?:0|[1-9][0-9]{0,14})(?:-(?:0|[1-9][0-9]{0,9})){1,15}",
+                                self.windows_user_identity) is None
+                or int(self.windows_user_identity.split("-")[2]) > 0xffffffffffff
+                or any(int(part) > 0xffffffff for part in self.windows_user_identity.split("-")[3:])
                 or type(self.credential_sha256) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", self.credential_sha256) is None):
             _deny()
@@ -193,6 +200,25 @@ def initialize_scoped_trial(*, caller=None, pin=None, record=None,
         _deny()
     return caller.bootstrap_credential_registration(pin, record,
         approved_windows_user=approved_windows_user, observed_windows_user=observed_windows_user)
+
+
+def scoped_registration_inputs():
+    """Sealed source selection; return the existing caller for explicit custody.
+
+    The candidate only restricts the independently complete source scope. No
+    identity, digest, time window or grant is discovered or approved here.
+    """
+    from app.smoke.live_execution import PreparedLiveExecutionTransport, _require_real_issuance
+    _require_real_issuance()
+    scope = require_scoped_conditions()
+    from app.smoke.offline_identity_pin import read_offline_pin
+    from app.smoke.windows_user_credential import windows_user_enrollment_source
+    pin = read_offline_pin(Path(__file__).resolve().parents[2])
+    record = asdict(scope)
+    del record["credential_sha256"]
+    source = windows_user_enrollment_source(scope.credentials)
+    caller = PreparedLiveExecutionTransport.credential_registration_caller(pin, record, source)
+    return caller, pin, record
 
 
 def scoped_contract(paths):
