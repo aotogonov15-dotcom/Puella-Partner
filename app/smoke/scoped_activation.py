@@ -185,10 +185,14 @@ def scoped_paths():
     return paths
 
 
-def initialize_scoped_trial():
-    from app.smoke.live_execution import _require_real_issuance
+def initialize_scoped_trial(*, caller=None, pin=None, record=None,
+                            approved_windows_user=None, observed_windows_user=None):
+    from app.smoke.live_execution import PreparedLiveExecutionTransport, _require_real_issuance
     _require_real_issuance()  # Before paths, registry, real slots or Store creation.
-    return scoped_paths().initialize()
+    if type(caller) is not PreparedLiveExecutionTransport or caller._registration_proposal is None:
+        _deny()
+    return caller.bootstrap_credential_registration(pin, record,
+        approved_windows_user=approved_windows_user, observed_windows_user=observed_windows_user)
 
 
 def scoped_contract(paths):

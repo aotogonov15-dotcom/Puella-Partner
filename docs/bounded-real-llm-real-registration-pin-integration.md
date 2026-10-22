@@ -42,6 +42,8 @@ digest以外の全条件を照合し、取得後scopeのdigestも同じ独立pin
 登録proposalを製品のaccepted requestへ見せかけたり、Fake grantを発行したりしない。
 
 呼出し元はcallerを保持してから`bootstrap_credential_registration`を呼ぶ。
+既存`initialize_scoped_trial`もこのcallerを必須にし、同じbootstrapへ委譲する。
+caller無しの旧初期化shortcutから登録準備を省略することはできない。
 同メソッドも先頭でsealを検査し、一度限りの開始latchを既存lock内に置く。
 既存`_pending_attempts`へexact attempt/token/requestを登録し、既存enrollment callerが
 作成元tokenに固定したleaseを、取得callbackより先に同じattemptへ保持する。

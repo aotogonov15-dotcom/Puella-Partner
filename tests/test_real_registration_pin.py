@@ -71,7 +71,7 @@ def registration_fixture(monkeypatch, tmp_path, callback=None):
 
 
 def bootstrap(f):
-    return f.caller.bootstrap_credential_registration(f.pin, f.record,
+    return scoped.initialize_scoped_trial(caller=f.caller, pin=f.pin, record=f.record,
         approved_windows_user=SID, observed_windows_user=SID)
 
 
@@ -117,6 +117,8 @@ def test_registration_factory_needs_independent_complete_source_pin(monkeypatch)
     with pytest.raises(ResponsesTransportError):
         live.PreparedLiveExecutionTransport.credential_registration_caller(pin, record, source, clock=fixed_clock())
     source._acquire_value.assert_not_called()
+    with pytest.raises(ResponsesTransportError):
+        scoped.initialize_scoped_trial()  # The legacy no-caller shortcut stays closed.
 
 
 def test_registered_dummy_value_must_match_independent_source_digest(tmp_path, monkeypatch):
