@@ -55,6 +55,9 @@ def main():
             raise RuntimeError("exact boundary/process evidence mismatch: " + label)
 
     run("before-import", "probe", ["clean"], 0)
+    for label, boundary in (("credential", "credential-or-network"),
+                            ("network", "credential-or-network"), ("sdk", "sdk-constructor")):
+        run("reject-" + label, "probe", [label], 86, (boundary, None))
     for label in ("sid", "acl", "ordinal", "raw-library", "unguarded-child", "raw-child"):
         expected = {"sid": ("native-library", "advapi32.dll"), "acl": ("native-library", "advapi32.dll"),
                     "raw-library": ("native-library", "advapi32.dll"), "ordinal": ("native-symbol", "#ordinal"),

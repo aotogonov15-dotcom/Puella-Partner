@@ -1,7 +1,8 @@
 """Sealed live execution preparation, exercised only with offline grants/HTTP Mock.
 
 The two real permission functions are source seals, not configuration switches.
-They must remain closed until a separately approved, reviewed activation change.
+Their source operation policy and complete pin remain empty until separately
+approved activation. Existing Registry/grant/owner checks remain mandatory.
 No CLI live flag or new execution owner lives here.
 """
 
@@ -30,20 +31,32 @@ from app.smoke.trial import TrialPaths
 
 
 REAL_LEDGER_KIND = "puella-sealed-real-trial-v1"
+_SCOPED_CALLER = ContextVar("scoped_real_caller", default=None)  # Cursor, never an owner.
 
 
 def _deny():
     raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
 
 
-def _require_real_issuance():
-    # No bool, env, file, callback or user-supplied approval object can pass.
-    # Future activation must ALSO populate the exact scoped source pin.
-    _deny()
+def _require_real_issuance(operation="issue"):
+    if type(operation) is not str or operation not in ("initialize", "issue"):
+        _deny()
+    from app.smoke.scoped_activation import require_scoped_operation
+    return require_scoped_operation(operation)
 
 
-def _require_real_entry():
-    _deny()
+def _require_real_entry(operation="resume"):
+    if type(operation) is not str:
+        _deny()
+    if operation == "credential":
+        from app.smoke.scoped_activation import _APPROVED_OPERATIONS
+        if type(_APPROVED_OPERATIONS) is not frozenset:
+            _deny()
+        operation = "initialize" if "initialize" in _APPROVED_OPERATIONS else "resume"
+    if operation not in ("initialize", "resume"):
+        _deny()
+    from app.smoke.scoped_activation import require_scoped_operation
+    return require_scoped_operation(operation)
 
 
 class PreparedRealAuthority(OfflineAuthority):
@@ -56,7 +69,7 @@ class PreparedRealAuthority(OfflineAuthority):
     kind = REAL_LEDGER_KIND
 
     def begin(self):
-        _require_real_issuance()
+        _require_real_issuance("initialize")
         from app.smoke.scoped_activation import require_scoped_paths
         require_scoped_paths(self.paths)
         return super().begin()
@@ -172,23 +185,20 @@ class ExecutionIssuer:
         return cls._resume(paths, RealExecutionAuthorization, clock=clock)
 
     @classmethod
-    def _resume(cls, paths, grant_type, *, clock=None):
-        """Load a full Mock pin from the existing fixed registry, never a caller pin.
+    def _restore_scope(cls, paths, *, real, registered, clock=None, operation="resume"):
+        """Restore the full pin from the same Registry row, without issuing.
 
-        paths supplies only the trial/root locator and fixed wire plan. The
-        registry preparation is the existing enrollment source of truth. Root
-        copies, registration, Store and grant/ledger must all agree before a
-        result is returned. No initialization, publication or reservation occurs.
-        The returned issuer owns the verified paths; the input is not modified.
+        Bootstrap needs PREPARING before Store creation. Issue/resume additionally
+        need exact registration. The independent source pin is never populated
+        from this record, a marker, CLI or environment. No caller pin is adopted.
         """
+        if real:
+            (_require_real_issuance if operation == "issue" else _require_real_entry)(operation)
         from app.smoke.scoped_activation import APPROVED_CONFIGURATION, ScopedTrialConditions
         from app.smoke.offline_identity_pin import PIN_REVISION
-        if grant_type is RealExecutionAuthorization:
-            _require_real_entry()
         try:
-            path_type = (PreparedRealTrialPaths if grant_type is RealExecutionAuthorization else TrialPaths)
-            if (grant_type not in (RealExecutionAuthorization, OfflineExecutionAuthorization)
-                    or type(paths) is not path_type or "scoped_conditions" in paths.contract):
+            path_type = PreparedRealTrialPaths if real else TrialPaths
+            if type(paths) is not path_type or "scoped_conditions" in paths.contract:
                 _deny()
             authority = paths.authority()
             with authority.registry() as registry:
@@ -197,6 +207,8 @@ class ExecutionIssuer:
                 if row is None:
                     _deny()
                 preparation = json.loads(row[0])
+                if not registered and "execution_authorization" in preparation:
+                    _deny()  # Bootstrap cannot adopt an already-issued execution.
                 record = preparation["contract"]
                 scope = ScopedTrialConditions.from_record(record["scoped_conditions"])
                 APPROVED_CONFIGURATION.validate_scope(scope)
@@ -210,9 +222,29 @@ class ExecutionIssuer:
                 verified_paths = path_type(paths.root, trial_id=paths.identity,
                     model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens, **options)
                 verified_paths.contract["scoped_conditions"] = asdict(scope)
-                registration = verified_paths.authority().registration(registry)
-                contract = scope.contract_for(*(registration[k] for k in
-                    ("store_id", "character_id", "conversation_id")))
+                verified_authority = verified_paths.authority()
+                verified_authority.preparation(registry)
+                if real:
+                    from app.smoke.scoped_activation import require_scoped_paths
+                    require_scoped_paths(verified_paths)  # Complete independent source match.
+                registration = verified_authority.registration(registry) if registered else None
+            check_clock = clock if clock is not None else AdmissionClock()
+            check_clock.validate(scope.contract_for("unregistered", "smoke-test", "unregistered"))
+            return scope, verified_paths, registration
+        except BaseException:
+            raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+
+    @classmethod
+    def _resume(cls, paths, grant_type, *, clock=None):
+        if grant_type is RealExecutionAuthorization:
+            _require_real_entry()
+        elif grant_type is not OfflineExecutionAuthorization:
+            _deny()
+        try:
+            scope, verified_paths, registration = cls._restore_scope(paths,
+                real=grant_type is RealExecutionAuthorization, registered=True, clock=clock)
+            contract = scope.contract_for(*(registration[k] for k in
+                ("store_id", "character_id", "conversation_id")))
             issuer = cls(RequestBudget(verified_paths), clock=clock)
             # Real load retains its independent seals/source-pin checks. The
             # registry supplies the complete pin; it cannot open either seal.
@@ -229,7 +261,6 @@ class ExecutionIssuer:
     def _authority(self, grant_type):
         paths = self.budget.paths
         if grant_type is RealExecutionAuthorization:
-            _require_real_issuance()
             from app.smoke.scoped_activation import require_scoped_paths
             require_scoped_paths(paths)
             if type(paths) is not PreparedRealTrialPaths:
@@ -270,6 +301,8 @@ class ExecutionIssuer:
         return data
 
     def _issue(self, contract, grant_type):
+        if grant_type is RealExecutionAuthorization:
+            _require_real_issuance()
         authority = self._authority(grant_type)
         scoped = "scoped_conditions" in self.budget.paths.contract
         with authority.locked(commit_registry=True) if scoped else authority.locked() as (_, __, registration, rows, ___, registry):
@@ -289,6 +322,8 @@ class ExecutionIssuer:
             return grant
 
     def _load(self, contract, grant_type):
+        if grant_type is RealExecutionAuthorization:
+            _require_real_entry()
         authority = self._authority(grant_type)
         with authority.locked() as (_, __, registration, ___, ____, registry):
             self._conditions(contract, authority, registration)
@@ -404,7 +439,7 @@ class SelectedCredentialSource(Protocol):
 
 
 class SelectedCredentialLease:
-    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource", "_enrollment_source", "_enrollment_owner")
+    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource", "_enrollment_source", "_enrollment_owner", "_execution_owner")
 
     def __init__(self, selection, value):
         if type(selection) is not CredentialSelection or type(value) is not str or not value:
@@ -414,6 +449,7 @@ class SelectedCredentialLease:
         self._source_resource = None
         self._enrollment_source = None
         self._enrollment_owner = None
+        self._execution_owner = None
 
     @classmethod
     def _deferred(cls, scope, populate):
@@ -423,6 +459,7 @@ class SelectedCredentialLease:
         lease._source_resource = None
         lease._enrollment_source = None
         lease._enrollment_owner = None
+        lease._execution_owner = None
         return lease
 
     def __repr__(self):
@@ -599,7 +636,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         Retain the returned caller before invoking bootstrap, including on error.
         Real user observation/source approval still require a reviewed source diff.
         """
-        _require_real_issuance()
+        _require_real_issuance("initialize")
         from app.smoke.credential_enrollment import enrollment_proposal
         from app.smoke.scoped_activation import APPROVED_CONFIGURATION, WINDOWS_USER_SOURCE, require_scoped_conditions
         if (cls is not PreparedLiveExecutionTransport or type(credential_source) is not ScopedCredentialAdapter
@@ -610,6 +647,14 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         approved_scope = require_scoped_conditions()
         if replace(approved_scope, credential_sha256="0" * 64) != proposal:
             _deny()  # Caller metadata is never the registration approval source.
+        # Validate canonical/protected root before a registration credential can
+        # be acquired. This constructs metadata only; no root/Store is created.
+        try:
+            PreparedRealTrialPaths(approved_scope.root, trial_id=approved_scope.trial_id,
+                model=approved_scope.wire.model, max_output_tokens=approved_scope.wire.max_output_tokens,
+                scope=approved_scope)
+        except Exception:
+            _deny()
         caller = cls.__new__(cls)
         PreparedLiveAdmissionTransport.__init__(caller,
             proposal.contract_for("unregistered", "smoke-test", "unregistered"), clock=clock)
@@ -632,7 +677,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         after exception/COMMIT UNKNOWN/return loss; another PID is excluded by
         existing authority.begin. No adoption, repair, retry or slot refund.
         """
-        _require_real_issuance()
+        _require_real_issuance("initialize")
         from app.smoke.credential_enrollment import enrollment_proposal
         proposal = self._registration_proposal
         source, contract = self._credential_source, self.contract
@@ -658,6 +703,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                     or state.get("release_unknown")):
                 _deny()
         token = self._attempt.set(state)
+        caller_token = _SCOPED_CALLER.set(self)
         try:
             scope = self.prepare_credential_enrollment(pin, record,
                 approved_windows_user=approved_windows_user, observed_windows_user=observed_windows_user)
@@ -692,6 +738,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                 self._finish_client_attempt(state)
             finally:
                 self._attempt.reset(token)
+                _SCOPED_CALLER.reset(caller_token)
 
     def admit_content(self, instructions, user):
         if not self.accepts_new_requests:
@@ -869,6 +916,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                 state["lease"] = lease
                 if type(lease) is not SelectedCredentialLease or lease.selection != selection:
                     _deny()
+                lease._execution_owner = (id(self), state["identity"])
                 key = lease.for_sdk()
             self._validate_entry()  # Stop/close/selection/expiry changed in acquire.
             wire = self.contract.binding.wire
@@ -999,6 +1047,15 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         state = self._attempt.get()
         if state is None or "proof" not in state:
             _deny()
+        def exact():
+            if (self._pending_attempts.get(id(state)) is not state or len(self._pending_attempts) != 1
+                    or self._attempt.get() is not state or not state.get("entered")
+                    or state.get("cleanup_started") or state.get("release_started")
+                    or state.get("enrollment_started")
+                    or state["proof"].request.wire_request.snapshot is not state.get("snapshot")):
+                _deny()
+        with self._attempt_lock:
+            exact()
         self._raise_if_cancelled(state["cancelled"])
         request = state["proof"].request
         if (request.contract != self.contract or request.wire_request is not self._wire_request.get()
@@ -1020,6 +1077,49 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         # Observation/selection boundaries may synchronously trigger Stop/close.
         self._raise_if_admission_closed()
         self._raise_if_cancelled(state["cancelled"])
+        with self._attempt_lock:
+            exact()
+
+    def _validate_scoped_io(self, *, credential=False):
+        """Use the existing exact attempt and lease, never the cursor alone."""
+        if type(self) is not PreparedLiveExecutionTransport or _SCOPED_CALLER.get() is not self:
+            _deny()
+        state = self._attempt.get()
+        if state is None:
+            _deny()
+        lease = state.get("lease")
+        if (type(self._credential_source) is not ScopedCredentialAdapter
+                or type(lease) is not SelectedCredentialLease or lease._scope is None
+                or lease.selection != self.contract.credentials
+                or self._credential_source.source_id != lease._scope.credential_source):
+            _deny()
+        if self._registration_proposal is not None:
+            if not credential:
+                _deny()  # Registration has neither grant nor provider authority.
+            self._check_enrollment_owner(state.get("request"), state, self._credential_source,
+                                         lease, self._registration_proposal)
+        else:
+            if (type(self._execution_gate.authorization) is not RealExecutionAuthorization
+                    or type(self._observe) is not ProductExecutionObserver):
+                _deny()
+            from app.smoke.scoped_activation import require_scoped_conditions
+            if lease._scope != require_scoped_conditions():
+                _deny()
+            if lease._execution_owner != (id(self), state.get("identity")):
+                _deny()
+            self._validate_entry()
+            _require_real_entry()
+            if lease._scope != require_scoped_conditions():
+                _deny()
+            with self._attempt_lock:
+                if (self._pending_attempts.get(id(state)) is not state
+                        or _SCOPED_CALLER.get() is not self or self._attempt.get() is not state
+                        or state.get("lease") is not lease
+                        or lease._execution_owner != (id(self), state.get("identity"))
+                        or type(self._credential_source) is not ScopedCredentialAdapter
+                        or self._credential_source.source_id != lease._scope.credential_source):
+                    _deny()
+        return lease
 
     def stream_snapshot_with_metrics(self, snapshot, **kwargs):
         if self._registration_proposal is not None:
@@ -1032,6 +1132,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             self._pending_attempts[id(state)] = state
             self._cleanup_generation += 1
         token = self._attempt.set(state)
+        caller_token = _SCOPED_CALLER.set(self)
         try:
             return super().stream_snapshot_with_metrics(snapshot, **kwargs)
         finally:
@@ -1040,3 +1141,4 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             finally:
                 # Reset only the frame cursor, never the unresolved owner.
                 self._attempt.reset(token)
+                _SCOPED_CALLER.reset(caller_token)

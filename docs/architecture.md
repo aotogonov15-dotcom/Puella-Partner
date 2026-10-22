@@ -128,6 +128,13 @@ Recovery scan/inventory/排他/証明書照合と既存終了ownerは維持す�
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。
 実identity登録と二つのseal解除は後続承認のまま。既存台帳・cleanup・終了ownerは変更しない。
 
+[Live Trial Scoped Activation Wiring](bounded-real-llm-live-scoped-activation.md)は、Registry起点の
+完全pin復元を親/Store bootstrap子/再開PIDで共有し、二つのsource sealを操作別のsource許可と
+独立完全pin/windowの条件付き判定へ変更する。launcher guardはphaseと既存exact caller/attempt/
+lease/耐久消費/製品ownerを照合する。既存認可/台帳/保存/cleanup ownerを再利用し、
+`_APPROVED_SCOPE=None`と空のsource操作集合は維持する。実SID/ACL/credential/正式登録/認可/
+SDK/通信は本変更でも未承認であり、正式なsource有効化差分は独立レビューと個別承認を要する。
+
 [Credential Enrollment Preparation](bounded-real-llm-credential-enrollment-preparation.md)は、取得済み値と
 完全条件から既存scopeをメモリ内だけで組み立てる純粋な準備処理を追加する。実getter・CLI・保存・
 source pin設定へ接続せず、正式登録/再起動pin供給/二つのseal変更は別途レビュー・承認を要する。

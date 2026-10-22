@@ -68,27 +68,34 @@ def finish(paths):
     paths.reopen()
 
 
-if __name__ == "__main__":
+def bootstrap_paths(root, trial_id, max_output_tokens):
+    """A marker selects a domain only; the fixed Registry supplies real metadata."""
+    from pathlib import Path
+    import json
+    from app.smoke.trial import TrialPaths
+    marker = json.loads((Path(root) / TrialPaths.TRIAL_MARKER).read_bytes())
+    if marker.get("transport") == "sealed-real-responses-v1":
+        from app.smoke.live_execution import ExecutionIssuer, PreparedRealTrialPaths, _require_real_issuance
+        _require_real_issuance("initialize")
+        from app.smoke.scoped_activation import scoped_runtime_guard
+        scoped_runtime_guard("initialize")
+        locator = PreparedRealTrialPaths(root, trial_id=trial_id, model=marker["model"],
+                                        max_output_tokens=max_output_tokens)
+        _, paths, _ = ExecutionIssuer._restore_scope(locator, real=True,
+            registered=False, operation="initialize")
+        from app.smoke.windows_user_credential import _read_windows_user_identity
+        if _read_windows_user_identity("initialize") != paths.scope.windows_user_identity:
+            from app.smoke.responses_transport import ResponsesTransportError, TransportFailure
+            raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
+        return paths
+    from scripts.bounded_real_llm_trial import offline_guard
+    offline_guard()
+    return TrialPaths(root, trial_id=trial_id, model=marker["model"], max_output_tokens=max_output_tokens)
+
+
+def main():
     try:
-        from scripts.bounded_real_llm_trial import offline_guard
-        offline_guard()
-        from app.smoke.trial import TrialPaths
-        # A real preparation domain can only have been created past the source
-        # seal. A marker/CLI change cannot create its fixed registry entry.
-        from pathlib import Path
-        import json
-        marker = json.loads((Path(sys.argv[1]) / TrialPaths.TRIAL_MARKER).read_bytes())
-        path_type = TrialPaths
-        if marker.get("transport") == "sealed-real-responses-v1":
-            from app.smoke.live_execution import PreparedRealTrialPaths
-            from app.smoke.scoped_activation import require_scoped_conditions
-            from app.smoke.live_execution import _require_real_issuance
-            _require_real_issuance()
-            scope = require_scoped_conditions()
-            path_type = PreparedRealTrialPaths
-        options = dict(scope=scope) if path_type is not TrialPaths else {}
-        paths = path_type(sys.argv[1], trial_id=sys.argv[2], model=marker["model"],
-                          max_output_tokens=int(sys.argv[3]), **options)
+        paths = bootstrap_paths(sys.argv[1], sys.argv[2], int(sys.argv[3]))
         environment = paths.environment()
         os.environ.clear()
         os.environ.update(environment)
@@ -96,4 +103,9 @@ if __name__ == "__main__":
         tempfile.tempdir = str(paths.temp)
         finish(paths)
     except Exception:
-        sys.exit(2)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

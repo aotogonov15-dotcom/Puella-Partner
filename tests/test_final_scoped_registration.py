@@ -93,7 +93,7 @@ def test_sealed_native_wrapper_binds_only_system_dll_with_mock_query(monkeypatch
     query, calls = token_query()
     api = Mock(GetTokenInformation=query)
     loader = Mock(return_value=api)
-    monkeypatch.setattr(live, "_require_real_entry", lambda: None)
+    monkeypatch.setattr(live, "_require_real_entry", lambda *_: None)
     monkeypatch.setattr(ctypes, "WinDLL", loader)
     assert user._read_windows_user_identity() == SID
     loader.assert_called_once_with("advapi32.dll", use_last_error=True, winmode=0x800)
@@ -198,12 +198,12 @@ def test_source_inputs_use_independent_complete_pin_without_observing_user_or_ke
 @pytest.mark.parametrize("failure", [None, "identity", "bootstrap"])
 def test_launcher_retains_caller_before_observation_and_bootstrap(tmp_path, monkeypatch, failure):
     from scripts import scoped_live_trial as launcher
-    from scripts import bounded_real_llm_trial
     f = registration_fixture(monkeypatch, tmp_path)
-    monkeypatch.setattr(bounded_real_llm_trial, "offline_guard", lambda: None)
+    monkeypatch.setattr(scoped, "scoped_runtime_guard", Mock())
     monkeypatch.setattr(scoped, "scoped_registration_inputs", lambda: (f.caller, f.pin, f.record))
     observed = []
-    def observe():
+    def observe(operation):
+        assert operation == "initialize"
         assert f.caller.observe_client_cleanup()[0] == 0 and not f.acquired
         observed.append(True)
         return SID + "0" if failure == "identity" else SID
@@ -223,11 +223,10 @@ def test_launcher_retains_caller_before_observation_and_bootstrap(tmp_path, monk
 
 def test_launcher_unknown_keeps_same_attempt_and_never_exits_or_releases_again(tmp_path, monkeypatch):
     from scripts import scoped_live_trial as launcher
-    from scripts import bounded_real_llm_trial
     f = registration_fixture(monkeypatch, tmp_path)
-    monkeypatch.setattr(bounded_real_llm_trial, "offline_guard", lambda: None)
+    monkeypatch.setattr(scoped, "scoped_runtime_guard", Mock())
     monkeypatch.setattr(scoped, "scoped_registration_inputs", lambda: (f.caller, f.pin, f.record))
-    monkeypatch.setattr(user, "_read_windows_user_identity", lambda: SID)
+    monkeypatch.setattr(user, "_read_windows_user_identity", lambda operation: SID)
     released = []
     release = live.SelectedCredentialLease.release
     def unknown(lease):

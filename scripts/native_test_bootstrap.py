@@ -27,6 +27,18 @@ def main():
             import ctypes
             if arguments == ["clean"]:
                 assert "pytest" not in sys.modules and "app" not in sys.modules
+            elif arguments in (["credential"], ["network"], ["sdk"]):
+                try:
+                    if arguments == ["credential"]:
+                        sys.audit("winreg.OpenKey", 0, "synthetic-only", 1, 0)
+                    elif arguments == ["network"]:
+                        sys.audit("socket.connect", None, ("synthetic.invalid", 443))
+                    else:
+                        guard.prepare_offline()
+                        import openai
+                        openai.OpenAI(api_key="dummy-offline-only")
+                except RuntimeError:
+                    pass  # A caught violation must still exit 86.
             elif arguments == ["sid"]:
                 try:
                     ctypes.WinDLL("advapi32.dll").OpenProcessToken

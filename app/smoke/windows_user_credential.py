@@ -11,34 +11,41 @@ from app.smoke.scoped_activation import WINDOWS_USER_SOURCE
 
 def _read_windows_user_value(lease):
     from app.smoke.live_execution import _require_real_entry
-    _require_real_entry()  # Direct use also denies before importing actual winreg.
+    _require_real_entry("credential")  # Refuse before observing even the lease.
+    operation = "initialize" if lease._enrollment_source is not None else "resume"
+    _require_real_entry(operation)  # Before importing actual winreg.
     try:
+        from app.smoke.live_execution import _SCOPED_CALLER, PreparedLiveExecutionTransport
+        caller = _SCOPED_CALLER.get()
+        if type(caller) is not PreparedLiveExecutionTransport or caller._attempt.get().get("lease") is not lease:
+            raise ValueError()
+        caller._validate_scoped_io(credential=True)
         from app.smoke.scoped_activation import require_scoped_conditions
         from dataclasses import replace
         scope = require_scoped_conditions()
         if (lease.selection != scope.credentials or lease._scope not in
                 (scope, replace(scope, credential_sha256="0" * 64))):
             raise ValueError()
-        if _read_windows_user_identity() != scope.windows_user_identity:
+        if _read_windows_user_identity(operation) != scope.windows_user_identity:
             raise ValueError()  # Before HKCU/key IO, independently of caller SID arguments.
         import winreg
         value = _query_user_value(lease, winreg)
-        if _read_windows_user_identity() != scope.windows_user_identity:
+        if _read_windows_user_identity(operation) != scope.windows_user_identity:
             raise ValueError()  # Do not publish a value across an identity change.
         return value
     except BaseException:
         raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
 
 
-def _read_windows_user_identity():
+def _read_windows_user_identity(operation="resume"):
     """Sealed native observation; never use names, environment or caller IDs.
 
     No token handles are opened. The effective-token pseudo-handle needs no
     close. Only a primary token is accepted, so impersonation cannot select HKCU.
     Tests substitute the native call with synthetic buffers; no actual SID IO.
     """
-    from app.smoke.live_execution import _require_real_entry
-    _require_real_entry()  # Before loading a native DLL or observing the user.
+    from app.smoke.live_execution import _require_real_entry, _require_real_issuance
+    (_require_real_issuance if operation == "issue" else _require_real_entry)(operation)
     try:
         import ctypes
         from ctypes import wintypes
@@ -101,6 +108,25 @@ def _query_user_value(lease, registry):
         raise ResponsesTransportError(TransportFailure.CONFIGURATION) from None
 
 
+def _validate_registry_event(event, arguments, lease):
+    """CPython audit arguments only; never import/query the actual registry."""
+    try:
+        held = lease._source_resource
+        if event == "winreg.OpenKey":
+            if (len(arguments) != 3 or type(arguments[0]) is not int
+                    or arguments[0] & 0xffffffff != 0x80000001
+                    or arguments[1:] != ("Environment", 1) or held is not None):
+                raise ValueError()
+        elif event == "winreg.QueryValue":
+            if (len(arguments) != 3 or held is None or held[2]
+                    or arguments != (int(held[0]), None, "OPENAI_API_KEY")):
+                raise ValueError()
+        else:
+            raise ValueError()  # No enumeration, Machine access, writes or expansion.
+    except BaseException:
+        raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+
+
 def windows_user_credential_source():
     """Select metadata behind the real entry seal; do not query the registry."""
     from app.smoke.live_execution import ScopedCredentialAdapter, _require_real_entry
@@ -120,6 +146,6 @@ def windows_user_enrollment_source(selection):
     The accessor independently denies before actual User/registry access.
     """
     from app.smoke.live_execution import ScopedCredentialAdapter, _require_real_issuance
-    _require_real_issuance()
+    _require_real_issuance("initialize")
     return ScopedCredentialAdapter(selection, lambda _, lease: _read_windows_user_value(lease),
                                    source_id=WINDOWS_USER_SOURCE)

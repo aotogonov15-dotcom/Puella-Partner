@@ -36,24 +36,28 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         from app.smoke.live_execution import _require_real_entry, _require_real_issuance
-        (_require_real_entry if args.operation == "resume" else _require_real_issuance)()
+        (_require_real_entry if args.operation == "resume" else _require_real_issuance)(args.operation)
         from app.smoke.scoped_activation import (
-            scoped_paths, initialize_scoped_trial, issue_scoped_trial, compose_scoped_trial,
+            registered_scoped_paths, initialize_scoped_trial, issue_scoped_trial, compose_scoped_trial,
+            scoped_runtime_guard,
         )
+        scoped_runtime_guard(args.operation)  # Independently source-scoped, including resume.
         if args.operation == "initialize":
-            from scripts.bounded_real_llm_trial import offline_guard
-            offline_guard()
             from app.smoke.scoped_activation import scoped_registration_inputs
             from app.smoke.windows_user_credential import _read_windows_user_identity
             caller, pin, record = scoped_registration_inputs()
             try:
                 initialize_scoped_trial(caller=caller, pin=pin, record=record,
                     approved_windows_user=record["windows_user_identity"],
-                    observed_windows_user=_read_windows_user_identity())
+                    observed_windows_user=_read_windows_user_identity("initialize"))
             finally:
                 _await_registration_cleanup(caller)
             return 0
-        paths = scoped_paths().reopen()
+        paths = registered_scoped_paths(operation=args.operation).reopen()
+        from app.smoke.windows_user_credential import _read_windows_user_identity
+        if _read_windows_user_identity(args.operation) != paths.scope.windows_user_identity:
+            from app.smoke.scoped_activation import _deny
+            _deny()
         # Configure before constructing Qt owners; preserve only approved isolated
         # environment values. No .env or production settings access.
         environment = paths.environment()
@@ -62,8 +66,6 @@ def main(argv=None):
         import tempfile
         tempfile.tempdir = str(paths.temp)
         if args.operation != "resume":
-            from scripts.bounded_real_llm_trial import offline_guard
-            offline_guard()
             issue_scoped_trial()
             return 0
         source = selected_credential_source()

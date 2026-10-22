@@ -149,6 +149,23 @@ class ScopedTrialConditions:
 # Neither a candidate object nor a serialized copy can set this pin.
 _APPROVED_SCOPE: ScopedTrialConditions | None = None
 
+# A separately reviewed source activation must name each permitted operation.
+# This is an additional restriction on the existing pin, never a grant/issuer.
+# No setter, CLI, environment or persisted candidate populates either value.
+_APPROVED_OPERATIONS: frozenset[str] = frozenset()
+
+
+def require_scoped_operation(operation):
+    if (type(_APPROVED_OPERATIONS) is not frozenset
+            or not _APPROVED_OPERATIONS <= {"initialize", "issue", "resume"}
+            or type(operation) is not str or operation not in _APPROVED_OPERATIONS):
+        _deny()  # Independent of candidate, registry, Fake grant and caller data.
+    scope = require_scoped_conditions()
+    APPROVED_CONFIGURATION.validate_scope(scope)
+    from app.smoke.live_admission import AdmissionClock
+    AdmissionClock().validate(scope.contract_for("unregistered", "smoke-test", "unregistered"))
+    return scope
+
 
 def require_scoped_conditions():
     if type(_APPROVED_SCOPE) is not ScopedTrialConditions:
@@ -195,7 +212,7 @@ def scoped_paths():
 def initialize_scoped_trial(*, caller=None, pin=None, record=None,
                             approved_windows_user=None, observed_windows_user=None):
     from app.smoke.live_execution import PreparedLiveExecutionTransport, _require_real_issuance
-    _require_real_issuance()  # Before paths, registry, real slots or Store creation.
+    _require_real_issuance("initialize")  # Before paths, registry, slots or Store creation.
     if type(caller) is not PreparedLiveExecutionTransport or caller._registration_proposal is None:
         _deny()
     return caller.bootstrap_credential_registration(pin, record,
@@ -209,7 +226,7 @@ def scoped_registration_inputs():
     identity, digest, time window or grant is discovered or approved here.
     """
     from app.smoke.live_execution import PreparedLiveExecutionTransport, _require_real_issuance
-    _require_real_issuance()
+    _require_real_issuance("initialize")
     scope = require_scoped_conditions()
     from app.smoke.offline_identity_pin import read_offline_pin
     from app.smoke.windows_user_credential import windows_user_enrollment_source
@@ -258,8 +275,69 @@ def issue_scoped_trial():
     from app.smoke.budget import RequestBudget
     from app.smoke.live_execution import ExecutionIssuer, _require_real_issuance
     _require_real_issuance()
-    paths = scoped_paths().reopen()
+    paths = registered_scoped_paths().reopen()
     return ExecutionIssuer(RequestBudget(paths)).issue_real(scoped_contract(paths))
+
+
+def registered_scoped_paths(*, operation="issue"):
+    """Existing Registry supplies the full pin, source pin independently limits it."""
+    from app.smoke.live_execution import ExecutionIssuer, PreparedRealTrialPaths, _require_real_issuance, _require_real_entry
+    (_require_real_issuance if operation == "issue" else _require_real_entry)(operation)
+    scope = require_scoped_conditions()
+    locator = PreparedRealTrialPaths(scope.root, trial_id=scope.trial_id,
+        model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens)
+    _, paths, _ = ExecutionIssuer._restore_scope(locator, real=True, registered=True, operation=operation)
+    return paths
+
+
+def scoped_runtime_guard(operation):
+    """Dedicated launcher audit boundary; no generic online/offline switch.
+
+    Registration can only query the selected User source in its owned attempt.
+    Issue/bootstrap never communicate. Resume requires the current real caller,
+    its exact spent request and current product owners at every network event.
+    This Python audit boundary is not an OS sandbox or endpoint TLS verifier.
+    """
+    import sys
+    from app.smoke.live_execution import _SCOPED_CALLER, PreparedLiveExecutionTransport
+    scope = require_scoped_operation(operation)
+
+    def audit(event, arguments):
+        network = event in {"socket.connect", "socket.connect_ex", "socket.getaddrinfo", "socket.sendto"}
+        registry = event.startswith("winreg.")
+        if event == "winreg.OpenKey/result":
+            # CPython emits this AFTER native open, BEFORE returning its HKEY.
+            # Never veto that handoff: the fixed getter must retain the handle
+            # in its existing lease before a fallible/time-sensitive recheck.
+            return
+        if event == "import" and arguments[0].split(".")[0] in {
+                "torch", "irodori_tts", "torchaudio", "silentcipher"}:
+            _deny()
+        if not network and not registry:
+            return
+        if require_scoped_operation(operation) != scope:
+            _deny()
+        caller = _SCOPED_CALLER.get()
+        if type(caller) is not PreparedLiveExecutionTransport:
+            _deny()
+        if network:
+            if operation != "resume" or event == "socket.sendto":
+                _deny()
+            caller._validate_scoped_io()
+            if event == "socket.getaddrinfo":
+                if arguments[0] not in ("api.openai.com", b"api.openai.com") or arguments[1] not in (443, "443"):
+                    _deny()
+            elif len(arguments[1]) not in (2, 4) or arguments[1][1] != 443:
+                _deny()
+        else:
+            if operation == "issue":
+                _deny()
+            lease = caller._validate_scoped_io(credential=True)
+            from app.smoke.windows_user_credential import _validate_registry_event
+            _validate_registry_event(event, arguments, lease)
+
+    sys.addaudithook(audit)
+    return scope
 
 
 def _compose_execution(app, paths, service):
