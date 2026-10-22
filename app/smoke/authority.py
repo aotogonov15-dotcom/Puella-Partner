@@ -127,14 +127,43 @@ class OfflineAuthority:
                                      (self.paths.identity, str(self.paths.root))).fetchone()
             if row is None:
                 raise IsolationError("trial was never issued")
-            check_path(self.preparing)
-            if self.preparing.read_bytes() != row[0].encode():
-                raise IsolationError("registry preparation mismatch")
             result = json.loads(row[0])
+            if RequestBudget._bytes(result).decode() != row[0]:
+                raise IsolationError("registry preparation is not canonical")
+            result.pop("execution_authorization", None)
+            check_path(self.preparing)
+            if self.preparing.read_bytes() != RequestBudget._bytes(result):
+                raise IsolationError("registry preparation mismatch")
         if (result != dict(kind=self.kind, state="PREPARING", contract=self.paths.contract,
                           parent_identity=identity(self.paths.root.parent), new_store=NEW_STORE)):
             raise IsolationError("trial preparation changed")
         return result
+
+    def execution_anchor(self, registry=None):
+        """Issuance evidence in the existing trial row, never another pin file."""
+        with self.registry() if registry is None else nullcontext(registry) as connection:
+            self.preparation(connection)
+            row = connection.execute("SELECT preparation FROM trials WHERE trial_id=? AND root=?",
+                                     (self.paths.identity, str(self.paths.root))).fetchone()
+            return json.loads(row[0]).get("execution_authorization")
+
+    def bind_execution(self, record, registry):
+        """One-time extension of the same registry row under the existing lock.
+
+        Publish the grant first. A partial/unknown row COMMIT is not repaired:
+        subsequent load requires both copies and issuance can never overwrite.
+        Existing preparation/registration files and schema remain unchanged.
+        """
+        preparation = self.preparation(registry)
+        if self.execution_anchor(registry) is not None:
+            raise IsolationError("execution issuance already bound")
+        raw = RequestBudget._bytes({**preparation, "execution_authorization": record}).decode()
+        result = registry.execute("UPDATE trials SET preparation=? WHERE trial_id=? AND root=? AND preparation=?",
+            (raw, self.paths.identity, str(self.paths.root), RequestBudget._bytes(preparation).decode()))
+        if result.rowcount != 1:
+            raise IsolationError("execution registry publication unknown")
+        if RequestBudget._bytes(self.execution_anchor(registry)) != RequestBudget._bytes(record):
+            raise IsolationError("execution registry readback unknown")
 
     def registration(self, registry=None):
         self.preparation(registry)
@@ -160,11 +189,11 @@ class OfflineAuthority:
         if ((self.directory / "execution-authorization.json").exists()
                 or (self.directory / "execution-authorization.pending").exists()):
             from app.smoke.live_execution import validate_execution_record
-            validate_execution_record(self, result)
+            validate_execution_record(self, result, registry=registry)
         return result
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, commit_registry=False):
         """registry→external→root。外側の排他は両COMMIT/readbackの間も保持する。"""
         with self.registry() as registry:
             registration = self.registration(registry)
@@ -179,6 +208,13 @@ class OfflineAuthority:
                     if outer_rows != inner_rows or previous != inner_previous:
                         raise IsolationError("root generation is stale or unknown; no repair")
                     yield external, root, registration, outer_rows, previous, registry
+            if commit_registry:
+                # Issuance only: close root/external transactions first, retaining
+                # the outer registry lock until its one-time anchor COMMIT.
+                anchor = self.execution_anchor(registry)
+                registry.commit()
+                if anchor is None or self.execution_anchor(registry) != anchor:
+                    raise IsolationError("execution registry COMMIT/readback unknown")
 
     def inspect(self):
         with self.locked() as (_, __, ___, rows, ____, _____):

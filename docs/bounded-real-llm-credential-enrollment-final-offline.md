@@ -3,6 +3,9 @@
 2026-10-22 JST。実credentialを扱わないオフライン接続の実装。
 **Credential Enrollment Final Offline Wiring Complete / Independent Review Pending / Real API Not Authorized**。
 
+後続の [Caller Binding & Trusted Pin](bounded-real-llm-caller-binding-trusted-pin.md) が caller 照合と
+registry 起点の完全Mock pin loadを追加した。本書の手順にはその必須条件を併用する。
+
 ## 既存機能と今回の接続
 
 既存の正本は [architecture](architecture.md)、ADR-0001/0002/0003/0006/0009、
@@ -29,6 +32,9 @@ placeholderは実digest・承認・既存digestの上書きではなく、保存
 登録用callbackのproofは明示的にNone。未認可proposalを送信用grant/spendへ見せかけない。
 
 `prepare_owned_credential_scope` は次を行う。
+
+現在は既存 transport の caller / exact request / attempt も必須。型やsource来歴だけでなく、
+pending attempt registry、lease作成元token、既存gate/owner/時刻を前後で検査する。
 
 1. 独立に供給された承認対象SIDと観測SIDの型・完全一致、Windows User source metadata、
    Project/key selection、完全条件、同じsourceに由来する未使用leaseを検査する。

@@ -98,6 +98,11 @@ Project ID入力とignored outputsへの未承認候補保存だけを追加す�
 期限を既存loadへ照合する接続を追加する。実Windowsユーザー観測・実取得/登録・本物の完全pin供給は
 後続承認のまま。既存台帳・保存・cleanup owner、二つの無条件source sealを維持する。
 
+[Caller Binding & Trusted Pin](bounded-real-llm-caller-binding-trusted-pin.md)は、既存pending attemptと
+lease作成元token・exact request・gate/ownerの前後照合を追加する。完全Mock pinは既存registryの
+同じtrial rowからloadし、そこへ一度だけ結合した発行recordで元時刻・grant・消費世代を照合する。
+保存先・schema・cleanup ownerを追加せず、実登録・real domainへの正式供給と実APIは未承認のまま。
+
 [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
 型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。

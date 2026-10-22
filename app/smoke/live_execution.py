@@ -7,6 +7,7 @@ No CLI live flag or new execution owner lives here.
 
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from threading import Lock
@@ -20,6 +21,7 @@ from app.smoke.live_admission import (
     AcceptedAdmissionRequest, AdmissionClock, CredentialSelection,
     DummyCredentialSource, LiveAdmissionContract, OfflineConsumptionEvidence,
     PreparedLiveAdmissionTransport, ProductAdmissionObservation,
+    _utc,
 )
 from app.smoke.responses_transport import (
     ResponsesTransportError, TransportFailure, ResponsesWirePlan, TrialTransportBinding,
@@ -65,6 +67,12 @@ class PreparedRealAuthority(OfflineAuthority):
         require_scoped_paths(self.paths)
         return super().reserve(*args)
 
+    def bind_execution(self, record, registry):
+        _require_real_issuance()
+        from app.smoke.scoped_activation import require_scoped_paths
+        require_scoped_paths(self.paths)
+        return super().bind_execution(record, registry)
+
 
 class PreparedRealTrialPaths(TrialPaths):
     """Scoped source composition only; initialize is sealed before any writes."""
@@ -108,6 +116,7 @@ class LedgerIdentity:
 class OfflineExecutionAuthorization:
     contract: LiveAdmissionContract
     ledger: LedgerIdentity
+    issued_at: str | None = None
     kind: str = field(init=False, default="offline-execution-rehearsal-v1")
     real_api_authorized: bool = field(init=False, default=False)
 
@@ -117,6 +126,7 @@ class RealExecutionAuthorization:
     """Data alone is no authority: sealed verification + durable record required."""
     contract: LiveAdmissionContract
     ledger: LedgerIdentity
+    issued_at: str | None = None
     kind: str = field(init=False, default="real-execution-grant-v1")
     real_api_authorized: bool = field(init=False, default=True)
 
@@ -151,6 +161,53 @@ class ExecutionIssuer:
 
     def load_offline(self, contract):
         return self._load(contract, OfflineExecutionAuthorization)
+
+    @classmethod
+    def resume_offline(cls, paths, *, clock=None):
+        """Load a full Mock pin from the existing fixed registry, never a caller pin.
+
+        paths supplies only the trial/root locator and fixed wire plan. The
+        registry preparation is the existing enrollment source of truth. Root
+        copies, registration, Store and grant/ledger must all agree before a
+        result is returned. No initialization, publication or reservation occurs.
+        The returned issuer owns the verified paths; the input is not modified.
+        """
+        from app.smoke.scoped_activation import APPROVED_CONFIGURATION, ScopedTrialConditions
+        from app.smoke.offline_identity_pin import PIN_REVISION
+        try:
+            if type(paths) is not TrialPaths or "scoped_conditions" in paths.contract:
+                _deny()
+            authority = paths.authority()
+            with authority.registry() as registry:
+                row = registry.execute("SELECT preparation FROM trials WHERE trial_id=? AND root=?",
+                                       (paths.identity, str(paths.root))).fetchone()
+                if row is None:
+                    _deny()
+                preparation = json.loads(row[0])
+                record = preparation["contract"]
+                scope = ScopedTrialConditions.from_record(record["scoped_conditions"])
+                APPROVED_CONFIGURATION.validate_scope(scope)
+                start = datetime.fromisoformat(scope.not_before.replace("Z", "+00:00"))
+                end = datetime.fromisoformat(scope.expires_at.replace("Z", "+00:00"))
+                if (scope.conditions_revision != PIN_REVISION or end - start > timedelta(hours=24)
+                        or scope.trial_id != paths.identity or scope.root != str(paths.root)
+                        or record != {**paths.contract, "scoped_conditions": asdict(scope)}):
+                    _deny()
+                verified_paths = TrialPaths(paths.root, trial_id=paths.identity,
+                    model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens)
+                verified_paths.contract["scoped_conditions"] = asdict(scope)
+                registration = verified_paths.authority().registration(registry)
+                contract = scope.contract_for(*(registration[k] for k in
+                    ("store_id", "character_id", "conversation_id")))
+            issuer = cls(RequestBudget(verified_paths), clock=clock)
+            grant = issuer.load_offline(contract)  # locked generation/readback, including spent slots
+            if grant.issued_at is None:
+                _deny()  # A legacy record cannot invent its original issuance time.
+            scope.validate_contract(grant.contract)
+            issuer.clock.validate(contract)  # loading/observation may have reached expiry
+            return scope, issuer, grant
+        except BaseException:
+            raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
 
     def _authority(self, grant_type):
         paths = self.budget.paths
@@ -187,19 +244,27 @@ class ExecutionIssuer:
     @staticmethod
     def _record(grant):
         data = asdict(grant)
+        if grant.issued_at is None:
+            data.pop("issued_at")  # Preserve legacy record bytes; never migrate on load.
+        elif not _utc(grant.contract.not_before) <= _utc(grant.issued_at) < _utc(grant.contract.expires_at):
+            _deny()
         data["authorization_id"] = ("real-api:" if type(grant) is RealExecutionAuthorization
                                      else "offline-execution:") + grant.contract.binding.trial_id
         return data
 
     def _issue(self, contract, grant_type):
         authority = self._authority(grant_type)
-        with authority.locked() as (_, __, registration, rows, ___, ____):
+        scoped = "scoped_conditions" in self.budget.paths.contract
+        with authority.locked(commit_registry=True) if scoped else authority.locked() as (_, __, registration, rows, ___, registry):
             self._conditions(contract, authority, registration)
             target = authority.directory / "execution-authorization.json"
             if rows or target.exists() or target.with_suffix(".pending").exists():
                 _deny()  # Never reissue, refund, complete partial publication or adopt.
-            grant = grant_type(contract, LedgerIdentity.capture(authority))
+            issued_at = datetime.fromtimestamp(self.clock._now, timezone.utc).isoformat().replace("+00:00", "Z")
+            grant = grant_type(contract, LedgerIdentity.capture(authority), issued_at)
             RequestBudget._publish(target, self._record(grant))
+            if scoped:
+                authority.bind_execution(self._record(grant), registry)
             self.clock.validate(contract)
             if (target.read_bytes() != RequestBudget._bytes(self._record(grant))
                     or grant.ledger != LedgerIdentity.capture(authority)):
@@ -208,17 +273,23 @@ class ExecutionIssuer:
 
     def _load(self, contract, grant_type):
         authority = self._authority(grant_type)
-        with authority.locked() as (_, __, registration, ___, ____, _____):
+        with authority.locked() as (_, __, registration, ___, ____, registry):
             self._conditions(contract, authority, registration)
-            grant = grant_type(contract, LedgerIdentity.capture(authority))
             target = authority.directory / "execution-authorization.json"
-            if (target.with_suffix(".pending").exists()
-                    or target.read_bytes() != RequestBudget._bytes(self._record(grant))):
+            if target.with_suffix(".pending").exists():
                 _deny()
+            raw = target.read_bytes()
+            grant = grant_type(contract, LedgerIdentity.capture(authority), json.loads(raw).get("issued_at"))
+            if raw != RequestBudget._bytes(self._record(grant)):
+                _deny()
+            if ("scoped_conditions" in self.budget.paths.contract
+                    and RequestBudget._bytes(authority.execution_anchor(registry)) != raw):
+                _deny()
+            self.clock.validate(contract)
             return grant
 
 
-def validate_execution_record(authority, registration):
+def validate_execution_record(authority, registration, *, registry=None):
     """Structural read only, without nested registry locks or expiry side effects.
 
     Viewing/terminal cleanup is not authorized by this record and must not start
@@ -239,12 +310,15 @@ def validate_execution_record(authority, registration):
             {"binding", "credentials", "request_format"}}, binding=bound, credentials=CredentialSelection(**c["credentials"]))
         paths = authority.paths
         grant_type = OfflineExecutionAuthorization if authority.kind == KIND else RealExecutionAuthorization
-        grant = grant_type(contract, LedgerIdentity.capture(authority))
+        grant = grant_type(contract, LedgerIdentity.capture(authority), data.get("issued_at"))
         if (raw != RequestBudget._bytes(ExecutionIssuer._record(grant))
                 or bound.root != str(paths.root) or bound.trial_id != paths.identity
                 or any(registration[k] != getattr(bound, k) for k in
                        ("store_id", "conversation_id", "character_id"))
                 or paths.contract["max_output_tokens"] != bound.wire.max_output_tokens):
+            _deny()
+        if ("scoped_conditions" in paths.contract
+                and authority.execution_anchor(registry) != data):
             _deny()
     except Exception:
         raise IsolationError("execution issuance evidence unknown or changed") from None
@@ -313,7 +387,7 @@ class SelectedCredentialSource(Protocol):
 
 
 class SelectedCredentialLease:
-    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource", "_enrollment_source")
+    __slots__ = ("selection", "_value", "_populate", "_scope", "_source_resource", "_enrollment_source", "_enrollment_owner")
 
     def __init__(self, selection, value):
         if type(selection) is not CredentialSelection or type(value) is not str or not value:
@@ -322,6 +396,7 @@ class SelectedCredentialLease:
         self._populate = self._scope = None
         self._source_resource = None
         self._enrollment_source = None
+        self._enrollment_owner = None
 
     @classmethod
     def _deferred(cls, scope, populate):
@@ -330,6 +405,7 @@ class SelectedCredentialLease:
         lease._scope, lease._populate = scope, populate
         lease._source_resource = None
         lease._enrollment_source = None
+        lease._enrollment_owner = None
         return lease
 
     def __repr__(self):
@@ -522,6 +598,86 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
     def _create_client(self):
         _deny()  # No generic/unscoped client path, even after future activation.
 
+    def prepare_credential_enrollment(self, pin, record, *, approved_windows_user, observed_windows_user):
+        """Offline enrollment caller: retain the lease in the existing exact attempt.
+
+        This is not a send or registration entry point. A verified offline grant
+        and the current product request are required; real grant checks remain
+        sealed. No independent cleanup owner or attempt registry is introduced.
+        """
+        from app.smoke.credential_enrollment import enrollment_proposal, prepare_owned_credential_scope
+        state, wire = self._attempt.get(), self._wire_request.get()
+        source = self._credential_source
+        if type(source) is not ScopedCredentialAdapter:
+            _deny()
+        proposal = enrollment_proposal(pin, record, source.selection)
+        with self._attempt_lock:
+            if (state is None or self._pending_attempts.get(id(state)) is not state
+                    or state.get("lease") is not None or state.get("enrollment_started")
+                    or state.get("cleanup_started") or wire is None
+                    or wire.snapshot is not state.get("snapshot")):
+                _deny()
+            request = AcceptedAdmissionRequest(self.contract, wire)
+            lease = source._enrollment_lease(proposal)
+            lease._enrollment_owner = (id(self), state["identity"])
+            state["request"], state["lease"] = request, lease
+        return prepare_owned_credential_scope(pin, record, source, lease,
+            caller=self, request=request, attempt=state,
+            approved_windows_user=approved_windows_user, observed_windows_user=observed_windows_user,
+            clock=self.admission_clock)
+
+    def _check_enrollment_owner(self, request, state, source, lease, proposal, *, complete=False):
+        def exact():
+            if (not self._accepts_new_requests
+                    or self._pending_attempts.get(id(state)) is not state or len(self._pending_attempts) != 1
+                    or self._attempt.get() is not state or state.get("request") is not request
+                    or state.get("lease") is not lease or not state.get("enrollment_active")
+                    or lease._enrollment_owner != (id(self), state.get("identity"))
+                    or state.get("entered") or state.get("cleanup_started")
+                    or state.get("enrollment_cleanup_requested") or state.get("release_started")
+                    or request.wire_request is not self._wire_request.get()
+                    or request.wire_request.snapshot is not state.get("snapshot")
+                    or source is not self._credential_source or request.contract != self.contract
+                    or source.selection != request.contract.credentials
+                    or self.transport_binding != self.contract.binding):
+                _deny()
+        with self._attempt_lock:
+            exact()
+        self._raise_if_cancelled(state["cancelled"])
+        proposal.validate_contract(request.contract)
+        self._execution_gate._validate(request, self._observe(request), source.selection)
+        self._observe(request).validate()  # Refresh owner facts after ledger IO.
+        request.validate(self.admission_clock)
+        self._raise_if_cancelled(state["cancelled"])
+        with self._attempt_lock:
+            exact()
+            if complete:
+                # Completion and cleanup are ordered by this existing lock.
+                # No callback or fallible source work follows this publication.
+                state["enrollment_active"] = False
+                state["enrollment_complete"] = True
+                self._cleanup_generation += 1
+
+    def _begin_credential_enrollment(self, request, state, source, lease, proposal):
+        with self._attempt_lock:
+            if (type(state) is not dict or self._pending_attempts.get(id(state)) is not state
+                    or state.get("enrollment_started")):
+                _deny()
+            # Latch before any fallible callback/observation; failure is not a retry permit.
+            state["enrollment_started"] = state["enrollment_active"] = True
+            self._cleanup_generation += 1
+        try:
+            self._check_enrollment_owner(request, state, source, lease, proposal)
+        except BaseException:
+            self._end_credential_enrollment(state)
+            raise
+
+    def _end_credential_enrollment(self, state):
+        with self._attempt_lock:
+            if self._pending_attempts.get(id(state)) is state and state.get("enrollment_active"):
+                state["enrollment_active"] = False
+                self._cleanup_generation += 1
+
     def _acquire_execution(self, *, mock_transport=None):
         import httpx
         state = self._attempt.get()
@@ -541,7 +697,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
                 or type(mock_transport) is not httpx.MockTransport
                 or type(source) is not DummyCredentialSource):
             _deny()
-        if state is None or state["entered"]:
+        if state is None or state["entered"] or state.get("enrollment_started"):
             _deny()
         state["entered"] = True  # Reentry cannot replace or lose the original lease.
         selection = source.selection
@@ -626,6 +782,11 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             if (self._pending_attempts.get(id(state)) is not state
                     or state.get("cleanup_started")):
                 return  # duplicate/reentrant notification is not another close
+            if state.get("enrollment_active"):
+                if not state.get("enrollment_cleanup_requested"):
+                    state["enrollment_cleanup_requested"] = True
+                    self._cleanup_generation += 1
+                return  # The acquisition frame still owns the exact lease.
             state["cleanup_started"] = True
             self._cleanup_generation += 1
         try:
@@ -694,7 +855,8 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         self._raise_if_cancelled(state["cancelled"])
 
     def stream_snapshot_with_metrics(self, snapshot, **kwargs):
-        state = dict(entered=False, cancelled=kwargs.get("is_cancelled") or (lambda: False))
+        state = dict(identity=object(), entered=False, snapshot=snapshot,
+                     cancelled=kwargs.get("is_cancelled") or (lambda: False))
         with self._attempt_lock:
             if self._pending_attempts:
                 raise OpenAIChatServiceError("前の処理の終了を確認できません。入力を保持します。")

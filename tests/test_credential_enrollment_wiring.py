@@ -57,12 +57,42 @@ def owned_source(callback=None):
     source = live.ScopedCredentialAdapter(selection, acquire, source_id=scoped.WINDOWS_USER_SOURCE)
     lease = source._enrollment_lease(enrollment.enrollment_proposal(pin, record, selection))
     owner["lease"] = lease  # Existing caller custody before any source invocation.
+    bind_caller(pin, record, source, owner)
     return pin, record, source, lease, owner, registry
 
 
+def bind_caller(pin, record, source, state):
+    """Real transport/attempt checks with an explicitly substituted Mock grant load."""
+    from app.models.character_profile import CharacterProfile
+    from app.smoke.live_admission import AcceptedAdmissionRequest, ProductAdmissionObservation
+    from app.smoke.responses_transport import AcceptedResponsesRequest
+    from test_bounded_responses_transport import snapshot
+    scope = enrollment.enrollment_proposal(pin, record, source.selection)
+    contract = scope.contract_for("store", "smoke-test", "c" * 32)
+    paths = TrialPaths.__new__(TrialPaths)
+    paths.root, paths.identity, paths.contract = scope.root, scope.trial_id, {}
+    budget = RequestBudget(paths)
+    budget.inspect_trial = Mock(return_value=[])
+    grant = live.OfflineExecutionAuthorization(contract,
+        live.LedgerIdentity("mock", (1,), (2,), (3,), (4,), "0" * 64, "1" * 64))
+    caller = live.PreparedLiveExecutionTransport(contract, grant, budget, source,
+        lambda _: ProductAdmissionObservation(True, True, True, True, True), clock=fixed_clock())
+    caller._execution_gate.issuer.load_offline = Mock(return_value=grant)
+    snap = replace(snapshot(contract.binding), instructions=CharacterProfile(**TrialPaths.character()).build_instructions())
+    wire = AcceptedResponsesRequest(contract.binding, snap)
+    request = AcceptedAdmissionRequest(contract, wire)
+    state.update(identity=object(), entered=False, cancelled=lambda: False, snapshot=snap, request=request, caller=caller)
+    state["lease"]._enrollment_owner = (id(caller), state["identity"])
+    caller._pending_attempts[id(state)] = state
+    caller._attempt.set(state)
+    caller._wire_request.set(wire)
+    return caller
+
+
 def prepare(fixture, **kwargs):
-    pin, record, source, lease, _, _ = fixture
+    pin, record, source, lease, state, _ = fixture
     return enrollment.prepare_owned_credential_scope(pin, record, source, lease,
+        caller=state["caller"], request=state["request"], attempt=state,
         approved_windows_user=SID, observed_windows_user=kwargs.pop("observed_windows_user", SID),
         clock=kwargs.pop("clock", fixed_clock()), **kwargs)
 

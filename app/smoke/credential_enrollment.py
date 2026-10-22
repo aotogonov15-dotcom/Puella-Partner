@@ -60,7 +60,8 @@ def enrollment_proposal(pin, record, selection):
 
 
 def prepare_owned_credential_scope(pin, record, source, lease, *,
-                                   approved_windows_user, observed_windows_user, clock=None):
+                                   approved_windows_user, observed_windows_user, clock=None,
+                                   caller=None, request=None, attempt=None):
     """Offline wiring: independently observed SID + selected source + exact lease.
 
     The existing caller owns lease BEFORE this call and retains it on every
@@ -68,11 +69,15 @@ def prepare_owned_credential_scope(pin, record, source, lease, *,
     User metadata is a comparison, not permission. Real acquisition is sealed.
     Tests supply Mock observations and Dummy callbacks only.
     """
-    from app.smoke.live_execution import ScopedCredentialAdapter, SelectedCredentialLease
+    from app.smoke.live_execution import (
+        PreparedLiveExecutionTransport, ScopedCredentialAdapter, SelectedCredentialLease,
+    )
     from app.smoke.live_admission import AdmissionClock
     from app.smoke.scoped_activation import WINDOWS_USER_SOURCE
+    claimed = False
     try:
-        if (type(source) is not ScopedCredentialAdapter
+        if (type(caller) is not PreparedLiveExecutionTransport
+                or type(source) is not ScopedCredentialAdapter
                 or type(lease) is not SelectedCredentialLease
                 or source.source_id != WINDOWS_USER_SOURCE
                 or type(approved_windows_user) is not str
@@ -81,6 +86,10 @@ def prepare_owned_credential_scope(pin, record, source, lease, *,
                 or observed_windows_user != approved_windows_user):
             raise ValueError()
         proposal = enrollment_proposal(pin, record, source.selection)
+        # The pending-attempt registry, invocation cursor and product observer
+        # are the owner evidence. Matching lease metadata alone is insufficient.
+        caller._begin_credential_enrollment(request, attempt, source, lease, proposal)
+        claimed = True
         admission_clock = clock if clock is not None else AdmissionClock()
         contract = proposal.contract_for("unregistered", "smoke-test", "unregistered")
         admission_clock.validate(contract)
@@ -92,14 +101,20 @@ def prepare_owned_credential_scope(pin, record, source, lease, *,
         # Consume the existing deferred callback once, without comparing a new
         # value to the placeholder digest. Never treat a proposal as a spend.
         lease._populate_once()
+        caller._check_enrollment_owner(request, attempt, source, lease, proposal)
         if (lease._source_resource is not None or source.source_id != WINDOWS_USER_SOURCE
                 or source.selection != proposal.credentials
                 or enrollment_proposal(pin, record, source.selection) != proposal):
             raise ValueError()  # No result before source-close acknowledgement.
         scope = prepare_credential_scope(pin, record, source.selection, lease._value)
         admission_clock.validate(contract)
+        caller._check_enrollment_owner(request, attempt, source, lease, proposal)
         lease.release()  # No publication on failure/return loss; owner keeps lease.
         admission_clock.validate(contract)
+        caller._check_enrollment_owner(request, attempt, source, lease, proposal, complete=True)
         return scope
     except BaseException:
         raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED) from None
+    finally:
+        if claimed:
+            caller._end_credential_enrollment(attempt)
