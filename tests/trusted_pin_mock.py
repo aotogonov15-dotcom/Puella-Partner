@@ -16,7 +16,7 @@ from app.models.model_capacity import CapacityClock
 ORIGINAL_ISSUE = live.ExecutionIssuer._issue
 
 
-def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="2026-10-22T01:00:00Z"):
+def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="2026-10-22T01:00:00Z", real_domain=False):
     """Registry is the Mock trust source; root/CLI supplies no complete scope.
 
     Actual preparation(), _conditions(), _load() and record canonical checks
@@ -24,9 +24,11 @@ def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="20
     """
     monkeypatch.setattr("app.smoke.trial.CAPACITY_CLOCK", CapacityClock(
         wall=lambda: 1792670400.0, steady=lambda: 100))  # 2026-10-22T12:00:00Z
-    paths = TrialPaths(root, trial_id=scope.trial_id, model=scope.wire.model, max_output_tokens=4096)
+    path_type = live.PreparedRealTrialPaths if real_domain else TrialPaths
+    paths = path_type(root, trial_id=scope.trial_id, model=scope.wire.model, max_output_tokens=4096)
     contract = {**paths.contract, "scoped_conditions": asdict(scope)}
-    preparation = dict(kind=KIND, state="PREPARING", contract=contract,
+    kind = live.REAL_LEDGER_KIND if real_domain else KIND
+    preparation = dict(kind=kind, state="PREPARING", contract=contract,
                        parent_identity=[1, 2], new_store=NEW_STORE)
     root.parent.mkdir(parents=True, exist_ok=True)
     file = root.parent / "mock-preparing.json"
@@ -36,14 +38,15 @@ def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="20
         assert file.read_bytes() == RequestBudget._bytes(preparation)
     ledger = live.LedgerIdentity("mock-authority", (1,), (2,), (3,), (4,), "0" * 64, "1" * 64)
     c = scope.contract_for("store", "smoke-test", "c" * 32)
-    grant = live.OfflineExecutionAuthorization(c, ledger, issued_at)
+    grant_type = live.RealExecutionAuthorization if real_domain else live.OfflineExecutionAuthorization
+    grant = grant_type(c, ledger, issued_at)
     target = root.parent / "execution-authorization.json"
     if not target.exists():
         target.write_bytes(RequestBudget._bytes(live.ExecutionIssuer._record(grant)))
     else:
         assert target.read_bytes() == RequestBudget._bytes(live.ExecutionIssuer._record(grant))
     preparation["execution_authorization"] = live.ExecutionIssuer._record(grant)
-    registration = dict(kind=KIND, real_api_authorized=False, store_id="store",
+    registration = dict(kind=kind, real_api_authorized=False, store_id="store",
                         character_id="smoke-test", conversation_id="c" * 32)
     rows = list(rows or [])
     registry = Mock()
@@ -63,7 +66,7 @@ def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="20
     def registry_lock():
         yield registry
     def authority_for(p):
-        a = OfflineAuthority(p)
+        a = live.PreparedRealAuthority(p) if real_domain else OfflineAuthority(p)
         a.directory = root.parent
         a.preparing = file
         a.registry = registry_lock
@@ -81,7 +84,7 @@ def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="20
         a.locked = locked
         authorities.append(a)
         return a
-    monkeypatch.setattr(TrialPaths, "authority", authority_for)
+    monkeypatch.setattr(path_type, "authority", authority_for)
     monkeypatch.setattr("app.smoke.authority.identity", lambda _: [1, 2])
     monkeypatch.setattr(live.LedgerIdentity, "capture", Mock(return_value=ledger))
     forbidden = Mock(side_effect=AssertionError("no issuance, registration or slot publication"))
@@ -129,7 +132,13 @@ def mock_execution(scope, issuer, grant, fixture):
             state.update(client=client, client_ready=True)
             self.clients.append(client)
             return client, True
-    provider = MockExecution(grant.contract, grant, budget, DummyCredentialSource(scope.credentials),
+    source = DummyCredentialSource(scope.credentials)
+    if type(grant) is live.RealExecutionAuthorization:
+        # Synthetic registry/grant fixture only. FakeClient never asks for an
+        # SDK key; production seals are substituted explicitly by each test.
+        source = live.ScopedCredentialAdapter(scope.credentials, lambda *_: "dummy-offline-only",
+                                               source_id=scope.credential_source)
+    provider = MockExecution(grant.contract, grant, budget, source,
         lambda _: ProductAdmissionObservation(True, True, True, True, True), clock=fixture.clock)
     provider.clients = []
     return provider

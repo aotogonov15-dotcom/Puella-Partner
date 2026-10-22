@@ -257,15 +257,21 @@ def compose_scoped_trial(app, credential_source):
     """
     from app.smoke.budget import RequestBudget
     from app.smoke.live_execution import (
-        ExecutionIssuer, PreparedLiveExecutionTransport, ScopedCredentialAdapter, _require_real_entry,
+        ExecutionIssuer, PreparedLiveExecutionTransport, PreparedRealTrialPaths,
+        ScopedCredentialAdapter, _require_real_entry,
     )
     _require_real_entry()
-    paths = scoped_paths().reopen()
-    contract = scoped_contract(paths)
+    source_scope = require_scoped_conditions()
+    locator = PreparedRealTrialPaths(source_scope.root, trial_id=source_scope.trial_id,
+        model=source_scope.wire.model, max_output_tokens=source_scope.wire.max_output_tokens)
+    scope, issuer, authorization = ExecutionIssuer.resume_real(locator)
+    if scope != source_scope:
+        _deny()
+    paths = issuer.budget.paths.reopen()
+    contract = authorization.contract
     if (type(credential_source) is not ScopedCredentialAdapter
             or credential_source.selection != contract.credentials
             or credential_source.source_id != require_scoped_conditions().credential_source):
         _deny()
-    authorization = ExecutionIssuer(RequestBudget(paths)).load_real(contract)
     service = PreparedLiveExecutionTransport(contract, authorization, RequestBudget(paths), credential_source, _deny)
     return _compose_execution(app, paths, service)

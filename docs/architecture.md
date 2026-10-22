@@ -107,6 +107,12 @@ lease作成元token・exact request・gate/ownerの前後照合を追加する�
 登録準備と外側cleanupのrelease開始・正常帰還・UNKNOWNを既存exact attemptで共有する。
 未確認releaseを再実行せず、同じleaseとAppClose責任を保持する。既存の所有者と終了条件は維持する。
 
+[Real Registration & Pin Integration](bounded-real-llm-real-registration-pin-integration.md)は、
+同じtransport ownerにgrantを持たない登録専用呼出しを接続し、既存fresh Store bootstrapへ渡す。
+real pinも既存registryの同じrowから完全条件を復元し、本来のloadとsource pin照合を行う。
+登録呼出しは送信できず、既存台帳・release UNKNOWN・cleanup/AppClose ownerを維持する。
+検証は合成identity/Mockだけで、二つのsource sealと空の実source pinは閉鎖を維持する。
+
 [Scoped Activation Prepared](bounded-real-llm-scoped-activation-prepared.md)では、完全source scopeの
 型検査後だけ既存安全readerとoffline pin比較を接続し、Project/条件revision/最大24時間を
 既存scope/contract/paths検査にも適用する。候補からsource scopeを補完せず、Noneなら読取り0。
