@@ -7,7 +7,8 @@
 実行前にそのSHAと差分を固定し、別commitへ暗黙に追従しない。
 
 本書はStage A/Bの記録とStage Cの**承認提案**であり、実行許可ではない。
-実SID/ACL、credential、正式登録/認可、source有効化、APIは今回未実行。
+Stage A/Bでは実SID/ACL、credential、正式登録/認可、source有効化、APIは未実行。
+後続の限定metadata供給と保存先保護の追加承認は下記に区別して記録する。
 
 ## 現行コードの分類と最小差分
 
@@ -90,7 +91,7 @@ full suiteは未実施。旧Qt/強制GC/`0xC0000409`/AppClose/TIMEOUTの根因�
 | 対象 | 限定条件 |
 | --- | --- |
 | 対象コード | 本書を含む最終local commit SHA（最終報告で提示）。同SHAからの有効化は後述の2定数だけ。実際の非実行activation差分をAstraで確認してから適用。 |
-| 新trial | `50b74cb4da814185ae86c749c68d6ec5`。新認可ID `normal-gui-one-send:50b74cb4da814185ae86c749c68d6ec5`。旧trialとは別。 |
+| 新trial | `50b74cb4da814185ae86c749c68d6ec5`。scope/contractの`authorization_id`は既存仕様の`candidate:50b74cb4da814185ae86c749c68d6ec5`。将来の正式発行record外側の`authorization_id`は既存issuerが`real-api:50b74cb4da814185ae86c749c68d6ec5`とする。いずれも今回の新trialに固定し、旧trialとは別。 |
 | 隔離root | `C:\onseiAi\PuellaPartner-NormalGui-20261023-01`。提案時に不存在を確認。承認後も不存在・canonical/non-reparse確認を必須とし、既存rootを採用しない。 |
 | Store/Conversation | 同rootに既存bootstrap/Store ownerで新規Store1/Conversation1/Turn0を一度だけ正式登録。Character ID=`smoke-test`、main Conversation。生成されたexact StoreId/ConversationIdをRegistry/登録readback後にgrantへ固定。事前に架空IDを入れない。別Character/別Conversation/継続送信は承認外。 |
 | Windowsユーザー | この開発環境の`aotog`を対象候補とし、承認後に独立確認したprimary tokenのSIDを完全pinへ固定。表示名/環境変数をSIDの証拠にしない。既存native getterで各phase/取得前後を同SIDへ照合。impersonation/不一致は停止。 |
@@ -120,10 +121,67 @@ full suiteは未実施。旧Qt/強制GC/`0xC0000409`/AppClose/TIMEOUTの根因�
 候補Projectのhash/内容、ユーザーが確認した管理根拠との整合を照合し、
 そのmetadataと今回固定条件を使った完全source差分をAstraで独立確認してから適用する。
 
-この入力は今回まだ存在確認・取得していない。ユーザーからの独立供給がない場合、
+Stage A/B終了時点ではこの入力は未供給だった。ユーザーからの独立供給がない場合、
 承認があっても実行準備は停止する。agentがsealed getterを迂回する、新しい事前credential helperを
 即興で追加する、旧grant/旧scopeを転用することは今回の一括承認に含まれない。
 raw keyをagentが読むのは、完全pin成立後の既存registration leaseと実送信leaseだけである。
+
+### 前回の独立証拠からの限定供給（2026-10-23追加承認）
+
+ユーザーは前回の実LLM試験以後、Windowsログインアカウント、HKCU Userキー、
+Default Project/既存キーを変更していないと明示し、前回の独立確認済み証拠を信頼元とする
+4項目だけの代行転記を承認した。この限定供給は上記の本人入力に代えて使用できる。
+これは新しい認可方式や自動pin loaderの追加ではない。
+
+供給元は`outputs/first-real-llm-trial-20261023-stage-c/activation-review/01-initialize.patch`に
+保存された独立観測済みliteralである。保存済みreview/hash、管理証拠と前回の各phaseの一致を確認し、
+patchの適用・import・execをせず、以下の4項目だけを取り出す。
+`management-evidence.private.json`/`management-proof.txt`、`observation-summary.json`、
+`final-activation-review.txt`は出所を裏付ける保存証拠で、現行の認可正本にはしない。
+
+転記先は上記の`trusted-identity.local.json`だけとし、UTF-8の非実行JSONで、
+top-level項目を`windows_user_identity`、`credentials`、`credential_sha256`に限る。
+`credentials`の項目は`project_id`、`key_selection_id`に限る。
+値は表示せず、保存済みのSID/Project/key selection ID/credential SHA-256と完全一致を確認する。
+raw key、旧trial/root/authorization ID/window/grant/送信枠、旧scope全体は転記しない。
+実SID/キーの再取得、credentialの再hash化は行わない。
+
+保存先はreparse/linkを拒否し、新しいmetadata directoryだけに保存済みSID本人/SYSTEM用の
+保護DACLを作成・検査する。既存ACLを修復しない。ファイルは既存物を上書きせず排他的に作成し、
+正常なflush/close後にreadback一致とGit除外・untracked非掲載を確認する。
+失敗・partial publication・close不明では証拠を残して停止し、自動上書きや再作成をしない。
+
+従来の`normal-gui-one-send:...`という認可ID表記は、contractの`candidate:...`と
+正式record外側の`real-api:...`を区別していなかったため訂正する。
+既存validator/issuerの挙動、認可の意味、identity/保存/終了責任は変更しない。
+
+この追加承認はmetadata供給と条件表記の整合までである。initialize/issue、sourceの実有効化、
+実APIは今回実行しない。現在のキー権限/Project利用資格/モデル提供状況は実行前に別途照合する。
+metadata受領後も、今回の新trial/1枠/2時間の完全pinと非実行activation差分を改めて確認し、
+適用前の独立Astraレビューを省略しない。新しいwindowはmetadata転記時には開始しない。
+
+#### 限定供給の完了記録
+
+開始HEAD=`ae93f5f16a64942dd7a6ece5991d6c319fa2b8b9`、同じfeature branch。
+指定のprivate JSONを4項目だけで排他的に作成し、flush/close/readbackと保存証拠の完全一致を確認した。
+新metadata directoryは本人/SYSTEMだけの保護DACL、fileは2 ACEの継承を確認した。
+reparseなし・file link数1、Git ignored/非追跡/untracked非掲載。実識別値の通常出力はない。
+実SID再取得・キー取得・credential再hashは0。旧scope/grant/window/送信枠は転記していない。
+
+非秘密の検証記録は`outputs/normal-gui-metadata-prep-20261023-01/verification.json`と
+`contract-document-verification.json`、旧証拠baselineは同directoryの
+`old-evidence-file-hashes.json`。旧104ファイルと保存済み71件のhash不変を確認した。
+既存contractの認可ID形式とissuer外側IDを実コードASTから照合し、製品コード変更なしを確認した。
+
+Astra / Highによる供給後の独立読取りレビューはPASS、blocking 0。
+4項目限定/原証拠一致、DACL/継承/reparse/link、Git除外、旧証拠不変、source閉鎖、
+認可ID表記の整合を独立確認した。application testsは製品コード変更なしのため再実行していない。
+共有7-day Usage開始50%、終了値とlocal commitは最終報告に記録する。実backend設定は独立確認不能。
+
+判定はmetadata供給・条件表記の整合READY。現在のキー権限/Project資格/モデル状況はUNKNOWN。
+source scope=None/操作集合空、新trial root/authority directoryは不存在のまま、
+initialize/issue/実有効化/API送信は0。実行前照合・完全pin/activation差分の独立レビュー・
+実行への明示承認を残して停止する。既知Qt/AppClose/TIMEOUT等のUNKNOWNは維持する。
 
 ### SID/ACLと書込みの最小範囲
 
