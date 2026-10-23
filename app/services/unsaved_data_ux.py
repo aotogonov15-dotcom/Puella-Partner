@@ -143,11 +143,12 @@ class UnsavedDataUX(QObject):
         bodies = []
         unknown = failed = retry = outstanding = False
         try:
-            for revision, text in p.editor.retained_values():
+            for revision, text, original in p.editor.protected_values():
                 # An accepted receipt may leave the same raw value in the
                 # widget after clear return loss. Do not label it unaccepted.
+                target = f"{original[1]} / {original[2]}" if original is not None else "会話未選択"
                 bodies.append(BodySnapshot(("editor", revision),
-                    f"入力欄の本文（編集 {revision if revision is not None else '終了開始時'}）", text))
+                    f"入力欄の本文（編集 {revision if revision is not None else '終了開始時'}・元の会話: {target}）", text))
             for intent in p.admission.protected_inputs():
                 selection = intent.selection
                 target = (f"{selection.conversation.character_id} / {selection.conversation.conversation_id.value}"
@@ -413,8 +414,9 @@ class UnsavedDataUX(QObject):
         self.backup_retry_button.setVisible(emergency is not None and emergency.status == "failed")
         self.save_retry_button.setVisible(snapshot.retry_pending)
         body = self._displayed_body
-        draft = (self._dialog_mode != "recovery" and body is not None and body.identity[0] == "editor"
-                 and self.product.editor.can_settle(body.identity[1], body.text))
+        selected = self._draft_selection(body)
+        draft = (self._dialog_mode != "recovery" and selected is not None
+                 and self.product.editor.can_settle(*selected[:2], input_draft=selected[2]))
         self.save_draft_button.setEnabled(draft and not self._rendering_body)
         self.withdraw_draft_button.setEnabled(draft and not self._rendering_body)
         self.begin_close_button.setVisible(self._dialog_mode == "close" and not closing)
@@ -424,19 +426,20 @@ class UnsavedDataUX(QObject):
     @_action
     def settle_displayed_draft(self, action):
         body = self._displayed_body
+        selected = self._draft_selection(body)
         if (self._rendering_body or self._dialog_mode == "recovery" or body is None
-                or body.identity[0] != "editor" or action not in ("save", "withdraw")):
+                or selected is None or action not in ("save", "withdraw")):
             return False
         editor = self.product.editor
         generation = self._display_generation
-        token = editor.begin_settlement(body.identity[1], body.text, action)
+        token = editor.begin_settlement(*selected[:2], action, input_draft=selected[2])
         if token is None:
             return False
         queued = False
         try:
             if action == "withdraw":
                 answer = QMessageBox.question(self.dialog, "下書きの取下げ確認",
-                    "表示中の未送信下書きを取り下げ、入力の保存責任を解決します。通常DBには保存しません。既存の退避記録は直ちに削除しません。",
+                    body.label + "\n表示中の未送信下書きだけを取り下げます。通常DBには保存しません。別の下書きと既存の退避記録は保持します。",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                 if (answer != QMessageBox.StandardButton.Yes or generation != self._display_generation
                         or self._displayed_body != body):
@@ -445,7 +448,7 @@ class UnsavedDataUX(QObject):
                 self.copy_status.setText("表示中の下書きを取り下げました。" if applied else "入力または会話が変わりました。本文は保持しています。")
                 return applied
             destination, _filter = QFileDialog.getSaveFileName(self.dialog,
-                "下書きの正式保存（新しいファイル名・通常DB保存とは別）", "", "Text (*.txt)")
+                "下書きの正式保存: " + body.label + "（新規ファイル・通常DB保存とは別）", "", "Text (*.txt)")
             if (not destination or generation != self._display_generation or self._displayed_body != body):
                 return False
             def complete(success, receipt):
@@ -466,6 +469,15 @@ class UnsavedDataUX(QObject):
         finally:
             if not queued:
                 editor.cancel_settlement(token)
+
+    @staticmethod
+    def _draft_selection(body):
+        if body is not None and body.identity[0] == "editor":
+            return body.identity[1], body.text, None
+        if body is not None and body.identity[0] == "input":
+            intent = body.identity[1]
+            return intent.submission.input_revision, body.text, intent
+        return None
 
     @_action
     def _select_body(self, index):

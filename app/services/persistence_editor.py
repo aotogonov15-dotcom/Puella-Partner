@@ -20,6 +20,7 @@ class DraftSettlement:
     action: str
     checkpoint: tuple = field(repr=False)
     draft: object = field(repr=False)
+    editor_values: tuple = field(repr=False)
     applied: bool = False
 
 
@@ -75,7 +76,8 @@ class PersistenceEditor(QObject):
                 selection.conversation.conversation_id.value) if selection is not None else None)
         self._text = current
         self._revision = self.panel.input_revision
-        if self._settlement is not None and not self._settlement.applied:
+        if (self._settlement is not None and not self._settlement.applied
+                and self._settlement.editor_values):
             token = self._settlement
             value = (token.revision, token.text)
             if current != token.text and value not in self._late_shutdown_values:
@@ -155,15 +157,20 @@ class PersistenceEditor(QObject):
 
     def _settlement_checkpoint(self):
         return (self.protected_values(), self.panel.input_revision, self.panel.message_input.text(),
-                self._closed, self.window.chat_activation, self.admission.binding.selection,
+                self._closed, self._shutdown_revision, self.window.chat_activation, self.admission.binding.selection,
                 self.admission.draft, self._intent,
                 self.admission._canonical_intent(self.admission.draft) if self.admission.draft is not None else None)
 
-    def can_settle(self, revision, text):
+    def can_settle(self, revision, text, *, input_draft=None):
         self._thread()
         if (self._detached or self._settlement is not None or self._active or self._acking
-                or self._pending or self.admission._operating or not text
-                or (revision, text) not in self.retained_values()):
+                or self._pending or self.admission._operating or not text):
+            return False
+        if input_draft is not None:
+            return (self.admission.can_withdraw_draft(input_draft)
+                    and input_draft.submission.input_revision == revision
+                    and input_draft.submission.user_text == text)
+        if (revision, text) not in self.retained_values():
             return False
         actual = self._shutdown_revision if revision is None else revision
         intents = (*self.admission.protected_inputs(), self._intent)
@@ -171,16 +178,32 @@ class PersistenceEditor(QObject):
                        and (i.receipt is None or i.receipt.disposition in
                             (InputDisposition.ACCEPTED, InputDisposition.IN_PROGRESS)) for i in intents)
 
-    def begin_settlement(self, revision, text, action):
+    def begin_settlement(self, revision, text, action, *, input_draft=None):
         """Reserve before native dialogs/callbacks; only a displayed UNSENT value."""
-        if action not in ("save", "withdraw") or not self.can_settle(revision, text):
+        if action not in ("save", "withdraw") or not self.can_settle(revision, text, input_draft=input_draft):
             return None
-        draft = self.admission.draft
         actual = self._shutdown_revision if revision is None else revision
-        if draft is not None and (draft.submission.input_revision != actual
-                                  or draft.submission.user_text != text):
-            return None
-        token = DraftSettlement(revision, text, action, self._settlement_checkpoint(), draft)
+        target = self._protection_targets.get(revision)
+        if input_draft is not None:
+            selection = input_draft.selection
+            target = ((selection.store_id, selection.conversation.character_id,
+                       selection.conversation.conversation_id.value) if selection is not None else None)
+        # Only exact aliases of the selected value share the user's disposition.
+        # An unrelated Input draft or frozen editor value keeps its own custody.
+        draft = self.admission.draft
+        if draft is not None:
+            selection = draft.selection
+            draft_target = ((selection.store_id, selection.conversation.character_id,
+                             selection.conversation.conversation_id.value) if selection is not None else None)
+            if (draft.submission.input_revision != actual or draft.submission.user_text != text
+                    or draft_target != target):
+                draft = None
+            elif not self.admission.can_withdraw_draft(draft):
+                return None
+        editor_values = tuple((r, t) for r, t, original in self.protected_values()
+            if t == text and original == target
+            and (r == actual or r is None and self._shutdown_revision == actual))
+        token = DraftSettlement(revision, text, action, self._settlement_checkpoint(), draft, editor_values)
         self._settlement = token
         self._notify()
         return token
@@ -214,13 +237,15 @@ class PersistenceEditor(QObject):
         token.applied = True
         actual = self._shutdown_revision if token.revision is None else token.revision
         self._late_shutdown_values = [(r, t) for r, t in self._late_shutdown_values
-                                     if (r, t) not in ((actual, token.text), (token.revision, token.text))]
+                                     if (r, t) not in token.editor_values]
+        native_custody = (actual, token.text) in token.editor_values
         try:
-            if (self._revision == actual and self._text == token.text
+            if (native_custody and self._revision == actual and self._text == token.text
                     and self.panel.input_revision == actual and self.panel.message_input.text() == token.text):
                 self.panel.message_input.clear()
         finally:
-            if self._shutdown_revision == actual and self._shutdown_text == token.text:
+            if ((None, token.text) in token.editor_values
+                    and self._shutdown_revision == actual and self._shutdown_text == token.text):
                 self._shutdown_text = None
             self._settlement = None
             self._notify()

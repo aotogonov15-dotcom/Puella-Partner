@@ -351,15 +351,20 @@ class InputAdmissionOwner:
         # Any still-unreturned preparation or handoff keeps the same source duty.
         return not any(matches(intent) for intent in self.protected_inputs())
 
-    def withdraw_draft(self, intent):
-        """Exact explicit UNSENT disposition only; accepted duties are untouched."""
+    def can_withdraw_draft(self, intent):
+        """Read-only eligibility shared by the explicit UX and final disposition."""
         self._thread()
         if (self._operating or intent is not self._draft or intent is None
+                or intent._owner is not self
                 or intent.receipt is None or intent.receipt.disposition is not InputDisposition.DRAFT):
             return False
         latest = self._canonical_intent(intent)
-        if (latest.receipt is None or latest.receipt.disposition not in
-                (InputDisposition.DRAFT, InputDisposition.REJECTED)):
+        return (latest.receipt is not None and latest.receipt.disposition in
+                (InputDisposition.DRAFT, InputDisposition.REJECTED))
+
+    def withdraw_draft(self, intent):
+        """Exact explicit UNSENT disposition only; accepted duties are untouched."""
+        if not self.can_withdraw_draft(intent):
             return False
         self._draft = None
         self._generation += 1

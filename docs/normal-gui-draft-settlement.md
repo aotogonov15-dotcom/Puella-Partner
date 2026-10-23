@@ -110,3 +110,64 @@ UNKNOWN、file worker/notificationと既存AppCloseの最終barrier、送信受�
 読取り確認、ユーザーによる書出し原文とreadback一致確認、当該旧版が提供する正式操作の適用可否と
 全cleanup帰還の観測について、対象を指定した承認が必要。旧版に正式な解決経路がない場合は
 保持して停止する。外部からlease/cleanupを解放する、強制終了する、sourceを再開する操作は含まない。
+
+## P2 Focused Correction（2026-10-24 JST）
+
+Task: Draft Settlement — P2 Focused Correction。推奨GPT-6.1 Sol / Very High、実設定の独立確認は不能。
+開始HEADは`1f6984e06cbb5c89ac3cdd558e78c4f216df1f48`、branchは同じ。
+Astraの独立レビューで、空欄/空白編集により残るInput draftとeditor本文が異なると、どちらの正式操作も
+完了できないP2を確認した。以前の「独立レビュー未実施」は初回実装時点の記録である。
+
+原因は、UXがeditorだけを操作対象とし、editorも残存Input draftと異なる本文を一律拒否していたこと。
+AppClose後は通常編集が閉じるため、本文を保持したまま正式解決への経路がなくなっていた。
+今回、同じdialogで凍結editor本文と未受理Input draftをそれぞれ選べるようにした。
+既存editor reservation/checkpoint、Input ownerの明示取下げ、AppClose barrierを再利用し、新しい状態機械は追加しない。
+
+- editorは凍結時/後着のrevision・原文・元targetごとの本文を保持する。
+- Input ownerはexactな自分のdraftとcanonical receiptを保持する。DRAFTまたは拒否で確定した再送だけが解決可能で、
+  受理済み/受付不明の責任は対象外。
+- 選択した本文と**revision・原文・元targetのすべてが一致**するeditor/Inputの別名だけを同じ同意で解決する。
+  異なる本文、同じ本文の別revision、別targetは別の責任として残す。空文字列はeditor本文を持たず、
+  空白のみの本文は原文のまま保持する。trim等で同一視しない。
+- 原文と元会話を表示し、取下げは対象labelを示す既定Noの確認を要求する。保存先dialogも対象を明示する。
+  一方だけの成功で別draftを解放せず、両方の解決後も他のcleanupが未完ならquitしない。
+- 正式保存の新規排他作成/write/flush/fsync/close/file identity/原文readbackと、worker物理帰還後のreceipt照合は無変更。
+  部分書込み、close UNKNOWN、return loss、COMMIT UNKNOWNを成功へ読み替えない。
+- Inputだけの予約中に後着編集が来ても、Input本文をeditorの新しい責任へ複製しない。表示/本文/選択/AppCloseの
+  変更、同期再入、遅延callbackは既存checkpointで拒否し、元の責任を保持する。
+
+元Astra probe `review_input_draft_probe_v2.py`は変更せず、開始HEADで再実行した結果を
+`outputs/draft-p2-red-01/result.xml`へ保存した（空欄/空白の**2 FAIL**、ERROR/SKIPなし）。
+修正後の同じ2反例は`tests/test_draft_settlement_p2.py`に保存した。
+元probe内の「別editorの操作を拒否する」という旧動作のassertionを、修正後の成功条件には流用しない。
+
+初回集中run `outputs/draft-p2-focus-01`は27 PASS / 1 FAIL / ERROR・SKIPなし。
+失敗はAppCloseが既に選択を解除していた後のclear操作を「対象変更」としたテスト条件であり、
+AppClose前の実際の選択変更へ直した。元の2反例はこのrunでも2 PASSだった。
+
+| run（outputs/draft-p2-以下） | 結果 |
+| --- | --- |
+| final-gui-01 | Windows backend、集中33 + 既存draft25 + Normal GUI20 = 78 PASS。 |
+| related-01 | Cleanup/Settings/COMMIT UNKNOWN/Backup/Recoveryの選択した関連18 PASS。 |
+| final-gui-02 | 自己レビューで凍結対象のexact別名確認を絞った最終コード。集中34 + 上記既存63 = **97 PASS / 0 FAIL / 0 ERROR / 0 SKIP**。元2反例も2 PASS。 |
+
+最終runは180秒以内の自然帰還（host 99.406秒）、physical_return=true、job_active=0。
+guard ready3/finished3/child2、違反0、valid=true。この97件の限定runにTIMEOUTはない。
+Store/Settings/Qtの物理回収、他cleanup未完のquit拒否、UNKNOWNの保持、既存Fake送信と拒否理由表示を含む。
+追加した別targetの反例は、同じ本文/revisionでも凍結責任を暗黙に解放しないことを合成snapshotで確認する。
+Python4ファイルのAST/hashとsource sealは`outputs/draft-p2-static-final/verification.json`。
+静的確認用の初回AST collectorは型注釈付き代入を扱わずKeyErrorになり、collectorだけを修正して再確認した。
+local commit完全SHAと終了Git状態は最終報告に記録する。
+
+Native runnerは変更せず、各runでSID/ACL・credential・network遮断をcollection前に確認し、
+隔離root・独立CWD・合成本文・Fake/Mockのみを使う。実GUI/起動PowerShell/既存Store/Backup/書出しdraftへの介入は0。
+保護manifestは上記SHA-256のままuntracked、保護branchも同じtip、DB4件は**生成元UNKNOWN/存在のみ許容**を維持する。
+外部認可台帳・identity-candidate・upstream・source sealは変更しない。
+共有7-day Usage開始75%。終了値は最終報告に記録し、共有枠差分をTask単独消費とはしない。
+
+Astra重点再レビューには、異なるdraftの双方の独立解決、完全一致別名と同本文/別revisionの区別、
+対象確認と遅延callback、残存cleanupによるquit拒否を申し送る。
+過去の249 PASS / 5 FAIL / 1 teardown ERROR、TIMEOUT、Qt native異常、強制GC、continuous full suite未確認は
+今回の結果で解消扱いしない。実ACL1件・意図的crash9件は今回も未検証/BLOCKED。
+DB4件の生成元、旧実GUI送信未受理の原因、以前の実trial metadata不一致もUNKNOWNのまま。
+修正は生存中の旧版GUIには適用されず、Real API TrialはNOT_AUTHORIZEDである。
