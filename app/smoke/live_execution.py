@@ -672,6 +672,17 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         self._pending_attempts = {}
         self._cleanup_generation = 0
 
+    def bind_product_execution(self, adapter):
+        """Attach the existing exact observer; no grant, source or new owner."""
+        observer = ProductExecutionObserver(adapter)
+        if adapter.service is not self:
+            _deny()
+        if isinstance(self._observe, ProductExecutionObserver):
+            if self._observe.adapter is not adapter:
+                _deny()
+            return
+        self._observe = observer
+
     def close_admission(self):
         # Same final lock as IO entry and cleanup. No owner lock is acquired
         # here: AppClose may already hold the adapter/owner coordination locks.

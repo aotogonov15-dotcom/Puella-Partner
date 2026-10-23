@@ -21,6 +21,7 @@ DEFAULT_INSTRUCTIONS = (
 )
 OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"
 SUPPORTED_REASONING_EFFORTS = {"minimal"}
+REAL_API_NOT_AUTHORIZED = "Real API Not Authorized：通常チャットの実LLM利用は未認可です。入力は保持しています。"
 
 
 def _never_cancelled() -> bool:
@@ -78,7 +79,8 @@ class OpenAIChatService:
         capacity_clock=CAPACITY_CLOCK,
     ) -> None:
         self._client = client
-        self._api_key = api_key
+        # Keep the legacy argument compatible without retaining a credential.
+        # It cannot authorize client construction.
         self._timeout = timeout
         self._timer = timer
         self.model_name = model_name or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL
@@ -104,8 +106,34 @@ class OpenAIChatService:
             raise CapacityRejected(CapacityReason.REVISION)
 
     def admit_content(self, instructions, user):
+        self.validate_provider_admission()
         self.validate_capacity()
         return admit_content(instructions, user, model=self.model_name, clock=self.capacity_clock)
+
+    def validate_provider_admission(self):
+        # Injected clients are the explicit offline test boundary. Production
+        # real execution must use the separately sealed transport, never a key
+        # argument, environment value, or this legacy SDK constructor.
+        if self._client is None:
+            raise OpenAIChatServiceError(REAL_API_NOT_AUTHORIZED)
+
+    def validate_product_configuration(self):
+        # Arbitrary client injection remains a library test boundary. A normal
+        # GUI may use only the fixed offline client through this base service;
+        # an already-created SDK client must not bypass the sealed transport.
+        from app.services.offline_responses import FakeClient
+        if self._client is not None and type(self._client) is not FakeClient:
+            raise OpenAIChatServiceError(REAL_API_NOT_AUTHORIZED)
+
+    @classmethod
+    def offline_fake(cls):
+        """Explicit fixed Fake on the same Responses parser/worker/UI path."""
+        from app.services.offline_responses import FakeClient
+        service = cls(client=FakeClient(record_requests=False), model_name=CAPACITY.model,
+                      reasoning_effort="minimal", store=False,
+                      max_output_tokens=CAPACITY.output_reservation)
+        service.provider_label = "Fake / Offline"
+        return service
 
     @property
     def accepts_new_requests(self) -> bool:
@@ -365,15 +393,7 @@ class OpenAIChatService:
             raise OpenAIChatServiceCancelled(timing=timing)
 
     def _create_client(self) -> Any:
-        api_key = self._api_key or os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            raise OpenAIChatServiceError(
-                "OpenAI APIキーが設定されていません。OPENAI_API_KEYを設定してから送信してください。"
-            )
-
-        from openai import OpenAI
-
-        return OpenAI(api_key=api_key, timeout=self._timeout, max_retries=0)
+        raise OpenAIChatServiceError(REAL_API_NOT_AUTHORIZED)
 
     def _build_text_input(self, user_text: str) -> str:
         return user_text

@@ -170,7 +170,21 @@ def test_retention_rechecks_without_any_delete(tmp_path, monkeypatch, artifact):
     if artifact != "backup_checksum":
         assert backup.read_bytes() == saved[0]
     if artifact not in ("unknown", "other_id", "permissions", "plan"):
-        assert read_chain(backup.parent)[-1]["phase"] == "MAINTENANCE_BLOCKED"
+        try:
+            assert read_chain(backup.parent)[-1]["phase"] == "MAINTENANCE_BLOCKED"
+        except OSError:
+            # The root-bounded synthetic privacy boundary also detects file
+            # replacement. It may refuse even the BLOCKED publication/readback.
+            # That is an unknown publication, never permission to reopen READY.
+            assert artifact == "backup_identity"
+            reopened = ConversationStore(app_root=app)
+            try:
+                assert not reopened.start().result(10).ready
+                assert not reopened.observe().write_admission_open
+            finally:
+                reopened.close()
+            assert reopened.observe().physically_closed
+            assert backup.read_bytes() == saved[0] and not deletion_attempts
 
 
 def test_product_cleanup_unknown_artifact_never_starts_delete(tmp_path, startup_product, monkeypatch):
@@ -224,12 +238,29 @@ def test_product_file_worker_holds_common_mutex_through_sql_and_return_loss(tmp_
     app, database, request = make_v1(tmp_path)
     ui = startup_product(directory=app.parent)
     wait_for(lambda: ui.p.emergency.settled and not ui.s._jobs)
-    entered, published, release = Event(), Event(), Event()
-    threads, peers = [], []
+    entered, published, release, retry_after_settlement = Event(), Event(), Event(), Event()
+    threads, peers, peer_errors = [], [], []
     def peer():
         entered.set()
-        with EmergencyFiles(ui.p.emergency._files_root).locked():
-            published.set()
+        try:
+            with EmergencyFiles(ui.p.emergency._files_root).locked():
+                published.set()
+                return
+        except OSError as error:
+            if str(error) != "emergency mutex busy":
+                peer_errors.append(type(error).__name__)
+                return
+        # file_mutex has a bounded 2-second wait. A long valid migration may
+        # outlast it. Only a proven busy refusal permits a new peer observation,
+        # explicitly after the original file worker has physically settled.
+        if not retry_after_settlement.wait(5):
+            peer_errors.append("peer settlement handoff missing")
+            return
+        try:
+            with EmergencyFiles(ui.p.emergency._files_root).locked():
+                published.set()
+        except OSError as error:
+            peer_errors.append(type(error).__name__)
     def hook(event):
         threads.append((event, get_ident()))
         if event == "maintenance_before_sql":
@@ -269,10 +300,12 @@ def test_product_file_worker_holds_common_mutex_through_sql_and_return_loss(tmp_
     assert not pending["done"] and not ui.p.emergency.settled and not published.is_set()
     release.set()
     wait_for(lambda: pending["done"])
+    wait_for(lambda: ui.p.emergency.settled)
+    retry_after_settlement.set()
     for peer_thread in peers:
         peer_thread.join(3)
         assert not peer_thread.is_alive()
-    assert published.is_set() and pending["future"].result().ready
+    assert not peer_errors and published.is_set() and pending["future"].result().ready
     assert file_threads and len(set(file_threads)) == 1
     assert {tid for _, tid in threads}.isdisjoint(file_threads)
     assert get_ident() not in file_threads

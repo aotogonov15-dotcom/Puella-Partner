@@ -8,9 +8,9 @@ import sys
 import pytest
 
 
-def probe(mode, directory, exit_order="natural", quit_fault="normal"):
-    result = subprocess.run([sys.executable, "-X", "faulthandler",
-        str(Path(__file__).with_name("product_readiness_probe.py")), mode, str(directory), exit_order, quit_fault],
+def probe(mode, directory, exit_order="natural", quit_fault="normal", provider_kind="fixture"):
+    result = subprocess.run([sys.executable,
+        str(Path(__file__).with_name("product_readiness_probe.py")), mode, str(directory), exit_order, quit_fault, provider_kind],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     (directory / f"{mode}-stdout.log").write_text(result.stdout, encoding="utf-8")
     (directory / f"{mode}-stderr.log").write_text(result.stderr, encoding="utf-8")
@@ -145,6 +145,29 @@ def test_full_fake_journey_restart_character_switch_and_return_to_original_main(
         assert sum(not c["storage_closed"] and c["close_jobs_pending"]
             and not c["source_pending"] and not c["wav_pending"] for c in resumed["close_observations"]) >= 5
     assert all(not c["quit_observed"] and not c["disposed"] for c in resumed["close_observations"])
+
+
+def test_normal_responses_fake_gui_save_restart_and_character_return(tmp_path):
+    directory = tmp_path / "responses"
+    created = probe("journey_create", directory, provider_kind="responses")
+    assert_closed(created)
+    resumed = probe("journey_resume", directory, provider_kind="responses")
+    assert_closed(resumed)
+    assert created["pid"] != resumed["pid"]
+    for out in (created, resumed):
+        assert out["window_visible"] and out["histories_isolated"] and out["history_only_no_execution"]
+        assert out["provider_kind"] == "responses"
+        assert not out["gc_stress"]
+        assert out["final_only_speech_deliveries"] == 3
+        assert out["provider_calls"] == out["speech_requests"] == out["playback_starts"] == 3
+        assert out["settings_closed"] and out["wav_registry_closed"] and out["generated_wavs_deleted"]
+        assert out["fake_process_returned"] and out["gc_returned"]
+    assert created["wire_history_pairs"] == [0, 1, 2]
+    assert resumed["wire_history_pairs"] == [3, 0, 4]
+    assert resumed["conversations"]["test"] == created["conversations"]["test"]
+    assert resumed["conversations"]["second"] != created["conversations"]["test"]
+    assert resumed["old_callbacks_fenced"] == 2 and resumed["switch_waited_for_source"]
+    assert resumed["close_waited_for_source"]
 
 
 @pytest.mark.parametrize("exit_order", ["storage_first", "source_first"])

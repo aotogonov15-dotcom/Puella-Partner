@@ -147,6 +147,10 @@ class NativeTestGuard:
                 command = list(args[1:])
                 if command[:1] == ["-B"]:
                     command.pop(0)
+                if command[:2] == ["-X", "faulthandler"]:
+                    # Probes enable faulthandler themselves. Preserve the
+                    # fixed -I/-S/-B bootstrap and reject every other option.
+                    del command[:2]
                 if not command or command[0] not in {"-m", "-c"} and not command[0].endswith(".py"):
                     guard.deny("child-command")
                 super().__init__(guard.prefix + command, **kwargs)
@@ -157,6 +161,12 @@ class NativeTestGuard:
                     no_site=sys.flags.no_site, before_ctypes=True)
 
     def prepare_offline(self):
+        # Before collection/composition, also in every guarded child PID.
+        # Only privacy is synthetic; inventory, exact file identity, Recovery
+        # and all native refusal audit boundaries remain active.
+        from app.services import emergency_files
+        from synthetic_windows_privacy import privacy_for_root
+        emergency_files.WindowsPrivacy = privacy_for_root(self.fixture_root)
         # No new Fake registration, even when an unrelated fixture is selected.
         from app.smoke.authority import OfflineAuthority
         OfflineAuthority.begin = lambda *_a, **_k: self.deny("new-fake-registration")

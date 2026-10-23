@@ -4,7 +4,8 @@
 
 Puella PartnerはPartnerアプリ本体です。音声合成には、外部のupstreamプロジェクトを基にしたIrodori-TTS backendを使用します。
 
-立ち絵表示とテキスト会話を行います。ユーザーが入力した文章はOpenAI Responses APIへ送信され、生成されたテキスト応答を会話履歴へ表示します。
+立ち絵表示とテキスト会話のGUIを提供します。明示Fakeで通常チャット・保存・再開を確認できます。
+実OpenAI Responses APIの利用は個別認可が必要で、通常起動からの実通信は現在閉鎖しています。
 
 ## セットアップ
 
@@ -14,23 +15,21 @@ Python 3.10以上とuvを用意して、依存関係を同期します。
 uv sync
 ```
 
-## OpenAI APIキー
+## Chat Providerと実LLM認可
 
-OpenAIのテキスト応答を利用するにはAPIキーが必要です。APIキーはコードへ直接書かず、環境変数`OPENAI_API_KEY`へ設定してください。
-
-PowerShellの例:
-
-```powershell
-$env:OPENAI_API_KEY="sk-..."
-```
-
-新規送信は exact `gpt-5-mini` の text-only Responses に対応します。`OPENAI_MODEL`未設定時も同じモデルです。未対応IDへの変更は拒否し、fallbackしません。容量情報の期限と更新手順は[長文Prompt v2](docs/long-character-prompt-v2.md)を参照してください。
+`--chat-provider fake`で固定の合成応答を選択できます。タイトルに`Fake / Offline`を表示します。
+保存・別PID再開には既存の明示`--persistent`を併用します。引数なしの保存は従来どおりOFFです。
 
 ```powershell
-$env:OPENAI_MODEL="gpt-5-mini"
+.\.venv\Scripts\python.exe -m app.main --persistent --chat-provider fake
 ```
 
-`.env`はGit管理対象外です。APIキーや秘密情報をGitへコミットしないでください。
+既定の`openai`は`Real API Not Authorized`として送信前に拒否し、入力を保持します。
+APIキー引数、`OPENAI_API_KEY`、CLI、候補ファイルだけで実通信を有効にはできません。
+完了済みの限定trialは通算3枠を消費済みで、認可・予算・期限を流用しません。
+実利用の残条件は[通常Chat統合](docs/normal-chat-llm-integration.md)を参照してください。
+Responsesの既存exact `gpt-5-mini`／容量期限は[長文Prompt v2](docs/long-character-prompt-v2.md)を維持します。
+APIキーや秘密情報をGitへコミットしないでください。
 
 ## キャラクター設定
 
@@ -76,7 +75,7 @@ TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_comple
 uv run python -m app.main
 ```
 
-`OPENAI_API_KEY`が未設定でもアプリは起動できます。その場合、送信時に画面へ設定が必要であることを表示します。
+実credentialなしで起動できます。既定Providerの送信は未認可として拒否し、明示Fakeでオフライン会話を利用できます。
 
 初期設定ではタイトル画面を表示します。クリック・タップ・Enter・Spaceでホームへ進みます。
 ホームの「アプリ設定」からタイトル表示と4種類の起動先を保存でき、次回起動から反映します。

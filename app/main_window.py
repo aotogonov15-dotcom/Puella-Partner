@@ -41,7 +41,7 @@ from app.services.character_activation_coordinator import (
     ActivationAttempt,
     CharacterActivationCoordinator,
 )
-from app.services.openai_chat_service import OpenAIChatService
+from app.services.openai_chat_service import OpenAIChatService, OpenAIChatServiceError
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 from app.services.tts_service import TtsService, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE
 from app.widgets.character_panel import CharacterPanel, DEFAULT_PORTRAIT_PATH
@@ -114,6 +114,9 @@ class MainWindow(QMainWindow):
         persistence_sending: bool = False,
         construction_owner=None,
     ) -> None:
+        validate_provider = getattr(chat_service, "validate_product_configuration", None)
+        if validate_provider is not None:
+            validate_provider()
         if persistence_sending and conversation_store is None:
             raise ValueError("opt-in persistence requires an explicitly supplied store")
         super().__init__(parent)
@@ -782,6 +785,9 @@ class MainWindow(QMainWindow):
                               model=getattr(self._chat_service, "model_name", "gpt-5-mini"))
         except (CapacityRejected, ValueError) as exc:
             self.show_capacity_rejection(getattr(exc, "reason", None))
+            return None
+        except OpenAIChatServiceError as exc:
+            self.statusBar().showMessage(str(exc))
             return None
         latest = self._latest_chat_submission
         # ChatPanel allocates this immutable order before its first document

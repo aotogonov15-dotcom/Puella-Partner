@@ -343,18 +343,8 @@ def scoped_runtime_guard(operation):
 def _compose_execution(app, paths, service):
     """Shared existing composition; the provider entry remains independently sealed."""
     from scripts.isolated_smoke import compose_smoke
-    from app.smoke.live_execution import ProductExecutionObserver
-    graph = compose_smoke(app, paths, model=service.contract.binding.wire.model,
+    return compose_smoke(app, paths, model=service.contract.binding.wire.model,
         max_output_tokens=CAPACITY.output_reservation, trial_service=service)
-    try:
-        service._observe = ProductExecutionObserver(graph[0].persistence_product.adapter)
-    except BaseException:
-        # The graph already owns Store/runtime resources. Keep factory failure
-        # on the same custody/AppClose path if observer attachment fails.
-        if not graph[0].product_composition.qt_disposed:
-            graph[0].product_composition.abort_factory()
-        raise
-    return graph
 
 
 def compose_scoped_trial(app, credential_source):

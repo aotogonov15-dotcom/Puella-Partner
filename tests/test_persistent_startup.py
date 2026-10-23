@@ -649,7 +649,11 @@ def test_initial_commit_wait_retains_draft_and_prevents_provider(startup_product
     assert env.p.admission.draft.submission.user_text == "synthetic latest draft"
     # Explicitly send the owned draft after its predecessor has settled;
     # teardown itself must never promote, discard or acknowledge test input.
-    wait_for(lambda: not env.p.adapter.observe_shutdown().progress_pending)
+    # Adapter idleness alone does not prove terminal Store settlement. Sending
+    # in that gap correctly retains the draft and needs another explicit send.
+    wait_for(lambda: not env.p.adapter.observe_shutdown().progress_pending
+             and not env.p.core.observe().unresolved_logical_tickets
+             and not env.p.core.observe().pending_physical_work)
     env.window.send_current_message()
     wait_for(lambda: env.p.admission.draft is None and not env.p.ux.snapshot().needs_attention)
 

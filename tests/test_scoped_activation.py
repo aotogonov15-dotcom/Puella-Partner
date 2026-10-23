@@ -144,21 +144,25 @@ def test_dedicated_launcher_is_sealed_in_distinct_processes():
             assert b"Real API Not Authorized" in child.stderr
 
 
-def test_composition_attachment_failure_returns_to_existing_custody(monkeypatch):
+def test_trial_delegates_observer_binding_and_failure_custody_to_product_factory(monkeypatch):
     from types import SimpleNamespace
     import scripts.isolated_smoke as smoke
     import app.smoke.live_execution as live
-    aborted = []
-    window = SimpleNamespace(persistence_product=SimpleNamespace(adapter=object()),
-        product_composition=SimpleNamespace(qt_disposed=False, abort_factory=lambda: aborted.append(True)))
-    monkeypatch.setattr(smoke, "compose_smoke", lambda *_, **__: (window,))
-    def failed(_):
-        raise RuntimeError("synthetic observer attachment failure")
-    monkeypatch.setattr(live, "ProductExecutionObserver", failed)
+    calls = []
+    graph = (object(),)
+    def composed(*args, **options):
+        calls.append(options["trial_service"])
+        return graph
+    monkeypatch.setattr(smoke, "compose_smoke", composed)
+    monkeypatch.setattr(live, "ProductExecutionObserver", lambda *_: pytest.fail("second observer attachment"))
     service = SimpleNamespace(contract=proposal().contract_for("d" * 32, "smoke-test", "e" * 32))
+    assert scoped._compose_execution(object(), object(), service) is graph
+    assert calls == [service]
+    def failed(*_args, **_options):
+        raise RuntimeError("synthetic product factory failure")
+    monkeypatch.setattr(smoke, "compose_smoke", failed)
     with pytest.raises(RuntimeError):
         scoped._compose_execution(object(), object(), service)
-    assert aborted == [True]
 
 
 @pytest.mark.parametrize("value", ["synthetic-selected-value", "wrong-synthetic-value", None])

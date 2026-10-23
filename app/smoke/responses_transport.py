@@ -154,6 +154,15 @@ class PreparedResponsesTransport(OpenAIChatService):
         # Even assigning a real _client cannot bypass the missing authority.
         raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
 
+    def validate_provider_admission(self):
+        # Content preflight confers no real authority. The existing exact
+        # snapshot/attempt/lease/source gates still guard actual client entry.
+        pass
+
+    def validate_product_configuration(self):
+        # This transport's existing _acquire_client boundary owns authorization.
+        pass
+
     def _create_client(self):
         raise ResponsesTransportError(TransportFailure.NOT_AUTHORIZED)
 

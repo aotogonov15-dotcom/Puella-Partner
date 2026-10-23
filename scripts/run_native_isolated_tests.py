@@ -10,9 +10,10 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     root = Path(sys.argv[1]).resolve()
     fixture_root = Path(sys.argv[2]).resolve()
-    if (not root.is_relative_to(repo / "outputs") or root.exists()
-            or fixture_root.is_relative_to(repo) or fixture_root.exists()):
-        raise ValueError("new outputs evidence and outside-repository fixture directories required")
+    if (not root.is_relative_to(repo / "outputs") or root.exists() or fixture_root == root
+            or fixture_root.is_relative_to(repo) and not fixture_root.is_relative_to(root)
+            or fixture_root.exists()):
+        raise ValueError("new outputs evidence and separate fixtures outside repository or inside that evidence required")
     root.mkdir(parents=True)
     fixture_root.mkdir(parents=True)
     env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
@@ -21,9 +22,13 @@ def main():
         path = root / name
         path.mkdir(exist_ok=True)
         env[key] = str(path)
+    arguments = sys.argv[3:]
+    windows_gui = "--windows-gui" in arguments
+    arguments = [value for value in arguments if value != "--windows-gui"]
     env.update(PUELLA_NATIVE_TEST_ROOT=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
                PUELLA_NATIVE_FIXTURE_ROOT=str(fixture_root),
-               PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", QT_QPA_PLATFORM="offscreen")
+               PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+               QT_QPA_PLATFORM="windows" if windows_gui else "offscreen")
     env["PATH"] = str(Path(env["SystemRoot"]) / "System32")
     sys.path.insert(0, str(repo))
     from scripts.observe_worker_verification import VerificationHost
@@ -80,14 +85,14 @@ def main():
     assert sum(event["kind"] == "finished" for event in events) == len(reports) + 1
     (root / "preflight.json").write_text(json.dumps(dict(ready=True, processes=len(reports) + 1,
         expected_rejections=True, target_collection_started=False)), encoding="utf-8")
-    if sys.argv[3:] == ["--preflight-only"]:
+    if arguments == ["--preflight-only"]:
         return 0
     preflight_files = set(root.glob("boundary-*.jsonl"))
     # Separate evidence paths for intentional-denial probes and the real run.
     arguments = ["-p", "no:cacheprovider", "-vv", "--durations=10",
                  "--log-file=" + str(root / "pytest.log"),
                  "--basetemp=" + str(fixture_root / "pytest-tmp"),
-                 "--junitxml=" + str(root / "result.xml"), *sys.argv[3:]]
+                 "--junitxml=" + str(root / "result.xml"), *arguments]
     run("pytest", "pytest", arguments, 0)
     evidence = [json.loads(line) for path in set(root.glob("boundary-*.jsonl")) - preflight_files
                 for line in path.read_text(encoding="utf-8").splitlines()]

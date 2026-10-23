@@ -571,13 +571,14 @@ def test_owned_stream_client_is_closed_even_when_cancelled(
     client = FakeClient(FakeResponses())
     service = OpenAIChatService(api_key="owned-key")
     monkeypatch.setattr(service, "_create_client", lambda: client)
+    monkeypatch.setattr(service, "validate_provider_admission", lambda: None)
 
     assert_cancelled(service, CancelOnCheck(3))
 
     assert client.close_calls == 1
 
 
-def test_owned_sdk_client_is_created_with_retry_zero_and_closed(
+def test_legacy_sdk_constructor_is_refused_even_with_explicit_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = FakeClient(FakeResponses())
@@ -590,12 +591,11 @@ def test_owned_sdk_client_is_created_with_retry_zero_and_closed(
     monkeypatch.setattr("openai.OpenAI", create_client)
     service = OpenAIChatService(api_key="owned-key", timeout=12.0)
 
-    service.stream_reply_with_metrics("こんにちは")
-
-    assert constructor_calls == [
-        {"api_key": "owned-key", "timeout": 12.0, "max_retries": 0}
-    ]
-    assert client.close_calls == 1
+    with pytest.raises(OpenAIChatServiceError, match="Real API Not Authorized"):
+        service.stream_reply_with_metrics("こんにちは")
+    with pytest.raises(OpenAIChatServiceError, match="Real API Not Authorized"):
+        service._create_client()
+    assert constructor_calls == [] and client.close_calls == 0
 
 
 def test_injected_shared_stream_client_is_not_closed() -> None:
@@ -707,14 +707,14 @@ def test_openai_chat_service_uses_model_from_environment(
     assert responses.calls == []
 
 
-def test_openai_chat_service_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_openai_chat_service_requires_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     service = OpenAIChatService()
 
     with pytest.raises(OpenAIChatServiceError) as exc_info:
         service.generate_reply("こんにちは")
 
-    assert "OPENAI_API_KEY" in str(exc_info.value)
+    assert "Real API Not Authorized" in str(exc_info.value)
 
 
 def test_openai_chat_service_wraps_api_errors() -> None:

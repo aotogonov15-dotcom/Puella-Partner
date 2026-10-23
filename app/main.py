@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import argparse
 from dataclasses import replace
 
 from PySide6.QtCore import QThread
@@ -87,9 +88,14 @@ def compose_application(
     """Build UNBOUND; retain construction custody until the factory handoff."""
     if QThread.currentThread() != app.thread():
         raise ValueError("application composition requires the Qt GUI owner thread")
+    validate_provider = getattr(chat_service, "validate_product_configuration", None)
+    if validate_provider is not None:
+        validate_provider()
     for owner in (tts_service, audio_player):
         if owner is not None and owner.thread() != app.thread():
             raise ValueError("runtime owners must belong to the Qt GUI thread")
+    if persistence_store is None and callable(getattr(chat_service, "bind_product_execution", None)):
+        raise ValueError("this provider requires explicit persistent composition")
     if persistence_store is not None:
         persistence_store.require_qt_owner_thread()
         from app.services.conversation_store import StoragePhase
@@ -184,6 +190,19 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         window.character_editing = CharacterEditing(window, close_coordinator, character_repository)
     if composition is not None:
         composition.bind(close_coordinator, session_manager, activation_orchestrator)
+    # Bind only after the existing graph owns every close duty, before startup
+    # or input admission can run. A hook failure uses the same factory custody.
+    bind_provider = getattr(window._chat_service, "bind_product_execution", None)
+    if bind_provider is not None:
+        if window.persistence_product is None:
+            raise ValueError("this provider requires explicit persistent composition")
+        bind_provider(window.persistence_product.adapter)
+    label = getattr(window._chat_service, "provider_label", None)
+    if label:
+        window.setWindowTitle(f"Puella Partner [{label}]")
+    elif type(window._chat_service) is OpenAIChatService and window._chat_service._client is None:
+        from app.services.openai_chat_service import REAL_API_NOT_AUTHORIZED
+        window.statusBar().showMessage(REAL_API_NOT_AUTHORIZED)
     return window, close_coordinator, session_manager, activation_orchestrator
 
 
@@ -344,8 +363,12 @@ def _install_character_selection(
 
 
 def main() -> int:
-    persistent = "--persistent" in sys.argv
-    app = QApplication([value for value in sys.argv if value != "--persistent"])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--persistent", action="store_true")
+    parser.add_argument("--chat-provider", choices=("openai", "fake"), default="openai",
+                        help="fake is offline; openai remains unauthorized")
+    options, qt_arguments = parser.parse_known_args(sys.argv[1:])
+    app = QApplication([sys.argv[0], *qt_arguments])
     try:
         character_profile = load_character_profile()
         from app.services.character_profiles import CharacterProfiles, user_character_root
@@ -360,9 +383,10 @@ def main() -> int:
         )
         return 1
 
-    factory = compose_persistent_application if persistent else compose_startup_application
+    factory = compose_persistent_application if options.persistent else compose_startup_application
+    service = OpenAIChatService.offline_fake() if options.chat_provider == "fake" else OpenAIChatService()
     window, _close, _sessions, _orchestrator = factory(
-        app, character_profile, character_repository=repository
+        app, character_profile, character_repository=repository, chat_service=service
     )
     window.show()
     return app.exec()

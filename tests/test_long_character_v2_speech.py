@@ -88,10 +88,11 @@ def test_expiry_during_acceptance_callback_preserves_previous_generation(qapp):
 
 @pytest.mark.parametrize("stop", ["stop", "shutdown", "reentry"])
 def test_late_normal_final_cannot_restart_speech(qapp,monkeypatch,stop):
+    from test_main_window import FakeChatService
     tts=FakeTtsService()
     pool=HoldingThreadPool()
     window=make_activated_window(character_profile=make_profile(voice=make_voice_config()),
-        tts_service=tts,audio_player=FakeAudioPlayer(),thread_pool=pool)
+        chat_service=FakeChatService(), tts_service=tts,audio_player=FakeAudioPlayer(),thread_pool=pool)
     window.message_input.setText("synthetic")
     window.send_current_message()
     worker=pool.workers[0]

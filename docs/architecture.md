@@ -18,6 +18,12 @@ phase別再開条件と正式保管`VERIFIED_RETAINED`／条件付きREADYはv2�
 
 ## 実装状況と依存境界
 
+[通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
+AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを
+同じfactoryの終了責任成立後・送信開始前に結合する。旧OpenAI serviceの環境変数からのSDK生成を
+閉鎖し、通常実APIは未認可として入力保持で拒否する。実source発行・登録・seal解除・通信は含まない。
+default persistence OFF、既存認可・保存・Recovery・物理cleanup ownerを維持する。
+
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。

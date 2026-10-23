@@ -43,15 +43,16 @@ from app.services.conversation_store import ConversationStore
 from app.services import conversation_store as storage
 from app.services.tts_service import TtsService, TtsFakeWorkerLaunch
 from app.services.user_settings import SettingsWorker, StartupDestination
-from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatServiceCancelled
+from app.services.openai_chat_service import OpenAIChatResult, OpenAIChatService, OpenAIChatServiceCancelled
 from app.models.chat_execution import ResponseCompleteness
 from app.models.chat_timing import ChatTimingMetrics
+from app.models.model_capacity import CAPACITY
 from test_audio_player import FakeMediaPlayer
 from test_main import make_profile
 from test_product_composition import Provider
 
 
-def run(mode, directory, exit_order="natural", quit_fault="normal"):
+def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kind="fixture"):
     assert exit_order in ("natural", "storage_first", "source_first")
     assert quit_fault in ("normal", "early_quit")
     assert mode == "journey_resume" or (exit_order == "natural" and quit_fault == "normal")
@@ -66,6 +67,9 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
         if families:
             app.setFont(QFont(families[0], 10))
     directory.mkdir(parents=True, exist_ok=True)
+    from app.services import emergency_files
+    from synthetic_windows_privacy import privacy_for_root
+    emergency_files.WindowsPrivacy = privacy_for_root(directory)
     out = dict(mode=mode, pid=os.getpid(), gui_thread=get_ident(), checkpoints=[], callback_errors=[])
     release, returned = Event(), Event()
     started_workers = []
@@ -149,7 +153,28 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
         return native
 
     player = AudioPlayer(media_player_factory=backend, audio_output=QObject(app), parent=app)
-    provider = Provider()
+    assert provider_kind in ("fixture", "responses")
+    provider = OpenAIChatService.offline_fake() if provider_kind == "responses" else Provider()
+    wire_calls = []
+    if provider_kind == "responses":
+        from types import SimpleNamespace
+        from app.services.offline_responses import FakeStream
+        provider.calls = []
+        class Stream(FakeStream):
+            def __iter__(self):
+                yield SimpleNamespace(type="response.output_text.delta", delta="synthetic provisional only")
+        def stream(**kwargs):
+            snapshot = provider.calls[-1]
+            assert kwargs == dict(model="gpt-5-mini", instructions=snapshot.instructions,
+                input=[item for pair in snapshot.historical_pairs for item in (
+                    dict(role="user", content=pair.user_text), dict(role="assistant", content=pair.assistant_text))]
+                    + [dict(role="user", content=snapshot.current_user_text)],
+                reasoning=dict(effort="minimal"), store=False, truncation="disabled", max_output_tokens=CAPACITY.output_reservation)
+            wire_calls.append(len(snapshot.historical_pairs))
+            result = Stream()
+            result.TEXT = provider.result.reply
+            return result
+        provider._client.stream = stream
     stop_entered, stop_release = Event(), Event()
     stop_callbacks = []
     if mode == "stop_create":
@@ -175,6 +200,8 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
 
         def journey_stream(snapshot, *, on_delta, is_cancelled):
             deltas.append(on_delta)
+            if provider_kind == "responses":
+                provider.calls.append(snapshot)
             provider.result = OpenAIChatResult(
                 f"synthetic reply {snapshot.character_id} {len(snapshot.historical_pairs)}",
                 ChatTimingMetrics(), ResponseCompleteness.COMPLETE)
@@ -207,9 +234,13 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
             resolved = ResolvedVoiceProfile(f"fake-{profile.character_id}", 1,
                 ResolvedNeutralVoiceProfile(reference.resolve(), {}, {})) if profile.voice is not None and profile.voice.enabled else None
             return CharacterActivationPlan(profile.character_id, profile.display_name,
-                f"synthetic instructions {profile.character_id}", resolved, None)
+                profile.build_instructions() if provider_kind == "responses" else
+                    f"synthetic instructions {profile.character_id}", resolved, None)
         sessions.resolve_activation = resolve
     window.show()
+    out.update(qt_platform=app.platformName(), window_visible=window.isVisible(), provider_kind=provider_kind)
+    if provider_kind == "responses":
+        assert window.windowTitle().endswith("[Fake / Offline]")
     natives = dict(window=window, root=root, tts=tts, player=player,
         close=close, sessions=sessions, orchestrator=orchestrator, storage=store._thread)
     if startup is not None:
@@ -235,6 +266,15 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
         fake_process_returned=tts._process.state() == tts._process.ProcessState.NotRunning))
     about, quit_attempts = [], []
     pipeline, queue = window.speech_pipeline, window.audio_playback_queue
+    delivered_finals = []
+    if provider_kind == "responses":
+        feed = pipeline.feed_delta
+        def feed_final(interaction, text):
+            if interaction == pipeline.current_interaction_id:
+                assert text == provider.result.reply
+                delivered_finals.append(text)
+            return feed(interaction, text)
+        pipeline.feed_delta = feed_final
 
     def quit_checks():
         # Product owner evidence at the actual quit boundary, independent of
@@ -266,13 +306,23 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
     normal_request_quit = close._request_persistence_quit
     gc_stop = Event()
     gc_counts = []
+    gc_seconds = []
 
     def collect():
         while not gc_stop.wait(.005):
+            before = perf_counter()
             gc_counts.append(gc.collect())
+            gc_seconds.append(perf_counter() - before)
 
     collector = Thread(target=collect, name="IsolatedQtGC")
-    collector.start()
+    stress_gc = provider_kind == "fixture"
+    if stress_gc:
+        collector.start()
+    else:
+        # The normal Responses journey verifies user operations and physical
+        # return. Keep explicit full GC at its boundaries; the existing fixture
+        # journeys separately retain their concurrent full-GC stress contract.
+        gc_counts.append(gc.collect())
     stage = "startup"
     sent = 0
     identities = None
@@ -522,7 +572,8 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
                 assert result.runtime_generation == binding.runtime_generation == sessions.current_session.runtime_generation
                 assert result.prepared_voice_id == binding.prepared_voice_id
                 assert binding.character_session_id == sessions.current_session.character_session_id
-                assert snapshot.instructions == f"synthetic instructions {cid}"
+                assert snapshot.instructions == (startup.profiles[cid].build_instructions()
+                    if provider_kind == "responses" else f"synthetic instructions {cid}")
                 assert [(pair.user_text, pair.assistant_text) for pair in snapshot.historical_pairs] == expected[cid]
                 expected[cid].append((snapshot.current_user_text, provider.result.reply))
                 assert [m.text for m in window.chat_panel._messages] == [text for pair in expected[cid] for text in pair]
@@ -538,6 +589,9 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
                 character=snapshot.character_id, conversation=out["conversation_id"],
                 session=sessions.current_session.character_session_id, worker=tts.worker_generation,
                 runtime=sessions.current_session.runtime_generation))
+            if provider_kind == "responses":
+                assert "synthetic provisional only" not in window.history_edit.toPlainText()
+                window.grab().save(str(directory / f"responses-{mode}-{sent}.png"))
             if mode == "journey_resume" and sent < 3:
                 identities = None
                 select_voice("second" if sent == 1 else "test")
@@ -617,6 +671,7 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
 
     def watchdog():
         print(json.dumps(dict(out, watchdog=stage, blockers=close.blocking_owners,
+            gc_collections=len(gc_counts), gc_seconds=sum(gc_seconds), max_gui_tick_gap_ms=max_gap * 1000,
             provider_calls=len(provider.calls), speech_requests=len(speech), playback_starts=len(playback),
             pipeline_quiet=window.speech_pipeline.is_quiescent(), player_quiet=player.is_quiescent(),
             logical=window.persistence_product.core.observe().unresolved_logical_tickets,
@@ -629,19 +684,25 @@ def run(mode, directory, exit_order="natural", quit_fault="normal"):
     timer.stop()
     release.set()
     gc_stop.set()
-    collector.join(5)
+    if stress_gc:
+        collector.join(5)
+    else:
+        gc_counts.append(gc.collect())
     out.update(qt_disposed=root.qt_disposed, storage_closed=store.observe().physically_closed,
         settings_closed=startup.settings_worker.physically_closed if startup is not None else None,
         workers_returned=all(not t.is_alive() for t in started_workers),
         valid={name: isValid(native) for name, native in natives.items()}, destroyed=destroyed,
         provider_calls=len(provider.calls), speech_requests=len(speech), playback_starts=len(playback),
-        gc_collections=len(gc_counts), max_gui_tick_gap_ms=max_gap * 1000,
+        gc_collections=len(gc_counts), gc_stress=stress_gc, max_gui_tick_gap_ms=max_gap * 1000,
         submit_call_ms=[value * 1000 for value in send_times], about_to_quit=about,
         quit_attempts=quit_attempts, exit_order=exit_order, close_observations=close_observations,
         wav_pending=list(tts.owned_wavs.pending_responsibility_keys) if tts.has_owned_wav_registry else [],
         wav_registry_closed=tts.owned_wav_registry_closed,
         generated_wavs_deleted=all(not result.output_path.exists() for result in results),
         gc_returned=not collector.is_alive())
+    if provider_kind == "responses":
+        out["wire_history_pairs"] = wire_calls
+        out["final_only_speech_deliveries"] = len(delivered_finals)
     if store.storage_location is not None and store.storage_location.exists():
         with sqlite3.connect(store.storage_location) as db:
             out["turns"] = db.execute("SELECT turn_seq, status FROM turns ORDER BY turn_seq").fetchall()
