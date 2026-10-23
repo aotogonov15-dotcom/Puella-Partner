@@ -133,14 +133,17 @@ def _canonical_directory(path: Path) -> Path:
 class SmokePaths:
     MARKER = ".puella-isolated-smoke.json"
 
+    def _protected_user_directories(self):
+        return Path.home(), os.environ.get("LOCALAPPDATA")
+
     def __init__(self, root):
         self.root = _canonical_directory(normalized_absolute(root))
         repo = Path(__file__).absolute().parents[2]
-        protected = [repo, Path.home()]
+        home, local = self._protected_user_directories()
+        protected = [repo, home]
         protected.extend([repo.parent / "Irodori-TTS", repo.parent / "Irodori-TTS-cuda-demo"])
         if os.environ.get("IRODORI_TTS_ROOT"):
             protected.append(Path(os.environ["IRODORI_TTS_ROOT"]).absolute())
-        local = os.environ.get("LOCALAPPDATA")
         if local:
             protected.extend(Path(local) / name for name in ("PuellaPartner", "PuellaPartnerEmergency"))
         protected = [_canonical_directory(normalized_absolute(path)) for path in protected]

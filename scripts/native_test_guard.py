@@ -160,6 +160,11 @@ class NativeTestGuard:
         # No new Fake registration, even when an unrelated fixture is selected.
         from app.smoke.authority import OfflineAuthority
         OfflineAuthority.begin = lambda *_a, **_k: self.deny("new-fake-registration")
+        # Only the OS folder observation is synthetic. The production parser,
+        # canonicalization, protected path checks and both seals stay active.
+        from app.smoke import windows_user_paths
+        folders = {0x28: str(self.root / "home"), 0x1C: str(self.root / "local")}
+        windows_user_paths._special_folder = lambda csidl: folders[csidl]
         import openai
         openai.OpenAI = lambda *_a, **_k: self.deny("sdk-constructor")
 

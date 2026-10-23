@@ -30,6 +30,7 @@ from app.smoke.responses_transport import (
     ResponsesTransportError, TransportFailure, ResponsesWirePlan, TrialTransportBinding,
 )
 from app.smoke.trial import TrialPaths
+from app.smoke.windows_user_paths import windows_user_directories
 
 
 REAL_LEDGER_KIND = "puella-sealed-real-trial-v1"
@@ -91,6 +92,11 @@ class PreparedRealAuthority(OfflineAuthority):
 
 class PreparedRealTrialPaths(TrialPaths):
     """Scoped source composition only; initialize is sealed before any writes."""
+    def _protected_user_directories(self):
+        # Worker/cache environment may already be isolated. Always protect the
+        # OS user directories, never those cache aliases or a CLI/env override.
+        return windows_user_directories()
+
     def __init__(self, *args, scope=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.scope = scope
