@@ -80,7 +80,7 @@ def bootstrap_paths(root, trial_id, max_output_tokens):
         from app.smoke.scoped_activation import scoped_runtime_guard
         scoped_runtime_guard("initialize")
         locator = PreparedRealTrialPaths(root, trial_id=trial_id, model=marker["model"],
-                                        max_output_tokens=max_output_tokens)
+                                        max_output_tokens=max_output_tokens, max_requests=marker["max_requests"])
         _, paths, _ = ExecutionIssuer._restore_scope(locator, real=True,
             registered=False, operation="initialize")
         from app.smoke.windows_user_credential import _read_windows_user_identity
@@ -90,7 +90,8 @@ def bootstrap_paths(root, trial_id, max_output_tokens):
         return paths
     from scripts.bounded_real_llm_trial import offline_guard
     offline_guard()
-    return TrialPaths(root, trial_id=trial_id, model=marker["model"], max_output_tokens=max_output_tokens)
+    return TrialPaths(root, trial_id=trial_id, model=marker["model"], max_output_tokens=max_output_tokens,
+                      max_requests=marker["max_requests"])
 
 
 def main():

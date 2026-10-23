@@ -62,6 +62,24 @@ APPROVED_CONFIGURATION = ApprovedTrialConfiguration()
 
 
 @dataclass(frozen=True, slots=True)
+class NormalGuiTrialConfiguration(ApprovedTrialConfiguration):
+    """Narrower new trial; never an amendment or refill of a legacy grant."""
+    revision: str = field(init=False, default="normal-gui-one-send-20261023-r1")
+    max_requests: int = field(init=False, default=1)
+    restart_after_sends: int = field(init=False, default=1)
+
+
+NORMAL_GUI_CONFIGURATION = NormalGuiTrialConfiguration()
+
+
+def configuration_for_scope(scope):
+    for configuration in (APPROVED_CONFIGURATION, NORMAL_GUI_CONFIGURATION):
+        if scope.configuration_revision == configuration.revision:
+            return configuration
+    _deny()
+
+
+@dataclass(frozen=True, slots=True)
 class ScopedTrialConditions:
     """Explicit proposal, never approval. Fresh Store IDs come from registration.
 
@@ -90,7 +108,7 @@ class ScopedTrialConditions:
         if (type(self.wire) is not ResponsesWirePlan
                 or type(self.credentials) is not CredentialSelection
                 or self.api != "responses" or self.request_format != "text-only-responses"
-                or type(self.max_requests) is not int or self.max_requests != 3
+                or type(self.max_requests) is not int or self.max_requests not in (1, 3)
                 or type(self.configuration_revision) is not str or not self.configuration_revision
                 or type(self.credential_source) is not str or not self.credential_source
                 or type(self.windows_user_identity) is not str
@@ -121,7 +139,8 @@ class ScopedTrialConditions:
 
     def contract_for(self, store_id, character_id, conversation_id):
         return LiveAdmissionContract(self.authorization_id,
-            TrialTransportBinding(self.trial_id, self.root, store_id, character_id, conversation_id, self.wire),
+            TrialTransportBinding(self.trial_id, self.root, store_id, character_id, conversation_id, self.wire,
+                                  max_requests=self.max_requests),
             self.instructions_sha256, self.credentials, self.conditions_revision, self.not_before, self.expires_at)
 
     def validate_contract(self, contract):
@@ -161,7 +180,7 @@ def require_scoped_operation(operation):
             or type(operation) is not str or operation not in _APPROVED_OPERATIONS):
         _deny()  # Independent of candidate, registry, Fake grant and caller data.
     scope = require_scoped_conditions()
-    APPROVED_CONFIGURATION.validate_scope(scope)
+    configuration_for_scope(scope).validate_scope(scope)
     from app.smoke.live_admission import AdmissionClock
     AdmissionClock().validate(scope.contract_for("unregistered", "smoke-test", "unregistered"))
     return scope
@@ -285,7 +304,7 @@ def registered_scoped_paths(*, operation="issue"):
     (_require_real_issuance if operation == "issue" else _require_real_entry)(operation)
     scope = require_scoped_conditions()
     locator = PreparedRealTrialPaths(scope.root, trial_id=scope.trial_id,
-        model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens)
+        model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens, max_requests=scope.max_requests)
     _, paths, _ = ExecutionIssuer._restore_scope(locator, real=True, registered=True, operation=operation)
     return paths
 
@@ -361,7 +380,8 @@ def compose_scoped_trial(app, credential_source):
     _require_real_entry()
     source_scope = require_scoped_conditions()
     locator = PreparedRealTrialPaths(source_scope.root, trial_id=source_scope.trial_id,
-        model=source_scope.wire.model, max_output_tokens=source_scope.wire.max_output_tokens)
+        model=source_scope.wire.model, max_output_tokens=source_scope.wire.max_output_tokens,
+        max_requests=source_scope.max_requests)
     scope, issuer, authorization = ExecutionIssuer.resume_real(locator)
     if scope != source_scope:
         _deny()

@@ -25,7 +25,8 @@ def install_mock_authority(monkeypatch, root, scope, *, rows=None, issued_at="20
     monkeypatch.setattr("app.smoke.trial.CAPACITY_CLOCK", CapacityClock(
         wall=lambda: 1792670400.0, steady=lambda: 100))  # 2026-10-22T12:00:00Z
     path_type = live.PreparedRealTrialPaths if real_domain else TrialPaths
-    paths = path_type(root, trial_id=scope.trial_id, model=scope.wire.model, max_output_tokens=4096)
+    paths = path_type(root, trial_id=scope.trial_id, model=scope.wire.model, max_output_tokens=4096,
+                      max_requests=scope.max_requests)
     contract = {**paths.contract, "scoped_conditions": asdict(scope)}
     kind = live.REAL_LEDGER_KIND if real_domain else KIND
     preparation = dict(kind=kind, state="PREPARING", contract=contract,

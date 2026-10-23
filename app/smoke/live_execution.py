@@ -98,6 +98,8 @@ class PreparedRealTrialPaths(TrialPaths):
         return windows_user_directories()
 
     def __init__(self, *args, scope=None, **kwargs):
+        if scope is not None:
+            kwargs.setdefault("max_requests", scope.max_requests)
         super().__init__(*args, **kwargs)
         self.scope = scope
         self.contract.update(authorization_id="real-prepared:" + self.identity,
@@ -106,7 +108,8 @@ class PreparedRealTrialPaths(TrialPaths):
             from app.smoke.scoped_activation import ScopedTrialConditions
             if (type(scope) is not ScopedTrialConditions or scope.trial_id != self.identity
                     or scope.root != str(self.root) or scope.wire.model != self.contract["model"]
-                    or scope.wire.max_output_tokens != self.contract["max_output_tokens"]):
+                    or scope.wire.max_output_tokens != self.contract["max_output_tokens"]
+                    or scope.max_requests != self.contract["max_requests"]):
                 _deny()
             self.contract["scoped_conditions"] = asdict(scope)
 
@@ -202,7 +205,7 @@ class ExecutionIssuer:
         """
         if real:
             (_require_real_issuance if operation == "issue" else _require_real_entry)(operation)
-        from app.smoke.scoped_activation import APPROVED_CONFIGURATION, ScopedTrialConditions
+        from app.smoke.scoped_activation import configuration_for_scope, ScopedTrialConditions
         from app.smoke.offline_identity_pin import PIN_REVISION
         try:
             path_type = PreparedRealTrialPaths if real else TrialPaths
@@ -219,7 +222,7 @@ class ExecutionIssuer:
                     _deny()  # Bootstrap cannot adopt an already-issued execution.
                 record = preparation["contract"]
                 scope = ScopedTrialConditions.from_record(record["scoped_conditions"])
-                APPROVED_CONFIGURATION.validate_scope(scope)
+                configuration_for_scope(scope).validate_scope(scope)
                 start = datetime.fromisoformat(scope.not_before.replace("Z", "+00:00"))
                 end = datetime.fromisoformat(scope.expires_at.replace("Z", "+00:00"))
                 if (scope.conditions_revision != PIN_REVISION or end - start > timedelta(hours=24)
@@ -228,7 +231,8 @@ class ExecutionIssuer:
                     _deny()
                 options = dict(scope=scope) if path_type is PreparedRealTrialPaths else {}
                 verified_paths = path_type(paths.root, trial_id=paths.identity,
-                    model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens, **options)
+                    model=scope.wire.model, max_output_tokens=scope.wire.max_output_tokens,
+                    max_requests=scope.max_requests, **options)
                 verified_paths.contract["scoped_conditions"] = asdict(scope)
                 verified_authority = verified_paths.authority()
                 verified_authority.preparation(registry)
@@ -364,7 +368,7 @@ def validate_execution_record(authority, registration, *, registry=None):
         data = json.loads(raw)
         c = data["contract"]
         b = c["binding"]
-        bound = TrialTransportBinding(**{k: v for k, v in b.items() if k not in {"wire", "max_requests"}},
+        bound = TrialTransportBinding(**{k: v for k, v in b.items() if k != "wire"},
                                       wire=ResponsesWirePlan(**b["wire"]))
         contract = LiveAdmissionContract(**{k: v for k, v in c.items() if k not in
             {"binding", "credentials", "request_format"}}, binding=bound, credentials=CredentialSelection(**c["credentials"]))
@@ -375,7 +379,8 @@ def validate_execution_record(authority, registration, *, registry=None):
                 or bound.root != str(paths.root) or bound.trial_id != paths.identity
                 or any(registration[k] != getattr(bound, k) for k in
                        ("store_id", "conversation_id", "character_id"))
-                or paths.contract["max_output_tokens"] != bound.wire.max_output_tokens):
+                or paths.contract["max_output_tokens"] != bound.wire.max_output_tokens
+                or paths.contract["max_requests"] != bound.max_requests):
             _deny()
         if ("scoped_conditions" in paths.contract
                 and authority.execution_anchor(registry) != data):
@@ -650,6 +655,8 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
     leases until owned resource cleanup is confirmed. Only a test source
     override may call _acquire_execution with a fixed Dummy source + HTTP Mock.
     """
+    provider_label = "OpenAI / Real (bounded trial)"
+
     def __init__(self, contract, authorization, budget, credential_source, observe, *, clock=None):
         super().__init__(contract, clock=clock)
         self._execution_gate = ExecutionGate(authorization, budget, clock=self.admission_clock)
@@ -706,12 +713,12 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
         """
         _require_real_issuance("initialize")
         from app.smoke.credential_enrollment import enrollment_proposal
-        from app.smoke.scoped_activation import APPROVED_CONFIGURATION, WINDOWS_USER_SOURCE, require_scoped_conditions
+        from app.smoke.scoped_activation import configuration_for_scope, WINDOWS_USER_SOURCE, require_scoped_conditions
         if (cls is not PreparedLiveExecutionTransport or type(credential_source) is not ScopedCredentialAdapter
                 or credential_source.source_id != WINDOWS_USER_SOURCE):
             _deny()
         proposal = enrollment_proposal(pin, record, credential_source.selection)
-        APPROVED_CONFIGURATION.validate_scope(proposal)
+        configuration_for_scope(proposal).validate_scope(proposal)
         approved_scope = require_scoped_conditions()
         if replace(approved_scope, credential_sha256="0" * 64) != proposal:
             _deny()  # Caller metadata is never the registration approval source.
@@ -813,7 +820,7 @@ class PreparedLiveExecutionTransport(PreparedLiveAdmissionTransport):
             raise OpenAIChatServiceError("前の処理の終了を確認できません。入力を保持します。")
         result = super().admit_content(instructions, user)
         with self._budget_lock:
-            if self._budget_blocked or self._known_consumed >= 3:
+            if self._budget_blocked or self._known_consumed >= self.contract.binding.max_requests:
                 raise OpenAIChatServiceError("Trial送信枠がありません。入力を保持します。")
         return result
 

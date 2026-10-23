@@ -33,7 +33,11 @@ def selected_credential_source():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("initialize", "issue", "resume"))
+    parser.add_argument("--windows-gui", action="store_true",
+                        help="Show the normal Windows GUI for an already source-authorized resume.")
     args = parser.parse_args(argv)
+    if args.windows_gui and args.operation != "resume":
+        parser.error("--windows-gui requires resume")
     try:
         from app.smoke.live_execution import _require_real_entry, _require_real_issuance
         (_require_real_entry if args.operation == "resume" else _require_real_issuance)(args.operation)
@@ -62,7 +66,7 @@ def main(argv=None):
         # environment values. No .env or production settings access.
         environment = paths.environment()
         os.environ.clear()
-        os.environ.update(environment, QT_QPA_PLATFORM="offscreen")
+        os.environ.update(environment, QT_QPA_PLATFORM="windows" if args.windows_gui else "offscreen")
         import tempfile
         tempfile.tempdir = str(paths.temp)
         if args.operation != "resume":

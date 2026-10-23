@@ -7,7 +7,7 @@ from app.smoke.local_identity_candidate import (
     LocalIdentityCandidate, SCHEMA_REVISION, read_candidate,
 )
 from app.smoke.scoped_activation import (
-    APPROVED_CONFIGURATION, ApprovedTrialConfiguration, ScopedTrialConditions,
+    APPROVED_CONFIGURATION, ApprovedTrialConfiguration, ScopedTrialConditions, configuration_for_scope,
 )
 
 
@@ -55,7 +55,9 @@ class OfflineIdentityPin:
         if type(scope) is not ScopedTrialConditions:
             raise OfflinePinError()
         scope.__post_init__()
-        self.configuration.validate_scope(scope)
+        # Candidate is an unissued legacy baseline. Only a source-defined
+        # configuration may narrow it to the new one-send trial.
+        configuration_for_scope(scope).validate_scope(scope)
         if (scope.credentials.project_id != self.candidate.project_id
                 or scope.conditions_revision != self.revision):
             raise OfflinePinError()

@@ -92,13 +92,14 @@ class TrialTransportBinding:
     character_id: str
     conversation_id: str
     wire: ResponsesWirePlan
-    max_requests: int = field(init=False, default=3)
+    max_requests: int = 3
 
     def __post_init__(self):
         if (type(self.trial_id) is not str or re.fullmatch("[0-9a-f]{32}", self.trial_id) is None
                 or any(type(v) is not str or not v for v in
                        (self.root, self.store_id, self.character_id, self.conversation_id))
-                or type(self.wire) is not ResponsesWirePlan):
+                or type(self.wire) is not ResponsesWirePlan
+                or type(self.max_requests) is not int or self.max_requests not in (1, 3)):
             raise ResponsesTransportError(TransportFailure.CONFIGURATION)
 
 

@@ -13,6 +13,13 @@ from app.services.openai_chat_service import OpenAIChatServiceError
 class RequestBudget:
     LIMIT = 3
 
+    @staticmethod
+    def trial_limit(paths):
+        limit = paths.contract["max_requests"]
+        if type(limit) is not int or limit not in (1, 3):
+            raise ValueError("unsupported trial limit")
+        return limit
+
     def __init__(self, paths):
         self.paths = paths
 
@@ -77,8 +84,9 @@ class RequestBudget:
             raise ValueError("trial identity mismatch")
         slots = connection.execute("SELECT id,consumed FROM slots ORDER BY id").fetchall()
         rows = connection.execute("SELECT slot,request_id,conversation_id,store_id FROM trial_requests ORDER BY slot").fetchall()
-        if (len(rows) > self.LIMIT or len({row[1] for row in rows}) != len(rows)
-                or slots != [(i, int(i <= len(rows))) for i in range(1, 4)]):
+        limit = self.trial_limit(self.paths)
+        if (len(rows) > limit or len({row[1] for row in rows}) != len(rows)
+                or slots != [(i, int(i <= len(rows))) for i in range(1, limit + 1)]):
             raise ValueError("trial slot mismatch")
         expected_files = {f"{i:04}.json" for i in range(len(rows) + 1)}
         if {p.name for p in self.paths.quota.iterdir()} != expected_files:
@@ -127,8 +135,9 @@ class RequestBudget:
                 CREATE TABLE identity (id TEXT NOT NULL);
                 CREATE TABLE slots (id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 3),
                                     consumed INTEGER NOT NULL CHECK(consumed IN (0,1)));
-                INSERT INTO slots VALUES (1,0),(2,0),(3,0);
             """)
+            limit = RequestBudget.trial_limit(paths) if hasattr(paths, "contract") else RequestBudget.LIMIT
+            connection.executemany("INSERT INTO slots VALUES (?,0)", ((i,) for i in range(1, limit + 1)))
             connection.execute("INSERT INTO identity VALUES (?)", (paths.identity,))
             connection.commit()
         finally:

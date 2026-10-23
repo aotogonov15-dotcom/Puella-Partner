@@ -32,18 +32,20 @@ class TrialPaths(SmokePaths):
         from app.smoke.authority import OfflineAuthority
         return OfflineAuthority(self)
 
-    def __init__(self, root, *, trial_id, model, max_output_tokens):
+    def __init__(self, root, *, trial_id, model, max_output_tokens, max_requests=3):
         if type(trial_id) is not str or re.fullmatch("[0-9a-f]{32}", trial_id) is None:
             raise IsolationError("explicit trial id required")
         if model != CAPACITY.model or type(max_output_tokens) is not int or not 16 <= max_output_tokens <= CAPACITY.output_reservation:
             raise IsolationError("exact model and explicit output ceiling within product reservation required")
         CAPACITY_CLOCK.validate(CAPACITY, model=model)
+        if type(max_requests) is not int or max_requests not in (1, 3):
+            raise IsolationError("one-send or legacy three-send trial required")
         super().__init__(root)
         self.identity = trial_id
         self.quota = self.root / "quota"
         self.contract = dict(format="puella-bounded-trial-v2", trial_id=trial_id, root=str(self.root),
                              authorization_id="offline-fake:" + trial_id,
-                             model=model, max_requests=3, max_output_tokens=max_output_tokens,
+                             model=model, max_requests=max_requests, max_output_tokens=max_output_tokens,
                              capacity_revision=CAPACITY.revision, capacity_expires_at=CAPACITY.expires_at,
                              product_output_reservation=CAPACITY.output_reservation,
                              api="responses", endpoint=ENDPOINT, text_only=True, reasoning="minimal",
@@ -224,7 +226,8 @@ class BoundedTrialService(PreparedResponsesTransport):
         # approved real timeout/cap. Capture once, never narrow/raise at send.
         binding = TrialTransportBinding(paths.identity, str(paths.root), registration["store_id"],
             registration["character_id"], registration["conversation_id"],
-            ResponsesWirePlan(max_output_tokens=paths.contract["max_output_tokens"], timeout_seconds=30.0))
+            ResponsesWirePlan(max_output_tokens=paths.contract["max_output_tokens"], timeout_seconds=30.0),
+            max_requests=paths.contract["max_requests"])
         self._budget_blocked = False
         self._snapshot = ContextVar("bounded_trial_snapshot", default=None)
         super().__init__(binding)
@@ -245,7 +248,7 @@ class BoundedTrialService(PreparedResponsesTransport):
         # Nonblocking UI preflight uses known monotonic facts only. The worker
         # must still perform the serialized durable check for every request.
         with self._budget_lock:
-            if self._budget_blocked or self._known_consumed >= 3:
+            if self._budget_blocked or self._known_consumed >= self.transport_binding.max_requests:
                 raise OpenAIChatServiceError("Trial送信枠がありません。入力を保持します。")
         return result
 
@@ -259,7 +262,8 @@ class BoundedTrialService(PreparedResponsesTransport):
         binding = self.transport_binding
         if (store != binding.store_id or str(self.paths.root) != binding.root
                 or self.paths.identity != binding.trial_id
-                or self.paths.contract["max_output_tokens"] != binding.wire.max_output_tokens):
+                or self.paths.contract["max_output_tokens"] != binding.wire.max_output_tokens
+                or self.paths.contract["max_requests"] != binding.max_requests):
             raise OpenAIChatServiceError("Trial受理済みTransport条件が一致しません。")
         request = sha256((snapshot.conversation_id.value + ":" + snapshot.turn_id.value).encode()).hexdigest()
         try:
@@ -295,10 +299,11 @@ class BoundedTrialService(PreparedResponsesTransport):
         rates = [Decimal(str(v)) for v in (input_usd_per_million, output_usd_per_million)]
         if any(not v.is_finite() or v < 0 for v in rates):
             raise ValueError("finite nonnegative prices required")
-        return dict(model=CAPACITY.model, sends=3, product_output_reservation=CAPACITY.output_reservation,
+        sends = self.paths.contract["max_requests"]
+        return dict(model=CAPACITY.model, sends=sends, product_output_reservation=CAPACITY.output_reservation,
                     wire_output_ceiling=self.paths.contract["max_output_tokens"],
                     estimated_input_ceiling_units=327680 + CAPACITY.estimation_margin,
-                    estimated_maximum_usd=str(3 * ((327680 + CAPACITY.estimation_margin) * rates[0]
+                    estimated_maximum_usd=str(sends * ((327680 + CAPACITY.estimation_margin) * rates[0]
                         + self.paths.contract["max_output_tokens"] * rates[1]) / 1000000),
                     availability="UNVERIFIED", price_approval="REQUIRED", real_api_authorized=False)
 

@@ -224,7 +224,7 @@ class OfflineAuthority:
         with self.locked() as (external, root, registration, rows, previous, registry):
             if (conversation, store) != (registration["conversation_id"], registration["store_id"]):
                 raise IsolationError("unregistered request destination")
-            if any(row[1] == request for row in rows) or len(rows) >= 3:
+            if any(row[1] == request for row in rows) or len(rows) >= RequestBudget.trial_limit(self.paths):
                 raise IsolationError("exact request consumed or trial exhausted")
             slot = len(rows) + 1
             record = dict(slot=slot, request_id=request, conversation_id=conversation, store_id=store,

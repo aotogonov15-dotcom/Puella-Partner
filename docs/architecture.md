@@ -24,6 +24,11 @@ AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、se
 閉鎖し、通常実APIは未認可として入力保持で拒否する。実source発行・登録・seal解除・通信は含まない。
 default persistence OFF、既存認可・保存・Recovery・物理cleanup ownerを維持する。
 
+[通常GUI初回実LLMの準備](normal-gui-first-real-llm.md)は、新trial専用の1送信上限を
+既存scope/binding/登録/grant/内外台帳へ固定する。旧3送信trialは変更しない。
+専用resumeのWindows GUI選択は既存source seal/guard後だけに限定する。
+実identity/認可/source有効化/通信は未承認で、保存・終了ownerを追加しない。
+
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。

@@ -28,6 +28,8 @@ uv sync
 APIキー引数、`OPENAI_API_KEY`、CLI、候補ファイルだけで実通信を有効にはできません。
 完了済みの限定trialは通算3枠を消費済みで、認可・予算・期限を流用しません。
 実利用の残条件は[通常Chat統合](docs/normal-chat-llm-integration.md)を参照してください。
+通常GUIで最大1回の実LLM実証を行うための準備・承認条件は
+[初回実LLM会話](docs/normal-gui-first-real-llm.md)にまとめています。実通信は別途明示承認が必要です。
 Responsesの既存exact `gpt-5-mini`／容量期限は[長文Prompt v2](docs/long-character-prompt-v2.md)を維持します。
 APIキーや秘密情報をGitへコミットしないでください。
 
