@@ -162,6 +162,13 @@ def test_normal_responses_fake_gui_save_restart_and_character_return(tmp_path):
         assert out["provider_calls"] == out["speech_requests"] == out["playback_starts"] == 3
         assert out["settings_closed"] and out["wav_registry_closed"] and out["generated_wavs_deleted"]
         assert out["fake_process_returned"] and out["gc_returned"]
+        assert all(item["title"].endswith(" [Fake / Offline]")
+            and item["title"].count("[Fake / Offline]") == 1 for item in out["provider_titles"])
+        ready = [item["character"] for item in out["provider_titles"] if item["stage"] == "ready"]
+        assert "test" in ready
+    assert resumed["closing_provider_title"].endswith(" [Fake / Offline]")
+    ready = [item["character"] for item in resumed["provider_titles"] if item["stage"] == "ready"]
+    assert ready.index("second") < len(ready) - 1 and ready[-1] == "test"
     assert created["wire_history_pairs"] == [0, 1, 2]
     assert resumed["wire_history_pairs"] == [3, 0, 4]
     assert resumed["conversations"]["test"] == created["conversations"]["test"]

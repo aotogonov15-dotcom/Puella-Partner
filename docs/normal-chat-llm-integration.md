@@ -157,3 +157,94 @@ Normal Chat Integration: READY（オフライン）。Real LLM Product Path: REA
 Real API via Normal GUI: NOT_AUTHORIZED / NOT_TESTED。
 
 **Normal Chat LLM Integration Complete / Independent Review Pending / Real API Not Authorized**
+
+## P2 Fake Provider Visibility Correction（2026-10-23）
+
+対象Taskの開始HEADは`4d334200a41a5b09406a3cbcda93618f7589a50c`、同じfeature branch。
+推奨GPT-6.1 Sol / High。実行Model/Effortは独立確認不能。
+共有7-day Usageは開始32%（10080分窓）。終了値とlocal commit SHAは最終応答と
+`outputs/p2-provider-task-report.json`へ記録する。共有枠の差分をTask単独消費とは扱わない。
+AGENTS、2026-10-17方針原文、architecture、ADR-0001/0002/0003/0006/0009と本書を再確認した。
+直近Astra「通常チャットLLM統合を独立レビュー」はP2表示欠落でBLOCKED、
+Real LLM Product PathはREADYとした。そのfindingだけを今回の修正対象とする。
+
+### 最小修正と責任
+
+`MainWindow.set_chat_window_title`へbaseタイトルとProvider表示の組立てを集約した。
+初期表示とPersistentStartupのREADY表示は同じ関数を使い、毎回そのwindowに結合済みの
+`_chat_service.provider_label`を読む。現在タイトルへの追記や別のProvider状態cacheを作らない。
+factoryの一回限りのタイトル装飾を削除し、未認可status通知とtransport結合は維持する。
+READY更新は従来どおり`_run_effect`内に置き、Navigation／bindingの現在性を前後に確認する。
+遅延した旧remember callbackと、title通知から再入した新Navigationを既存の検査で隔離する。
+
+製品変更は`app/main_window.py`、`app/main.py`、`app/services/persistent_startup.py`。
+通常の`Puella Partner — Character名 — メインチャット／サブConversation`を維持し、
+明示Fakeだけに`[Fake / Offline]`を一回付ける。非Fake再開では付かない。
+保存済みConversationの正式title／title_revision、Character／Conversation／Store identityは変更しない。
+Provider選択、認可、保存、Stop、release UNKNOWN、cleanup、AppCloseには新しい経路を追加しない。
+
+### GUI・回帰証拠
+
+新しい専用outputs rootとその配下fixtureだけを使い、全PIDのimport／collection前に既存
+Native Isolationを実行した。SID／ACL、credential、SDK、network、保護path、範囲外write、
+guardなしchildを拒否するpreflightは23 PIDで成立。composition前のprivacyはroot限定の合成値。
+Windowsの実SID／ACL・OpenAI credential・実API・GPU／real TTS・外部台帳は使用しない。
+
+- `outputs/p2-provider-red`: 修正前の実Windows Qtで1 FAIL。main READYによる表示欠落を再現。
+- `outputs/p2-provider-gui-final`: **6 PASS**、exit 0。`windows` backend／visible windowで、
+  初期title、main／sub READY、main↔sub、A→B→A、保存sub再開、旧callback、同期再入、
+  非Fake再開時の非付与、重複防止、Stop／FAILED／正式AppCloseを確認した。
+  QMainWindowとplatform側QWindowのtitleが一致することも直接照合した。
+  保存metadataが不変で、履歴表示だけでTurn／Provider／Speechが始まらないことを確認した。
+  変更テストは`tests/test_provider_visibility.py`、既存Startup fixtureには任意catalogue注入だけを追加。
+- 同じrunで、既存Responses GUI probeをREADY／通知／closing titleの観測へ拡張した。
+  actual PID **436→17008**、wire履歴pair **0/1/2→3/0/4**、各PIDでfinal-only Fake Speech **3回**。
+  Aのmain identity、Bとの履歴分離、stale callback拒否、sourceの物理release待ち、
+  Store／Settings／Qt破棄、Fake worker帰還、WAV解消、正式AppCloseの各barrierが成立した。
+  target guardはready/finished **3/3**、children **2**、違反 **0**。
+  `tests/product_readiness_probe.py`と`tests/test_product_readiness.py`の既存シナリオを利用した。
+- `outputs/p2-provider-regression`: **136 PASS**、exit 0。通常service／未認可拒否、
+  PersistentStartup、sub、一覧切替、Stop再入、factoryと既定タイトル。target guardは
+  ready/finished **1/1**、children **0**、違反 **0**。対象は`runs.json`へ記録した。
+- 最終対象は重複なしの**142ケース**。7 PythonファイルのASTと空の実source scope／操作集合を
+  アプリimportなしで確認し、`p2-provider-gui-final/static-review.json`にsource SHA-256を記録した。
+  `git diff --check`もPASS。
+
+widget screenshotでsub再開画面とBの履歴画面を目視確認した。widget captureはOS title barの
+pixelを含まないため、Fake識別の証拠は上記の実Qt title値・通知・QWindowの照合と区別する。
+
+### 途中失敗と限界
+
+`p2-provider-gui-01`は追加assertionの配置誤りによるcollection ERROR（exit 4）。修正してASTを再確認した。
+`p2-provider-gui-02`は5 PASS／1 FAIL／1 teardown ERROR（exit 1）。表示の全条件とGUI journeyは成立したが、
+新規テストがpersistent拒否にlegacyのstatus表示を要求した。既存の正本はcanonical receiptの
+REJECTED／NOT_READYであり、製品の拒否契約は変更していない。テストをreceipt照合へ修正した。
+失敗したassertionがdraftを残したため、同runの正式close待ちは15秒でERRORになった。
+新規テストのdraft消去をfinallyへ置き、最終runでは正式AppCloseまで検証した。
+旧runのartifact／exit／失敗内容は保持し、そのcloseを成功とは数えない。
+
+今回のTIMEOUTはなし。既存の反復強制GC、watchdog TIMEOUT、`0xC0000409`、過去AppCloseの
+UNKNOWNは上記の後続PASSで解消済みとしない。今回も通常GUI probeは境界でのGCのみで、
+従来の同時full-GC stressは変更していない。continuous full suiteは未実施（SKIP）。
+実API／実TTS／実ユーザーDBは未認可・未検証。
+
+### Git・保護・再レビュー申し送り
+
+main／origin/mainは`09bc549267a33dda074665cae6e58fb34c9d8365`。
+read-only `git ls-remote --refs`でも実remote mainの同SHAを確認し、今回featureと保留branchのremote refsはなかった。
+初回sandbox照会はDNSエラー、GitHub connectorは404だったため、同じread-only Git照会で確認した。
+fetch／push／merge／branch削除／remote設定変更は行わない。
+保留branch tipとuntracked保護manifestの指定SHA、identity-candidateの開始hashは維持する。
+authority本文・candidate本文・upstreamにはアクセスせず、既存ログ／DB／backup／依存／OS／ACLを変更しない。
+並列の構成監査へは介入していない。
+
+Astraのfocused再レビューでは、共通title関数へ渡すbase文字列、結合済みservice起点の表示、
+旧remember／title通知再入時の既存effect検査、保存metadataの不変性、非Fake再開の非付与を重点確認する。
+上記Windows GUIの各READY／closing titleと正式帰還を再確認し、過去UNKNOWNを区別する。
+独立再レビューはPending。実APIの新規認可、source有効化、旧trialの再利用は今回も許可しない。
+
+自己検証判定: Fake Provider Visibility **READY**、Normal Chat Integration **READY（オフライン範囲）**、
+Real LLM Product Path **READY（既存接続実装の判定を維持）**。
+Real API via Normal GUI **NOT_AUTHORIZED / NOT_TESTED**。
+
+**Fake Provider Visibility Corrected / Focused Independent Re-Review Pending / Real API Not Authorized**

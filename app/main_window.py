@@ -126,7 +126,6 @@ class MainWindow(QMainWindow):
             construction_owner.window = self
             construction_owner.retain_native(self)
 
-        self.setWindowTitle("Puella Partner")
         self.resize(1100, 720)
 
         self.character_panel = CharacterPanel(portrait_path)
@@ -147,6 +146,7 @@ class MainWindow(QMainWindow):
             if conversation_store is not None else None
         )
         self._chat_service = chat_service or OpenAIChatService()
+        self.set_chat_window_title("Puella Partner")
         self._tts_service = tts_service
         self._audio_player = audio_player
         self._thread_pool = (
@@ -240,6 +240,11 @@ class MainWindow(QMainWindow):
         self._refresh_chat_panel_state()
         if construction_owner is not None:
             construction_owner.window_ready = True
+
+    def set_chat_window_title(self, title: str) -> None:
+        """Decorate a base UI title with the currently composed provider only."""
+        label = getattr(self._chat_service, "provider_label", None)
+        self.setWindowTitle(f"{title} [{label}]" if label else title)
 
     def send_current_message(self) -> None:
         self.chat_panel.submit_current_message()

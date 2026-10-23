@@ -241,6 +241,9 @@ def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kin
     out.update(qt_platform=app.platformName(), window_visible=window.isVisible(), provider_kind=provider_kind)
     if provider_kind == "responses":
         assert window.windowTitle().endswith("[Fake / Offline]")
+        out["provider_titles"] = [dict(stage="factory", title=window.windowTitle())]
+        window.windowTitleChanged.connect(lambda title: out["provider_titles"].append(
+            dict(stage="title_changed", title=title)))
     natives = dict(window=window, root=root, tts=tts, player=player,
         close=close, sessions=sessions, orchestrator=orchestrator, storage=store._thread)
     if startup is not None:
@@ -347,7 +350,7 @@ def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kin
         action.trigger()
 
     def replay_old_callbacks():
-        before = window.history_edit.toPlainText(), len(speech), len(playback)
+        before = window.history_edit.toPlainText(), len(speech), len(playback), window.windowTitle()
         try:
             deltas[0]("synthetic stale Chat callback")
         except OpenAIChatServiceCancelled:
@@ -356,7 +359,7 @@ def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kin
             raise AssertionError("old Chat callback was not rejected")
         window.speech_pipeline.feed_delta(speech_interactions[0], "synthetic stale Speech callback")
         tts.generation_succeeded.emit(results[0])
-        assert (window.history_edit.toPlainText(), len(speech), len(playback)) == before
+        assert (window.history_edit.toPlainText(), len(speech), len(playback), window.windowTitle()) == before
         out["old_callbacks_fenced"] = out.get("old_callbacks_fenced", 0) + 1
 
     def assert_source_held():
@@ -401,6 +404,12 @@ def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kin
 
     def tick():
         nonlocal stage, sent, identities, ticks, held_ticks, last_tick, max_gap, resume_voice_selected, release_ticks, order_ticks
+        if provider_kind == "responses" and isValid(window):
+            title = window.windowTitle()
+            assert title.endswith(" [Fake / Offline]") and title.count("[Fake / Offline]") == 1
+            assert window.windowHandle().title() == title
+            if close.is_closing:
+                out["closing_provider_title"] = title
         if startup.page == "title":
             startup.title_screen.enter.click()
         now = perf_counter()
@@ -499,6 +508,10 @@ def run(mode, directory, exit_order="natural", quit_fault="normal", provider_kin
             assert journey and not creating
             stage = "ready"
         elif stage == "ready" and startup.sending_ready:
+            if provider_kind == "responses":
+                character = window.conversation_binding.selection.conversation.character_id
+                assert window.windowTitle() == f"Puella Partner — {startup.profiles[character].display_name} — メインチャット [Fake / Offline]"
+                out["provider_titles"].append(dict(stage="ready", character=character, title=window.windowTitle()))
             if stop_mode:
                 selection = window.conversation_binding.selection
                 out["conversation_id"] = selection.conversation.conversation_id.value

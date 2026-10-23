@@ -197,10 +197,7 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         if window.persistence_product is None:
             raise ValueError("this provider requires explicit persistent composition")
         bind_provider(window.persistence_product.adapter)
-    label = getattr(window._chat_service, "provider_label", None)
-    if label:
-        window.setWindowTitle(f"Puella Partner [{label}]")
-    elif type(window._chat_service) is OpenAIChatService and window._chat_service._client is None:
+    if type(window._chat_service) is OpenAIChatService and window._chat_service._client is None:
         from app.services.openai_chat_service import REAL_API_NOT_AUTHORIZED
         window.statusBar().showMessage(REAL_API_NOT_AUTHORIZED)
     return window, close_coordinator, session_manager, activation_orchestrator

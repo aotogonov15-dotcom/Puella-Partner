@@ -1604,7 +1604,7 @@ class PersistentStartup(QObject):
                 return
             role = ("メインチャット" if self.settings.main_for(nav.ref.store_id, nav.ref.character_id) == nav.ref
                     else "サブConversation")
-            current, _ = self._run_effect(self._effect(), lambda: self.window.setWindowTitle(
+            current, _ = self._run_effect(self._effect(), lambda: self.window.set_chat_window_title(
                 f"Puella Partner — {nav.profile.display_name} — {role}"))
             if not current:
                 return

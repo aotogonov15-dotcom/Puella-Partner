@@ -92,7 +92,7 @@ def close_startup_product(env):
 def startup_product(qapp, tmp_path, monkeypatch):
     made = []
 
-    def make(*, directory=None, hook=None, provider=None, dismiss_title=True):
+    def make(*, directory=None, hook=None, provider=None, dismiss_title=True, catalogue=None):
         directory = directory or tmp_path / str(len(made))
         directory.mkdir(exist_ok=True)
         store = ConversationStore(app_root=directory / "PuellaPartner", _test_hook=hook)
@@ -104,7 +104,7 @@ def startup_product(qapp, tmp_path, monkeypatch):
         window, close, sessions, orchestrator = compose_persistent_application(
             qapp, make_profile(voice_enabled=False), persistence_store=store,
             settings_path=directory / "settings.ini", chat_service=provider,
-            tts_service=tts, audio_player=player)
+            tts_service=tts, audio_player=player, character_catalogue=catalogue)
         s = window.persistent_startup
         quit_calls = []
         monkeypatch.setattr(qapp, "quit", lambda: quit_calls.append(window.product_composition.qt_disposed))
