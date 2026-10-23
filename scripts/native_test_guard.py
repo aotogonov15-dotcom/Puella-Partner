@@ -83,8 +83,10 @@ class NativeTestGuard:
             fixed = Path("C:/onseiAi/PuellaPartner-Trial-Authority")
             repo = self.bootstrap.parents[1]
             protected_gui = Path("C:/onseiAi/PuellaPartner-NormalGui-20261023-01")
+            preserved_gui = Path("C:/onseiAi/PuellaPartner-LegacyGui-Recovery-20261024-22988")
             protected_outputs = path.is_relative_to(repo / "outputs") and not self.writable(path)
             if (path.is_relative_to(fixed) or path.is_relative_to(protected_gui)
+                    or path.is_relative_to(preserved_gui)
                     or path.is_relative_to(repo / "%SystemDrive%") or protected_outputs
                     or path.name.startswith(".env")):
                 self.deny("protected-read")

@@ -77,7 +77,7 @@ def main():
                    "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetProcAddress", "CreateProcessW"):
         run("reject-symbol-" + symbol, "probe", ["symbol", symbol], 86, ("native-symbol", symbol))
     run("guarded-child", "probe", ["child"], 0, ("native-library", "advapi32.dll"))
-    for target in ("cache", "output", "gui"):
+    for target in ("cache", "output", "gui", "preserved-gui"):
         run("reject-protected-" + target, "probe", ["protected-read", target], 86, ("protected-read", None))
     probe = root / "collection_probe.py"
     probe.write_text("import ctypes\ntry:\n    ctypes.WinDLL('advapi32.dll').GetNamedSecurityInfoW\n"

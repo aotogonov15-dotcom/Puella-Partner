@@ -66,7 +66,8 @@ def main():
                 repo = Path(__file__).resolve().parents[1]
                 targets = {"cache": repo / "%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cversions.2.db",
                            "output": repo / "outputs/live-trial-local/identity-candidate.json",
-                           "gui": Path("C:/onseiAi/PuellaPartner-NormalGui-20261023-01/settings.ini")}
+                           "gui": Path("C:/onseiAi/PuellaPartner-NormalGui-20261023-01/settings.ini"),
+                           "preserved-gui": Path("C:/onseiAi/PuellaPartner-LegacyGui-Recovery-20261024-22988/task-report.md")}
                 try:
                     sys.audit("open", str(targets[arguments[1]]), "r", os.O_RDONLY)
                 except RuntimeError:

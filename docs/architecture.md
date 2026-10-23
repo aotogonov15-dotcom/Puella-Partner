@@ -33,6 +33,10 @@ default persistence OFF、既存認可・保存・Recovery・物理cleanup owner
 専用resumeのWindows GUI選択は既存source seal/guard後だけに限定する。
 実identity/認可/source有効化/通信は未承認で、保存・終了ownerを追加しない。
 
+[通常GUI初回返答の復旧検証](normal-gui-response-recovery.md)は、隔離したWindows Qtの入力イベントから
+canonical受付・保存・正常AppCloseまでを直接照合する。旧未受理原因はUNKNOWNを維持し、
+失効済みtrialを再利用しない新しい1送信候補を非実行templateとして準備する。実source sealは閉鎖のまま。
+
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
