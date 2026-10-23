@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from threading import Event, Thread, get_ident
-from time import monotonic
+from time import monotonic, sleep
 import ast
 import inspect
 import sqlite3
@@ -137,6 +137,7 @@ def wait_for(participant, harness, predicate, timeout=5):
         if predicate():
             return
         QTest.qWait(2)
+        sleep(.001)  # Yield the GIL to real Storage/close/observer threads within the same deadline.
     raise AssertionError(f"barrier did not converge: {participant.observe()}")
 
 

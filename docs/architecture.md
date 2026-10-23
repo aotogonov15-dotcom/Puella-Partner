@@ -24,6 +24,10 @@ AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、se
 閉鎖し、通常実APIは未認可として入力保持で拒否する。実source発行・登録・seal解除・通信は含まない。
 default persistence OFF、既存認可・保存・Recovery・物理cleanup ownerを維持する。
 
+[通常GUI draft処理](normal-gui-draft-settlement.md)は、未送信editor本文への明示file保存と取下げを
+既存ownerへ接続する。通常DB保存・受理済みTurnの解決とは区別し、AppClose後もexactな未送信本文だけを
+処理できる。既存の全終了barrierとdefault persistence OFFを維持する。
+
 [通常GUI初回実LLMの準備](normal-gui-first-real-llm.md)は、新trial専用の1送信上限を
 既存scope/binding/登録/grant/内外台帳へ固定する。旧3送信trialは変更しない。
 専用resumeのWindows GUI選択は既存source seal/guard後だけに限定する。

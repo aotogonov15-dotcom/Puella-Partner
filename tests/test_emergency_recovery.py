@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.services.emergency_files import EmergencyFiles, IdentityContextIncomplete, export_body
+from app.services.emergency_files import EmergencyFiles, IdentityContextIncomplete, export_body, _native_path
 from test_product_composition import product, select, wait_for
 
 
@@ -63,7 +63,7 @@ def test_immutable_revision_integrity_and_no_overwrite(tmp_path):
     assert files.read(a)["entries"] == [entry()]
     snapshots, issues = files.scan(uuid4().hex)
     assert not issues and snapshots[0][0] == b
-    b.write_bytes(b.read_bytes()[:-1])
+    Path(_native_path(b)).write_bytes(Path(_native_path(b)).read_bytes()[:-1])
     snapshots, issues = files.scan(uuid4().hex)
     assert issues == 1 and snapshots[0][0] == a
     # Validation failure cannot turn a partial/latest record into success.
@@ -74,7 +74,7 @@ def test_immutable_revision_integrity_and_no_overwrite(tmp_path):
 
 def test_private_checkpoint_and_scan_support_windows_long_paths(tmp_path):
     root = tmp_path / ("long" * 30) / "private"
-    root.parent.mkdir(parents=True)
+    Path(_native_path(root.parent)).mkdir(parents=True)
     files = EmergencyFiles(root)
     path = files.publish(uuid4().hex, 1, [entry()])
     assert len(str(path)) > 260
@@ -87,9 +87,9 @@ def test_old_unknown_format_and_broad_acl_preserved(tmp_path):
     files = EmergencyFiles(tmp_path / "private")
     files.prepare()
     invalid = files.root / "old-v0.json"
-    invalid.write_bytes(b"synthetic-invalid-format")
+    Path(_native_path(invalid)).write_bytes(b"synthetic-invalid-format")
     snapshots, issues = files.scan(uuid4().hex)
-    assert not snapshots and issues == 1 and invalid.exists()
+    assert not snapshots and issues == 1 and Path(_native_path(invalid)).exists()
     broad = tmp_path / "broad"
     broad.mkdir()
     with pytest.raises(OSError):
@@ -115,7 +115,7 @@ def test_write_flush_publication_failure_and_quota_preserve_prior(tmp_path, monk
         files.publish(session, 3, [entry("new")])
     assert files.read(prior)["entries"] == [entry()]
     snapshots, issues = files.scan(uuid4().hex)
-    assert not snapshots and issues == 1 and prior.exists()
+    assert not snapshots and issues == 1 and Path(_native_path(prior)).exists()
 
 
 @pytest.mark.parametrize("event", ["after_flush", "after_publish"])

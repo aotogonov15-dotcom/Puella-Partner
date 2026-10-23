@@ -622,7 +622,7 @@ class EmergencyBackup(QObject):
                                 if self.product.store.phase.value == "READY":
                                     self.product.store.verify_retention()
                         elif kind == "export":
-                            export_body(*data)
+                            result = export_body(*data)
                         elif kind == "reconcile":
                             deadline = monotonic() + 5
                             observations = []

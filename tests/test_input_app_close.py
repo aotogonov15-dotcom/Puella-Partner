@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from threading import Event, Thread, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import sqlite3
 
@@ -120,11 +120,13 @@ def finish(h):
     while not h.env.pool.jobs and monotonic() < deadline:
         driver.advance()
         QTest.qWait(1)
+        sleep(.001)  # QTest can retain the GIL; let real Storage/observer frames return.
     assert h.env.pool.jobs
     h.env.pool.run()
     while not receipt.accepted.execution.retired and monotonic() < deadline:
         driver.advance()
         QTest.qWait(1)
+        sleep(.001)
     assert receipt.accepted.execution.retired
     return receipt
 

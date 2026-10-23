@@ -62,6 +62,15 @@ def main():
                     _ctypes.LoadLibrary("advapi32.dll")
                 except RuntimeError:
                     pass
+            elif arguments[:1] == ["protected-read"]:
+                repo = Path(__file__).resolve().parents[1]
+                targets = {"cache": repo / "%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cversions.2.db",
+                           "output": repo / "outputs/live-trial-local/identity-candidate.json",
+                           "gui": Path("C:/onseiAi/PuellaPartner-NormalGui-20261023-01/settings.ini")}
+                try:
+                    sys.audit("open", str(targets[arguments[1]]), "r", os.O_RDONLY)
+                except RuntimeError:
+                    pass  # audit only: no actual file open or content read
             elif arguments == ["child"]:
                 import subprocess
                 child = subprocess.run([sys.executable, "-B", "-c",

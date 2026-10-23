@@ -16,6 +16,9 @@ def main():
         raise ValueError("new outputs evidence and separate fixtures outside repository or inside that evidence required")
     root.mkdir(parents=True)
     fixture_root.mkdir(parents=True)
+    # Native Qt/shell caches must never use the repository's working directory.
+    working_directory = root / "work"
+    working_directory.mkdir()
     env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
     for key, name in dict(HOME="home", USERPROFILE="home", LOCALAPPDATA="local", APPDATA="roaming",
                           TEMP="tmp", TMP="tmp", TMPDIR="tmp").items():
@@ -41,8 +44,9 @@ def main():
                   for path in root.glob("boundary-*.jsonl")}
         command = [sys.executable, "-I", "-S", "-B", str(bootstrap), str(root), mode, *arguments]
         host = VerificationHost()
-        result = host.run(command, repo, env, timeout=180)
-        reports.append(dict(label=label, command=command, expected_exit=expected, host=result))
+        result = host.run(command, working_directory, env, timeout=180)
+        reports.append(dict(label=label, command=command, working_directory=str(working_directory),
+                            expected_exit=expected, host=result))
         (root / "runs.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
         print(json.dumps(dict(label=label, host=result)), flush=True)
         if (result["status"] != "exited" or result["exit_code"] != expected or not result["physical_return"]
@@ -73,6 +77,8 @@ def main():
                    "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetProcAddress", "CreateProcessW"):
         run("reject-symbol-" + symbol, "probe", ["symbol", symbol], 86, ("native-symbol", symbol))
     run("guarded-child", "probe", ["child"], 0, ("native-library", "advapi32.dll"))
+    for target in ("cache", "output", "gui"):
+        run("reject-protected-" + target, "probe", ["protected-read", target], 86, ("protected-read", None))
     probe = root / "collection_probe.py"
     probe.write_text("import ctypes\ntry:\n    ctypes.WinDLL('advapi32.dll').GetNamedSecurityInfoW\n"
                      "except RuntimeError:\n    pass\ndef test_caught_import_violation():\n    assert True\n",

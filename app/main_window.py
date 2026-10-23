@@ -1490,6 +1490,8 @@ class MainWindow(QMainWindow):
         self.chat_panel.set_submitting(response_active)
         startup = getattr(self, "persistent_startup", None)
         self.chat_panel.set_accepting_messages(self.accepts_new_interactions
+                                               and (self.persistence_product is None
+                                                    or self.persistence_product.editor._settlement is None)
                                                and (startup is None or startup.sending_ready))
         available = stopping = False
         if self._chat_stop_admitted:

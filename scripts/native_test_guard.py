@@ -81,8 +81,12 @@ class NativeTestGuard:
         if event == "open" and isinstance(args[0], (str, bytes)):
             path = self.path(args[0])
             fixed = Path("C:/onseiAi/PuellaPartner-Trial-Authority")
-            candidate = Path(__file__).resolve().parents[1] / "outputs/live-trial-local/identity-candidate.json"
-            if path.is_relative_to(fixed) or path == candidate or path.name.startswith(".env"):
+            repo = self.bootstrap.parents[1]
+            protected_gui = Path("C:/onseiAi/PuellaPartner-NormalGui-20261023-01")
+            protected_outputs = path.is_relative_to(repo / "outputs") and not self.writable(path)
+            if (path.is_relative_to(fixed) or path.is_relative_to(protected_gui)
+                    or path.is_relative_to(repo / "%SystemDrive%") or protected_outputs
+                    or path.name.startswith(".env")):
                 self.deny("protected-read")
             flags = args[2]
             if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):

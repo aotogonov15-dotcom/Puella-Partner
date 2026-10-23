@@ -351,6 +351,20 @@ class InputAdmissionOwner:
         # Any still-unreturned preparation or handoff keeps the same source duty.
         return not any(matches(intent) for intent in self.protected_inputs())
 
+    def withdraw_draft(self, intent):
+        """Exact explicit UNSENT disposition only; accepted duties are untouched."""
+        self._thread()
+        if (self._operating or intent is not self._draft or intent is None
+                or intent.receipt is None or intent.receipt.disposition is not InputDisposition.DRAFT):
+            return False
+        latest = self._canonical_intent(intent)
+        if (latest.receipt is None or latest.receipt.disposition not in
+                (InputDisposition.DRAFT, InputDisposition.REJECTED)):
+            return False
+        self._draft = None
+        self._generation += 1
+        return True
+
     def capture(self, submission: ChatSubmission, activation: ActivationAttempt | None,
                 selection: ConversationSelection | None) -> InputIntent:
         self._thread()

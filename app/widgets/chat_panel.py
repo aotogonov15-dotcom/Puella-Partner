@@ -34,6 +34,7 @@ class ChatPanel(QWidget):
     """A reusable chat panel that emits submitted user messages."""
 
     message_submitted = Signal(object, object)
+    submission_refused = Signal()
     stop_requested = Signal(object)
     older_history_requested = Signal()
 
@@ -209,6 +210,7 @@ class ChatPanel(QWidget):
 
     def submit_current_message(self) -> None:
         if not self._accepts_messages:
+            self.submission_refused.emit()
             return
 
         if self._persistence_submit is not None:
@@ -314,6 +316,8 @@ class ChatPanel(QWidget):
                 ):
                     continue
                 self.send_button.setEnabled(desired)
+                self.send_button.setToolTip("入力を送信します。" if desired else
+                    "現在は送信できません。会話の準備・下書き処理・終了状態を確認してください。入力は保持しています。")
                 if (
                     not self._accepting_messages_apply_pending
                     and self._accepts_messages == desired

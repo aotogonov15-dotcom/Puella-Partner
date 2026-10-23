@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import closing
 from ctypes import wintypes as w
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import os
@@ -703,6 +703,15 @@ def _reconcile_validated(database, entry, *, batch_deadline=None):
         return "UNAVAILABLE"
 
 
+@dataclass(frozen=True)
+class DraftExportReceipt:
+    """Exact exclusive file, flush/close and UTF-8 readback; never DB evidence."""
+    destination: str = field(repr=False)
+    identity: tuple[int, int]
+    size: int
+    digest: str = field(repr=False)
+
+
 def export_body(destination, text):
     """Explicit alternative destination, exclusive file: never overwrite user data."""
     path = Path(destination)
@@ -713,6 +722,12 @@ def export_body(destination, text):
             raise OSError("short export write")
         output.flush()
         os.fsync(output.fileno())
+        written = os.fstat(output.fileno())
+    _reject_reparse_components(Path(_native_path(path)))
     with open(_native_path(path), "rb") as source:
+        read = os.fstat(source.fileno())
+        if (written.st_dev, written.st_ino) != (read.st_dev, read.st_ino):
+            raise OSError("export identity changed")
         if source.read(len(raw) + 1) != raw:
             raise OSError("export readback failed")
+    return DraftExportReceipt(str(path.absolute()), (read.st_dev, read.st_ino), len(raw), sha256(raw).hexdigest())

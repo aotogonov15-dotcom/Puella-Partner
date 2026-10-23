@@ -192,6 +192,10 @@ canonical receipt/revisionでeditorをclearし、既存BridgeとAppCloseに接�
 
 `uv` が使える環境では `uv run pytest` も便宜的に利用できます。
 
+永続化opt-in GUIの[未送信draftの明示処理](docs/normal-gui-draft-settlement.md)は、未保存確認画面から
+新規UTF-8ファイルへの正式保存または対象を照合した取下げを選べます。通常DB保存とは区別し、
+保存結果が不明な場合や受理済み責任・cleanupが残る場合は終了を待ちます。
+
 Turn persistence の volatile owner core は `app/services/turn_persistence.py` にあります。C1C の storage primitive の上で initial から terminal、retry、非変更照合、history/snapshot handoff と物理 retirement を追跡します。独立した保存対応 Chat execution adapter は `app/services/persistence_chat_execution.py` にあります。optional な [persistence shutdown participant](docs/persistence-shutdown.md) を `AppCloseCoordinator` に注入すると、保存責任と非同期 storage close を終了 barrier に含めます。default application の通常送信は legacy path のままで、owner/adapter/participant は自動生成しません。実製品UIへの接続は明示opt-in compositionで実装済みです。API と境界は [architecture の owner core 節](docs/architecture.md#owner-core-の実装-api)、adapter の呼出し契約は [execution adapter](docs/persistence-chat-execution.md) を参照してください。fake と一時 SQLite store による検証に実 OpenAI API、GPU、TTS は不要です。
 
 [ADR-0006](docs/decisions/0006-executor-owned-physical-return.md) の executor-owned exact post-return receipt と single-delivery 専有 Qt backend、上限、runner/adapter/AppClose 接続を実装しました。F1/F2/F3 の修正と fault-injection 検証は [実装契約](docs/executor-post-return.md) を参照してください。feature branch は独立審査待ちで、default persistence sending は disabled のままです。

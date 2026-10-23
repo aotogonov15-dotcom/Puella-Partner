@@ -5,7 +5,7 @@ from functools import wraps
 
 from PySide6.QtCore import QObject, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
-                              QPushButton, QTextEdit, QVBoxLayout, QWidget)
+                              QPushButton, QTextEdit, QVBoxLayout, QWidget, QMessageBox)
 from shiboken6 import isValid
 
 from app.services.conversation_store import StoragePhase
@@ -341,6 +341,8 @@ class UnsavedDataUX(QObject):
             self.save_retry_button = QPushButton("保存の再試行を続ける", self.dialog)
             self.begin_close_button = QPushButton("保存・終了処理を進める", self.dialog)
             self.continue_button = QPushButton("このまま会話を続ける", self.dialog)
+            self.save_draft_button = QPushButton("選択中の下書きを保存して解決", self.dialog)
+            self.withdraw_draft_button = QPushButton("選択中の下書きを取り下げる", self.dialog)
             for button in (self.copy_button, self.export_button, self.save_retry_button, self.backup_retry_button):
                 button.setAutoDefault(False)
                 row.addWidget(button)
@@ -349,7 +351,14 @@ class UnsavedDataUX(QObject):
             close_row.addWidget(self.begin_close_button)
             close_row.addWidget(self.continue_button)
             layout.addLayout(row)
+            draft_row = QHBoxLayout()
+            for button in (self.save_draft_button, self.withdraw_draft_button):
+                button.setAutoDefault(False)
+                draft_row.addWidget(button)
+            layout.addLayout(draft_row)
             layout.addLayout(close_row)
+            self.save_draft_button.clicked.connect(lambda: self.settle_displayed_draft("save"))
+            self.withdraw_draft_button.clicked.connect(lambda: self.settle_displayed_draft("withdraw"))
             self.copy_button.clicked.connect(self.copy_displayed)
             self.export_button.clicked.connect(self.export_displayed)
             self.backup_retry_button.clicked.connect(self.product.emergency.retry)
@@ -403,9 +412,60 @@ class UnsavedDataUX(QObject):
         self.export_button.setEnabled(self._displayed_body is not None and not self._rendering_body and not self._exporting)
         self.backup_retry_button.setVisible(emergency is not None and emergency.status == "failed")
         self.save_retry_button.setVisible(snapshot.retry_pending)
+        body = self._displayed_body
+        draft = (self._dialog_mode != "recovery" and body is not None and body.identity[0] == "editor"
+                 and self.product.editor.can_settle(body.identity[1], body.text))
+        self.save_draft_button.setEnabled(draft and not self._rendering_body)
+        self.withdraw_draft_button.setEnabled(draft and not self._rendering_body)
         self.begin_close_button.setVisible(self._dialog_mode == "close" and not closing)
         self.continue_button.setText("確認を閉じる" if closing or self._dialog_mode == "inspect"
                                      else "このまま会話を続ける")
+
+    @_action
+    def settle_displayed_draft(self, action):
+        body = self._displayed_body
+        if (self._rendering_body or self._dialog_mode == "recovery" or body is None
+                or body.identity[0] != "editor" or action not in ("save", "withdraw")):
+            return False
+        editor = self.product.editor
+        generation = self._display_generation
+        token = editor.begin_settlement(body.identity[1], body.text, action)
+        if token is None:
+            return False
+        queued = False
+        try:
+            if action == "withdraw":
+                answer = QMessageBox.question(self.dialog, "下書きの取下げ確認",
+                    "表示中の未送信下書きを取り下げ、入力の保存責任を解決します。通常DBには保存しません。既存の退避記録は直ちに削除しません。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                if (answer != QMessageBox.StandardButton.Yes or generation != self._display_generation
+                        or self._displayed_body != body):
+                    return False
+                applied = editor.complete_settlement(token)
+                self.copy_status.setText("表示中の下書きを取り下げました。" if applied else "入力または会話が変わりました。本文は保持しています。")
+                return applied
+            destination, _filter = QFileDialog.getSaveFileName(self.dialog,
+                "下書きの正式保存（新しいファイル名・通常DB保存とは別）", "", "Text (*.txt)")
+            if (not destination or generation != self._display_generation or self._displayed_body != body):
+                return False
+            def complete(success, receipt):
+                applied = False
+                try:
+                    if success:
+                        applied = editor.complete_settlement(token, receipt)
+                finally:
+                    editor.cancel_settlement(token)
+                if isValid(self.copy_status):
+                    self.copy_status.setText("下書きのUTF-8保存・読戻しを確認し、選択したファイルへ保管責任を移しました。通常DB保存ではありません。"
+                        if applied else "保存または対象の一致を確認できません。本文の保存責任は保持しています。")
+            queued = self.product.emergency.export(destination, body, complete)
+            return queued
+        except Exception:
+            self.copy_status.setText("操作を完了できません。残る本文の保存責任は保持しています。")
+            return False
+        finally:
+            if not queued:
+                editor.cancel_settlement(token)
 
     @_action
     def _select_body(self, index):

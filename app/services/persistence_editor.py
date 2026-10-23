@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from threading import get_ident
+from dataclasses import dataclass, field
+from hashlib import sha256
 
 from PySide6.QtCore import QObject, QTimer
 from shiboken6 import isValid
 
 from app.models.chat_submission import ChatSubmission
 from app.services.input_admission import InputDisposition
+
+
+@dataclass(eq=False)
+class DraftSettlement:
+    revision: int | None
+    text: str = field(repr=False)
+    action: str
+    checkpoint: tuple = field(repr=False)
+    draft: object = field(repr=False)
+    applied: bool = False
 
 
 class PersistenceEditor(QObject):
@@ -25,6 +37,9 @@ class PersistenceEditor(QObject):
         self._text = self.panel.message_input.text()
         self._revision = self.panel.input_revision
         self._shutdown_text = None
+        self._shutdown_revision = None
+        self._settlement = None
+        self.last_submit_status = ("idle", None)
         self._late_shutdown_values = []
         self._next_id = 1
         self._protection_target = None
@@ -34,6 +49,7 @@ class PersistenceEditor(QObject):
         self._timer.timeout.connect(self.recover_acknowledgements)
         self.panel.message_input.textChanged.connect(self._edited)
         self.panel.install_persistence_editor(self.submit)
+        self.panel.submission_refused.connect(self._ui_refused)
 
     def _thread(self):
         if get_ident() != self._thread_id:
@@ -59,7 +75,12 @@ class PersistenceEditor(QObject):
                 selection.conversation.conversation_id.value) if selection is not None else None)
         self._text = current
         self._revision = self.panel.input_revision
-        if not self._closed:
+        if self._settlement is not None and not self._settlement.applied:
+            token = self._settlement
+            value = (token.revision, token.text)
+            if current != token.text and value not in self._late_shutdown_values:
+                self._late_shutdown_values.append(value)
+        if not self._closed and self._settlement is None:
             self._protection_targets.clear()
         if current:
             self._protection_targets[self._revision] = self._protection_target
@@ -86,6 +107,7 @@ class PersistenceEditor(QObject):
         # Even invalid, oversize, UNBOUND or never-submitted text is owned here.
         return (self._closed and not self._text and not self._shutdown_text
                 and not self._late_shutdown_values
+                and self._settlement is None
                 and not self._pending and not self._active and not self._acking)
 
     def retained_values(self):
@@ -128,26 +150,121 @@ class PersistenceEditor(QObject):
         if not self._closed:
             self._closed = True
             self._shutdown_text = self._text
+            self._shutdown_revision = self._revision
             self._protection_targets[None] = self._protection_target
+
+    def _settlement_checkpoint(self):
+        return (self.protected_values(), self.panel.input_revision, self.panel.message_input.text(),
+                self._closed, self.window.chat_activation, self.admission.binding.selection,
+                self.admission.draft, self._intent,
+                self.admission._canonical_intent(self.admission.draft) if self.admission.draft is not None else None)
+
+    def can_settle(self, revision, text):
+        self._thread()
+        if (self._detached or self._settlement is not None or self._active or self._acking
+                or self._pending or self.admission._operating or not text
+                or (revision, text) not in self.retained_values()):
+            return False
+        actual = self._shutdown_revision if revision is None else revision
+        intents = (*self.admission.protected_inputs(), self._intent)
+        return not any(i is not None and i.submission.input_revision == actual
+                       and (i.receipt is None or i.receipt.disposition in
+                            (InputDisposition.ACCEPTED, InputDisposition.IN_PROGRESS)) for i in intents)
+
+    def begin_settlement(self, revision, text, action):
+        """Reserve before native dialogs/callbacks; only a displayed UNSENT value."""
+        if action not in ("save", "withdraw") or not self.can_settle(revision, text):
+            return None
+        draft = self.admission.draft
+        actual = self._shutdown_revision if revision is None else revision
+        if draft is not None and (draft.submission.input_revision != actual
+                                  or draft.submission.user_text != text):
+            return None
+        token = DraftSettlement(revision, text, action, self._settlement_checkpoint(), draft)
+        self._settlement = token
+        self._notify()
+        return token
+
+    def cancel_settlement(self, token):
+        self._thread()
+        if self._settlement is token:
+            self._settlement = None
+            self._notify()
+
+    def complete_settlement(self, token, receipt=None):
+        """Formal file custody or exact explicit withdrawal, never a backup/DB shortcut."""
+        self._thread()
+        if token is not self._settlement:
+            return False  # duplicate/stale callback cannot affect a new operation
+        if token.applied:
+            return True
+        if token.action == "save":
+            from app.services.emergency_files import DraftExportReceipt
+            raw = token.text.encode("utf-8")
+            if (type(receipt) is not DraftExportReceipt or receipt.size != len(raw)
+                    or receipt.digest != sha256(raw).hexdigest()):
+                return False
+        if (self._active or self._acking or self._pending or self.admission._operating
+                or self._settlement_checkpoint() != token.checkpoint):
+            return False
+        if token.draft is not None and not self.admission.withdraw_draft(token.draft):
+            return False
+        # Commit exact consent/custody before callback-capable native clear.
+        # New reentrant text is a separate obligation, including during AppClose.
+        token.applied = True
+        actual = self._shutdown_revision if token.revision is None else token.revision
+        self._late_shutdown_values = [(r, t) for r, t in self._late_shutdown_values
+                                     if (r, t) not in ((actual, token.text), (token.revision, token.text))]
+        try:
+            if (self._revision == actual and self._text == token.text
+                    and self.panel.input_revision == actual and self.panel.message_input.text() == token.text):
+                self.panel.message_input.clear()
+        finally:
+            if self._shutdown_revision == actual and self._shutdown_text == token.text:
+                self._shutdown_text = None
+            self._settlement = None
+            self._notify()
+        return True
+
+    def _submit_status(self, disposition, reason, message):
+        self.last_submit_status = (disposition, reason)
+        try:
+            self.window.statusBar().showMessage(message)
+        except Exception:
+            pass  # presentation failure never changes input custody/admission
+
+    def _ui_refused(self):
+        self._thread()
+        reason = "closed" if self._closed else "ui_not_ready"
+        self._submit_status("rejected", reason, "現在の画面・起動・終了状態では送信を受け付けていません。入力は保持しています。")
 
     def submit(self):
         self._thread()
-        if self._closed or getattr(getattr(self.window, "product_composition", None), "building", False):
+        if self._closed:
+            self._submit_status("rejected", "closed", "終了処理中のため送信できません。入力は保持しています。")
+            return
+        if self._settlement is not None:
+            self._submit_status("rejected", "draft_settlement", "下書きの保存・取下げ処理中です。入力は保持しています。")
+            return
+        if getattr(getattr(self.window, "product_composition", None), "building", False):
+            self._submit_status("rejected", "building", "起動準備中のため送信できません。入力は保持しています。")
             return
         product = getattr(self.window, "persistence_product", None)
         emergency = getattr(product, "emergency", None)
         if emergency is not None:
             emergency.advance()  # collect a returned scan without blocking GUI
             if not emergency.recovery_ready and self.admission.binding.selection is not None:
-                self.window.statusBar().showMessage("退避データの検出・復旧確認が必要です。入力は保持しています。")
+                self._submit_status("rejected", "recovery", "退避データの検出・復旧確認が必要です。入力は保持しています。")
                 return
         startup = getattr(self.window, "persistent_startup", None)
         if startup is not None and not startup.sending_ready:
+            self._submit_status("rejected", "startup", "会話の準備が完了していません。入力は保持しています。")
             return  # loading/error gate retains raw editor and its revision
         view = startup.capture_send_view() if startup is not None else None
-        if self._active:
+        if self._active or self._acking:
             return  # outer action retains its exact intent; new text remains in editor
         self._active = True
+        self._submit_status("in_progress", None, "入力の受付を確認しています。")
         try:
             intent = self._intent
             if intent is None:
@@ -213,11 +330,24 @@ class PersistenceEditor(QObject):
                     continue
                 if receipt.disposition is not InputDisposition.ACCEPTED:
                     from app.models.model_capacity import CapacityReason
+                    if self._intent is intent and not self._closed:
+                        self.last_submit_status = (receipt.disposition.value,
+                            receipt.reason.value if receipt.reason is not None else None)
                     if receipt.reason is not None and receipt.reason.value in {r.value for r in CapacityReason}:
                         self.window.show_capacity_rejection(CapacityReason(receipt.reason.value))
+                    else:
+                        reason = receipt.reason.value if receipt.reason is not None else None
+                        message = {"invalid": "空白だけの入力は送信できません。", "oversize": "入力が上限を超えています。",
+                                   "closed": "送信受付は閉じています。", "stale": "入力時の会話が変わりました。",
+                                   "not_ready": "会話・Provider・認可条件が送信可能な状態ではありません。"}.get(reason,
+                                   "先行処理の保存完了を待っています。送信には明示操作が必要です。")
+                        if self._intent is intent and not self._closed:
+                            self._submit_status(receipt.disposition.value, reason, message + " 入力は保持しています。")
                     self._pending.remove(captured)
                     continue
                 try:
+                    if self._intent is intent and not self._closed:
+                        self._submit_status("accepted", None, "入力を受け付けました。応答・保存の完了を待っています。")
                     try:
                         self.admission.acknowledge(receipt)
                     except Exception:
