@@ -67,6 +67,11 @@ panel描画も既存世代/Navigation effectを検証し、同期再入後の旧
 固定sourceの明示Fakeだけを許可し、Sessionの既存failure／receiptと現在activationのUI通知へ接続する。
 実workerの有効化、Runtimeの置換、default persistenceの変更は含まない。
 
+[実TTS統合のオフライン準備](real-tts-offline-preparation.md)は、Response06のFake Speech成功と
+実Runtimeの許諾・admission・依存・Media・帰還契約の残件を分ける。worker stderrの通常ログ転記を
+本文なし件数へ限定するが、既存private診断・非同期owner・Fake-only admissionは維持する。
+実TTS実行READYやreal workerの許可を与えるものではない。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

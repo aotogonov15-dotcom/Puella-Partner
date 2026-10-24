@@ -1380,6 +1380,7 @@ class TtsService(QObject):
 
     @property
     def stderr_tail(self) -> str:
+        """Bounded private diagnostic text; never copy into ordinary logs/UI."""
         return self._stderr_tail
 
     @property
@@ -6054,7 +6055,10 @@ class TtsService(QObject):
         text = raw.decode("utf-8", errors="replace")
         worker.stderr_tail = (worker.stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
         self._stderr_tail = (self._stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
-        logger.info("Irodori-TTS worker: %s", text.rstrip())
+        # Worker stderr can contain request bodies, private reference paths or
+        # upstream exception text. Keep the existing bounded in-memory/test
+        # diagnostic surface, but publish only a count to ordinary logs.
+        logger.info("Irodori-TTS worker stderr drained (bytes=%s)", len(raw))
         self.stderr_received.emit(text)
 
     def _on_start_timeout(self, worker: _WorkerGenerationRecord) -> None:
