@@ -25,7 +25,7 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     with sqlite3.connect(authority/'registry.sqlite3') as db:
         db.execute('CREATE TABLE trials(trial_id TEXT PRIMARY KEY,root TEXT UNIQUE,preparation TEXT)')
         if failure == 'registered':
-            db.execute('INSERT INTO trials VALUES(?,?,?)', ('bc2c8c5fcc07467988fbd9c782a1400d', 'synthetic-other', '{}'))
+            db.execute('INSERT INTO trials VALUES(?,?,?)', ('2ea1aa2a5e17463c80f6675b4001f3aa', 'synthetic-other', '{}'))
     (repo/'app/smoke').mkdir(parents=True)
     base = (REPO/'app/smoke/scoped_activation.py').read_bytes()
     (repo/'app/smoke/scoped_activation.py').write_bytes(base)
@@ -33,7 +33,7 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps(dict(source_sha256=sha256(base).hexdigest())))
     (out/'directory-verification.json').write_text('{"state":"PRIVATE_EVIDENCE_DIRECTORY_VERIFIED"}')
-    management=dict(trial='bc2c8c5fcc07467988fbd9c782a1400d',source='direct-human-confirmation-in-this-chat',
+    management=dict(trial='2ea1aa2a5e17463c80f6675b4001f3aa',source='direct-human-confirmation-in-this-chat',
         checked_at_utc='2026-10-24T00:00:00Z',exact_project_key=True,key_active_responses_permission=True,
         exact_gpt_5_mini_eligible=True,windows_hkcu_project_unchanged=True)
     management_path=out/'current-user-management-confirmation.json'

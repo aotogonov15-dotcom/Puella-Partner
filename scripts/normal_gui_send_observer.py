@@ -1,5 +1,7 @@
 """専用trial用の読取り専用診断。受付/権限/保存/終了のownerにはならない。"""
 
+from dataclasses import asdict
+
 from PySide6.QtCore import QObject, QEvent, Qt
 from shiboken6 import isValid
 
@@ -84,11 +86,20 @@ class NormalGuiSendObserver(QObject):
             receipt = intent.receipt if intent is not None else None
             accepted = receipt.accepted if receipt is not None else None
             execution = accepted.execution if accepted is not None else None
+            # Only ordinary poll/input observation may query the current voice
+            # gate. record_receipt remains the callback-free publication leaf.
+            activation = getattr(window, "chat_activation", None)
+            bridge = getattr(product, "bridge", None)
+            delivery = bridge.speech_delivery_observation if bridge is not None else None
             facts.update(observation="observed", send_enabled=panel.send_button.isEnabled(),
                 button_down=panel.send_button.isDown(),
                 input_enabled=panel.message_input.isEnabled(), ui_accepting=bool(panel._accepts_messages),
                 closing=bool(window._is_closing), editor_closed=bool(editor is not None and editor._closed),
                 startup_ready=bool(startup is None or startup.sending_ready), provider=provider,
+                activation_text_only=activation.plan.is_text_only if activation is not None else None,
+                speech_start_ready=(bool(window.activation_coordinator.can_start_speech(activation))
+                                    if activation is not None else None),
+                speech_delivery=asdict(delivery) if delivery is not None else None,
                 disposition=disposition if disposition in {"idle", "in_progress", "accepted", "rejected", "draft"} else "unknown",
                 reason=reason if reason in reasons else None,
                 has_intent=intent is not None, canonical_receipt_observed=receipt is not None,

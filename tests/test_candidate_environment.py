@@ -85,11 +85,24 @@ def test_next_trial_targets_are_consistent_without_reusing_consumed_evidence():
     launcher=(repo/'scripts/launch_new_gui_trial.ps1.in').read_text()
     constants={n.targets[0].id:n.value for n in ast.parse(helper).body
         if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name)}
-    assert ast.literal_eval(constants['TRIAL'])=='bc2c8c5fcc07467988fbd9c782a1400d'
+    trial='2ea1aa2a5e17463c80f6675b4001f3aa'
+    assert ast.literal_eval(constants['TRIAL'])==trial
     assert ast.literal_eval(constants['HEAD'])=='<NEW_EXECUTION_APPROVAL_HEAD>'
     evidence=ast.literal_eval(constants['OUT'].right)
-    assert evidence=='outputs/send-recovery-real-run-05'
-    assert ast.literal_eval(constants['ROOT'].args[0])==r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response05'
+    assert evidence=='outputs/send-recovery-real-run-06'
+    root=r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response06'
+    assert ast.literal_eval(constants['ROOT'].args[0])==root
     assert evidence in wrapper and evidence in launcher
-    assert all(old not in text for old in ('send-recovery-real-run-02','send-recovery-real-run-03','send-recovery-real-run-04')
-               for text in (helper,wrapper,launcher))
+    driver=(repo/'scripts/new_gui_evidence_preparation.py.in').read_text()
+    values={n.targets[0].id:n.value for n in ast.parse(driver).body
+        if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name)}
+    assert ast.literal_eval(values['TRIAL'])==trial
+    assert ast.literal_eval(values['ROOT'].args[0])==root
+    assert ast.literal_eval(values['OUT'].right)==evidence
+    assert ast.literal_eval(values['HEAD'])=='<NEW_EVIDENCE_APPROVAL_HEAD>'
+    assert ast.literal_eval(values['CURRENT_MANAGEMENT']) is None
+    assert ast.literal_eval(values['OPERATOR_READY']) is None
+    assert 'outputs/normal-gui-first-response-phase-a-06/evidence-creation-baseline.private.json' in driver
+    assert all(old not in text for old in ('send-recovery-real-run-02','send-recovery-real-run-03',
+                                         'send-recovery-real-run-04','send-recovery-real-run-05')
+               for text in (helper,wrapper,launcher,driver))

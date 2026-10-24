@@ -52,5 +52,8 @@ def test_complete_wrapper_fake_windows_qt_store_speech_and_appclose(tmp_path, mo
     mouse=[event for event in events if event['event'] in {'mouse_press','mouse_release'}]
     assert len(mouse)==2 and all(event['mouse_button']=='left' and event['pointer_inside'] for event in mouse)
     assert not mouse[0]['button_down'] and mouse[1]['button_down']
+    assert all(event['activation_text_only']==text_only for event in mouse)
+    assert all(event['speech_start_ready']==(not text_only) for event in mouse)
+    assert states[-1]['latest']['speech_delivery']==delivery
     assert sum(event['event']=='clicked' for event in events)==1
     assert any(event['event']=='receipt' and event['has_request'] for event in events)

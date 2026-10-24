@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QWidget, QPushButton, QLineEdit
 from scripts.normal_gui_send_observer import NormalGuiSendObserver
 from app.models.chat_submission import ChatSubmission
 from app.services.input_admission import InputIntent, InputReceipt, InputDisposition
+from app.services.persistence_chat_bridge import SpeechDeliveryObservation
 
 
 def test_observer_unknown_is_body_free_and_poll_cannot_exhaust_click_evidence(qapp):
@@ -112,3 +113,48 @@ def test_receipt_publication_observer_uses_only_plain_slots_under_owner_locks(qa
     finally:
         window.deleteLater()
         QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+
+@pytest.mark.parametrize('case', ['voice_ready','text_only','begin_refused','observation_error'])
+def test_poll_retains_voice_and_delivery_evidence_without_waiting_for_cleanup(qapp, case):
+    window=QWidget()
+    window.send_button=QPushButton(window)
+    window.chat_panel=SimpleNamespace(send_button=window.send_button,message_input=QLineEdit(window),_accepts_messages=True)
+    window._is_closing=False
+    window._chat_service=SimpleNamespace(provider_label='Fake / Offline')
+    window.chat_activation=SimpleNamespace(plan=SimpleNamespace(is_text_only=case=='text_only'))
+    checks=[]
+    def speech_ready(activation):
+        assert activation is window.chat_activation
+        checks.append(True)
+        if case=='observation_error':
+            raise RuntimeError('synthetic private readiness error')
+        return case=='voice_ready'
+    window.activation_coordinator=SimpleNamespace(can_start_speech=speech_ready)
+    observation=(SpeechDeliveryObservation(1,False,'begin_unowned',voice_resolved=True,
+        begin_returned=False,begin_owned=False) if case=='begin_refused' else None)
+    window.persistence_product=SimpleNamespace(
+        editor=SimpleNamespace(last_submit_status=('idle',None),_intent=None,_closed=False),
+        bridge=SimpleNamespace(speech_delivery_observation=observation))
+    # There is deliberately no chat/Store/queue/cleanup observation API here.
+    # The evidence must still be available while those owners may be pending.
+    observer=NormalGuiSendObserver(window)
+    try:
+        observer.record('poll')
+        facts=observer.latest
+        assert checks==[True] and not observer.records
+        if case=='observation_error':
+            assert facts==dict(event='poll',observation='unknown',atomic=False)
+        else:
+            assert facts['observation']=='observed'
+            assert facts['activation_text_only']==(case=='text_only')
+            assert facts['speech_start_ready']==(case=='voice_ready')
+            if observation is not None:
+                assert facts['speech_delivery']['stage']=='begin_unowned'
+                assert facts['speech_delivery']['begin_returned'] is False
+            else:
+                assert facts['speech_delivery'] is None
+        assert 'synthetic private' not in json.dumps(facts)
+    finally:
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window,QEvent.Type.DeferredDelete)

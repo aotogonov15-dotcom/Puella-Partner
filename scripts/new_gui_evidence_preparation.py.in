@@ -1,4 +1,4 @@
-"""Approved Response05 evidence only; no key, T0, registry write or source apply."""
+"""Response06 evidence candidate only; no key, T0, registry write or source apply."""
 import ast
 from contextlib import closing
 from hashlib import sha256
@@ -10,10 +10,10 @@ import subprocess
 import sys
 
 REPO=Path(r'C:\onseiAi\Puella-Partner')
-OUT=REPO/'outputs/send-recovery-real-run-05'
-ROOT=Path(r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response05')
+OUT=REPO/'outputs/send-recovery-real-run-06'
+ROOT=Path(r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response06')
 AUTHORITY=Path(r'C:\onseiAi\PuellaPartner-Trial-Authority')
-TRIAL='bc2c8c5fcc07467988fbd9c782a1400d'
+TRIAL='2ea1aa2a5e17463c80f6675b4001f3aa'
 HEAD='<NEW_EVIDENCE_APPROVAL_HEAD>'
 CURRENT_MANAGEMENT=None
 OPERATOR_READY=None
@@ -63,7 +63,7 @@ try:
     for i in range(0,len(config),3):
         key,_,value=config[i+2].partition('\n')
         if key.lower()=='core.fsmonitor' and value.lower() not in ('','false','0','off','no'):raise ValueError('active git hook')
-    baseline=json.loads((REPO/'outputs/normal-gui-first-response-phase-a-05/evidence-creation-baseline.private.json').read_text(encoding='utf-8'))
+    baseline=json.loads((REPO/'outputs/normal-gui-first-response-phase-a-06/evidence-creation-baseline.private.json').read_text(encoding='utf-8'))
     for name,expected in baseline['prior']['protected'].items():
         if sha256((REPO/name).read_bytes()).hexdigest()!=expected:raise ValueError('protected file changed')
     for name,expected in baseline['prior']['evidence'].items():
