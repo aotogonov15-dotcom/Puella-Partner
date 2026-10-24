@@ -38,7 +38,7 @@ def run(mode, directory):
     catalogue, voices = load_catalogue(paths)
     app = QApplication([])
     assert app.platformName() == "windows"
-    fake = mode == "fake"
+    fake = mode in {"fake", "fake_hold"}
     sealed = mode == "sealed"
     if sealed:
         from test_normal_chat_integration import sealed_service
@@ -200,7 +200,16 @@ def run(mode, directory):
                 QTest.keyClicks(window.message_input, submit_text)
                 assert window.message_input.text() == submit_text
                 window.grab().save(str(directory / "before-send.png"))
-                mouse(window.send_button)
+                stage = "sending"  # A held gesture must not reenter this test driver.
+                if mode == "fake_hold":
+                    QTest.mousePress(window.send_button, Qt.MouseButton.LeftButton)
+                    assert window.send_button.isDown()
+                    QTest.qWait(180)  # Actual Windows Qt timers run between native input events.
+                    out["down_after_hold"] = window.send_button.isDown()
+                    assert out["down_after_hold"]
+                    QTest.mouseRelease(window.send_button, Qt.MouseButton.LeftButton)
+                else:
+                    mouse(window.send_button)
                 intent = p.editor._intent
                 assert intent is not None
                 stage = "receipt"

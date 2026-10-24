@@ -340,7 +340,13 @@ class PersistentStartup(QObject):
         return view is not None and view is self._view_confirmation and self.sending_ready
 
     def _view(self, widget):
-        current, _ = self._run_effect(self._effect(), lambda: self.stack.setCurrentWidget(widget))
+        effect = self._effect()
+        if self.stack.currentWidget() is widget:
+            # Reconciliation of an unchanged view is observation, not a native
+            # transition. Closing/reopening send here cancels a held Qt button
+            # before its release; genuine transitions still use the full gate.
+            return self._effect_current(effect)
+        current, _ = self._run_effect(effect, lambda: self.stack.setCurrentWidget(widget))
         return current
 
     def _confirm_view(self, nav):

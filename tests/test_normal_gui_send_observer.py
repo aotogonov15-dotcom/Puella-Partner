@@ -3,7 +3,8 @@
 import json
 from types import SimpleNamespace
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget, QPushButton, QLineEdit
 
@@ -32,6 +33,9 @@ def test_observer_unknown_is_body_free_and_poll_cannot_exhaust_click_evidence(qa
         assert observer.records[0]["disposition"] == "unknown" and observer.records[0]["reason"] is None
         assert observer.records[0]["has_request"] is None  # Absence of a captured receipt is not rejection.
         assert not observer.records[0]["canonical_receipt_observed"]
+        assert observer.records[0]["mouse_button"] == observer.records[1]["mouse_button"] == "left"
+        assert observer.records[0]["pointer_inside"] and observer.records[1]["pointer_inside"]
+        assert not observer.records[0]["button_down"] and observer.records[1]["button_down"]
         editor.last_submit_status = ("accepted", None)
         observer.record("poll")
         assert observer.latest["disposition"] == "accepted" and observer.latest["has_request"] is None
@@ -42,6 +46,41 @@ def test_observer_unknown_is_body_free_and_poll_cannot_exhaust_click_evidence(qa
         assert observer.records[-1] == dict(event="receipt", observation="unknown", atomic=False)
         assert "synthetic" not in json.dumps(observer.records)
         assert not observer.latest.get("has_request")
+        # A malformed diagnostic event must neither escape nor consume Qt input.
+        assert observer.eventFilter(window.send_button, QEvent(QEvent.Type.MouseButtonPress)) is False
+        assert observer.records[-1] == dict(event="mouse_press", observation="unknown", atomic=False)
+    finally:
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+
+@pytest.mark.parametrize("cause", ["right_button", "outside_release", "disabled_during_press"])
+def test_mouse_diagnostics_distinguish_nonclick_without_inventing_a_receipt(qapp, cause):
+    window = QWidget()
+    window.send_button = QPushButton(window)
+    window.chat_panel = SimpleNamespace(send_button=window.send_button,
+        message_input=QLineEdit(window), _accepts_messages=True)
+    window.persistence_product = SimpleNamespace(editor=SimpleNamespace(
+        last_submit_status=("idle", None), _intent=None, _closed=False))
+    window._chat_service = SimpleNamespace(provider_label="Fake / Offline")
+    window._is_closing = False
+    observer = NormalGuiSendObserver(window)
+    try:
+        window.show()
+        button = window.send_button
+        which = Qt.MouseButton.RightButton if cause == "right_button" else Qt.MouseButton.LeftButton
+        QTest.mousePress(button, which)
+        if cause == "disabled_during_press":
+            button.setEnabled(False)
+            button.setEnabled(True)
+        QTest.mouseRelease(button, which, pos=QPoint(-4, -4) if cause == "outside_release" else QPoint())
+        assert [row["event"] for row in observer.records] == ["mouse_press", "mouse_release"]
+        release = observer.records[-1]
+        assert release["mouse_button"] == ("right" if cause == "right_button" else "left")
+        assert release["pointer_inside"] is (cause != "outside_release")
+        assert release["button_down"] is (cause == "outside_release")
+        assert release["has_request"] is None and not release["canonical_receipt_observed"]
+        assert not any(name in release for name in ("x", "y", "text", "body"))
     finally:
         window.deleteLater()
         QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)

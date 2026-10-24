@@ -8,7 +8,7 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("mode", ["fake", "real_save", "real_withdraw", "sealed"])
+@pytest.mark.parametrize("mode", ["fake", "fake_hold", "real_save", "real_withdraw", "sealed"])
 def test_windows_mouse_send_receipt_terminal_and_normal_appclose(tmp_path, mode):
     directory = tmp_path / mode
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("normal_gui_send_probe.py")),
@@ -24,8 +24,10 @@ def test_windows_mouse_send_receipt_terminal_and_normal_appclose(tmp_path, mode)
     assert {item["event"] for item in diagnostics[2:]} == {"clicked", "receipt"} and len(diagnostics) == 4
     assert all(item["observation"] == "observed" and item["atomic"] is False for item in diagnostics)
     assert diagnostics[0]["send_enabled"] and diagnostics[0]["startup_ready"] and diagnostics[0]["ui_accepting"]
+    assert all(row["mouse_button"] == "left" and row["pointer_inside"] for row in diagnostics[:2])
+    assert not diagnostics[0]["button_down"] and diagnostics[1]["button_down"]
     canonical = next(item for item in diagnostics if item["event"] == "receipt")
-    assert canonical["has_request"] is (mode in {"fake", "sealed"})
+    assert canonical["has_request"] is (mode in {"fake", "fake_hold", "sealed"})
     assert canonical["canonical_receipt_observed"]
     assert not out["failures"] and "watchdog" not in out
     assert out["event_loop_return"] == 0 and all(out["checks"].values())
@@ -34,7 +36,9 @@ def test_windows_mouse_send_receipt_terminal_and_normal_appclose(tmp_path, mode)
     assert all(out["quit_checks"][0].values()) and all(out["about_checks"][0].values())
     stages = out["stages"]
     assert stages.index("editor") < stages.index("input")
-    if mode == "fake":
+    if mode in {"fake", "fake_hold"}:
+        if mode == "fake_hold":
+            assert out["down_after_hold"]
         assert out["receipt"] == "accepted" and out["terminal"] == "SUCCEEDED"
         assert out["exact_request"] and out["attempts_settled"]
         assert out["display_matches_store"] and out["final_only_speech"]

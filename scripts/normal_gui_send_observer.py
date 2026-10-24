@@ -1,6 +1,6 @@
 """専用trial用の読取り専用診断。受付/権限/保存/終了のownerにはならない。"""
 
-from PySide6.QtCore import QObject, QEvent
+from PySide6.QtCore import QObject, QEvent, Qt
 from shiboken6 import isValid
 
 from app.models.model_capacity import CapacityReason
@@ -21,10 +21,15 @@ class NormalGuiSendObserver(QObject):
         window.send_button.clicked.connect(self._clicked)
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.MouseButtonPress:
-            self.record("mouse_press")
-        elif event.type() == QEvent.Type.MouseButtonRelease:
-            self.record("mouse_release")
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            kind = "mouse_press" if event.type() == QEvent.Type.MouseButtonPress else "mouse_release"
+            try:
+                buttons = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right",
+                           Qt.MouseButton.MiddleButton: "middle"}
+                self.record(kind, mouse_button=buttons.get(event.button(), "other"),
+                    pointer_inside=watched.rect().contains(event.position().toPoint()))
+            except Exception:
+                self._retain(dict(event=kind, observation="unknown", atomic=False))
         return False  # Diagnostics must never consume an input event.
 
     def _clicked(self, *_args):
@@ -54,7 +59,7 @@ class NormalGuiSendObserver(QObject):
             has_execution=execution is not None, has_ticket=execution is not None and execution.ticket is not None,
             execution_retired=bool(execution is not None and execution.retired))
 
-    def record(self, event):
+    def record(self, event, *, mouse_button=None, pointer_inside=None):
         # No text, exception value, identity/digest/path or statusBar string is copied.
         if event not in {"mouse_press", "mouse_release", "clicked", "receipt", "poll"}:
             event = "unknown"
@@ -80,6 +85,7 @@ class NormalGuiSendObserver(QObject):
             accepted = receipt.accepted if receipt is not None else None
             execution = accepted.execution if accepted is not None else None
             facts.update(observation="observed", send_enabled=panel.send_button.isEnabled(),
+                button_down=panel.send_button.isDown(),
                 input_enabled=panel.message_input.isEnabled(), ui_accepting=bool(panel._accepts_messages),
                 closing=bool(window._is_closing), editor_closed=bool(editor is not None and editor._closed),
                 startup_ready=bool(startup is None or startup.sending_ready), provider=provider,
@@ -90,6 +96,9 @@ class NormalGuiSendObserver(QObject):
                 has_execution=(execution is not None) if receipt is not None else None,
                 has_ticket=(execution is not None and execution.ticket is not None) if receipt is not None else None,
                 execution_retired=bool(execution is not None and execution.retired) if receipt is not None else None)
+            if event in {"mouse_press", "mouse_release"}:
+                facts.update(mouse_button=mouse_button if mouse_button in {"left", "right", "middle", "other"} else "unknown",
+                    pointer_inside=pointer_inside if type(pointer_inside) is bool else None)
             if receipt is not None:
                 facts.update(self._receipt_facts(receipt))
         except Exception:
