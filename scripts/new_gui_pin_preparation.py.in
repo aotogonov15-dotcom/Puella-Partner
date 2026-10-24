@@ -1,0 +1,212 @@
+"""One-shot review artifacts only. No credential acquisition, grant, or source application."""
+import ast
+from contextlib import closing
+from dataclasses import asdict, fields
+from datetime import datetime, timedelta, timezone
+import difflib
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+REPO = Path(r"C:\onseiAi\Puella-Partner")
+OUT = REPO / "outputs/send-recovery-real-run-02"
+HEAD = "<NEW_EXECUTION_APPROVAL_HEAD>"
+TRIAL = "a3cdc7b08abe47c8a083815a6ba72f5e"
+ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response02")
+AUTHORITY = Path(r"C:\onseiAi\PuellaPartner-Trial-Authority")
+SOURCE = REPO / "app/smoke/scoped_activation.py"
+PROGRESS = None
+
+
+def publish(name, data):
+    path = OUT / name
+    raw = data if isinstance(data, bytes) else json.dumps(data, indent=2).encode() + b"\n"
+    with path.open("xb") as file:
+        file.write(raw)
+        file.flush()
+        os.fsync(file.fileno())
+    if path.read_bytes() != raw:
+        raise ValueError("artifact readback mismatch")
+    return sha256(raw).hexdigest()
+
+
+
+
+def main():
+    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+        raise ValueError("isolated entry required")
+    os.environ.clear()
+    os.environ.update(SystemRoot=r"C:\Windows", WINDIR=r"C:\Windows", PATH=r"C:\Windows\System32")
+    global PROGRESS
+    sys.path.insert(0, str(REPO))
+    sys.path.append(str(REPO / ".venv/Lib/site-packages"))
+    from scripts.pin_preparation_guard import PreparationAudit, PreparationProgress, PreparationPhase as Phase
+    audit = PreparationAudit(str(REPO), str(OUT))
+    PROGRESS = PreparationProgress(publish)
+    sys.addaudithook(audit)
+    PROGRESS.enter(Phase.GIT)
+    git = r"C:\Program Files\Git\cmd\git.exe"
+    observed = subprocess.check_output([git, "-C", str(REPO), "rev-parse", "HEAD"],
+                                       env=audit.git_environment(), text=True).strip()
+    if observed != HEAD:
+        raise ValueError("head changed")
+    PROGRESS.enter(Phase.DEPENDENCIES)
+    from app.services.emergency_files import WindowsPrivacy
+    from app.smoke.paths import check_path, _canonical_directory
+    from app.smoke.scoped_activation import ScopedTrialConditions, CredentialSelection, configuration_for_scope
+    from app.smoke.responses_transport import ResponsesWirePlan
+    from app.smoke.offline_identity_pin import read_offline_pin
+    from app.smoke.trial import TrialPaths, LONG_TEXT
+    from app.models.character_profile import CharacterProfile
+    from app.models.model_capacity import CAPACITY
+    from app.smoke.live_admission import AdmissionClock
+
+    PROGRESS.enter(Phase.PRIVACY)
+    directory_facts = json.loads((OUT / "directory-verification.json").read_text())
+    if directory_facts["state"] != "PRIVATE_EVIDENCE_DIRECTORY_VERIFIED":
+        raise ValueError("private directory not verified")
+    privacy = WindowsPrivacy()
+    privacy.check(OUT, directory=True)
+    PROGRESS.enter(Phase.METADATA)
+    meta_path = REPO / "outputs/normal-gui-first-real-20261023-01/trusted-identity.local.json"
+    meta_raw = meta_path.read_bytes()
+    if sha256(meta_raw).hexdigest().upper() != "F594418CDF8808135524DDC05C5BBFA0349F2BD7EC11BA970F46B504331BBFF5":
+        raise ValueError("trusted metadata changed")
+    meta = json.loads(meta_raw)
+    if set(meta) != {"windows_user_identity", "credentials", "credential_sha256"} or set(meta["credentials"]) != {"project_id", "key_selection_id"} or privacy.sid != meta["windows_user_identity"]:
+        raise ValueError("trusted metadata mismatch")
+    PROGRESS.enter(Phase.FRESH_TRIAL)
+    check_path(ROOT)
+    if ROOT.exists() or _canonical_directory(ROOT) != ROOT or (AUTHORITY / TRIAL).exists():
+        raise ValueError("fresh trial required")
+    PROGRESS.enter(Phase.SOURCE)
+    base = SOURCE.read_bytes()
+    if b"\r" in base:
+        raise ValueError("exact LF baseline required")
+    template_manifest = json.loads((REPO / "outputs/send-recovery-activation-final/manifest.json").read_text())
+    if sha256(base).hexdigest() != template_manifest["source_sha256"]:
+        raise ValueError("reviewed source changed")
+    source = base.decode("utf-8")
+    tree = ast.parse(source)
+    names = {"_APPROVED_SCOPE", "_APPROVED_OPERATIONS"}
+    pins = {n.target.id:n for n in tree.body if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id in names}
+    if set(pins) != names or ast.literal_eval(pins["_APPROVED_SCOPE"].value) is not None or ast.unparse(pins["_APPROVED_OPERATIONS"].value) != "frozenset()":
+        raise ValueError("closed baseline required")
+
+    PROGRESS.enter(Phase.PROVENANCE)
+    original = REPO / "outputs/first-real-llm-trial-20261023-stage-c/activation-review"
+    added = "\n".join(line[1:] for line in (original / "01-initialize.patch").read_text(encoding="utf-8").splitlines() if line.startswith("+") and not line.startswith("+++"))
+    old_pin = next(n.value for n in ast.parse(added).body if isinstance(n, ast.AnnAssign) and n.target.id == "_APPROVED_SCOPE")
+    old_fields = {k.arg:k.value for k in old_pin.keywords}
+    old_creds = old_fields["credentials"]
+    if old_creds.keywords:
+        prior_creds = {k.arg:ast.literal_eval(k.value) for k in old_creds.keywords}
+    else:
+        prior_creds = dict(zip(("project_id", "key_selection_id"), map(ast.literal_eval, old_creds.args)))
+    management = json.loads((original / "management-evidence.private.json").read_text(encoding="utf-8-sig"))
+    if (prior_creds != meta["credentials"] or ast.literal_eval(old_fields["windows_user_identity"]) != meta["windows_user_identity"] or ast.literal_eval(old_fields["credential_sha256"]) != meta["credential_sha256"] or management["project_id"] != meta["credentials"]["project_id"] or management["key_selection_id"] != meta["credentials"]["key_selection_id"]):
+        raise ValueError("independent provenance mismatch")
+
+    PROGRESS.enter(Phase.CHARACTER)
+    instructions = CharacterProfile(**TrialPaths.character()).build_instructions()
+    if len(LONG_TEXT) != 50000 or sha256(instructions.encode()).hexdigest() != "a925b628862460b82808e5b64ce637c6e5ce94692e14bc9e32d5c6920ac59fa8":
+        raise ValueError("synthetic character mismatch")
+    hashes = {}
+    registry = AUTHORITY / "registry.sqlite3"
+    if any(Path(str(registry)+suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
+        raise ValueError("registry sidecar present")
+    before = (registry.stat().st_size, registry.stat().st_mtime_ns, sha256(registry.read_bytes()).hexdigest())
+    with closing(sqlite3.connect(registry.as_uri()+"?mode=ro&immutable=1",uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError("registry integrity")
+        rows = db.execute("SELECT trial_id,root,preparation FROM trials ORDER BY trial_id").fetchall()
+    if any(row[0] == TRIAL or row[1] == str(ROOT) for row in rows) or before != (registry.stat().st_size, registry.stat().st_mtime_ns, sha256(registry.read_bytes()).hexdigest()):
+        raise ValueError("registry freshness mismatch")
+    hashes["registry-before.private.json"] = publish("registry-before.private.json", dict(rows={row[0]:sha256(json.dumps(row,separators=(",",":")).encode()).hexdigest() for row in rows},registry_stat=before))
+    baseline = {}
+    for directory,dirs,files in os.walk(AUTHORITY, followlinks=False):
+        for name in dirs+files:
+            path=Path(directory)/name
+            check_path(path)
+            info=path.stat()
+            baseline[str(path.relative_to(AUTHORITY))]=[info.st_size,info.st_mtime_ns,info.st_file_attributes]
+    hashes["authority-before.private.json"] = publish("authority-before.private.json", baseline)
+    artifact_sources = {name: (REPO / "scripts" / name).read_bytes() for name in (
+        "normal_gui_trial_observer.py", "launch_new_gui_trial.ps1.in", "normal_gui_send_observer.py")}
+    ast.parse(artifact_sources["normal_gui_trial_observer.py"])
+    PROGRESS.enter(Phase.CANDIDATE)
+    offline_pin = read_offline_pin(REPO)  # Required Git checks precede every clock call.
+    if offline_pin.candidate.project_id != meta["credentials"]["project_id"]:
+        raise ValueError("candidate identity mismatch")
+    window = PROGRESS.capture_window(lambda: datetime.now(timezone.utc), CAPACITY.expires_at)
+    wire = ResponsesWirePlan(4096, 60.0)
+    scope = ScopedTrialConditions(trial_id=TRIAL, root=str(ROOT), authorization_id="candidate:" + TRIAL,
+        instructions_sha256=sha256(instructions.encode()).hexdigest(),
+        credentials=CredentialSelection(**meta["credentials"]), credential_sha256=meta["credential_sha256"],
+        conditions_revision="live-trial-offline-identity-pin-20261022-r1",
+        not_before=window.not_before, expires_at=window.expires_at,
+        wire=wire, api="responses", request_format="text-only-responses", max_requests=1,
+        configuration_revision="normal-gui-one-send-20261023-r1",
+        credential_source="windows-user-environment:OPENAI_API_KEY", windows_user_identity=meta["windows_user_identity"])
+    PROGRESS.enter(Phase.SCOPE)
+    offline_pin.validate_scope(scope)
+    configuration_for_scope(scope).validate_scope(scope)
+    AdmissionClock().validate(scope.contract_for("unregistered", "smoke-test", "unregistered"))
+    scope_record = asdict(scope)
+    def constructor(name, value):
+        return name + "(" + ", ".join(key + "=" + repr(v) for key, v in value.items()) + ")"
+    rendered = {key:repr(value) for key,value in scope_record.items()}
+    rendered["wire"] = constructor("ResponsesWirePlan", scope_record["wire"])
+    rendered["credentials"] = constructor("CredentialSelection", scope_record["credentials"])
+    expression = "ScopedTrialConditions(\n" + "".join("    " + key + "=" + rendered[key] + ",\n" for key in scope_record) + ")"
+    PROGRESS.enter(Phase.ARTIFACTS)
+    hashes["sealed-source.bin"] = publish("sealed-source.bin", base)
+    hashes["complete-pin.private.json"] = publish("complete-pin.private.json", scope_record)
+    rest = [ast.dump(n) for n in tree.body if n not in pins.values()]
+    for operation in ("initialize", "issue", "resume"):
+        lines = source.splitlines(keepends=True)
+        for key,node in sorted(pins.items(), key=lambda pair:pair[1].lineno, reverse=True):
+            value = expression if key == "_APPROVED_SCOPE" else "frozenset({" + repr(operation) + "})"
+            lines[node.lineno-1:node.end_lineno] = [key + ": " + ast.unparse(node.annotation) + " = " + value + "\n"]
+        candidate = "".join(lines)
+        parsed = ast.parse(candidate)
+        if rest != [ast.dump(n) for n in parsed.body if not (isinstance(n,ast.AnnAssign) and isinstance(n.target,ast.Name) and n.target.id in names)]:
+            raise ValueError("changes outside two pins")
+        compile(candidate, "review-only-source", "exec")
+        patch = "".join(difflib.unified_diff(source.splitlines(True), candidate.splitlines(True), fromfile="a/app/smoke/scoped_activation.py", tofile="b/app/smoke/scoped_activation.py"))
+        reseal = "".join(difflib.unified_diff(candidate.splitlines(True), source.splitlines(True), fromfile="a/app/smoke/scoped_activation.py", tofile="b/app/smoke/scoped_activation.py"))
+        for name,data in ((operation+".source.py",candidate),(operation+".patch",patch),("reseal-from-"+operation+".patch",reseal)):
+            hashes[name] = publish(name, data.encode("utf-8"))
+
+    wrapper = artifact_sources["normal_gui_trial_observer.py"]
+    hashes["run_normal_gui.py"] = publish("run_normal_gui.py", wrapper)
+    launcher = artifact_sources["launch_new_gui_trial.ps1.in"]
+    hashes["launch_phase.ps1"] = publish("launch_phase.ps1", launcher)
+
+    hashes["user-management-attestation.json"] = publish("user-management-attestation.json", dict(source="direct-human-confirmation-in-this-chat",statement="all-four-requested-current-official-Platform-checks-confirmed",checked_at_utc=None,recorded_at_utc=datetime.now(timezone.utc).isoformat(),exact_project_key=True,key_active_responses_permission=True,exact_gpt_5_mini_eligible=True,windows_hkcu_project_unchanged=True,agent_browser_reobserved=False,old_proofs_used_for_identity_provenance=True))
+    manifest=dict(kind="COMPLETE_PIN_NONEXECUTING_REVIEW_REQUIRED",head=HEAD,trial=TRIAL,root=str(ROOT),not_before=scope.not_before,expires_at=scope.expires_at,source_sha256=sha256(base).hexdigest(),files=hashes,credential_reads=0,source_applied=False,initialized=False,issued=False,api_sends=0,observer_sha256=sha256(artifact_sources["normal_gui_send_observer.py"]).hexdigest(),artifact_source_sha256={name:sha256(raw).hexdigest() for name,raw in artifact_sources.items()},conservative_planning_cost_usd=0.108192)
+    publish("review-manifest.private.json",manifest)
+    for file in OUT.iterdir():
+        if file.is_file(): privacy.check(file)
+    if SOURCE.read_bytes()!=base:
+        raise ValueError("source changed during preparation")
+    if any((REPO / "scripts" / name).read_bytes() != raw for name,raw in artifact_sources.items()):
+        raise ValueError("artifact source changed during preparation")
+    PROGRESS.enter(Phase.FINISHED)
+    print(json.dumps(dict(state=manifest["kind"],all_artifact_private_acls_verified=True,complete_pin=True,two_constants_only=True,operations=["initialize","issue","resume"],same_window=True,not_before=scope.not_before,expires_at=scope.expires_at,credential_reads=0,source_applied=False,initialized=False,issued=False,api_sends=0)),flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        result=main()
+    except BaseException:
+        facts = PROGRESS.failure_facts() if PROGRESS is not None else dict(state="PIN_PREPARATION_STOPPED", phase="UNKNOWN", t0_state="UNKNOWN", no_retry=True, real_api_authorized=False)
+        sys.stderr.write(json.dumps(facts) + "\n")
+        result=2
+    raise SystemExit(result)

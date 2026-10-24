@@ -37,6 +37,10 @@ default persistence OFF、既存認可・保存・Recovery・物理cleanup owner
 canonical受付・保存・正常AppCloseまでを直接照合する。旧未受理原因はUNKNOWNを維持し、
 失効済みtrialを再利用しない新しい1送信候補を非実行templateとして準備する。実source sealは閉鎖のまま。
 
+[新trialの一括承認案](normal-gui-new-trial-approval.md)は、UNKNOWNの旧T0を不使用として保持し、
+別trial/root/evidenceの未承認候補と一度だけのT0公開順序を定める。実identity取得は新たな実行承認後だけ、
+登録・発行・source有効化・通信はさらに完全pinの適用前独立レビュー成立後だけに限定する。
+
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。
