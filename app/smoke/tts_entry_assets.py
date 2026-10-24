@@ -1,0 +1,118 @@
+"""Fixed asset layout and retained read custody, not asset acquisition/authority.
+
+No model/dependency imports or SID/ACL calls. The entry's existing frame owns
+the scope until LocalWorker returns; the native tree owner covers that return.
+"""
+from contextlib import contextmanager, ExitStack
+import hashlib
+from pathlib import Path
+
+from app.smoke.stage_b_assets import PUBLIC_ASSETS
+
+
+def asset_inventory(plan):
+    """No global cache/implicit revision/Sony fallback or optional ref assets."""
+    root = Path(plan['root'])
+    hub = root / 'cache/hf/hub'
+    expected = {hub / asset.relative: asset.role for asset in PUBLIC_ASSETS}
+    refs = {hub / asset.relative.parts[0] / 'refs/main': asset.revision for asset in PUBLIC_ASSETS}
+    expected.update({path: 'hub_ref' for path in refs})
+    sony = root / 'Models/44_1_khz/73999_iteration'
+    expected.update({sony / name: 'sony' for name in ('enc_c.ckpt', 'dec_c.ckpt', 'dec_m_0.ckpt', 'hparams.yaml')})
+    expected[root / 'assets/reference.wav'] = 'reference'
+    actual = {Path(item['path']): item['role'] for item in plan['files']
+              if item['role'] in {'base', 'codec', 'tokenizer', 'hub_ref', 'sony', 'reference'}}
+    if actual != expected:
+        raise ValueError('fixed asset closure mismatch')
+    pins = {Path(item['path']): item for item in plan['files']}
+    for asset in PUBLIC_ASSETS:
+        item = pins[hub / asset.relative]
+        if (item['size'], item['sha256']) != (asset.size, asset.sha256):
+            raise ValueError('public asset catalogue mismatch')
+    for item in plan['files']:
+        path = Path(item['path'])
+        if any(path.is_relative_to(directory) for directory in (hub, root / 'Models', root / 'assets')):
+            if expected.get(path) != item['role']:
+                raise ValueError('asset path role mismatch')
+        if path.is_relative_to(root / 'licenses') and item['role'] != 'notice':
+            raise ValueError('notice path role mismatch')
+        if item['role'] == 'notice' and not path.is_relative_to(root / 'licenses'):
+            raise ValueError('dedicated notice required')
+    for path, revision in refs.items():
+        # refs are pinned too; binding is semantic, not merely an arbitrary hash.
+        if path.read_bytes() != revision.encode('ascii'):
+            raise ValueError('offline revision binding mismatch')
+    from app.smoke.paths import check_path
+    for directory in (root / name for name in ('cache/hf/hub', 'Models', 'assets', 'licenses')):
+        wanted = {Path(item['path']) for item in plan['files'] if Path(item['path']).is_relative_to(directory)}
+        found = set()
+        for path in directory.rglob('*'):
+            check_path(path)
+            if path.is_file():
+                found.add(path)
+        if found != wanted:
+            raise ValueError('dedicated asset inventory mismatch')
+    return frozenset(expected)
+
+
+def check_pin_stream(path, size, digest):
+    value = hashlib.sha256()
+    count = 0
+    with path.open('rb') as file:
+        for block in iter(lambda: file.read(4 * 1024 * 1024), b''):
+            count += len(block)
+            value.update(block)
+    if count != size or value.hexdigest() != digest:
+        raise ValueError('candidate file changed')
+
+
+@contextmanager
+def retain_inventory(plan):
+    """Existing native pin primitives, held through worker/dependency teardown.
+
+    Actual calls require the sealed production entry. Synthetic Windows tests
+    use only temporary fixture files. Unknown release keeps this exact frame
+    alive via the existing fail-closed primitive, never retries close/start.
+    """
+    import ctypes
+    from app.smoke.paths import _kernel32
+    from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
+    from app.services.fresh_private_directory import _facts, _close, _hold_unknown
+    paths = [dependency_path(item['path']) for item in plan['files']]
+    parents = sorted({p for path in paths for p in path.parents}, key=lambda p: (len(p.parts), str(p)))
+    with ExitStack() as stack:
+        directories = []
+        for path in parents:
+            try:
+                handle = _kernel32.CreateFileW(str(path), 0x80, 3, None, 3, 0x02200000, None)
+            except BaseException:
+                _hold_unknown()
+            if handle in (None, ctypes.c_void_p(-1).value):
+                raise OSError('asset ancestor lock unavailable')
+            stack.callback(_close, _kernel32, handle)
+            directories.append((handle, path, _facts(_kernel32, handle, path)))
+        retained = []
+        for item, path in zip(plan['files'], paths):
+            dependency_path(path)
+            handle, file = stack.enter_context(_opened(path, strict_release=True))
+            before = _snapshot(handle, file, path)
+            # Trial assets never share another name; read-only runtime deps may.
+            if item['role'] in {'base', 'codec', 'tokenizer', 'hub_ref', 'sony', 'reference', 'notice'} and before[4] != 1:
+                raise ValueError('trial asset hardlink refused')
+            value = hashlib.sha256()
+            for block in iter(lambda: file.read(4 * 1024 * 1024), b''):
+                value.update(block)
+            if before[2] != item['size'] or value.hexdigest() != item['sha256']:
+                raise ValueError('retained asset pin changed')
+            if _snapshot(handle, file, path) != before:
+                raise ValueError('asset changed during retention')
+            retained.append((handle, file, path, before))
+        try:
+            yield
+        finally:
+            for handle, file, path, before in retained:
+                if _snapshot(handle, file, path) != before:
+                    raise ValueError('retained asset identity changed')
+            for handle, path, before in directories:
+                if _facts(_kernel32, handle, path) != before:
+                    raise ValueError('retained ancestor identity changed')

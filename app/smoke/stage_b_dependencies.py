@@ -51,21 +51,47 @@ def _snapshot(handle, file, expected):
 
 
 @contextmanager
-def _opened(path):
+def _opened(path, *, strict_release=False):
     import msvcrt
     from app.smoke.paths import _kernel32
     # GENERIC_READ / FILE_SHARE_READ only / OPEN_EXISTING / OPEN_REPARSE_POINT.
     # During this check even another hardlink cannot open a writer/delete handle.
-    handle = _kernel32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    try:
+        handle = _kernel32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    except BaseException:
+        if strict_release:
+            from app.services.fresh_private_directory import _hold_unknown
+            _hold_unknown()
+        raise
     if handle == ctypes.c_void_p(-1).value:
         raise IsolationError("read-only dependency handle unavailable")
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
-        _kernel32.CloseHandle(handle)
+        if strict_release:
+            from app.services.fresh_private_directory import _hold_unknown
+            _hold_unknown()  # Descriptor may own the handle; never close twice.
+        else:
+            _kernel32.CloseHandle(handle)
         raise
-    with os.fdopen(fd, "rb") as file:  # fd/file now owns the exact handle.
+    try:
+        file = os.fdopen(fd, "rb")  # fd/file now owns the exact handle.
+    except BaseException:
+        if strict_release:
+            from app.services.fresh_private_directory import _hold_unknown
+            _hold_unknown()  # Descriptor adoption not proven; keep exact frame.
+        os.close(fd)
+        raise
+    try:
         yield handle, file
+    finally:
+        try:
+            file.close()
+        except BaseException:
+            if strict_release:
+                from app.services.fresh_private_directory import _hold_unknown
+                _hold_unknown()  # Same file/handle; no second close or safe return.
+            raise
 
 
 def _check_pin(path, size, sha256, *, expected_identity=None, authenticate=None):

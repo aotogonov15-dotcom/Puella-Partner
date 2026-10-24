@@ -13,28 +13,52 @@ from app.smoke.tts_real_entry import (RealTtsNotAuthorized, validate_plan, bind_
                                      configure_and_run, main, canonical, match_target, assemble_entry,match_request,_EntryBindings)
 
 
+def synthetic_bytes(asset):
+    if asset.filename=='tokenizer_config.json':return b'{"tokenizer_class":"PreTrainedTokenizerFast"}'
+    if asset.filename=='tokenizer.json':return b'{}'
+    return b'synthetic-'+asset.role.encode()
+
+
+@pytest.fixture(autouse=True)
+def synthetic_catalogue(monkeypatch):
+    from dataclasses import replace
+    from app.smoke import tts_entry_assets
+    from app.smoke.stage_b_assets import PUBLIC_ASSETS
+    monkeypatch.setattr(tts_entry_assets,'PUBLIC_ASSETS',tuple(
+        replace(a,size=len(synthetic_bytes(a)),sha256=hashlib.sha256(synthetic_bytes(a)).hexdigest()) for a in PUBLIC_ASSETS))
+
+
 def candidate(tmp_path):
     root=tmp_path/'root'; root.mkdir(); (root/'worker').mkdir(); (root/'assets').mkdir()
     pins=[]
-    roles=['interpreter','entry','source','dependency','dll','base','codec','tokenizer','sony','reference','notice']
+    roles=['interpreter','entry','source','dependency','dll','notice']
     for role in roles:
-        path=root/'assets/reference.wav' if role=='reference' else root/'repo/app/smoke/worker_bootstrap.py' if role=='entry' else root/role
+        path=root/'licenses/rights.txt' if role=='notice' else root/'repo/app/smoke/worker_bootstrap.py' if role=='entry' else root/role
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(b'synthetic-'+role.encode())
         pins.append(dict(role=role,path=str(path),size=path.stat().st_size,sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    from app.smoke.tts_entry_assets import PUBLIC_ASSETS
+    assets={root/'cache/hf/hub'/a.relative:(a.role,synthetic_bytes(a)) for a in PUBLIC_ASSETS}
+    assets.update({root/'cache/hf/hub'/a.relative.parts[0]/'refs/main':('hub_ref',a.revision.encode()) for a in PUBLIC_ASSETS})
+    assets.update({root/'Models/44_1_khz/73999_iteration'/n:('sony',b'synthetic-sony') for n in ('enc_c.ckpt','dec_c.ckpt','dec_m_0.ckpt','hparams.yaml')})
+    assets[root/'assets/reference.wav']=('reference',b'synthetic-reference')
+    for path,(role,data) in assets.items():
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
+        pins.append(dict(role=role,path=str(path),size=len(data),sha256=hashlib.sha256(data).hexdigest()))
     entry=str(root/'repo/app/smoke/worker_bootstrap.py')
-    plan=dict(version=1,scope='real-tts-first',started_utc='2020-01-01T00:00:00Z',expires_utc='2020-01-01T01:00:00Z',
+    plan=dict(version=2,scope='real-tts-first',started_utc='2020-01-01T00:00:00Z',expires_utc='2020-01-01T01:00:00Z',
               commit='1'*40,root=str(root),evidence=str(tmp_path/'evidence'),interpreter=str(root/'interpreter'),entry=entry,
               argv=['-I','-S','-B',entry,'--reviewed-real',str(root),str(root/'real-tts-pin.json')],cwd=str(root/'worker'),files=pins,
               pin=str(root/'real-tts-pin.json'),repo=str(root/'repo'),upstream=str(root/'upstream'),site_packages=str(root/'site-packages'),
               text_sha256=hashlib.sha256(b'synthetic').hexdigest(),
               gpu=dict(device='cuda:0',precision='bf16'),voice=dict(reference=str(root/'assets/reference.wav'),settings={},lora=None),
               rights={k:True for k in ['base','codec','tokenizer','sony','reference']},
+              rights_records={k:str(root/'licenses/rights.txt') for k in ['base','codec','tokenizer','sony','reference']},
               limits={k:1 for k in ['worker','runtime','preload','claim','prepare','generate','play']},
               timeouts=dict(start=10000,preload=600000,claim=600000,prepare=600000,generate=600000,shutdown=2000,kill=1000,cleanup=10000,drain=2000),
               activation_diff='synthetic reviewed activation',reseal_diff='synthetic reviewed reseal')
     plan['limits'].update(api=0,credential=0)
-    plan['environment']={k:str(root/k) for k in ['HOME','USERPROFILE','TEMP','TMP','HF_HOME','TORCH_HOME','NUMBA_CACHE_DIR']}
+    plan['environment']={k:str(root/v) for k,v in dict(HOME='home',USERPROFILE='home',TEMP='tmp',TMP='tmp',HF_HOME='cache/hf',TORCH_HOME='cache/torch',NUMBA_CACHE_DIR='cache/numba').items()}
     plan['environment'].update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',SystemRoot='synthetic-os',WINDIR='synthetic-os',PATH='synthetic-fixed-path')
     return plan
 
@@ -113,8 +137,10 @@ def test_fixed_matching_does_not_trust_candidate_self_assertions(tmp_path,change
 def test_entry_assembly_order_with_only_synthetic_modules(tmp_path):
     plan=candidate(tmp_path);calls=[];events=[]
     tokenizer_dir=__import__('pathlib').Path(next(p['path'] for p in plan['files'] if p['role']=='tokenizer')).parent
-    (tokenizer_dir/'tokenizer_config.json').write_text('{"tokenizer_class":"PreTrainedTokenizerFast"}',encoding='utf-8')
-    (tokenizer_dir/'tokenizer.json').write_text('{}',encoding='utf-8')
+    for name,data in [('tokenizer_config.json',b'{"tokenizer_class":"PreTrainedTokenizerFast"}'),('tokenizer.json',b'{}')]:
+        (tokenizer_dir/name).write_bytes(data)
+        item=next(p for p in plan['files'] if p['path']==str(tokenizer_dir/name))
+        item.update(size=len(data),sha256=hashlib.sha256(data).hexdigest())
     class Wrapper:pass
     class Mark:
         _load_backend=staticmethod(lambda **kwargs:object())

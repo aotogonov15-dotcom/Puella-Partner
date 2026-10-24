@@ -33,9 +33,14 @@ def child_paths(root):
     return paths
 
 
-def install_guard(root, read_roots, *, real=False, model_files=()):
+def install_guard(root, read_roots, *, real=False, model_files=(), product_policy=None):
     """Python auditの補助境界。native全syscall/TOCTOUの隔離ではない。"""
     from app.smoke.stage_b_diagnostics import GuardRefusal
+    if product_policy is not None:
+        from app.smoke.tts_entry_policy import ProductReadPolicy
+        if (not real or type(product_policy) is not ProductReadPolicy
+                or not product_policy.authorized()):
+            raise GuardRefusal('import', 'import', 'module', source='guard_installation')
     if real:
         from app.smoke.stage_b_imports import mask_openai_availability
     windows = os.name == "nt"
@@ -57,6 +62,8 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
 
     forbidden = {"silentcipher", "openai", "irodori_tts.voice_engine", "irodori_tts.inference_runtime",
                  "irodori_tts.watermark"}
+    if product_policy is not None:
+        forbidden = {'openai'}  # Only the exact source-gated, pinned product profile.
     if not real:
         forbidden.update({"torch", "torchaudio", "torchcodec", "transformers", "irodori_tts"})
 
@@ -97,21 +104,28 @@ def install_guard(root, read_roots, *, real=False, model_files=()):
             if device_path(args[0]):
                 raise GuardRefusal("open", "device_path", "device_path", source="audit")
             writing = bool(args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+            reading = not bool(args[2] & os.O_WRONLY) or bool(args[2] & os.O_RDWR)
             if not inside(args[0], [root] if writing else read_roots):
                 raise GuardRefusal("open", "file_boundary", "file", source="audit")
             path = Path(os.path.abspath(os.fsdecode(args[0])))
-            if "silentcipher" in str(path).lower() or (real and not writing and
+            if product_policy is not None and (writing and not product_policy.allows_write(path)
+                    or reading and not product_policy.allows_read(path)):
+                raise GuardRefusal('open', 'file_boundary', 'file', source='audit')
+            if (product_policy is None and "silentcipher" in str(path).lower()) or (real and not writing and
                     path.suffix.lower() in {".pth", ".pt", ".bin", ".ckpt", ".safetensors"} and path not in model_files):
                 raise GuardRefusal("open", "checkpoint", "file", source="audit")
             if writing and inside(path, readonly):
                 raise GuardRefusal("open", "asset_mutation", "file", source="audit")
         elif event in {"os.listdir", "os.scandir"} and args[0] is not None and not isinstance(args[0], int):
-            if not inside(args[0], read_roots):
+            if (not inside(args[0], read_roots) or product_policy is not None
+                    and not product_policy.allows_directory(Path(os.path.abspath(os.fsdecode(args[0]))))):
                 raise GuardRefusal(event, "directory_boundary", "directory", source="audit")
         elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime", "os.rename", "os.link", "os.symlink", "os.truncate"}:
             for index in ((0, 1) if event in {"os.rename", "os.link", "os.symlink"} else (0,)):
                 if not inside(args[index], [root]) or inside(args[index], readonly):
                     raise GuardRefusal(event, "mutation_boundary", "file", source="audit")
+                if product_policy is not None and not product_policy.allows_write(Path(os.path.abspath(os.fsdecode(args[index])))):
+                    raise GuardRefusal(event, 'asset_mutation', 'file', source='audit')
         elif (event.startswith(("socket.", "winreg.", "os.exec", "os.spawn"))
               or event in {"subprocess.Popen", "os.system", "os.startfile", "os.posix_spawn"}):
             category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"

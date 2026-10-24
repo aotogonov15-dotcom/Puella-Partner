@@ -61,8 +61,8 @@ def validate_plan(plan, *, now):
     """Validate a supplied offline candidate; never grants launch authority."""
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
-              "timeouts","limits","rights","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
-    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 1:
+              "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
+    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 2:
         raise ValueError("real TTS candidate schema mismatch")
     if plan["scope"] != "real-tts-first" or not re.fullmatch(r"[0-9a-f]{40}",plan["commit"]):
         raise ValueError("candidate target mismatch")
@@ -71,11 +71,17 @@ def validate_plan(plan, *, now):
                  for k in ("started_utc","expires_utc"))
     if now.tzinfo is None or not start <= now < end or not 0 < (end-start).total_seconds() <= 3600:
         raise ValueError("candidate window unavailable")
-    root=Path(plan["root"]); evidence=Path(plan["evidence"])
+    from app.smoke.paths import normalized_absolute
+    root=normalized_absolute(plan['root']); evidence=normalized_absolute(plan['evidence'])
     if not root.is_absolute() or not evidence.is_absolute() or root==evidence:
         raise ValueError("candidate roots invalid")
     for key in ("interpreter","entry","cwd","pin","repo","upstream","site_packages"):
-        if not Path(plan[key]).is_absolute(): raise ValueError("absolute candidate path required")
+        from app.smoke.paths import normalized_absolute
+        if key in {'interpreter','entry'}:
+            from app.smoke.stage_b_dependencies import dependency_path
+            dependency_path(plan[key])
+        else:
+            normalized_absolute(plan[key])
     if Path(plan['entry'])!=Path(plan['repo'])/'app/smoke/worker_bootstrap.py':
         raise ValueError('fixed real entry required')
     if (Path(plan['pin'])!=root/'real-tts-pin.json' or Path(plan["cwd"]) != root/"worker"
@@ -93,8 +99,12 @@ def validate_plan(plan, *, now):
     paths={"HOME","USERPROFILE","TEMP","TMP","HF_HOME","TORCH_HOME","NUMBA_CACHE_DIR"}
     if type(env) is not dict or set(env) != set(required)|paths|{"SystemRoot","WINDIR","PATH"}:
         raise ValueError("candidate environment mismatch")
-    if any(env.get(k)!=v for k,v in required.items()) or any(not Path(env[k]).is_relative_to(root) for k in paths):
+    if any(env.get(k)!=v for k,v in required.items()) or any(not normalized_absolute(env[k]).is_relative_to(root) for k in paths):
         raise ValueError("candidate isolation mismatch")
+    layout=dict(HOME='home',USERPROFILE='home',TEMP='tmp',TMP='tmp',HF_HOME='cache/hf',
+                TORCH_HOME='cache/torch',NUMBA_CACHE_DIR='cache/numba')
+    if any(Path(env[k])!=root/v for k,v in layout.items()):
+        raise ValueError('dedicated cache layout mismatch')
     expected_timeouts={"start":10000,"preload":600000,"claim":600000,"prepare":600000,"generate":600000,"shutdown":2000,"kill":1000,"cleanup":10000,"drain":2000}
     if plan["timeouts"] != expected_timeouts or any(type(v) is not int for v in plan['timeouts'].values()): raise ValueError("candidate timeouts mismatch")
     if type(plan["voice"]) is not dict or set(plan["voice"]) != {"reference","settings","lora"} or plan["voice"]["lora"] is not None:
@@ -106,20 +116,31 @@ def validate_plan(plan, *, now):
     roles=set(); seen=set()
     for item in files:
         if type(item) is not dict or set(item)!={"role","path","size","sha256"}: raise ValueError("candidate file pin malformed")
-        path=Path(item["path"])
+        from app.smoke.stage_b_dependencies import dependency_path
+        path=dependency_path(item['path'])
         if not path.is_absolute() or path in seen or type(item["size"]) is not int or item["size"]<0:
             raise ValueError("candidate file pin ambiguous")
+        allowed_roles={'interpreter','entry','source','dependency','dll','base','codec','tokenizer','hub_ref','sony','reference','notice'}
+        if item['role'] not in allowed_roles or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
+            raise ValueError('candidate file pin malformed')
         seen.add(path); roles.add(item["role"])
         if any(p.is_symlink() or getattr(p.stat(),"st_file_attributes",0)&0x400 for p in (path,*path.parents) if p.exists()):
             raise ValueError("candidate reparse path")
-        data=path.read_bytes()
-        if len(data)!=item["size"] or hashlib.sha256(data).hexdigest()!=item["sha256"]:
-            raise ValueError("candidate file changed")
+        from app.smoke.tts_entry_assets import check_pin_stream
+        check_pin_stream(path,item['size'],item['sha256'])
     if not {"interpreter","entry","source","dependency","dll","base","codec","tokenizer","sony","reference","notice"} <= roles:
         raise ValueError("candidate dependency closure incomplete")
     for role,target in (('interpreter',plan['interpreter']),('entry',plan['entry']),('reference',plan['voice']['reference'])):
         pins=[p for p in files if p['role']==role]
         if len(pins)!=1 or Path(pins[0]['path'])!=Path(target):raise ValueError('candidate role target mismatch')
+    from app.smoke.tts_entry_assets import asset_inventory
+    asset_inventory(plan)
+    records=plan['rights_records']
+    if type(records) is not dict or set(records)!=set(plan['rights']):
+        raise ValueError('rights evidence incomplete')
+    notices={p['path'] for p in files if p['role']=='notice'}
+    if any(type(p) is not str or p not in notices for p in records.values()):
+        raise ValueError('rights evidence not pinned')
     return RealTtsLaunch(canonical(plan))
 
 
@@ -191,8 +212,7 @@ def assemble_entry(plan,*,source_pin,now,bindings):
     """Offline-testable assembly, no alternate engine/protocol or authority."""
     if not match_target(plan,*bindings.process_context(),source_pin=source_pin,now=now):
         raise RealTtsNotAuthorized()
-    # The production adapter reuses the existing restrictive Stage B guard.
-    # It still refuses product/Sony imports; no unreviewed guard relaxation.
+    # Source-gated product policy; Stage B diagnostic default stays unchanged.
     if bindings.establish_isolation(plan) is not True:raise RealTtsNotAuthorized()
     with bindings.dependency_scope(plan):
         tokenizer=bindings.import_module('irodori_tts.tokenizer')
@@ -217,9 +237,11 @@ class _EntryBindings:
     def establish_isolation(self,plan):
         self._check(plan)
         from app.smoke.stage_b_child import install_guard
+        from app.smoke.tts_entry_policy import ProductReadPolicy
         import sys
         install_guard(Path(plan['root']),[Path(plan[k]) for k in ('root','repo','upstream','site_packages')]+[Path(sys.base_prefix)],
-                      real=True,model_files=[Path(p['path']) for p in plan['files']])
+                      real=True,model_files=[Path(p['path']) for p in plan['files']],
+                      product_policy=ProductReadPolicy(canonical(plan)))
         return True
     def dependency_scope(self,plan):
         self._check(plan)
@@ -228,9 +250,11 @@ class _EntryBindings:
         def scope():
             self._check(plan)
             import sys,os
+            from app.smoke.tts_entry_assets import retain_inventory
             before=list(sys.path)
             with ExitStack() as stack:
                 try:
+                    stack.enter_context(retain_inventory(plan))
                     for path in sorted({str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'}):
                         stack.enter_context(os.add_dll_directory(path))
                     sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
