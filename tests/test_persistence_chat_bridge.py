@@ -206,6 +206,48 @@ def test_speech_return_loss_never_replays_text_or_changes_winner(rig, monkeypatc
     assert env.core.inspect(accepted.execution.ticket).semantic.state is TurnState.SUCCEEDED
     assert env.panel._messages[-1].text == TEXT
     assert accepted.execution.retired
+    observation=env.bridge.speech_delivery_observation
+    assert observation.attempt==1 and observation.exception_observed
+    assert observation.stage=={'begin_interaction':'begin_call','feed_delta':'feed_call',
+                               'finish_interaction':'finish_call'}[surface]
+    assert not observation.finish_returned
+
+
+@pytest.mark.parametrize('reason', ['speech', 'resolver', 'not_live', 'voice', 'begin', 'voice_error'])
+def test_body_free_delivery_diagnostic_distinguishes_safe_no_feed_without_retry(rig, monkeypatch, reason):
+    env=rig()
+    if reason=='speech':
+        env.bridge.speech=None
+    elif reason=='resolver':
+        env.bridge._voice=None
+    elif reason=='not_live':
+        monkeypatch.setattr(env.bridge,'_live',lambda execution:False)
+    elif reason=='voice':
+        env.bridge._voice=lambda request:None
+    elif reason=='begin':
+        monkeypatch.setattr(env.speech,'begin_interaction',lambda *args,**kwargs:False)
+    else:
+        def fail(request):
+            raise RuntimeError('synthetic private error must not escape into observations')
+        env.bridge._voice=fail
+    accepted=finish_provider(env)
+    observation=env.bridge.speech_delivery_observation
+    progress(env,20)
+    assert env.bridge.speech_delivery_observation is observation  # observation never re-drives delivery
+    assert observation.attempt==1 and not observation.text_only
+    assert observation.stage==dict(speech='speech_unavailable',resolver='voice_resolver_unavailable',
+        not_live='not_live_before_voice',voice='voice_unavailable',begin='begin_unowned',
+        voice_error='voice_call')[reason]
+    assert observation.exception_observed==(reason=='voice_error')
+    assert observation.begin_returned is (False if reason=='begin' else None)
+    assert observation.begin_owned is (False if reason=='begin' else None)
+    assert not observation.feed_returned and not observation.finish_returned
+    assert not env.tts.requests and accepted.execution.retired
+    assert env.core.inspect(accepted.execution.ticket).semantic.state is TurnState.SUCCEEDED
+    assert env.panel._messages[-1].text==TEXT
+    assert TEXT not in repr(observation) and 'synthetic private' not in repr(observation)
+    with pytest.raises(AttributeError):
+        observation.stage='finish_returned'  # immutable diagnostics, no ownership mutation
 
 
 @pytest.mark.parametrize("stop", ["cancel", "switch", "shutdown"])

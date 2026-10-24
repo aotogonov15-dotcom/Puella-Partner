@@ -6,6 +6,21 @@ from pathlib import Path
 import sys
 
 
+def boundary_events_since(root, before):
+    """Read appended records, including a Windows PID/log reused after preflight."""
+    paths = set(root.glob("boundary-*.jsonl"))
+    if set(before) - paths:
+        raise RuntimeError("boundary evidence disappeared")
+    events = []
+    for path in paths:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        offset = before.get(path, 0)
+        if len(lines) < offset:
+            raise RuntimeError("boundary evidence truncated")
+        events.extend(json.loads(line) for line in lines[offset:])
+    return events
+
+
 def main():
     repo = Path(__file__).resolve().parents[1]
     root = Path(sys.argv[1]).resolve()
@@ -52,8 +67,7 @@ def main():
         if (result["status"] != "exited" or result["exit_code"] != expected or not result["physical_return"]
                 or result["job_active"] or result["host_error"] or result["observation_errors"]):
             raise RuntimeError("isolation precondition/verification failed: " + label)
-        events = [json.loads(line) for path in root.glob("boundary-*.jsonl")
-                  for line in path.read_text(encoding="utf-8").splitlines()[before.get(path, 0):]]
+        events = boundary_events_since(root, before)
         denied = [(event["boundary"], event.get("target")) for event in events if event["kind"] == "violation"]
         ready = [event for event in events if event["kind"] == "ready"]
         finished = [event for event in events if event["kind"] == "finished"]
@@ -93,15 +107,16 @@ def main():
         expected_rejections=True, target_collection_started=False)), encoding="utf-8")
     if arguments == ["--preflight-only"]:
         return 0
-    preflight_files = set(root.glob("boundary-*.jsonl"))
-    # Separate evidence paths for intentional-denial probes and the real run.
+    preflight_offsets = {path: len(path.read_text(encoding="utf-8").splitlines())
+                         for path in root.glob("boundary-*.jsonl")}
+    # Separate appended target records from intentional-denial probes. Windows
+    # may reuse a PID, so excluding an entire existing filename loses evidence.
     arguments = ["-p", "no:cacheprovider", "-vv", "--durations=10",
                  "--log-file=" + str(root / "pytest.log"),
                  "--basetemp=" + str(fixture_root / "pytest-tmp"),
                  "--junitxml=" + str(root / "result.xml"), *arguments]
     run("pytest", "pytest", arguments, 0)
-    evidence = [json.loads(line) for path in set(root.glob("boundary-*.jsonl")) - preflight_files
-                for line in path.read_text(encoding="utf-8").splitlines()]
+    evidence = boundary_events_since(root, preflight_offsets)
     ready = sum(event["kind"] == "ready" for event in evidence)
     finished = sum(event["kind"] == "finished" for event in evidence)
     launched = sum(event["kind"] == "child-launched" for event in evidence)

@@ -56,6 +56,21 @@ cancel/switch/shutdownがfinal claimより先なら後着finalは既決winnerを
 
 ## 終了 / 製品有効化の前提
 
+### 本文なしの配送診断
+
+`speech_delivery_observation` は最後のSUCCEEDED final配送試行1件だけを持つ不変の診断値である。
+attempt数、accepted requestの`text_only`、固定stage、voice解決、beginの正常帰還値と直後の所有確認、
+feed/finishの正常帰還、例外観測のboolだけを保持する。本文、request ID、voice設定、path、例外本文は保持しない。
+`voice_resolved`/`begin_owned`/`begin_returned`のNoneは未観測であり、拒否や責任ゼロの証明ではない。
+begin受理後のreturn lossは`begin_call`/例外として残り、finallyの既存所有確認・取消責任を維持する。
+診断はauthority、再試行許可、generation/playback成功、保存完了、AppClose barrierには使用しない。
+
+`normal_gui_trial_observer`はこれを既存response証拠の`speech_delivery`へ追加する。
+finalはsemantic SUCCEEDEDのcanonical handoffから渡し、terminal保存の耐久完了は別に照合する。
+`speech_sent`は橋の試行完了フラグであり配送成功を意味しない。`finish_returned`も下流成功の証明ではなく、
+feed profile、TTS accepted/result、player start、WAV release、Store readback、physical cleanupを個別に確認する。
+過去証拠へ診断を後付けせず、診断なしの無配送原因はUNKNOWNを維持する。
+
 `ChatBridgeObservation` は本文なしのlocal presentation/final/Speech duty、`pending_render` とgenerationを返す。読取はadvance/ack/closeしない。未完消去描画もlocal settledを禁止する。adapterの `pending_presentations` は既存shutdown observationのsettled/progress predicateへ含める。bridge/core完了はSpeech/TTS/source/WAVのphysical completionを証明しない。bridgeはstore close、window close、quitのauthorityを持たず、既存AppCloseの最終predicate/generation再確認を代替しない。
 
 Inputの最終AppClose barrierはoptional participantへ統合済みで、binding/bridge/adapter/core/

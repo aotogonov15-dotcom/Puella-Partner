@@ -1,5 +1,6 @@
 """Approved one-shot entry and read-only observations; all input uses Windows GUI."""
 import json
+from dataclasses import asdict
 import os
 from pathlib import Path
 import sqlite3
@@ -113,7 +114,10 @@ def run(operation):
                 qt_platform=references["app"].platformName(),
                 speech_feed_calls=len(feed_texts),
                 speech_feed_equals_final=feed_texts == [finals[0]],
-                generated_fake_wavs=len(generated), **counts)
+                generated_fake_wavs=len(generated),
+                speech_delivery=(asdict(window.persistence_product.bridge.speech_delivery_observation)
+                    if window.persistence_product.bridge.speech_delivery_observation is not None else None),
+                **counts)
             publish("gui-response-verification.json", facts)
             state["response_facts"] = facts
             state["response_published"] = True

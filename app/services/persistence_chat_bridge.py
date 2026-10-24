@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import get_ident
 from typing import Callable
 
@@ -52,6 +52,27 @@ class _Presentation:
     speech_failed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SpeechDeliveryObservation:
+    """Latest final handoff attempt, never authority or generation/playback proof.
+
+    Fixed stages and booleans only: no request identity, body, voice or exception.
+    A returned feed/finish does not prove downstream acceptance or playback.
+    begin_owned observes the ownership query after a normal begin return only;
+    None is unobserved, including return loss. Cleanup still checks its owner.
+    """
+
+    attempt: int
+    text_only: bool
+    stage: str
+    voice_resolved: bool | None = None
+    begin_returned: bool | None = None
+    begin_owned: bool | None = None
+    feed_returned: bool = False
+    finish_returned: bool = False
+    exception_observed: bool = False
+
+
 class PersistenceChatBridge(QObject):
     """One event-loop owner, attached to a fresh dedicated admission/adapter.
 
@@ -76,12 +97,20 @@ class PersistenceChatBridge(QObject):
         self._driving = False
         self._generation = 0
         self._records: dict[PersistenceChatExecution, _Presentation] = {}
+        self._speech_delivery: SpeechDeliveryObservation | None = None
+        self._speech_attempts = 0
         self.adapter.attach_result_recipient(self)
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._progress)
         if automatic_progress:
             self._timer.start()
+
+    @property
+    def speech_delivery_observation(self) -> SpeechDeliveryObservation | None:
+        """Read-only, bounded diagnostic. It never drives or retries Speech."""
+        self._thread()
+        return self._speech_delivery
 
     def _thread(self):
         if get_ident() != self._thread_id:
@@ -242,23 +271,48 @@ class PersistenceChatBridge(QObject):
             # Reserve before voice/Qt/TTS callbacks. Begin/feed/finish are each
             # attempted once; ambiguous Speech failure is stopped, never replayed.
             record.speech_attempted = True
+            self._speech_attempts += 1
+            observed = SpeechDeliveryObservation(self._speech_attempts, request.activation.plan.is_text_only,
+                                                  "not_live_before_voice")
+            if self.speech is None:
+                observed = replace(observed, stage="speech_unavailable")
+            elif self._voice is None:
+                observed = replace(observed, stage="voice_resolver_unavailable")
             if self.speech is not None and self._voice is not None and self._live(execution):
                 try:
+                    observed = replace(observed, stage="voice_call")
                     voice = self._voice(request)
+                    observed = replace(observed, stage="voice_unavailable" if voice is None else "not_live_before_begin",
+                                       voice_resolved=voice is not None)
                     if voice is not None and self._live(execution):
-                        self.speech.begin_interaction(request.request_id, chat_request=request,
-                                                      reference_audio=voice.reference_audio, settings=voice.settings)
+                        observed = replace(observed, stage="begin_call")
+                        returned = self.speech.begin_interaction(request.request_id, chat_request=request,
+                                                                 reference_audio=voice.reference_audio, settings=voice.settings)
+                        observed = replace(observed, stage="begin_ownership_check",
+                                           begin_returned=returned if type(returned) is bool else None)
                         record.speech_owned = self.speech.owns_interaction(request.request_id, request)
+                        observed = replace(observed, stage="not_live_before_feed" if record.speech_owned else "begin_unowned",
+                                           begin_owned=record.speech_owned)
                         if record.speech_owned and self._live(execution):
+                            observed = replace(observed, stage="feed_call")
                             self.speech.feed_delta(request.request_id, record.final.text)
+                            observed = replace(observed, stage="not_live_before_finish", feed_returned=True)
                             if self._live(execution):
+                                observed = replace(observed, stage="finish_call")
                                 self.speech.finish_interaction(request.request_id, record.final.text)
+                                observed = replace(observed, stage="finish_returned", finish_returned=True)
                             else:
                                 record.speech_failed = True
                 except Exception:
                     record.speech_failed = True
+                    observed = replace(observed, exception_observed=True)
                 finally:
-                    record.speech_owned = self.speech.owns_interaction(request.request_id, request)
+                    try:
+                        record.speech_owned = self.speech.owns_interaction(request.request_id, request)
+                    finally:
+                        self._speech_delivery = observed
+            else:
+                self._speech_delivery = observed
             record.speech_sent = True
         if record.final_ack and record.ui_done and record.speech_sent:
             record.final = None  # Speech owns text; only body-free lifecycle facts remain here
