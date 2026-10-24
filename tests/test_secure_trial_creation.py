@@ -87,7 +87,7 @@ def test_closed_source_refuses_before_privacy_and_fresh_creation(tmp_path,monkey
 
 def test_synthetic_user_mismatch_and_other_destination_refused(tmp_path,monkeypatch):
     paths,_=fixture(tmp_path,monkeypatch)
-    monkeypatch.setattr(emergency_files,'WindowsPrivacy',lambda:SimpleNamespace(sid='S-1-5-21-9'))
+    monkeypatch.setattr(emergency_files,'WindowsPrivacy',lambda **_:SimpleNamespace(sid='S-1-5-21-9'))
     with pytest.raises(ResponsesTransportError):
         with paths._initialization_directories():pytest.fail('user mismatch')
     monkeypatch.setattr(emergency_files,'WindowsPrivacy',privacy_for_root(tmp_path))

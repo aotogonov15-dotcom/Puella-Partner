@@ -13,10 +13,10 @@ import subprocess
 import sys
 
 REPO = Path(r"C:\onseiAi\Puella-Partner")
-OUT = REPO / "outputs/send-recovery-real-run-03"
+OUT = REPO / "outputs/send-recovery-real-run-04"
 HEAD = "<NEW_EXECUTION_APPROVAL_HEAD>"
-TRIAL = "af1430b4f7194f9d9260395f86ab36d1"
-ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response03")
+TRIAL = "5c588a2e3d454e999bd206044c934abf"
+ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response04")
 AUTHORITY = Path(r"C:\onseiAi\PuellaPartner-Trial-Authority")
 SOURCE = REPO / "app/smoke/scoped_activation.py"
 PROGRESS = None
@@ -69,9 +69,24 @@ def main():
     directory_facts = json.loads((OUT / "directory-verification.json").read_text())
     if directory_facts["state"] != "PRIVATE_EVIDENCE_DIRECTORY_VERIFIED":
         raise ValueError("private directory not verified")
-    privacy = WindowsPrivacy()
+    privacy = WindowsPrivacy(strict_release=True)
     privacy.check(OUT, directory=True)
     PROGRESS.enter(Phase.METADATA)
+    management_raw = (OUT / "current-user-management-confirmation.json").read_bytes()
+    management_current = json.loads(management_raw)
+    flags = {"exact_project_key", "key_active_responses_permission", "exact_gpt_5_mini_eligible", "windows_hkcu_project_unchanged"}
+    if (type(management_current) is not dict
+            or set(management_current) != flags | {"trial", "source", "checked_at_utc"}
+            or management_current["trial"] != TRIAL
+            or management_current["source"] != "direct-human-confirmation-in-this-chat"
+            or any(management_current[key] is not True for key in flags)
+            or type(management_current["checked_at_utc"]) is not str):
+        raise ValueError("current management confirmation required")
+    checked = datetime.fromisoformat(management_current["checked_at_utc"].replace("Z", "+00:00"))
+    if (checked.utcoffset() != timedelta(0)
+            or checked.isoformat(timespec="seconds").replace("+00:00", "Z") != management_current["checked_at_utc"]):
+        raise ValueError("exact UTC management confirmation required")
+    privacy.check(OUT / "current-user-management-confirmation.json")
     meta_path = REPO / "outputs/normal-gui-first-real-20261023-01/trusted-identity.local.json"
     meta_raw = meta_path.read_bytes()
     if sha256(meta_raw).hexdigest().upper() != "F594418CDF8808135524DDC05C5BBFA0349F2BD7EC11BA970F46B504331BBFF5":
@@ -115,7 +130,7 @@ def main():
     instructions = CharacterProfile(**TrialPaths.character()).build_instructions()
     if len(LONG_TEXT) != 50000 or sha256(instructions.encode()).hexdigest() != "a925b628862460b82808e5b64ce637c6e5ce94692e14bc9e32d5c6920ac59fa8":
         raise ValueError("synthetic character mismatch")
-    hashes = {}
+    hashes = {"current-user-management-confirmation.json": sha256(management_raw).hexdigest()}
     registry = AUTHORITY / "registry.sqlite3"
     if any(Path(str(registry)+suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
         raise ValueError("registry sidecar present")
@@ -144,6 +159,9 @@ def main():
     if offline_pin.candidate.project_id != meta["credentials"]["project_id"]:
         raise ValueError("candidate identity mismatch")
     window = PROGRESS.capture_window(lambda: datetime.now(timezone.utc), CAPACITY.expires_at)
+    start = datetime.fromisoformat(window.not_before.replace("Z", "+00:00"))
+    if not timedelta(0) <= start - checked <= timedelta(hours=24):
+        raise ValueError("current management confirmation outside approved freshness interval")
     wire = ResponsesWirePlan(4096, 60.0)
     scope = ScopedTrialConditions(trial_id=TRIAL, root=str(ROOT), authorization_id="candidate:" + TRIAL,
         instructions_sha256=sha256(instructions.encode()).hexdigest(),
@@ -188,7 +206,7 @@ def main():
     launcher = artifact_sources["launch_new_gui_trial.ps1.in"]
     hashes["launch_phase.ps1"] = publish("launch_phase.ps1", launcher)
 
-    hashes["user-management-attestation.json"] = publish("user-management-attestation.json", dict(source="direct-human-confirmation-in-this-chat",statement="all-four-requested-current-official-Platform-checks-confirmed",checked_at_utc=None,recorded_at_utc=datetime.now(timezone.utc).isoformat(),exact_project_key=True,key_active_responses_permission=True,exact_gpt_5_mini_eligible=True,windows_hkcu_project_unchanged=True,agent_browser_reobserved=False,old_proofs_used_for_identity_provenance=True))
+    hashes["user-management-attestation.json"] = publish("user-management-attestation.json", dict(**management_current,statement="all-four-requested-current-official-Platform-checks-confirmed",recorded_at_utc=datetime.now(timezone.utc).isoformat(),agent_browser_reobserved=False,old_proofs_used_for_identity_provenance=True))
     manifest=dict(kind="COMPLETE_PIN_NONEXECUTING_REVIEW_REQUIRED",head=HEAD,trial=TRIAL,root=str(ROOT),not_before=scope.not_before,expires_at=scope.expires_at,source_sha256=sha256(base).hexdigest(),files=hashes,credential_reads=0,source_applied=False,initialized=False,issued=False,api_sends=0,observer_sha256=sha256(artifact_sources["normal_gui_send_observer.py"]).hexdigest(),artifact_source_sha256={name:sha256(raw).hexdigest() for name,raw in artifact_sources.items()},conservative_planning_cost_usd=0.108192)
     publish("review-manifest.private.json",manifest)
     for file in OUT.iterdir():
@@ -197,6 +215,8 @@ def main():
         raise ValueError("source changed during preparation")
     if any((REPO / "scripts" / name).read_bytes() != raw for name,raw in artifact_sources.items()):
         raise ValueError("artifact source changed during preparation")
+    if (OUT / "current-user-management-confirmation.json").read_bytes() != management_raw:
+        raise ValueError("current management confirmation changed")
     PROGRESS.enter(Phase.FINISHED)
     print(json.dumps(dict(state=manifest["kind"],all_artifact_private_acls_verified=True,complete_pin=True,two_constants_only=True,operations=["initialize","issue","resume"],same_window=True,not_before=scope.not_before,expires_at=scope.expires_at,credential_reads=0,source_applied=False,initialized=False,issued=False,api_sends=0)),flush=True)
     return 0

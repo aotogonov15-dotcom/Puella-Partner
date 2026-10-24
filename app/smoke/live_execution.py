@@ -103,7 +103,7 @@ class PreparedRealTrialPaths(TrialPaths):
         scope = require_scoped_paths(self)
         if getattr(self, "_private_creation", None) is not None or self.root.exists():
             _deny()
-        privacy = WindowsPrivacy()
+        privacy = WindowsPrivacy(strict_release=True)
         if privacy.sid != scope.windows_user_identity:
             _deny()
         try:

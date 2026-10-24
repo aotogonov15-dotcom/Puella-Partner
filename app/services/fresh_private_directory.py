@@ -65,6 +65,15 @@ def _free(kernel, pointer):
             _hold_unknown()
 
 
+def _close(kernel, handle):
+    try:
+        closed = kernel.CloseHandle(handle)
+    except BaseException:
+        _hold_unknown()
+    if not closed:
+        _hold_unknown()  # Same frame, no second CloseHandle.
+
+
 def _facts(kernel, handle, expected):
     attrs, identity, standard = AttributeTag(), FileId(), FileStandard()
     for kind, value in ((9, attrs), (18, identity), (1, standard)):
@@ -186,9 +195,4 @@ def fresh_directory(privacy, value):
     finally:
         _free(kernel, descriptor)
         for handle in reversed(handles):
-            try:
-                closed = kernel.CloseHandle(handle)
-            except BaseException:
-                _hold_unknown()
-            if not closed:
-                _hold_unknown()  # Same frame, no second CloseHandle.
+            _close(kernel, handle)

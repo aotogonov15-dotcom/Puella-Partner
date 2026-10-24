@@ -94,42 +94,70 @@ def check_private_dacl(sid, text, *, directory):
 class WindowsPrivacy:
     """Create with a protected DACL; never repair an existing directory's ACL."""
 
-    def __init__(self):
+    def __init__(self, *, strict_release=False):
+        self._strict_release = strict_release is True
         if os.name != "nt":
             raise OSError("Windows privacy required")
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
         self.a = ctypes.WinDLL("advapi32", use_last_error=True)
         self.k.GetCurrentProcess.restype = w.HANDLE
         self.k.LocalFree.argtypes = [w.HLOCAL]
+        if self._strict_release:
+            self.k.LocalFree.restype = w.HLOCAL
         self.k.CloseHandle.argtypes = [w.HANDLE]
         self.a.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
         self.a.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)]
         self.a.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
         token = w.HANDLE()
-        if not self.a.OpenProcessToken(self.k.GetCurrentProcess(), 8, ctypes.byref(token)):
+        if not self._owned_native(self.a.OpenProcessToken, self.k.GetCurrentProcess(), 8, ctypes.byref(token)):
+            if self._strict_release and token:
+                self._close(token)
             raise OSError("token unavailable")
         try:
             size = w.DWORD()
-            self.a.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            self._owned_native(self.a.GetTokenInformation, token, 1, None, 0, ctypes.byref(size))
             buf = ctypes.create_string_buffer(size.value)
-            if not self.a.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
+            if not self._owned_native(self.a.GetTokenInformation, token, 1, buf, size, ctypes.byref(size)):
                 raise OSError("token user unavailable")
             sid = ctypes.cast(buf, ctypes.POINTER(w.LPVOID))[0]
             text = w.LPWSTR()
-            if not self.a.ConvertSidToStringSidW(sid, ctypes.byref(text)):
-                raise OSError("user identity unavailable")
+            converted = self._owned_native(self.a.ConvertSidToStringSidW, sid, ctypes.byref(text))
             try:
+                if not converted:
+                    raise OSError("user identity unavailable")
                 self.sid = text.value
             finally:
-                self.k.LocalFree(text)
+                if converted or self._strict_release:
+                    self._free(text)
         finally:
-            self.k.CloseHandle(token)
+            self._close(token)
         self.a.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [w.LPCWSTR, w.DWORD,
             ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD)]
         self.a.GetNamedSecurityInfoW.argtypes = [w.LPWSTR, ctypes.c_int, w.DWORD, w.LPVOID,
             w.LPVOID, w.LPVOID, w.LPVOID, ctypes.POINTER(w.LPVOID)]
         self.a.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [w.LPVOID, w.DWORD,
             w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.POINTER(w.DWORD)]
+
+    def _owned_native(self, operation, *arguments):
+        try:
+            return operation(*arguments)
+        except BaseException:
+            if self._strict_release:
+                from app.services.fresh_private_directory import _hold_unknown
+                _hold_unknown()  # Caller retains input/output buffers and owner.
+            raise
+
+    def _free(self, pointer):
+        if self._strict_release:
+            from app.services.fresh_private_directory import _free
+            return _free(self.k, pointer)
+        return self.k.LocalFree(pointer)
+
+    def _close(self, handle):
+        if self._strict_release:
+            from app.services.fresh_private_directory import _close
+            return _close(self.k, handle)
+        return self.k.CloseHandle(handle)
 
     def check(self, path, *, directory=False):
         native = Path(_native_path(path))
@@ -138,18 +166,20 @@ class WindowsPrivacy:
         if info.st_nlink != 1 or (directory != native.is_dir()):
             raise OSError("ambiguous private object")
         sd = w.LPVOID()
-        if self.a.GetNamedSecurityInfoW(_native_path(path), 1, 4, None, None, None, None, ctypes.byref(sd)):
+        if self._owned_native(self.a.GetNamedSecurityInfoW, _native_path(path), 1, 4, None, None, None, None, ctypes.byref(sd)):
+            if self._strict_release:
+                self._free(sd)
             raise OSError("ACL unreadable")
         value = w.LPWSTR()
         try:
-            if not self.a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, ctypes.byref(value), None):
+            if not self._owned_native(self.a.ConvertSecurityDescriptorToStringSecurityDescriptorW, sd, 1, 4, ctypes.byref(value), None):
                 raise OSError("ACL unavailable")
             text = value.value
             self._check_dacl(text, directory=directory)
         finally:
             if value:
-                self.k.LocalFree(value)
-            self.k.LocalFree(sd)
+                self._free(value)
+            self._free(sd)
 
     def _check_dacl(self, text, *, directory):
         # Only current user and SYSTEM; no broad inherited/unknown ACEs.
@@ -165,6 +195,8 @@ class WindowsPrivacy:
         return fresh_directory(self, path)
 
     def directory(self, path):
+        if self._strict_release:
+            raise OSError("exclusive private creation required")
         native = Path(_native_path(path))
         _reject_reparse_components(native)
         if not native.exists():

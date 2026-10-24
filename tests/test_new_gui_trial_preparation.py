@@ -25,7 +25,7 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     with sqlite3.connect(authority/'registry.sqlite3') as db:
         db.execute('CREATE TABLE trials(trial_id TEXT PRIMARY KEY,root TEXT UNIQUE,preparation TEXT)')
         if failure == 'registered':
-            db.execute('INSERT INTO trials VALUES(?,?,?)', ('af1430b4f7194f9d9260395f86ab36d1', 'synthetic-other', '{}'))
+            db.execute('INSERT INTO trials VALUES(?,?,?)', ('5c588a2e3d454e999bd206044c934abf', 'synthetic-other', '{}'))
     (repo/'app/smoke').mkdir(parents=True)
     base = (REPO/'app/smoke/scoped_activation.py').read_bytes()
     (repo/'app/smoke/scoped_activation.py').write_bytes(base)
@@ -33,6 +33,19 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps(dict(source_sha256=sha256(base).hexdigest())))
     (out/'directory-verification.json').write_text('{"state":"PRIVATE_EVIDENCE_DIRECTORY_VERIFIED"}')
+    management=dict(trial='5c588a2e3d454e999bd206044c934abf',source='direct-human-confirmation-in-this-chat',
+        checked_at_utc='2026-10-24T00:00:00Z',exact_project_key=True,key_active_responses_permission=True,
+        exact_gpt_5_mini_eligible=True,windows_hkcu_project_unchanged=True)
+    management_path=out/'current-user-management-confirmation.json'
+    if failure=='management-trial':management['trial']='0'*32
+    if failure=='management-false':management['key_active_responses_permission']=False
+    if failure=='management-time':management['checked_at_utc']='invalid'
+    if failure=='management-naive':management['checked_at_utc']='2026-10-24T00:00:00'
+    if failure=='management-null':management['checked_at_utc']=None
+    if failure=='management-future':management['checked_at_utc']='2026-10-25T00:00:00Z'
+    if failure=='management-stale':management['checked_at_utc']='2026-10-22T00:00:00Z'
+    if failure=='management-field':management.pop('exact_project_key')
+    if failure!='management-missing':management_path.write_text(json.dumps(management))
     meta = dict(windows_user_identity=sid,
         credentials=dict(project_id='proj_SYNTHETIC_PIN_CORRECTION',key_selection_id='synthetic-key'),
         credential_sha256=sha256(value.encode()).hexdigest() if value is not None else 'e'*64)
@@ -76,6 +89,7 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     privacy_checks=[]
     class Privacy:
         sid=meta['windows_user_identity']
+        def __init__(self,*,strict_release): assert strict_release is True
         def check(self,path,**kwargs): privacy_checks.append(path)
     monkeypatch.setattr(emergency_files,'WindowsPrivacy',Privacy)
     from app.smoke import paths, live_admission
@@ -85,6 +99,7 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     monkeypatch.setattr(live_admission,'AdmissionClock',lambda:real_clock(wall=lambda:now.timestamp()))
     clock_calls=[]
     class Clock:
+        fromisoformat=staticmethod(datetime.fromisoformat)
         @staticmethod
         def now(zone):
             clock_calls.append(True)
@@ -104,16 +119,19 @@ def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-
     return module,out,clock_calls,privacy_checks
 
 
-@pytest.mark.parametrize('failure',['none','registered','candidate','candidate-identity','clock','window-publication'])
+@pytest.mark.parametrize('failure',['none','registered','candidate','candidate-identity','clock','window-publication',
+    'management-missing','management-trial','management-false','management-time','management-naive','management-null',
+    'management-field','management-future','management-stale'])
 def test_complete_helper_with_synthetic_dependencies(tmp_path,monkeypatch,failure):
     module,out,calls,privacy=fixture_helper(tmp_path,monkeypatch,failure)
     if failure!='none':
         with pytest.raises((ValueError,RuntimeError,OSError)):
             module.main()
         facts=module.PROGRESS.failure_facts()
-        expected='NOT_STARTED_CONFIRMED' if failure in {'registered','candidate','candidate-identity'} else 'UNKNOWN'
+        pre_clock=failure in {'registered','candidate','candidate-identity'} or failure.startswith('management-') and failure not in {'management-future','management-stale'}
+        expected='NOT_STARTED_CONFIRMED' if pre_clock else 'STARTED_CONFIRMED' if failure in {'management-future','management-stale'} else 'UNKNOWN'
         assert facts['t0_state']==expected and facts['no_retry']
-        assert len(calls)==(0 if failure in {'registered','candidate','candidate-identity'} else 1)
+        assert len(calls)==(0 if pre_clock else 1)
         if calls:
             with pytest.raises(PreparationDenied):
                 module.PROGRESS.capture_window(lambda:pytest.fail('second clock'), '2026-11-19T00:00:00Z')
@@ -122,6 +140,10 @@ def test_complete_helper_with_synthetic_dependencies(tmp_path,monkeypatch,failur
         manifest=json.loads((out/'review-manifest.private.json').read_text())
         window=json.loads((out/'pin-progress-t0_observed.json').read_text())
         pin=json.loads((out/'complete-pin.private.json').read_text())
+        supplied=json.loads((out/'current-user-management-confirmation.json').read_text())
+        attested=json.loads((out/'user-management-attestation.json').read_text())
+        assert all(attested[k]==v for k,v in supplied.items())
+        assert manifest['files']['current-user-management-confirmation.json']==sha256((out/'current-user-management-confirmation.json').read_bytes()).hexdigest()
         assert len(calls)==2  # T0 once; separate management-record timestamp once.
         assert pin['not_before']==window['not_before']==manifest['not_before']
         assert pin['expires_at']=='2026-10-24T02:00:00Z'

@@ -19,7 +19,7 @@ def privacy_for_root(root):
     identities, lock = {}, Lock()
 
     class SyntheticWindowsPrivacy:
-        def __init__(self):
+        def __init__(self, *, strict_release=False):
             # Deliberately no inheritance/super/original WindowsPrivacy call.
             self.sid = SYNTHETIC_SID
             self.k = ctypes.WinDLL("kernel32", use_last_error=True)

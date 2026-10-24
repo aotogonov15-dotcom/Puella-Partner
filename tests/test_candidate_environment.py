@@ -85,10 +85,11 @@ def test_next_trial_targets_are_consistent_without_reusing_consumed_evidence():
     launcher=(repo/'scripts/launch_new_gui_trial.ps1.in').read_text()
     constants={n.targets[0].id:n.value for n in ast.parse(helper).body
         if isinstance(n,ast.Assign) and isinstance(n.targets[0],ast.Name)}
-    assert ast.literal_eval(constants['TRIAL'])=='af1430b4f7194f9d9260395f86ab36d1'
+    assert ast.literal_eval(constants['TRIAL'])=='5c588a2e3d454e999bd206044c934abf'
     assert ast.literal_eval(constants['HEAD'])=='<NEW_EXECUTION_APPROVAL_HEAD>'
     evidence=ast.literal_eval(constants['OUT'].right)
-    assert evidence=='outputs/send-recovery-real-run-03'
-    assert ast.literal_eval(constants['ROOT'].args[0])==r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response03'
+    assert evidence=='outputs/send-recovery-real-run-04'
+    assert ast.literal_eval(constants['ROOT'].args[0])==r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response04'
     assert evidence in wrapper and evidence in launcher
-    assert all('send-recovery-real-run-02' not in text for text in (helper,wrapper,launcher))
+    assert all(old not in text for old in ('send-recovery-real-run-02','send-recovery-real-run-03')
+               for text in (helper,wrapper,launcher))

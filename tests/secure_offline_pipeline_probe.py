@@ -114,6 +114,9 @@ def run(home, mode):
         original_run,original_audit,canonical=subprocess.run,sys.addaudithook,path_module._canonical_directory
         module,out,clock_calls,_=fixture_helper(home,patch,'none',sid=SYNTHETIC_SID,value=VALUE)
         module.TRIAL='d'*32 if mode=='completed' else 'e'*32
+        confirmation=out/'current-user-management-confirmation.json'
+        management=json.loads(confirmation.read_text(encoding='utf-8'))
+        confirmation.write_text(json.dumps(dict(management,trial=module.TRIAL)),encoding='utf-8')
         assert module.main()==0
         facts.update(helper=1,t0=1)
         assert len(clock_calls)==2  # T0 once; management timestamp is separate.
