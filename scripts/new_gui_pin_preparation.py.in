@@ -13,10 +13,10 @@ import subprocess
 import sys
 
 REPO = Path(r"C:\onseiAi\Puella-Partner")
-OUT = REPO / "outputs/send-recovery-real-run-02"
+OUT = REPO / "outputs/send-recovery-real-run-03"
 HEAD = "<NEW_EXECUTION_APPROVAL_HEAD>"
-TRIAL = "a3cdc7b08abe47c8a083815a6ba72f5e"
-ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response02")
+TRIAL = "af1430b4f7194f9d9260395f86ab36d1"
+ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response03")
 AUTHORITY = Path(r"C:\onseiAi\PuellaPartner-Trial-Authority")
 SOURCE = REPO / "app/smoke/scoped_activation.py"
 PROGRESS = None
@@ -205,8 +205,8 @@ def main():
 if __name__ == "__main__":
     try:
         result=main()
-    except BaseException:
-        facts = PROGRESS.failure_facts() if PROGRESS is not None else dict(state="PIN_PREPARATION_STOPPED", phase="UNKNOWN", t0_state="UNKNOWN", no_retry=True, real_api_authorized=False)
+    except BaseException as error:
+        facts = PROGRESS.failure_facts(error) if PROGRESS is not None else dict(state="PIN_PREPARATION_STOPPED", phase="UNKNOWN", t0_state="UNKNOWN", refusal="UNCLASSIFIED", no_retry=True, real_api_authorized=False)
         sys.stderr.write(json.dumps(facts) + "\n")
         result=2
     raise SystemExit(result)

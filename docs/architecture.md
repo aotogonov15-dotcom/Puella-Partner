@@ -41,6 +41,9 @@ canonical受付・保存・正常AppCloseまでを直接照合する。旧未受
 別trial/root/evidenceの未承認候補と一度だけのT0公開順序を定める。実identity取得は新たな実行承認後だけ、
 登録・発行・source有効化・通信はさらに完全pinの適用前独立レビュー成立後だけに限定する。
 
+[Candidate Reader停止の修正](candidate-reader-failure-correction.md)は、Qt初回importで変更される親PATHを
+Git子へ継承した不整合を修正する。固定Git guardを維持し、消費済みhelper枠を復活させず、次回候補を未承認で準備する。
+
 [起動先設定とタイトル画面](startup-destination-title.md)は既存の永続Startup/UserSettingsを拡張する。
 既定はタイトルON・ホーム。通常起動も同じUI設定を使うが、ConversationStoreは構築しない。
 通常モードのUserSettings write capabilityは二つのUI設定に限り、会話ID記録には既存Store権限を要する。

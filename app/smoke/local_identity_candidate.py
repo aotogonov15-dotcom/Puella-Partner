@@ -95,7 +95,12 @@ def _git(root, *args):
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise CandidateError()
         executable = str(binary)
-    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "PATH") if key in os.environ}
+    # Qt may prepend DLL directories to this process's PATH during import.
+    # Git uses a separate fixed environment, matching the preparation guard;
+    # never forward those additions or change Qt's own process environment.
+    env = (dict(SystemRoot=r"C:\Windows", WINDIR=r"C:\Windows", PATH=r"C:\Windows\System32")
+           if os.name == "nt" else
+           {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "PATH") if key in os.environ})
     return subprocess.run([executable, "-C", str(root), *args], env=env, capture_output=True, timeout=10)
 
 

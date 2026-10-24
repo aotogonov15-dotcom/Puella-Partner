@@ -92,6 +92,14 @@ def main():
                     pass
             else:
                 raise ValueError("unknown probe")
+        elif (mode == "exec" and len(arguments) == 3
+              and arguments[0] == str(guard.bootstrap.parents[1] / "tests/candidate_environment_probe.py")):
+            # This fixed synthetic probe must observe the FIRST PySide import.
+            # Keep the already-installed native/credential/network guard; only
+            # skip prepare_offline(), whose own imports would mask PATH changes.
+            import runpy
+            sys.argv = arguments
+            runpy.run_path(arguments[0], run_name="__main__")
         else:
             guard.prepare_offline()
             if mode == "pytest":

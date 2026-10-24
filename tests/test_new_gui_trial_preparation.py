@@ -25,7 +25,7 @@ def fixture_helper(tmp_path, monkeypatch, failure):
     with sqlite3.connect(authority/'registry.sqlite3') as db:
         db.execute('CREATE TABLE trials(trial_id TEXT PRIMARY KEY,root TEXT UNIQUE,preparation TEXT)')
         if failure == 'registered':
-            db.execute('INSERT INTO trials VALUES(?,?,?)', ('a3cdc7b08abe47c8a083815a6ba72f5e', 'synthetic-other', '{}'))
+            db.execute('INSERT INTO trials VALUES(?,?,?)', ('af1430b4f7194f9d9260395f86ab36d1', 'synthetic-other', '{}'))
     (repo/'app/smoke').mkdir(parents=True)
     base = (REPO/'app/smoke/scoped_activation.py').read_bytes()
     (repo/'app/smoke/scoped_activation.py').write_bytes(base)

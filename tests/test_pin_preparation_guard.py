@@ -47,6 +47,22 @@ def test_git_write_extra_argument_and_other_target_refused(policy, tail):
             policy("subprocess.Popen", (None, argv, None, policy.git_environment()))
 
 
+def test_git_environment_refusal_has_only_fixed_diagnostic(policy):
+    records,publish=memory_publisher()
+    progress=PreparationProgress(publish)
+    progress.enter(Phase.CANDIDATE)
+    env=policy.git_environment()
+    env['PATH']='synthetic-secret-never-published;'+env['PATH']
+    with pytest.raises(PreparationDenied) as caught:
+        policy('subprocess.Popen',(None,[GIT,'-C',policy.repo,'rev-parse','--show-toplevel'],None,env))
+    facts=progress.failure_facts(caught.value)
+    assert facts['refusal']=='GIT_ENVIRONMENT_MISMATCH'
+    assert facts['t0_state']=='NOT_STARTED_CONFIRMED' and facts['no_retry']
+    assert 'synthetic-secret-never-published' not in json.dumps(facts)
+    assert set(vars(caught.value))=={'git_environment_mismatch'}
+    assert progress.failure_facts(ValueError('synthetic-secret-never-published'))['refusal']=='UNCLASSIFIED'
+
+
 @pytest.mark.parametrize("change", ["executable", "repo", "cwd", "inherited-env", "extra-env", "path", "shell-suffix"])
 def test_spawn_identity_and_environment_are_exact(policy, change):
     executable, argv, cwd, env = GIT, [GIT, "-C", policy.repo, "rev-parse", "HEAD"], None, policy.git_environment()

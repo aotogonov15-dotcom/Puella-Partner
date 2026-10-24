@@ -1,5 +1,8 @@
 # 通常GUI初回実LLM — 新trialの一括承認案
 
+後続のa3 trial実helperはCANDIDATE_READERで停止し、T0未開始・helper1回消費済みとなった。
+この対象への実行承認は再利用しない。[原因修正と次回候補](candidate-reader-failure-correction.md)を参照。
+
 2026-10-24 JST。Stage Cを継続する。これはオフライン準備の報告と承認案であり、実行承認ではない。
 開始HEADは`b639a9840ce7e0edc8ef99ea92419950187a071f`、branchは
 `codex/current-v2-bounded-real-llm-prep`。**実行対象HEADは本書を含む最終local commitのSHAを

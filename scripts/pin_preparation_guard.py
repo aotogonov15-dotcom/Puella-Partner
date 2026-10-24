@@ -19,8 +19,10 @@ GIT_READS = (
 
 
 class PreparationDenied(RuntimeError):
-    def __init__(self):
+    def __init__(self, *, git_environment_mismatch=False):
         super().__init__("Pin preparation boundary refused.")
+        # Fixed boolean only; never retain argv, paths, environment or values.
+        self.git_environment_mismatch = git_environment_mismatch is True
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +66,9 @@ class PreparationAudit:
     def __call__(self, event, args):
         if event == "subprocess.Popen":
             if not self.allows_git(args):
-                raise PreparationDenied()
+                raise PreparationDenied(git_environment_mismatch=(
+                    type(args) is tuple and len(args) == 4
+                    and type(args[3]) is dict and args[3] != self.git_environment()))
             return
         if event.startswith("winreg.") or event in {
                 "socket.connect", "socket.connect_ex", "socket.getaddrinfo", "socket.sendto",
@@ -171,7 +175,10 @@ class PreparationProgress:
         self._window_observed = True
         return window
 
-    def failure_facts(self):
+    def failure_facts(self, error=None):
         return dict(state="PIN_PREPARATION_STOPPED", phase=self.phase.value if self.phase else "UNKNOWN",
                     t0_state=self.t0_state.value, observation_only=True,
+                    refusal=("GIT_ENVIRONMENT_MISMATCH" if type(error) is PreparationDenied
+                             and error.git_environment_mismatch else
+                             "BOUNDARY_REFUSED" if type(error) is PreparationDenied else "UNCLASSIFIED"),
                     no_retry=True, real_api_authorized=False)
