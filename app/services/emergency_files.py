@@ -82,6 +82,15 @@ def encode(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def check_private_dacl(sid, text, *, directory):
+    aces = re.findall(r"\(([^()]*)\)", text)
+    flags = "OICI" if directory else "ID"
+    expected = {f"A;{flags};FA;;;{sid}", f"A;{flags};FA;;;SY"}
+    if (len(aces) != 2 or set(aces) != expected
+            or text.split("(", 1)[0] not in (("D:P",) if directory else ("D:", "D:AI"))):
+        raise OSError("private ACL mismatch")
+
+
 class WindowsPrivacy:
     """Create with a protected DACL; never repair an existing directory's ACL."""
 
@@ -136,17 +145,24 @@ class WindowsPrivacy:
             if not self.a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, ctypes.byref(value), None):
                 raise OSError("ACL unavailable")
             text = value.value
-            # Only current user and SYSTEM; no broad inherited/unknown ACEs.
-            aces = re.findall(r"\(([^()]*)\)", text)
-            flags = "OICI" if directory else "ID"
-            expected = {f"A;{flags};FA;;;{self.sid}", f"A;{flags};FA;;;SY"}
-            if (len(aces) != 2 or set(aces) != expected
-                    or text.split("(", 1)[0] not in (("D:P",) if directory else ("D:", "D:AI"))):
-                raise OSError("private ACL mismatch")
+            self._check_dacl(text, directory=directory)
         finally:
             if value:
                 self.k.LocalFree(value)
             self.k.LocalFree(sd)
+
+    def _check_dacl(self, text, *, directory):
+        # Only current user and SYSTEM; no broad inherited/unknown ACEs.
+        check_private_dacl(self.sid, text, directory=directory)
+
+    def fresh_directory(self, path):
+        """Exclusive private creation; keep its path pinned through the block.
+
+        Unlike directory(), this never adopts an existing object. No ACL repair.
+        Native creation and handle custody are entered only by the caller.
+        """
+        from app.services.fresh_private_directory import fresh_directory
+        return fresh_directory(self, path)
 
     def directory(self, path):
         native = Path(_native_path(path))

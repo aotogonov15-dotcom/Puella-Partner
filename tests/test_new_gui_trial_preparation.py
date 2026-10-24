@@ -18,7 +18,7 @@ from test_pin_preparation_guard import candidate_fixture
 REPO = Path(__file__).resolve().parents[1]
 
 
-def fixture_helper(tmp_path, monkeypatch, failure):
+def fixture_helper(tmp_path, monkeypatch, failure, *, sid='S-1-5-21-111-222-333-1001', value=None):
     repo, out, authority = tmp_path/'repo', tmp_path/'repo/outputs/evidence', tmp_path/'authority'
     out.mkdir(parents=True)
     authority.mkdir()
@@ -33,9 +33,9 @@ def fixture_helper(tmp_path, monkeypatch, failure):
     manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps(dict(source_sha256=sha256(base).hexdigest())))
     (out/'directory-verification.json').write_text('{"state":"PRIVATE_EVIDENCE_DIRECTORY_VERIFIED"}')
-    meta = dict(windows_user_identity='S-1-5-21-111-222-333-1001',
+    meta = dict(windows_user_identity=sid,
         credentials=dict(project_id='proj_SYNTHETIC_PIN_CORRECTION',key_selection_id='synthetic-key'),
-        credential_sha256='e'*64)
+        credential_sha256=sha256(value.encode()).hexdigest() if value is not None else 'e'*64)
     raw = json.dumps(meta).encode()
     meta_path = repo/'outputs/normal-gui-first-real-20261023-01/trusted-identity.local.json'
     meta_path.parent.mkdir(parents=True)

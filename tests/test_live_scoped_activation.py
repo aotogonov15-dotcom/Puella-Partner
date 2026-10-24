@@ -456,11 +456,13 @@ def test_candidate_reader_keeps_git_checks_in_isolated_parent_and_child_environm
     path.write_bytes(local._bytes(candidate.record()))
     windir = os.environ["SystemRoot"]
     monkeypatch.setattr(os, "environ", {"SystemRoot": windir, "PATH": str(Path(windir) / "System32")})
+    parent_environment = dict(os.environ)
     calls = []
     def invoke(command, **options):
         assert command[0] == str(Path("C:/Program Files/Git/cmd/git.exe"))
         assert command[1:3] == ["-C", str(tmp_path)]
-        assert options == dict(env=dict(os.environ), capture_output=True, timeout=10)
+        assert options == dict(env={"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows",
+                                   "PATH": r"C:\Windows\System32"}, capture_output=True, timeout=10)
         calls.append(command[3:])
         answers = {
             ("rev-parse", "--show-toplevel"): (0, str(tmp_path).encode()),
@@ -471,6 +473,7 @@ def test_candidate_reader_keeps_git_checks_in_isolated_parent_and_child_environm
         return SimpleNamespace(returncode=code, stdout=output)
     monkeypatch.setattr(subprocess, "run", invoke)
     assert local.read_candidate(tmp_path) == candidate
+    assert dict(os.environ) == parent_environment
     assert len(calls) == 3  # No Git check skipped by the isolated environment.
 
 

@@ -7,7 +7,7 @@ No CLI live flag or new execution owner lives here.
 """
 
 from contextvars import ContextVar
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -71,6 +71,9 @@ class PreparedRealAuthority(OfflineAuthority):
     """
     kind = REAL_LEDGER_KIND
 
+    def _create_directory(self):
+        self.paths._create_private_directory(self.directory)
+
     def begin(self):
         _require_real_issuance("initialize")
         from app.smoke.scoped_activation import require_scoped_paths
@@ -92,6 +95,39 @@ class PreparedRealAuthority(OfflineAuthority):
 
 class PreparedRealTrialPaths(TrialPaths):
     """Scoped source composition only; initialize is sealed before any writes."""
+    @contextmanager
+    def _initialization_directories(self):
+        _require_real_issuance("initialize")
+        from app.smoke.scoped_activation import require_scoped_paths
+        from app.services.emergency_files import WindowsPrivacy
+        scope = require_scoped_paths(self)
+        if getattr(self, "_private_creation", None) is not None or self.root.exists():
+            _deny()
+        privacy = WindowsPrivacy()
+        if privacy.sid != scope.windows_user_identity:
+            _deny()
+        try:
+            with ExitStack() as stack:
+                self._private_creation = privacy, stack
+                yield
+        finally:
+            self._private_creation = None
+
+    def _create_private_directory(self, path):
+        _require_real_issuance("initialize")
+        from app.smoke.paths import check_path, _canonical_directory
+        custody = getattr(self, "_private_creation", None)
+        if custody is None or path not in (self.root, self.authority().directory):
+            _deny()
+        check_path(path)
+        if _canonical_directory(path) != path:
+            _deny()
+        privacy, stack = custody
+        stack.enter_context(privacy.fresh_directory(path))
+
+    def _create_root(self):
+        self._create_private_directory(self.root)
+
     def _protected_user_directories(self):
         # Worker/cache environment may already be isolated. Always protect the
         # OS user directories, never those cache aliases or a CLI/env override.

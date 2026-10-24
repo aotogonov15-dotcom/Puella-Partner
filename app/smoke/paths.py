@@ -133,6 +133,9 @@ def _canonical_directory(path: Path) -> Path:
 class SmokePaths:
     MARKER = ".puella-isolated-smoke.json"
 
+    def _create_root(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+
     def _protected_user_directories(self):
         return Path.home(), os.environ.get("LOCALAPPDATA")
 
@@ -205,7 +208,7 @@ class SmokePaths:
             if identity is not None and self.identity != identity:
                 raise IsolationError("explicit identity mismatch")
             return self
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._create_root()
         check_path(self.root)
         for path in (self.characters, self.voices, self.assets, self.wav, self.temp,
                      self.cwd, self.logs, self.cache):

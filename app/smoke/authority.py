@@ -32,6 +32,9 @@ def identity(path):
 class OfflineAuthority:
     kind = KIND
 
+    def _create_directory(self):
+        self.directory.mkdir()
+
     def __init__(self, paths):
         self.paths = paths
         self.directory = AUTHORITY_ROOT / paths.identity
@@ -113,7 +116,7 @@ class OfflineAuthority:
         with self.registry() as connection:
             if connection.execute("SELECT 1 FROM trials WHERE trial_id=? OR root=?", (p.identity, str(p.root))).fetchone():
                 raise IsolationError("offline trial already issued; never reinitialize")
-            self.directory.mkdir()
+            self._create_directory()
             RequestBudget._publish(self.preparing, preparation)
             connection.execute("INSERT INTO trials VALUES (?,?,?)",
                                (p.identity, str(p.root), RequestBudget._bytes(preparation).decode()))

@@ -9,7 +9,7 @@ import sqlite3
 from threading import Lock
 from io import BytesIO
 import wave
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK
@@ -60,6 +60,13 @@ class TrialPaths(SmokePaths):
                     detailed_prompt=LONG_TEXT)
 
     def initialize(self):
+        with self._initialization_directories():
+            return self._initialize_fresh()
+
+    def _initialization_directories(self):
+        return nullcontext()
+
+    def _initialize_fresh(self):
         from app.smoke.authority import identity
         import subprocess
         import sys

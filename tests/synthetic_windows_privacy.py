@@ -1,6 +1,7 @@
 """Native SID/ACLを使わない、exact test root専用のprivacy substitute。"""
 
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
 import os
 from pathlib import Path
@@ -50,5 +51,17 @@ def privacy_for_root(root):
             path = self._path(path)
             Path(_native_path(path)).mkdir(exist_ok=True)
             self.check(path, directory=True)
+
+        @contextmanager
+        def fresh_directory(self, path):
+            # Model exclusive creation/identity only, never claim Windows DACL
+            # equivalence or native ancestor locks from this substitute.
+            path = self._path(path)
+            Path(_native_path(path)).mkdir()  # Existing/concurrent object refuses.
+            self.check(path, directory=True)
+            try:
+                yield path
+            finally:
+                self.check(path, directory=True)
 
     return SyntheticWindowsPrivacy
