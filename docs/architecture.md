@@ -72,6 +72,10 @@ panel描画も既存世代/Navigation effectを検証し、同期再入後の旧
 本文なし件数へ限定するが、既存private診断・非同期owner・Fake-only admissionは維持する。
 実TTS実行READYやreal workerの許可を与えるものではない。
 
+[実TTS実行契約案](real-tts-execution-contract.md)は、既存TtsService/Session/WAV/終了ownerを維持した
+real admission・固定entry・exact process tree帰還の変更案と承認境界を具体化する。
+Proposedの設計文書であり、現行Fake-only契約の変更や実workerの実行承認ではない。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
