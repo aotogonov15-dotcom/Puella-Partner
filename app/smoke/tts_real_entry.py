@@ -28,12 +28,16 @@ class RealTtsLaunch:
     """Offline immutable candidate, never an execution capability."""
     plan_bytes: bytes
 
+    def __post_init__(self):
+        if type(self.plan_bytes) is not bytes:raise ValueError('immutable canonical pin required')
+
     def admitted(self):
         if _APPROVED_REAL_PIN is None or self.plan_bytes != _APPROVED_REAL_PIN:
             return False
         try:
             plan=json.loads(self.plan_bytes)
-            validate_plan(plan,now=datetime.now(timezone.utc))
+            if canonical(plan)!=self.plan_bytes:return False
+            validate_plan(plan,now=datetime.now(timezone.utc),verify_files=False)
             return datetime.now(timezone.utc)<datetime.strptime(plan['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
         except Exception:
             return False
@@ -56,13 +60,29 @@ class RealTtsLaunch:
         expires=datetime.strptime(json.loads(self.plan_bytes)['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
         return max(0,(expires-datetime.now(timezone.utc)).total_seconds())
 
+    def verification_scope(self, cancelled):
+        """Entered only on the existing native creator thread, never the GUI."""
+        from contextlib import contextmanager
+        @contextmanager
+        def held():
+            if not self.admitted():raise RealTtsNotAuthorized()
+            from app.smoke.tts_entry_assets import retain_inventory, asset_inventory
+            from app.smoke.tts_entry_policy import retain_scratch
+            plan=json.loads(self.plan_bytes)
+            with retain_inventory(plan,cancelled=cancelled,require_active=True):
+                asset_inventory(plan,cancelled=cancelled)
+                with retain_scratch(plan):
+                    if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
+                    yield
+        return held()
 
-def validate_plan(plan, *, now):
+
+def validate_plan(plan, *, now, verify_files=True):
     """Validate a supplied offline candidate; never grants launch authority."""
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
               "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
-    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 2:
+    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 3:
         raise ValueError("real TTS candidate schema mismatch")
     if plan["scope"] != "real-tts-first" or not re.fullmatch(r"[0-9a-f]{40}",plan["commit"]):
         raise ValueError("candidate target mismatch")
@@ -71,17 +91,12 @@ def validate_plan(plan, *, now):
                  for k in ("started_utc","expires_utc"))
     if now.tzinfo is None or not start <= now < end or not 0 < (end-start).total_seconds() <= 3600:
         raise ValueError("candidate window unavailable")
-    from app.smoke.paths import normalized_absolute
-    root=normalized_absolute(plan['root']); evidence=normalized_absolute(plan['evidence'])
+    from app.smoke.tts_source_pin import lexical_path
+    root=lexical_path(plan['root']); evidence=lexical_path(plan['evidence'])
     if not root.is_absolute() or not evidence.is_absolute() or root==evidence:
         raise ValueError("candidate roots invalid")
     for key in ("interpreter","entry","cwd","pin","repo","upstream","site_packages"):
-        from app.smoke.paths import normalized_absolute
-        if key in {'interpreter','entry'}:
-            from app.smoke.stage_b_dependencies import dependency_path
-            dependency_path(plan[key])
-        else:
-            normalized_absolute(plan[key])
+        lexical_path(plan[key])
     if Path(plan['entry'])!=Path(plan['repo'])/'app/smoke/worker_bootstrap.py':
         raise ValueError('fixed real entry required')
     if (Path(plan['pin'])!=root/'real-tts-pin.json' or Path(plan["cwd"]) != root/"worker"
@@ -99,12 +114,13 @@ def validate_plan(plan, *, now):
     paths={"HOME","USERPROFILE","TEMP","TMP","HF_HOME","TORCH_HOME","NUMBA_CACHE_DIR"}
     if type(env) is not dict or set(env) != set(required)|paths|{"SystemRoot","WINDIR","PATH"}:
         raise ValueError("candidate environment mismatch")
-    if any(env.get(k)!=v for k,v in required.items()) or any(not normalized_absolute(env[k]).is_relative_to(root) for k in paths):
+    if any(env.get(k)!=v for k,v in required.items()) or any(not lexical_path(env[k]).is_relative_to(root) for k in paths):
         raise ValueError("candidate isolation mismatch")
     layout=dict(HOME='home',USERPROFILE='home',TEMP='tmp',TMP='tmp',HF_HOME='cache/hf',
                 TORCH_HOME='cache/torch',NUMBA_CACHE_DIR='cache/numba')
     if any(Path(env[k])!=root/v for k,v in layout.items()):
         raise ValueError('dedicated cache layout mismatch')
+    for key in ('SystemRoot','WINDIR'):lexical_path(env[key],min_parts=2)
     expected_timeouts={"start":10000,"preload":600000,"claim":600000,"prepare":600000,"generate":600000,"shutdown":2000,"kill":1000,"cleanup":10000,"drain":2000}
     if plan["timeouts"] != expected_timeouts or any(type(v) is not int for v in plan['timeouts'].values()): raise ValueError("candidate timeouts mismatch")
     if type(plan["voice"]) is not dict or set(plan["voice"]) != {"reference","settings","lora"} or plan["voice"]["lora"] is not None:
@@ -115,26 +131,33 @@ def validate_plan(plan, *, now):
     if type(files) is not list or not files: raise ValueError("candidate file pins missing")
     roles=set(); seen=set()
     for item in files:
-        if type(item) is not dict or set(item)!={"role","path","size","sha256"}: raise ValueError("candidate file pin malformed")
-        from app.smoke.stage_b_dependencies import dependency_path
-        path=dependency_path(item['path'])
-        if not path.is_absolute() or path in seen or type(item["size"]) is not int or item["size"]<0:
+        if type(item) is not dict or set(item)!={"role","path","size","sha256","kind"}: raise ValueError("candidate file pin malformed")
+        path=lexical_path(item['path'])
+        if path==Path(plan['pin']) or path in seen or type(item["size"]) is not int or item["size"]<0:
             raise ValueError("candidate file pin ambiguous")
         allowed_roles={'interpreter','entry','source','dependency','dll','base','codec','tokenizer','hub_ref','sony','reference','notice'}
         if item['role'] not in allowed_roles or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
             raise ValueError('candidate file pin malformed')
+        target=Path(plan['repo'])/'app/smoke/tts_real_entry.py'
+        if item['kind'] != ('seal' if path==target else 'raw') or path==target and item['role']!='source':
+            raise ValueError('fixed source normalization required')
         seen.add(path); roles.add(item["role"])
-        if any(p.is_symlink() or getattr(p.stat(),"st_file_attributes",0)&0x400 for p in (path,*path.parents) if p.exists()):
-            raise ValueError("candidate reparse path")
-        from app.smoke.tts_entry_assets import check_pin_stream
-        check_pin_stream(path,item['size'],item['sha256'])
+        if verify_files:
+            from app.smoke.stage_b_dependencies import dependency_path
+            dependency_path(path)
+            from app.smoke.tts_entry_assets import check_item
+            check_item(path,item,canonical(plan))
     if not {"interpreter","entry","source","dependency","dll","base","codec","tokenizer","sony","reference","notice"} <= roles:
         raise ValueError("candidate dependency closure incomplete")
     for role,target in (('interpreter',plan['interpreter']),('entry',plan['entry']),('reference',plan['voice']['reference'])):
         pins=[p for p in files if p['role']==role]
         if len(pins)!=1 or Path(pins[0]['path'])!=Path(target):raise ValueError('candidate role target mismatch')
     from app.smoke.tts_entry_assets import asset_inventory
-    asset_inventory(plan)
+    asset_inventory(plan,inspect=verify_files)
+    from app.smoke.tts_source_pin import verify_transitions
+    verify_transitions(plan)
+    from app.smoke.tts_entry_policy import check_scratch_disjoint
+    check_scratch_disjoint(plan)
     records=plan['rights_records']
     if type(records) is not dict or set(records)!=set(plan['rights']):
         raise ValueError('rights evidence incomplete')
@@ -147,7 +170,7 @@ def validate_plan(plan, *, now):
 def match_target(plan,command,cwd,environment,*,source_pin,now):
     """Same fixed matching at every boundary; expected inventory is code-owned."""
     if type(source_pin) is not bytes or canonical(plan)!=source_pin:return False
-    validate_plan(plan,now=now)
+    validate_plan(plan,now=now,verify_files=False)
     return (tuple(command)==(plan['interpreter'],*plan['argv']) and Path(cwd)==Path(plan['cwd'])
             and len(environment)==len(plan['environment'])
             and {k.upper():v for k,v in environment.items()}=={k.upper():v for k,v in plan['environment'].items()})
@@ -239,9 +262,10 @@ class _EntryBindings:
         from app.smoke.stage_b_child import install_guard
         from app.smoke.tts_entry_policy import ProductReadPolicy
         import sys
+        self._policy=ProductReadPolicy(canonical(plan))
         install_guard(Path(plan['root']),[Path(plan[k]) for k in ('root','repo','upstream','site_packages')]+[Path(sys.base_prefix)],
                       real=True,model_files=[Path(p['path']) for p in plan['files']],
-                      product_policy=ProductReadPolicy(canonical(plan)))
+                      product_policy=self._policy)
         return True
     def dependency_scope(self,plan):
         self._check(plan)
@@ -254,7 +278,11 @@ class _EntryBindings:
             before=list(sys.path)
             with ExitStack() as stack:
                 try:
-                    stack.enter_context(retain_inventory(plan))
+                    stack.enter_context(retain_inventory(plan,require_active=True))
+                    from app.smoke.tts_entry_assets import asset_inventory
+                    asset_inventory(plan)
+                    from app.smoke.tts_entry_policy import retain_scratch
+                    stack.enter_context(retain_scratch(plan,policy=self._policy))
                     for path in sorted({str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'}):
                         stack.enter_context(os.add_dll_directory(path))
                     sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
@@ -269,7 +297,7 @@ class _EntryBindings:
     def _check(plan=None):
         if _APPROVED_REAL_PIN is None or plan is not None and canonical(plan)!=_APPROVED_REAL_PIN:
             raise RealTtsNotAuthorized()
-        validate_plan(json.loads(_APPROVED_REAL_PIN),now=datetime.now(timezone.utc))
+        validate_plan(json.loads(_APPROVED_REAL_PIN),now=datetime.now(timezone.utc),verify_files=False)
     @staticmethod
     def observe(event):pass
 
@@ -279,5 +307,6 @@ def main(*arguments):
     if _APPROVED_REAL_PIN is None:raise RealTtsNotAuthorized()
     plan=json.loads(_APPROVED_REAL_PIN)
     if list(arguments)!=['--reviewed-real',plan['root'],plan['pin']]:raise RealTtsNotAuthorized()
-    if Path(plan['pin']).read_bytes()!=_APPROVED_REAL_PIN:raise RealTtsNotAuthorized()
+    # dependency_scope validates and retains the exact plan file before any
+    # dependency import. No body read through an unchecked early path alias.
     assemble_entry(plan,source_pin=_APPROVED_REAL_PIN,now=datetime.now(timezone.utc),bindings=_EntryBindings())

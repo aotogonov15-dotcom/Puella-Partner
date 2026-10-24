@@ -36,7 +36,7 @@ class NativeModel:
 
     def open(self, path, access, share, sa, disposition, flags, template):
         assert share == 3 and disposition == 3 and flags == 0x02200000
-        assert access == 0x20080 and sa is None and template is None
+        assert access == 0x20081 and sa is None and template is None
         if self.fault == 'parent-open':
             return c.c_void_p(-1).value
         self.events.append('parent-open')
@@ -78,7 +78,7 @@ class NativeModel:
     def create(self, output, access, attributes, status, allocation, flags, share, disposition, options, ea, length):
         a = attributes._obj
         assert a.RootDirectory in self.entries and a.Attributes == 0x40
-        assert a.SecurityDescriptor == 900 and access == 0x120080
+        assert a.SecurityDescriptor == 900 and access == 0x120081
         assert disposition == 2 and options == 0x00204021 and share == 3
         assert flags == 0x10 and allocation is None and ea is None and length == 0
         assert 'descriptor-private' in self.events

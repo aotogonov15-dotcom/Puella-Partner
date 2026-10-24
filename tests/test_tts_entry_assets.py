@@ -34,7 +34,7 @@ def test_asset_closure_is_not_an_arbitrary_self_pinned_file_list(tmp_path, chang
         item.update(size=10,sha256=hashlib.sha256(b'other-base').hexdigest())
     if change=='role-smuggling':
         path=Path(plan['root'])/'Models/extra.ckpt';path.write_bytes(b'extra')
-        plan['files'].append(dict(role='dependency',path=str(path),size=5,sha256=hashlib.sha256(b'extra').hexdigest()))
+        plan['files'].append(dict(role='dependency',path=str(path),size=5,sha256=hashlib.sha256(b'extra').hexdigest(),kind='raw'))
     with pytest.raises((ValueError,OSError)):validate_plan(plan,now=NOW)
 
 
@@ -63,7 +63,7 @@ def test_product_policy_is_exact_for_reads_and_keeps_all_assets_immutable(tmp_pa
     assert not policy.allows_write(root.parent/'outside')
     assert not policy.allows_write(root)
     assert policy.allows_write(root/'wav/generated.wav')
-    assert policy.allows_write(root/'cache/numba/runtime-cache')
+    assert not policy.allows_write(root/'cache/numba/runtime-cache') # No live fresh-scratch scope yet.
     assert policy.allows_directory(root/'Models')
 
 
@@ -200,11 +200,13 @@ def test_custody_scope_encloses_worker_and_dependency_teardown(tmp_path,monkeypa
     adapter=_EntryBindings.__new__(_EntryBindings)
     monkeypatch.setattr(adapter,'_check',lambda *args:None) # Effects stay Synthetic.
     @contextmanager
-    def retain(plan):
+    def retain(plan,**kwargs):
         events.append('held')
         try:yield
         finally:events.append('released')
     monkeypatch.setattr(tts_entry_assets,'retain_inventory',retain)
+    adapter._policy=ProductReadPolicy(canonical(p))
+    monkeypatch.setattr(ProductReadPolicy,'authorized',lambda self:True)
     @contextmanager
     def dll(path):
         events.append('dll-open')

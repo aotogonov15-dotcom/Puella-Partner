@@ -82,6 +82,10 @@ real admission・固定entry・exact process tree帰還の変更案と承認境�
 専用product読取profile、固定asset閉包と権利根拠参照、既存handle primitiveの保持scopeを追加する。
 Stage B既定のproduct/Sony拒否は維持する。実pin・許諾・参照権利・GPU/ABIは未確認で実行不可。
 
+[実TTSの四技術差分](real-tts-technical-closure.md)は、固定seal slot値とsource全体の結合、
+決定的activation/reseal recipe、既存native creator内の資産保持とlive witness、generation専用scratchを接続する。
+GUIでの同期file検証を除き、現在source/期限照合と全物理帰還を維持する。実sourceは閉鎖のままである。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

@@ -137,9 +137,11 @@ def fresh_directory(privacy, value):
     try:
         # Every existing ancestor is pinned without FILE_SHARE_DELETE. No
         # junction, reparse point, alias or parent rename may redirect writes.
+        # LIST_DIRECTORY makes the handle participate in delete sharing;
+        # READ_ATTRIBUTES/READ_CONTROL alone cannot prevent directory rename.
         for parent in reversed(path.parents):
             try:
-                handle = kernel.CreateFileW(_native_path(parent), 0x20080, 3, None, 3,
+                handle = kernel.CreateFileW(_native_path(parent), 0x20081, 3, None, 3,
                                             0x02200000, None)
             except BaseException:
                 _hold_unknown()  # Native return/handle handoff not observed.
@@ -160,7 +162,7 @@ def fresh_directory(privacy, value):
             c.pointer(unicode), 0x40, descriptor, None)  # OBJ_CASE_INSENSITIVE
         result, status = w.HANDLE(), IoStatus()
         try:
-            code = create(c.byref(result), 0x120080, c.byref(attributes), c.byref(status),
+            code = create(c.byref(result), 0x120081, c.byref(attributes), c.byref(status),
                           None, 0x10, 3, 2, 0x00204021, None, 0)
             # FILE_CREATE only, DIRECTORY | SYNCHRONOUS | BACKUP | OPEN_REPARSE.
         except BaseException:

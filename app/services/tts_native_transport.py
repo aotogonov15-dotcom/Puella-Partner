@@ -97,7 +97,7 @@ class NativeTtsProcess(QObject):
             self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
             return
         self._state = QProcess.ProcessState.Starting
-        self.resources = _NativeResources()  # Strong owner slot precedes Thread.start.
+        self.resources = _NativeResources(real_launch=self._real_launch)  # Slot precedes Thread.start.
         self.resources.start_domain_lock = self.start_domain_lock
         self._timer.start()
         try:
@@ -110,7 +110,8 @@ class NativeTtsProcess(QObject):
     def _admitted(self,command,cwd,environment):
         if self._real_launch is None:return _admitted(command,cwd,environment)
         from app.smoke.tts_real_entry import RealTtsLaunch
-        return type(self._real_launch) is RealTtsLaunch and self._real_launch.matches(command,cwd,environment)
+        return (type(self._real_launch) is RealTtsLaunch and self._real_launch.matches(command,cwd,environment)
+                and (self.resources is None or self.resources.verification_current(self._real_launch)))
 
     def resume(self, authorize):
         self.resources.resume(authorize)

@@ -75,6 +75,8 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
         def find_spec(self, fullname, path=None, target=None):
             if denied(fullname):
                 raise GuardRefusal("import", "import", "module", module=fullname, source="meta_path")
+            if product_policy is not None and any(product_policy.in_scratch(p) for p in (sys.path if path is None else path) if p):
+                raise GuardRefusal('import','import','module',module=fullname,source='meta_path')
 
     for name in sys.modules:
         if denied(name):
@@ -108,8 +110,7 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
             if not inside(args[0], [root] if writing else read_roots):
                 raise GuardRefusal("open", "file_boundary", "file", source="audit")
             path = Path(os.path.abspath(os.fsdecode(args[0])))
-            if product_policy is not None and (writing and not product_policy.allows_write(path)
-                    or reading and not product_policy.allows_read(path)):
+            if product_policy is not None and not product_policy.allows_open(path,reading=reading,writing=writing):
                 raise GuardRefusal('open', 'file_boundary', 'file', source='audit')
             if (product_policy is None and "silentcipher" in str(path).lower()) or (real and not writing and
                     path.suffix.lower() in {".pth", ".pt", ".bin", ".ckpt", ".safetensors"} and path not in model_files):
@@ -130,6 +131,9 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
               or event in {"subprocess.Popen", "os.system", "os.startfile", "os.posix_spawn"}):
             category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"
             raise GuardRefusal(category, "external_effect", "external", source="audit")
+        elif event=='ctypes.dlopen' and product_policy is not None and args[0] is not None:
+            if product_policy.in_scratch(Path(os.path.abspath(os.fsdecode(args[0])))):
+                raise GuardRefusal('open','file_boundary','file',source='audit')
     sys.addaudithook(audit)
     if real:
         mask_openai_availability()

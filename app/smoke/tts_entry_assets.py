@@ -10,7 +10,7 @@ from pathlib import Path
 from app.smoke.stage_b_assets import PUBLIC_ASSETS
 
 
-def asset_inventory(plan):
+def asset_inventory(plan, *, inspect=True, cancelled=lambda:False):
     """No global cache/implicit revision/Sony fallback or optional ref assets."""
     root = Path(plan['root'])
     hub = root / 'cache/hf/hub'
@@ -38,7 +38,10 @@ def asset_inventory(plan):
             raise ValueError('notice path role mismatch')
         if item['role'] == 'notice' and not path.is_relative_to(root / 'licenses'):
             raise ValueError('dedicated notice required')
+    if not inspect:
+        return frozenset(expected)
     for path, revision in refs.items():
+        if cancelled():raise ValueError('verification cancelled')
         # refs are pinned too; binding is semantic, not merely an arbitrary hash.
         if path.read_bytes() != revision.encode('ascii'):
             raise ValueError('offline revision binding mismatch')
@@ -47,6 +50,7 @@ def asset_inventory(plan):
         wanted = {Path(item['path']) for item in plan['files'] if Path(item['path']).is_relative_to(directory)}
         found = set()
         for path in directory.rglob('*'):
+            if cancelled():raise ValueError('verification cancelled')
             check_path(path)
             if path.is_file():
                 found.add(path)
@@ -66,8 +70,31 @@ def check_pin_stream(path, size, digest):
         raise ValueError('candidate file changed')
 
 
+def check_item(path, item, pin_bytes, *, file=None, cancelled=lambda:False, require_active=False):
+    """Hash retained bytes; special source slot is value-bound, never omitted."""
+    if cancelled():raise ValueError('verification cancelled')
+    with ExitStack() as stack:
+        if file is None:file=stack.enter_context(path.open('rb'))
+        value=hashlib.sha256();count=0
+        if item['kind']=='seal':
+            from app.smoke.tts_source_pin import normalized_source
+            # Exact canonical literal + normalized body bound the maximum size.
+            data=file.read(item['size']+len(repr(pin_bytes).encode('ascii'))+1)
+            data=normalized_source(data,pin_bytes,require_active=require_active)
+            value.update(data);count=len(data)
+        else:
+            while True:
+                if cancelled():raise ValueError('verification cancelled')
+                block=file.read(4*1024*1024)
+                if not block:break
+                count+=len(block);value.update(block)
+        if cancelled():raise ValueError('verification cancelled')
+        if count!=item['size'] or value.hexdigest()!=item['sha256']:
+            raise ValueError('retained asset pin changed')
+
+
 @contextmanager
-def retain_inventory(plan):
+def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
     """Existing native pin primitives, held through worker/dependency teardown.
 
     Actual calls require the sealed production entry. Synthetic Windows tests
@@ -75,16 +102,41 @@ def retain_inventory(plan):
     alive via the existing fail-closed primitive, never retries close/start.
     """
     import ctypes
-    from app.smoke.paths import _kernel32
+    from app.smoke.paths import _kernel32, check_path
+    from app.smoke.tts_source_pin import lexical_path
     from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
     from app.services.fresh_private_directory import _facts, _close, _hold_unknown
-    paths = [dependency_path(item['path']) for item in plan['files']]
-    parents = sorted({p for path in paths for p in path.parents}, key=lambda p: (len(p.parts), str(p)))
+    from app.smoke.tts_real_entry import canonical
+    pin_bytes=canonical(plan)
+    # The plan cannot hash itself. Exact source-owned canonical bytes are the
+    # independent expected value; hold this control file just like other inputs.
+    items=[*plan['files'],dict(role='plan',kind='raw',path=plan['pin'],
+                              size=len(pin_bytes),sha256=hashlib.sha256(pin_bytes).hexdigest())]
+    paths = [dependency_path(item['path']) for item in items]
+    # GUI used to physically validate these directories synchronously. Move the
+    # whole check, not only inventory ancestors, into this retained creator scope.
+    import os
+    launch_dirs=[Path(plan[k]) for k in ('root','evidence','cwd','repo','upstream','site_packages')]
+    launch_dirs.extend(Path(plan['environment'][k]) for k in
+                       ('HOME','USERPROFILE','TEMP','TMP','HF_HOME','TORCH_HOME','NUMBA_CACHE_DIR','SystemRoot','WINDIR'))
+    launch_dirs.extend(Path(p) for p in plan['environment']['PATH'].split(os.pathsep))
+    os_dirs={Path(plan['environment'][k]) for k in ('SystemRoot','WINDIR')}
+    for path in launch_dirs:
+        if cancelled():raise ValueError('verification cancelled')
+        # OS metadata may be C:\Windows. Dedicated roots retain depth >= 3;
+        # do not weaken the shared SmokePaths guard for trial/file paths.
+        lexical_path(path,min_parts=2 if path in os_dirs else 3)
+        check_path(path)
+    parents = sorted({p for path in paths for p in path.parents}
+                     | {p for path in launch_dirs for p in (path,*path.parents)}, key=lambda p: (len(p.parts), str(p)))
     with ExitStack() as stack:
         directories = []
         for path in parents:
+            if cancelled():raise ValueError('verification cancelled')
             try:
-                handle = _kernel32.CreateFileW(str(path), 0x80, 3, None, 3, 0x02200000, None)
+                # FILE_LIST_DIRECTORY | READ_ATTRIBUTES: attribute-only opens
+                # do not participate in Windows share-access/delete exclusion.
+                handle = _kernel32.CreateFileW(str(path), 0x81, 3, None, 3, 0x02200000, None)
             except BaseException:
                 _hold_unknown()
             if handle in (None, ctypes.c_void_p(-1).value):
@@ -92,18 +144,15 @@ def retain_inventory(plan):
             stack.callback(_close, _kernel32, handle)
             directories.append((handle, path, _facts(_kernel32, handle, path)))
         retained = []
-        for item, path in zip(plan['files'], paths):
+        for item, path in zip(items, paths):
+            if cancelled():raise ValueError('verification cancelled')
             dependency_path(path)
             handle, file = stack.enter_context(_opened(path, strict_release=True))
             before = _snapshot(handle, file, path)
             # Trial assets never share another name; read-only runtime deps may.
-            if item['role'] in {'base', 'codec', 'tokenizer', 'hub_ref', 'sony', 'reference', 'notice'} and before[4] != 1:
+            if item['role'] in {'base', 'codec', 'tokenizer', 'hub_ref', 'sony', 'reference', 'notice', 'plan'} and before[4] != 1:
                 raise ValueError('trial asset hardlink refused')
-            value = hashlib.sha256()
-            for block in iter(lambda: file.read(4 * 1024 * 1024), b''):
-                value.update(block)
-            if before[2] != item['size'] or value.hexdigest() != item['sha256']:
-                raise ValueError('retained asset pin changed')
+            check_item(path,item,pin_bytes,file=file,cancelled=cancelled,require_active=require_active)
             if _snapshot(handle, file, path) != before:
                 raise ValueError('asset changed during retention')
             retained.append((handle, file, path, before))

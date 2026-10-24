@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from contextlib import ExitStack, nullcontext
 from uuid import uuid4
 
 from app.smoke.paths import IsolationError
@@ -67,7 +68,7 @@ class Snapshot:
 
 class _NativeResources:
     """既存TtsServiceだけが駆動する単一generation・一回起動の内部資源slot。"""
-    def __init__(self):
+    def __init__(self, *, real_launch=None):
         if os.name != "nt":
             raise IsolationError("Windows Fake native owner required")
         self.generation = uuid4().hex
@@ -110,6 +111,11 @@ class _NativeResources:
         self._exit_published = False
         self._exits = ()
         self._created = False
+        self._real_launch = real_launch
+        self._assets_verified = False
+        self._verification_stack = None
+        self._verified_target = None
+        self.start_domain_lock = threading.RLock()
 
     def start(self, command, cwd, environment, validate, *, timeout=3600):
         with self._lock:
@@ -119,6 +125,7 @@ class _NativeResources:
             self._command, self._cwd, self._environment = tuple(command), cwd, dict(environment)
             self._validate = validate
             self._deadline = time.monotonic()+min(3600,max(0,timeout))
+            self._verification_deadline = min(self._deadline,time.monotonic()+10)
             self._input = b""
             self._resume_ready = False
             self._resumed = False
@@ -128,12 +135,33 @@ class _NativeResources:
         self._thread.start()
 
     def write(self, data):
-        with self._lock:
+        with self.start_domain_lock, self._lock:
             if self._stop.is_set() or len(self._input) + len(data) > MAX_BYTES:
                 return -1
+            if self._real_launch is not None and not self.verification_current(self._real_launch):return -1
             self._input += bytes(data)
         self._retry.set()
         return len(data)
+
+    def verification_current(self, launch):
+        """Live custody witness, not a cached positive admission result."""
+        with self._lock:
+            return (self._started and self._verification_stack is not None and self._assets_verified
+                    and self._real_launch is launch and self._verified_target==(self.generation,id(launch),launch.plan_bytes)
+                    and not self._stop.is_set()
+                    and time.monotonic()<self._deadline and (self._resumed or time.monotonic()<self._verification_deadline)
+                    and launch.admitted())
+
+    def _verification_cancelled(self):
+        return (self._stop.is_set() or time.monotonic()>=self._verification_deadline
+                or self._real_launch is not None and not self._real_launch.admitted())
+
+    def _verification_scope(self):
+        # Same creator thread and owner slot; no additional executor/observer.
+        if self._real_launch is None:return nullcontext()
+        from app.smoke.tts_real_entry import RealTtsLaunch
+        if type(self._real_launch) is not RealTtsLaunch:raise IsolationError('fixed real target required')
+        return self._real_launch.verification_scope(self._verification_cancelled)
 
     def stop(self):
         with self._lock:
@@ -262,7 +290,7 @@ class _NativeResources:
             pipe = self.pipes[name] = Pipe(k, name)
             pipe.prepare()
         self.process = _DiagnosticProcess(k)
-        if not self._validate(self._command, self._cwd, self._environment) or self._stop.is_set():
+        if not self._validate(self._command, self._cwd, self._environment) or self._verification_cancelled():
             raise IsolationError("native launch no longer admitted")
         try:
             self.process.start(self._command, self._cwd, self._environment,
@@ -295,11 +323,19 @@ class _NativeResources:
         with self.start_domain_lock, self._lock:
             if not self._resume_ready or self._resumed or self._stop.is_set():
                 return
+            if time.monotonic()>=self._verification_deadline:
+                self._fail('start_timeout')
+                return
             if not self._validate(self._command, self._cwd, self._environment):
                 self._fail("resume_denied")
                 return
             if not authorize():
                 self._fail("resume_denied")
+                return
+            # Authority callbacks can synchronously stop/revoke or consume wall
+            # time. A lock does not freeze either clock or source permission.
+            if self._verification_cancelled() or not self._validate(self._command,self._cwd,self._environment):
+                self._fail('resume_denied_after_authorize')
                 return
             if self.job.kernel.ResumeThread(self.process.info.thread) != 1:
                 raise IsolationError("native resume unknown")
@@ -456,6 +492,13 @@ class _NativeResources:
             k.CloseHandle.argtypes, k.CloseHandle.restype = [w.HANDLE], w.BOOL
             capture_release(k)
             self._ensure_thread_witness()
+            self._verification_stack = ExitStack()
+            self._verification_stack.enter_context(self._verification_scope())
+            if self._verification_cancelled():raise IsolationError('verification cancelled')
+            with self._lock:
+                self._assets_verified=True
+                if self._real_launch is not None:
+                    self._verified_target=(self.generation,id(self._real_launch),self._real_launch.plan_bytes)
             self._start_native()
         except Exception as error:
             self._fail("start", error=error)
@@ -495,6 +538,16 @@ class _NativeResources:
                 self._close_native()
             except Exception as error:
                 self._fail("close", cleanup=True, error=error)
+            if self._owner_cleaned and self._verification_stack is not None:
+                # Invalidate before the first handle release. Unknown native
+                # releases retain this frame through the existing primitive.
+                with self._lock:
+                    self._assets_verified=False
+                    self._verified_target=None
+                stack=self._verification_stack
+                self._verification_stack=None
+                try:stack.close()
+                except Exception as error:self._fail('verification_close',cleanup=True,error=error)
             try:
                 self._publish()
                 published = True
