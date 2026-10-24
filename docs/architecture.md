@@ -86,6 +86,10 @@ Stage B既定のproduct/Sony拒否は維持する。実pin・許諾・参照権�
 決定的activation/reseal recipe、既存native creator内の資産保持とlive witness、generation専用scratchを接続する。
 GUIでの同期file検証を除き、現在source/期限照合と全物理帰還を維持する。実sourceは閉鎖のままである。
 
+[実TTS初回の承認準備評価](real-tts-first-trial-readiness.md)は、Sony重みと参照音声の権利、
+実環境・完全pin・操作上限・一括承認案を分けて扱う。技術のOffline VERIFIEDを権利上の許可へ変換せず、
+権利/実環境の未確認が残る現在は実試験NOT READYとする。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
