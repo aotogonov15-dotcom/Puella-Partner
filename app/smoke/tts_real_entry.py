@@ -1,0 +1,259 @@
+"""Offline real-entry contract. Source seal stays closed in this revision.
+
+No environment variable, JSON field, or recipe can authorize real execution.
+Import is stdlib-only. Dependency bindings are tested with synthetic modules.
+"""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import re
+import json
+
+# Only a separately reviewed source diff may fill this. A candidate/JSON/env
+# cannot become its own authority. This revision authorizes no real target.
+_APPROVED_REAL_PIN = None
+
+
+def canonical(plan):
+    return json.dumps(plan,sort_keys=True,allow_nan=False,separators=(',',':')).encode()
+
+
+class RealTtsNotAuthorized(RuntimeError):
+    def __init__(self): super().__init__("real TTS execution not authorized")
+
+
+@dataclass(frozen=True)
+class RealTtsLaunch:
+    """Offline immutable candidate, never an execution capability."""
+    plan_bytes: bytes
+
+    def admitted(self):
+        if _APPROVED_REAL_PIN is None or self.plan_bytes != _APPROVED_REAL_PIN:
+            return False
+        try:
+            plan=json.loads(self.plan_bytes)
+            validate_plan(plan,now=datetime.now(timezone.utc))
+            return datetime.now(timezone.utc)<datetime.strptime(plan['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        except Exception:
+            return False
+
+    def matches(self, command, cwd, environment):
+        if not self.admitted(): return False
+        return match_target(json.loads(self.plan_bytes),command,cwd,environment,
+                            source_pin=_APPROVED_REAL_PIN,now=datetime.now(timezone.utc))
+
+    def tts_options(self):
+        plan=json.loads(self.plan_bytes)
+        return dict(tts_root=Path(plan['upstream']),python_executable=Path(plan['interpreter']),
+                    worker_arguments=list(plan['argv']),worker_cwd=Path(plan['cwd']),
+                    worker_environment=dict(plan['environment']),native_transport=True,real_worker_launch=self,
+                    generation_timeout_ms=plan['timeouts']['generate'],preload_timeout_ms=plan['timeouts']['preload'],
+                    start_timeout_ms=plan['timeouts']['start'],shutdown_timeout_ms=plan['timeouts']['shutdown'])
+
+    def remaining_seconds(self):
+        if not self.admitted():raise RealTtsNotAuthorized()
+        expires=datetime.strptime(json.loads(self.plan_bytes)['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        return max(0,(expires-datetime.now(timezone.utc)).total_seconds())
+
+
+def validate_plan(plan, *, now):
+    """Validate a supplied offline candidate; never grants launch authority."""
+    fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
+              "interpreter","entry","argv","cwd","environment","files","gpu","voice",
+              "timeouts","limits","rights","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
+    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 1:
+        raise ValueError("real TTS candidate schema mismatch")
+    if plan["scope"] != "real-tts-first" or not re.fullmatch(r"[0-9a-f]{40}",plan["commit"]):
+        raise ValueError("candidate target mismatch")
+    if type(plan['text_sha256']) is not str or not re.fullmatch('[0-9a-f]{64}',plan['text_sha256']):raise ValueError('candidate text pin missing')
+    start,end = (datetime.strptime(plan[k],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                 for k in ("started_utc","expires_utc"))
+    if now.tzinfo is None or not start <= now < end or not 0 < (end-start).total_seconds() <= 3600:
+        raise ValueError("candidate window unavailable")
+    root=Path(plan["root"]); evidence=Path(plan["evidence"])
+    if not root.is_absolute() or not evidence.is_absolute() or root==evidence:
+        raise ValueError("candidate roots invalid")
+    for key in ("interpreter","entry","cwd","pin","repo","upstream","site_packages"):
+        if not Path(plan[key]).is_absolute(): raise ValueError("absolute candidate path required")
+    if Path(plan['entry'])!=Path(plan['repo'])/'app/smoke/worker_bootstrap.py':
+        raise ValueError('fixed real entry required')
+    if (Path(plan['pin'])!=root/'real-tts-pin.json' or Path(plan["cwd"]) != root/"worker"
+            or plan["argv"] != ["-I","-S","-B",plan["entry"],"--reviewed-real",str(root),plan['pin']]):
+        raise ValueError("candidate command mismatch")
+    limits={"worker":1,"runtime":1,"preload":1,"claim":1,"prepare":1,"generate":1,"play":1,"api":0,"credential":0}
+    if plan["limits"] != limits or any(type(v) is not int for v in plan["limits"].values()):
+        raise ValueError("candidate limits mismatch")
+    if (plan["gpu"] != {"device":"cuda:0","precision":"bf16"} or
+            plan["rights"] != {"base":True,"codec":True,"tokenizer":True,"sony":True,"reference":True}
+            or any(v is not True for v in plan['rights'].values())):
+        raise ValueError("candidate prerequisites incomplete")
+    env=plan["environment"]
+    required={"HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1"}
+    paths={"HOME","USERPROFILE","TEMP","TMP","HF_HOME","TORCH_HOME","NUMBA_CACHE_DIR"}
+    if type(env) is not dict or set(env) != set(required)|paths|{"SystemRoot","WINDIR","PATH"}:
+        raise ValueError("candidate environment mismatch")
+    if any(env.get(k)!=v for k,v in required.items()) or any(not Path(env[k]).is_relative_to(root) for k in paths):
+        raise ValueError("candidate isolation mismatch")
+    expected_timeouts={"start":10000,"preload":600000,"claim":600000,"prepare":600000,"generate":600000,"shutdown":2000,"kill":1000,"cleanup":10000,"drain":2000}
+    if plan["timeouts"] != expected_timeouts or any(type(v) is not int for v in plan['timeouts'].values()): raise ValueError("candidate timeouts mismatch")
+    if type(plan["voice"]) is not dict or set(plan["voice"]) != {"reference","settings","lora"} or plan["voice"]["lora"] is not None:
+        raise ValueError("candidate voice mismatch")
+    if Path(plan["voice"]["reference"]) != root/"assets/reference.wav": raise ValueError("candidate reference mismatch")
+    if not plan["activation_diff"] or not plan["reseal_diff"]: raise ValueError("candidate review missing")
+    files=plan["files"]
+    if type(files) is not list or not files: raise ValueError("candidate file pins missing")
+    roles=set(); seen=set()
+    for item in files:
+        if type(item) is not dict or set(item)!={"role","path","size","sha256"}: raise ValueError("candidate file pin malformed")
+        path=Path(item["path"])
+        if not path.is_absolute() or path in seen or type(item["size"]) is not int or item["size"]<0:
+            raise ValueError("candidate file pin ambiguous")
+        seen.add(path); roles.add(item["role"])
+        if any(p.is_symlink() or getattr(p.stat(),"st_file_attributes",0)&0x400 for p in (path,*path.parents) if p.exists()):
+            raise ValueError("candidate reparse path")
+        data=path.read_bytes()
+        if len(data)!=item["size"] or hashlib.sha256(data).hexdigest()!=item["sha256"]:
+            raise ValueError("candidate file changed")
+    if not {"interpreter","entry","source","dependency","dll","base","codec","tokenizer","sony","reference","notice"} <= roles:
+        raise ValueError("candidate dependency closure incomplete")
+    for role,target in (('interpreter',plan['interpreter']),('entry',plan['entry']),('reference',plan['voice']['reference'])):
+        pins=[p for p in files if p['role']==role]
+        if len(pins)!=1 or Path(pins[0]['path'])!=Path(target):raise ValueError('candidate role target mismatch')
+    return RealTtsLaunch(canonical(plan))
+
+
+def match_target(plan,command,cwd,environment,*,source_pin,now):
+    """Same fixed matching at every boundary; expected inventory is code-owned."""
+    if type(source_pin) is not bytes or canonical(plan)!=source_pin:return False
+    validate_plan(plan,now=now)
+    return (tuple(command)==(plan['interpreter'],*plan['argv']) and Path(cwd)==Path(plan['cwd'])
+            and len(environment)==len(plan['environment'])
+            and {k.upper():v for k,v in environment.items()}=={k.upper():v for k,v in plan['environment'].items()})
+
+
+def match_request(plan,view,phase_orders,*,consume_order=None):
+    """Scalar phase receipts belong to TtsService; no second owner/authority.
+
+    Pure predicate/commit used by the closed real branch and Synthetic tests.
+    A completed/failed phase is never refunded; request-id reuse grants nothing.
+    """
+    kind=view['kind'];order=view['order']
+    if kind not in {'preload','claim','prepare','generate'} or not view['explicit']:return False
+    if kind in phase_orders and (not order or phase_orders[kind]!=order):return False
+    if kind=='claim':valid=view['base']
+    else:
+        valid=view['reference']==plan['voice']['reference']
+        if kind in {'prepare','generate'}:valid=valid and view['settings']==plan['voice']['settings'] and not view['fallback']
+        if kind=='generate':valid=valid and view['text_sha256']==plan['text_sha256']
+    if not valid:return False
+    if consume_order is not None:
+        if type(consume_order) is not int or consume_order<=0 or kind in phase_orders:return False
+        phase_orders[kind]=consume_order
+    return True
+
+
+def bind_dependencies(tokenizer_module, watermark_module, tokenizer_snapshot, *, importer,observe=lambda event:None):
+    """Reuse upstream wrapper and original watermark backend; no imports/load."""
+    wrapper=tokenizer_module.PretrainedTextTokenizer
+    from app.smoke.stage_b_tokenizer import LocalFastTokenizer
+    fast = LocalFastTokenizer(wrapper, importer=importer)
+    def local(cls, repo_id, add_bos=True, local_files_only=False):
+        if repo_id != "llm-jp/llm-jp-3-150m": raise ValueError("tokenizer target mismatch")
+        return fast.from_pretrained(tokenizer_snapshot,add_bos=add_bos,local_files_only=True)
+    wrapper.from_pretrained=classmethod(local)
+    watermarker=watermark_module.SilentCipherWatermarker
+    load=watermarker._load_backend
+    def required_backend(**kwargs):
+        result=load(**kwargs)
+        if result is None: raise RuntimeError("watermark backend unavailable")
+        return result
+    watermarker._load_backend=staticmethod(required_backend)
+    encode=watermarker.encode_batch
+    def checked_encode(self,audios,*,sample_rate):
+        if not self.ready or not audios or not all(a.numel()>0 for a in audios):
+            raise RuntimeError('watermark encode prerequisites unavailable')
+        result=encode(self,audios,sample_rate=sample_rate)
+        if len(result)!=len(audios) or not all(a.numel()>0 for a in result):
+            raise RuntimeError('watermark encode incomplete')
+        observe('watermark_encoded')  # no audio/body/paths in diagnostic
+        return result
+    watermarker.encode_batch=checked_encode
+
+
+def configure_and_run(worker, engine, streams):
+    """Existing protocol only; synthetic module injection verifies entry order."""
+    worker._configure_standard_streams(*streams)
+    worker.run_worker(*streams,engine_factory=engine)
+
+
+def assemble_entry(plan,*,source_pin,now,bindings):
+    """Offline-testable assembly, no alternate engine/protocol or authority."""
+    if not match_target(plan,*bindings.process_context(),source_pin=source_pin,now=now):
+        raise RealTtsNotAuthorized()
+    # The production adapter reuses the existing restrictive Stage B guard.
+    # It still refuses product/Sony imports; no unreviewed guard relaxation.
+    if bindings.establish_isolation(plan) is not True:raise RealTtsNotAuthorized()
+    with bindings.dependency_scope(plan):
+        tokenizer=bindings.import_module('irodori_tts.tokenizer')
+        watermark=bindings.import_module('irodori_tts.watermark')
+        snapshots={Path(p['path']).parent for p in plan['files'] if p['role']=='tokenizer'}
+        if len(snapshots)!=1:raise ValueError('tokenizer snapshot ambiguous')
+        bind_dependencies(tokenizer,watermark,snapshots.pop(),importer=bindings.import_module,observe=bindings.observe)
+        engine=bindings.import_module('irodori_tts.voice_engine').VoiceEngine
+        worker=bindings.import_module('irodori_tts.local_worker')
+        configure_and_run(worker,engine,bindings.streams)
+
+
+class _EntryBindings:
+    def __init__(self):
+        self._check()
+        import sys
+        self.streams=(sys.stdin,sys.stdout,sys.stderr)
+    def process_context(self):
+        self._check()
+        import sys,os
+        return ((str(Path(sys.executable).resolve()),'-I','-S','-B',*sys.argv),Path.cwd(),dict(os.environ))
+    def establish_isolation(self,plan):
+        self._check(plan)
+        from app.smoke.stage_b_child import install_guard
+        import sys
+        install_guard(Path(plan['root']),[Path(plan[k]) for k in ('root','repo','upstream','site_packages')]+[Path(sys.base_prefix)],
+                      real=True,model_files=[Path(p['path']) for p in plan['files']])
+        return True
+    def dependency_scope(self,plan):
+        self._check(plan)
+        from contextlib import contextmanager,ExitStack
+        @contextmanager
+        def scope():
+            self._check(plan)
+            import sys,os
+            before=list(sys.path)
+            with ExitStack() as stack:
+                try:
+                    for path in sorted({str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'}):
+                        stack.enter_context(os.add_dll_directory(path))
+                    sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
+                    yield
+                finally:sys.path[:]=before
+        return scope()
+    def import_module(self,name):
+        self._check()
+        from importlib import import_module
+        return import_module(name)
+    @staticmethod
+    def _check(plan=None):
+        if _APPROVED_REAL_PIN is None or plan is not None and canonical(plan)!=_APPROVED_REAL_PIN:
+            raise RealTtsNotAuthorized()
+        validate_plan(json.loads(_APPROVED_REAL_PIN),now=datetime.now(timezone.utc))
+    @staticmethod
+    def observe(event):pass
+
+
+def main(*arguments):
+    # Gate before file/identity/OS operations or dependency imports.
+    if _APPROVED_REAL_PIN is None:raise RealTtsNotAuthorized()
+    plan=json.loads(_APPROVED_REAL_PIN)
+    if list(arguments)!=['--reviewed-real',plan['root'],plan['pin']]:raise RealTtsNotAuthorized()
+    if Path(plan['pin']).read_bytes()!=_APPROVED_REAL_PIN:raise RealTtsNotAuthorized()
+    assemble_entry(plan,source_pin=_APPROVED_REAL_PIN,now=datetime.now(timezone.utc),bindings=_EntryBindings())

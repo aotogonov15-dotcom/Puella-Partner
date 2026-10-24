@@ -9,6 +9,11 @@ import sys
 def main():
     mode, root = sys.argv[1:3]
     root = Path(root)
+    if mode == "--reviewed-real":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from app.smoke.tts_real_entry import main as real_main
+        real_main(*sys.argv[1:])
+        return
     if mode == "--stage-c-fake":
         # Dedicated -S path: no site hooks, upstream, model or product graph.
         if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:

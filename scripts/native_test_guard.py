@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from contextvars import ContextVar
 from urllib.parse import unquote, urlparse
 
@@ -21,12 +22,14 @@ class NativeTestGuard:
         self.events = self.root / ("boundary-%s.jsonl" % os.getpid())
         self.violations = []
         self._creating_child = ContextVar("native_test_child", default=False)
+        self._fixed_native_lookup = ContextVar("fixed_native_lookup", default=False)
+        self._native_threads = {}
         self.bootstrap = Path(__file__).with_name("native_test_bootstrap.py").resolve()
         self.prefix = [sys.executable, "-I", "-S", "-B", str(self.bootstrap), str(self.root), "exec"]
 
     def record(self, kind, **facts):
         with self.events.open("a", encoding="utf-8") as output:
-            output.write(json.dumps(dict(kind=kind, pid=os.getpid(), **facts)) + "\n")
+            output.write(json.dumps(dict(kind=kind, pid=os.getpid(), time_ns=time.monotonic_ns(), **facts)) + "\n")
             output.flush()
 
     def deny(self, kind, target=None):
@@ -46,13 +49,26 @@ class NativeTestGuard:
         return path.is_relative_to(self.root) or path.is_relative_to(self.fixture_root)
 
     def audit(self, event, args):
+        if event == "puella.native_fake_return":
+            module=sys.modules.get("app.services.tts_native_resources")
+            cls=getattr(module,"_NativeResources",None)
+            if sys._getframe(1).f_code is not getattr(cls,"_guarded_poll_return_code",None):
+                self.deny("untrusted-native-return")
+            root,records,created,resumed,complete=args
+            if not complete: self.deny("incomplete-native-return")
+            self.record("native-exact-return",root_pid=root,processes=records,created=created,resumed=resumed,complete=True)
+            return
         if event == "ctypes.dlopen":
             name = str(args[0]).lower()
             system_kernel = Path(os.environ["SystemRoot"]) / "System32/kernel32.dll"
-            if name not in {"kernel32", "kernel32.dll"} and self.path(name) != system_kernel:
+            if (name not in {"kernel32", "kernel32.dll"} and self.path(name) != system_kernel
+                    and not (self._fixed_native_lookup.get() and name == "advapi32")):
                 self.deny("native-library", Path(name).name)
         if event in {"ctypes.dlsym", "ctypes.dlsym/handle"}:
             name = args[1]
+            if self._fixed_native_lookup.get() and name in {
+                    "CreateProcessW", "ConvertStringSecurityDescriptorToSecurityDescriptorW"}:
+                return
             if (not isinstance(name, str) or any(part in name.lower() for part in
                     ("token", "sid", "security", "acl", "accesscheck", "impersonat",
                      "logon", "account", "createprocess", "winexec", "shellexecute",
@@ -139,6 +155,7 @@ class NativeTestGuard:
                 guard._creating_child.reset(token)
 
         _winapi.CreateProcess = guarded_create_process
+        self._install_fixed_native_fake()
 
         class GuardedPopen(original):
             def __init__(self, args, *positional, **kwargs):
@@ -160,11 +177,161 @@ class NativeTestGuard:
                 if not command or command[0] not in {"-m", "-c"} and not command[0].endswith(".py"):
                     guard.deny("child-command")
                 super().__init__(guard.prefix + command, **kwargs)
-                guard.record("child-launched")
+                guard.record("child-launched",child_pid=self.pid)
 
         subprocess.Popen = GuardedPopen
         self.record("ready", before_pytest=True, before_app=True, isolated=sys.flags.isolated,
                     no_site=sys.flags.no_site, before_ctypes=True)
+
+    def _install_fixed_native_fake(self):
+        """Private fixed-Fake wrappers; no raw native process/security surface."""
+        import ctypes
+        from ctypes import wintypes as w
+        import subprocess
+        original = ctypes.WinDLL
+        guard = self
+        # Freeze at guard installation, before pytest/app imports or mutable
+        # product recipe helpers. Later environment changes cannot move custody.
+        repo = self.bootstrap.parents[1]
+        fixed_command = subprocess.list2cmdline([str(Path(sys.executable).resolve()),
+            "-I", "-S", "-B", str(self.bootstrap), str(self.root), "exec",
+            str(repo / "tests/fixtures/fake_tts_worker.py")])
+        keys = ("SystemRoot", "WINDIR", "HOME", "USERPROFILE", "LOCALAPPDATA",
+                "APPDATA", "TEMP", "TMP", "TMPDIR", "PATH", "PUELLA_NATIVE_TEST_ROOT", "PUELLA_NATIVE_FIXTURE_ROOT")
+        fixed_environment = {k:os.environ[k] for k in keys if k in os.environ}
+        fixed_environment["PATH"] = os.pathsep.join((str(Path(fixed_environment["SystemRoot"])/"System32"),fixed_environment["SystemRoot"]))
+        fixed_env = '\0'.join(f'{k}={v}' for k,v in sorted(fixed_environment.items())) + '\0\0\0'
+        attributes = {}
+
+        def caller_is(module, class_name, method):
+            frame = sys._getframe(2)
+            loaded = sys.modules.get(module)
+            cls = getattr(loaded, class_name, None)
+            expected = getattr(cls, "_guarded_"+method+"_code", None) or getattr(getattr(cls, method, None), "__code__", None)
+            return expected is not None and frame.f_code is expected
+
+        def kernel_wrapper(raw):
+          class Kernel:
+            __slots__ = ()
+            def __getattr__(self, name):
+                if name == "_handle":
+                    return raw._handle  # HMODULE only; borrowed lookups remain audited.
+                if not isinstance(name,str) or name.startswith('_'):
+                    guard.deny("native-symbol",name if isinstance(name,str) else "#ordinal")
+                if name == "ResumeThread":
+                    function=getattr(raw,name)
+                    function.argtypes,function.restype=[w.HANDLE],w.DWORD
+                    def resume(handle):
+                        result=function(handle)
+                        if result == 1 and handle in guard._native_threads:
+                            guard.record("child-launched",native_fixed_fake=True,root_pid=guard._native_threads[handle])
+                            del guard._native_threads[handle]
+                        return result
+                    return resume
+                if name == "UpdateProcThreadAttribute":
+                    function=getattr(raw,name)
+                    function.argtypes=[w.LPVOID,w.DWORD,ctypes.c_size_t,w.LPVOID,ctypes.c_size_t,w.LPVOID,w.LPVOID]
+                    function.restype=w.BOOL
+                    def update(pointer,flags,attribute,value,size,previous,returned):
+                        import threading
+                        values=getattr(value,'_obj',None)
+                        if (not caller_is("app.smoke.stage_b_process","_DiagnosticProcess","start")
+                                or flags!=0 or attribute!=0x20002 or previous is not None or returned is not None
+                                or not isinstance(values,ctypes.Array) or values._type_ is not w.HANDLE
+                                or len(values)!=3 or len(set(values))!=3 or not all(values)
+                                or size!=ctypes.sizeof(values) or not isinstance(pointer,ctypes.Array)):
+                            guard.deny("unapproved-native-handles")
+                        result=function(pointer,flags,attribute,value,size,previous,returned)
+                        if result: attributes[(threading.get_ident(),ctypes.addressof(pointer))]=tuple(values)
+                        return result
+                    return update
+                if name == "DeleteProcThreadAttributeList":
+                    function=getattr(raw,name)
+                    function.argtypes,function.restype=[w.LPVOID],None
+                    def delete(pointer):
+                        import threading
+                        function(pointer)
+                        attributes.pop((threading.get_ident(),ctypes.addressof(pointer)),None)
+                    return delete
+                if name != "CreateProcessW": return getattr(raw, name)
+                if not (caller_is("app.smoke.stage_b_process", "DiagnosticJob", "__init__")
+                        or caller_is("app.smoke.stage_b_process", "_DiagnosticProcess", "start")):
+                    guard.deny("native-symbol", name)
+                token = guard._fixed_native_lookup.set(True)
+                try:
+                    function = getattr(raw, name)
+                    # ctypes caches looked-up symbols on the DLL object. Remove
+                    # the privileged symbol so a later lookup is audited again.
+                    raw.__dict__.pop(name,None)
+                finally: guard._fixed_native_lookup.reset(token)
+                from app.smoke.stage_b_process import _StartupEx, _ProcessInfo
+                function.argtypes = [w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,
+                                     ctypes.POINTER(_StartupEx),ctypes.POINTER(_ProcessInfo)]
+                function.restype = w.BOOL
+                def create(application, command, process_security, thread_security, inherit, flags, env, cwd, startup, output):
+                    import threading
+                    info = getattr(output, "_obj", None)
+                    start = getattr(startup, "_obj", None)
+                    fields_zero = ("reserved","desktop","title","x","y","width","height","columns","rows","fill","show","reserved_size","reserved_data")
+                    valid = (caller_is("app.smoke.stage_b_process","_DiagnosticProcess","start")
+                        and application == str(Path(sys.executable).resolve()) and getattr(command,"value",None) == fixed_command
+                        and process_security is None and thread_security is None and inherit is True
+                        and flags == 0x4|0x1|0x08000000|0x400|0x80000 and cwd == str(repo)
+                        and isinstance(env,ctypes.Array) and ctypes.wstring_at(ctypes.addressof(env),len(env)) == fixed_env
+                        and type(start) is _StartupEx and start.info.cb == ctypes.sizeof(_StartupEx) and start.info.flags == 0x100
+                        and all(not getattr(start.info,k) for k in fields_zero)
+                        and attributes.get((threading.get_ident(),start.attributes)) == (start.info.stdin,start.info.stdout,start.info.stderr)
+                        and type(info) is _ProcessInfo and not info.process and not info.thread and not info.pid and not info.tid)
+                    if not valid:
+                        # Names only; never print environment/path/handle values.
+                        checks = dict(command=getattr(command,'value',None)==fixed_command,
+                            environment=isinstance(env,ctypes.Array) and ctypes.wstring_at(ctypes.addressof(env),len(env))==fixed_env,
+                            handles=type(start) is _StartupEx and attributes.get((threading.get_ident(),start.attributes))==(start.info.stdin,start.info.stdout,start.info.stderr),
+                            caller=caller_is("app.smoke.stage_b_process","_DiagnosticProcess","start"))
+                        guard.deny("unguarded-native-fake",','.join(k for k,v in checks.items() if not v) or 'structure')
+                    result = function(application,command,process_security,thread_security,inherit,flags,env,cwd,startup,output)
+                    if info.process:
+                        guard._native_threads[info.thread]=info.pid
+                        guard.record("native-created-suspended",root_pid=info.pid)
+                    return result
+                return create
+            def __getitem__(self, name): return self.__getattr__(name)
+          return Kernel()
+
+        def security_wrapper(raw):
+          class Security:
+            __slots__ = ()
+            def __getattr__(self, name):
+                if name != "ConvertStringSecurityDescriptorToSecurityDescriptorW": guard.deny("native-symbol",name)
+                token = guard._fixed_native_lookup.set(True)
+                try:
+                    function = getattr(raw,name)
+                    raw.__dict__.pop(name,None)
+                finally: guard._fixed_native_lookup.reset(token)
+                function.argtypes = [w.LPCWSTR,w.DWORD,ctypes.POINTER(w.LPVOID),w.LPVOID]
+                function.restype = w.BOOL
+                def convert(sddl, revision, output, size):
+                    if (sddl != "D:P(A;;GA;;;SY)(A;;GA;;;OW)" or revision != 1 or size is not None
+                            or type(getattr(output,"_obj",None)) is not w.LPVOID):
+                        guard.deny("unapproved-pipe-security")
+                    return function(sddl,revision,output,size)
+                return convert
+            def __getitem__(self,name): return self.__getattr__(name)
+          return Security()
+
+        def windll(name, *args, **kwargs):
+            if str(name).lower() == "advapi32":
+                if args or kwargs != {"use_last_error":True} or not caller_is("app.smoke.tts_native_pipe","Pipe","prepare"):
+                    guard.deny("native-library","advapi32")
+                token = guard._fixed_native_lookup.set(True)
+                try: raw = original(name,**kwargs)
+                finally: guard._fixed_native_lookup.reset(token)
+                return security_wrapper(raw)
+            raw = original(name,*args,**kwargs)
+            if str(name).lower() in {"kernel32","kernel32.dll"} and "handle" not in kwargs:
+                return kernel_wrapper(raw)
+            return raw
+        ctypes.WinDLL = windll
 
     def prepare_offline(self):
         # Before collection/composition, also in every guarded child PID.

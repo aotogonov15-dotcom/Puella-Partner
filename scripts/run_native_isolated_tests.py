@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_boundary_proof import boundary_proof
+
 
 def boundary_events_since(root, before):
     """Read appended records, including a Windows PID/log reused after preflight."""
@@ -72,9 +75,7 @@ def main():
         ready = [event for event in events if event["kind"] == "ready"]
         finished = [event for event in events if event["kind"] == "finished"]
         children = sum(event["kind"] == "child-launched" for event in events)
-        if (denied != ([] if denial is None else [denial]) or len(ready) != len(finished)
-                or len(ready) != children + 1 or any(not all(event[key] for key in
-                    ("before_pytest", "before_app", "before_ctypes", "isolated", "no_site")) for event in ready)):
+        if denied != ([] if denial is None else [denial]) or not boundary_proof(events)['valid']:
             raise RuntimeError("exact boundary/process evidence mismatch: " + label)
 
     run("before-import", "probe", ["clean"], 0)
@@ -91,6 +92,8 @@ def main():
                    "ConvertStringSecurityDescriptorToSecurityDescriptorW", "GetProcAddress", "CreateProcessW"):
         run("reject-symbol-" + symbol, "probe", ["symbol", symbol], 86, ("native-symbol", symbol))
     run("guarded-child", "probe", ["child"], 0, ("native-library", "advapi32.dll"))
+    run("reject-warm-native-cache","probe",["warm-native-cache"],86,("native-symbol","CreateProcessW"))
+    run("reject-changed-native-environment","probe",["changed-native-environment"],86,("unguarded-native-fake","environment"))
     for target in ("cache", "output", "gui", "preserved-gui"):
         run("reject-protected-" + target, "probe", ["protected-read", target], 86, ("protected-read", None))
     probe = root / "collection_probe.py"
@@ -121,9 +124,10 @@ def main():
     finished = sum(event["kind"] == "finished" for event in evidence)
     launched = sum(event["kind"] == "child-launched" for event in evidence)
     violations = sum(event["kind"] == "violation" for event in evidence)
-    valid = ready == finished == launched + 1 and violations == 0
-    (root / "verification.json").write_text(json.dumps(dict(ready=ready, finished=finished,
-        children=launched, violations=violations, valid=valid)), encoding="utf-8")
+    proof=boundary_proof(evidence)
+    valid = proof['valid'] and violations == 0
+    proof['valid']=valid
+    (root / "verification.json").write_text(json.dumps(proof), encoding="utf-8")
     if not valid:
         raise RuntimeError("descendant isolation evidence incomplete or violated")
     return 0

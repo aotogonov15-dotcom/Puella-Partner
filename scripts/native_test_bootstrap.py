@@ -62,6 +62,33 @@ def main():
                     _ctypes.LoadLibrary("advapi32.dll")
                 except RuntimeError:
                     pass
+            elif arguments == ["warm-native-cache"]:
+                from app.smoke.stage_b_process import DiagnosticJob
+                job=DiagnosticJob()
+                assert job.physical_return(None)
+                job.close()
+                assert not hasattr(job.kernel,'raw')
+                try: job.kernel.CreateProcessW
+                except RuntimeError: pass
+            elif arguments == ["changed-native-environment"]:
+                guard.prepare_offline()
+                import time
+                from PySide6.QtWidgets import QApplication
+                from app.services.tts_service import TtsService,TtsFakeWorkerLaunch
+                os.environ['TEMP']=str(guard.fixture_root)
+                app=QApplication([])
+                service=TtsService(**TtsFakeWorkerLaunch.native_contract_tests().tts_options(),output_dir=guard.fixture_root/'out')
+                service.generate('synthetic',no_ref=True)
+                deadline=time.monotonic()+12
+                # Allocation can precede CreateProcess on the creating thread.
+                # Wait for the intended refusal, not merely allocation: closing
+                # early could cancel the child before the negative boundary.
+                while not guard.violations and time.monotonic()<deadline:
+                    app.processEvents();time.sleep(.005)
+                service.shutdown()
+                while not service.is_quiescent() and time.monotonic()<deadline:
+                    app.processEvents();time.sleep(.005)
+                assert service.is_quiescent() and guard.violations==['unguarded-native-fake']
             elif arguments[:1] == ["protected-read"]:
                 repo = Path(__file__).resolve().parents[1]
                 targets = {"cache": repo / "%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cversions.2.db",

@@ -1,0 +1,550 @@
+"""TtsService内部の単一generation資源。別Worker/Session/cleanup serviceを作らない。"""
+from collections import deque
+from dataclasses import dataclass, replace
+import ctypes
+from ctypes import wintypes as w
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from uuid import uuid4
+
+from app.smoke.paths import IsolationError
+from app.smoke.stage_b_process import DiagnosticJob, _DiagnosticProcess, _ProcessRecord
+from app.smoke.tts_native_pipe import Pipe, configure
+
+from app.smoke.native_release import CleanupPending, Release, capture_release, release_many
+
+MAX_BYTES = 262144
+MAX_EVENTS = 512
+MAX_FRAME = 65536
+REQUEST = (json.dumps(dict(id=1, command="echo", value="あい"), ensure_ascii=False) + "\n").encode("utf-8")
+_live = {}  # 未帰還/未受領slot。Qt receiverの寿命に所有権を依存させない。
+_live_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class Event:
+    sequence: int
+    kind: str
+    data: bytes = b""
+    detail: int = 0
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    sequence: int = 0
+    acknowledged: int = 0
+    delivery_pending: bool = False
+    status: str = "reserved"
+    primary_failure: str | None = None
+    cleanup_errors: tuple = ()
+    tree_returned: bool = False
+    direct_returned: bool = False
+    stdout_eof: bool = False
+    stderr_eof: bool = False
+    evidence_captured: bool = False
+    owner_cleaned: bool = False
+    thread_returned: bool = False
+    pump_ticks: int = 0
+    write_completions: int = 0
+    pending_write_ticks: int = 0
+    cancel_completions: int = 0
+    normal_after_cancel: int = 0
+    retained_bytes: int = 0
+    discarded_after_failure: int = 0
+    process_count: int = 0
+    process_created: bool = False
+
+    @property
+    def complete(self):
+        return (self.tree_returned and (not self.process_created or self.stdout_eof and self.stderr_eof) and self.evidence_captured
+                and self.owner_cleaned and self.thread_returned and self.acknowledged == self.sequence
+                and not self.delivery_pending)
+
+
+class _NativeResources:
+    """既存TtsServiceだけが駆動する単一generation・一回起動の内部資源slot。"""
+    def __init__(self):
+        if os.name != "nt":
+            raise IsolationError("Windows Fake native owner required")
+        self.generation = uuid4().hex
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._receiver_limit = threading.Event()
+        self._retry = threading.Event()
+        self._witness_ready = threading.Event()
+        self._snapshot = Snapshot()
+        self._events = deque()
+        self._notifier = None
+        self._wake_pending = False
+        self._started = False
+        self._delivery_sequence = self._delivery_confirmed = 0
+        self.job = self.process = None
+        self.pipes = {}
+        self.thread_handle = w.HANDLE()  # return observer専有witness、native cleanupとは別。
+        self.native_thread_id = None
+        self._thread_signaled = False
+        self._witness_known = False
+        self._thread = threading.Thread(target=self._run, name="TtsNativeResources", daemon=False)
+
+        self._frame = bytearray()
+        self._write_offset = 0
+        self._writes = 0
+        self._pending_write_ticks = 0
+        self._pump_ticks = 0
+        self._cancelled = set()
+        self._terminated = False
+        self._tree_returned = False
+        self._direct_returned = False
+        self._evidence = None
+        self._owner_cleaned = False
+        self._errors = set()
+        self._observer_errors = set()
+        self._discarded = 0
+        self._primary = None
+        self._primary_exception = None
+        self._cleanup_exceptions = {}
+        self._exit_published = False
+        self._exits = ()
+        self._created = False
+
+    def start(self, command, cwd, environment, validate, *, timeout=3600):
+        with self._lock:
+            if self._started or self._stop.is_set():
+                raise IsolationError("native start already consumed")
+            self._started = True
+            self._command, self._cwd, self._environment = tuple(command), cwd, dict(environment)
+            self._validate = validate
+            self._deadline = time.monotonic()+min(3600,max(0,timeout))
+            self._input = b""
+            self._resume_ready = False
+            self._resumed = False
+            with _live_lock:
+                _live[self.generation] = self
+        # The slot remains owned on Thread.start return loss. Never retry start.
+        self._thread.start()
+
+    def write(self, data):
+        with self._lock:
+            if self._stop.is_set() or len(self._input) + len(data) > MAX_BYTES:
+                return -1
+            self._input += bytes(data)
+        self._retry.set()
+        return len(data)
+
+    def stop(self):
+        with self._lock:
+            self._stop.set()
+            self._retry.set()
+
+    def retry_cleanup(self):
+        self._retry.set()  # creating threadを起こすだけ。呼出threadでcleanupしない。
+
+    def receiver_limit(self):
+        self._receiver_limit.set()
+        self.stop()
+
+    def set_notifier(self, notifier):
+        with self._lock:
+            self._notifier = notifier
+            self._wake_pending = False
+
+    def observe(self):
+        with self._lock:
+            self._wake_pending = False
+            return self._snapshot, tuple(self._events)
+
+    def acknowledge(self, sequence):
+        with self._lock:
+            if type(sequence) is not int or not self._snapshot.acknowledged <= sequence <= self._snapshot.sequence:
+                raise IsolationError("Fake acknowledgement out of range")
+            while self._events and self._events[0].sequence <= sequence:
+                self._events.popleft()
+            self._snapshot = replace(self._snapshot, acknowledged=sequence,
+                                     retained_bytes=sum(len(e.data) for e in self._events))
+        self._release_if_complete()
+
+    def _retain_delivery(self, sequence):
+        with self._lock:
+            if not self._delivery_sequence <= sequence <= self._snapshot.sequence:
+                raise IsolationError("Fake receiver receipt out of range")
+            self._delivery_sequence = sequence
+            self._snapshot = replace(self._snapshot, delivery_pending=sequence > self._delivery_confirmed)
+
+    def _confirm_delivery(self, sequence):
+        with self._lock:
+            if not self._delivery_confirmed <= sequence <= self._snapshot.acknowledged:
+                raise IsolationError("Fake receiver acknowledgement unconfirmed")
+            self._delivery_confirmed = sequence
+            self._snapshot = replace(self._snapshot, delivery_pending=self._delivery_sequence > sequence)
+        self._release_if_complete()
+
+    def _release_if_complete(self):
+        with self._lock:
+            done = self._snapshot.complete
+        if done:
+            with _live_lock:
+                _live.pop(self.generation, None)
+
+    def _fail(self, operation, *, cleanup=False, error=None):
+        with self._lock:
+            if self._primary is None:
+                self._primary = operation
+                self._primary_exception = error
+                # failureもcanonicalな順序を持つ。上限時用metadata slotを一つ予約。
+                self._append("failure." + operation)
+            elif operation == "output_limit":
+                self._errors.add(operation)
+            if cleanup:
+                self._errors.add(operation)
+                if error is not None:
+                    self._cleanup_exceptions.setdefault(operation, error)
+            self._snapshot = replace(self._snapshot, primary_failure=self._primary,
+                                     cleanup_errors=tuple(sorted(self._errors | self._observer_errors)))
+        self._stop.set()
+
+    def _append(self, kind, data=b"", detail=0):
+        with self._lock:
+            used = self._snapshot.retained_bytes
+            limit = MAX_EVENTS if kind.startswith("failure.") else MAX_EVENTS - 1
+            if len(self._events) >= limit or used + len(data) > MAX_BYTES:
+                self._discarded += len(data)
+                self._fail("output_limit")
+                return False
+            seq = self._snapshot.sequence + 1
+            self._events.append(Event(seq, kind, data, detail))
+            self._snapshot = replace(self._snapshot, sequence=seq, retained_bytes=used + len(data))
+        return True
+
+    def _publish(self):
+        # lock内でOS/Qt/callbackを呼ばない。
+        with self._lock:
+            self._snapshot = replace(self._snapshot,
+                status="cleaned" if self._owner_cleaned else "cleanup" if self._stop.is_set() else "running",
+                primary_failure=self._primary, cleanup_errors=tuple(sorted(self._errors | self._observer_errors)),
+                tree_returned=self._tree_returned, direct_returned=self._direct_returned,
+                stdout_eof=self.pipes.get("stdout") is not None and self.pipes["stdout"].eof,
+                stderr_eof=self.pipes.get("stderr") is not None and self.pipes["stderr"].eof,
+                evidence_captured=self._evidence is not None, owner_cleaned=self._owner_cleaned,
+                pump_ticks=self._pump_ticks, write_completions=self._writes,
+                pending_write_ticks=self._pending_write_ticks, discarded_after_failure=self._discarded,
+                cancel_completions=sum(p.cancel_completions for p in self.pipes.values()),
+                normal_after_cancel=sum(p.normal_after_cancel for p in self.pipes.values()),
+                process_count=len(self.job.records) if self.job is not None else 0)
+            self._snapshot = replace(self._snapshot, process_created=self._created)
+            callback = self._notifier if not self._wake_pending else None
+            if callback is not None:
+                self._wake_pending = True
+            sequence = self._snapshot.sequence
+        if callback is not None:
+            try:
+                callback(sequence)  # payloadなしのhint、喪失してもjournalは維持。
+            except Exception:
+                pass
+
+    def _configure_job(self):
+        """Fault-injection用private seam。汎用worker/commandの入口ではない。"""
+
+    def _after_pump(self):
+        """独立複製handle probe用private seam。"""
+
+    def _start_native(self):
+        self.job = DiagnosticJob.__new__(DiagnosticJob)
+        self.job.__init__()
+        k = self.job.kernel
+        configure(k)
+        current = k.GetCurrentProcess()
+        self._configure_job()
+        for name in ("stdin", "stdout", "stderr"):
+            pipe = self.pipes[name] = Pipe(k, name)
+            pipe.prepare()
+        self.process = _DiagnosticProcess(k)
+        if not self._validate(self._command, self._cwd, self._environment) or self._stop.is_set():
+            raise IsolationError("native launch no longer admitted")
+        try:
+            self.process.start(self._command, self._cwd, self._environment,
+                               stdio_handles=tuple(self.pipes[n].child for n in ("stdin", "stdout", "stderr")))
+        finally:
+            self._created = self.process._child_created
+        for pipe in self.pipes.values():
+            pipe.close_child()
+        if not k.AssignProcessToJobObject(self.job.handle, self.process._handle):
+            raise IsolationError("Fake pre-run Job assignment failed")
+        self.job.assigned = True
+        # CREATE debug eventはsuspended中に届く前提を置かない。CreateProcessの
+        # 出力handleからrootのexact recordを先に確保し、後のCREATE eventと共有。
+        record = self.job.records[self.process.pid] = _ProcessRecord(self.process.pid)
+        if not k.DuplicateHandle(current, self.process._handle, current, ctypes.byref(record.handle), 0, False, 2):
+            raise IsolationError("Fake root registration pending")
+        times = [w.FILETIME() for _ in range(3)]
+        if not k.GetProcessTimes(record.handle, ctypes.byref(record.created), *(ctypes.byref(t) for t in times)):
+            raise IsolationError("Fake suspended root identity pending")
+        record.identity_known = True
+        self._after_pump()
+        self._resume_ready = True
+
+    def resume(self, authorize):
+        """GUI TtsService commits exact authority and Resume in one owner frame.
+
+        ResumeThread is thread-independent. Debug pump/cleanup stay exclusively
+        on the creating thread; no GUI debug wait, I/O or join is performed.
+        """
+        with self.start_domain_lock, self._lock:
+            if not self._resume_ready or self._resumed or self._stop.is_set():
+                return
+            if not self._validate(self._command, self._cwd, self._environment):
+                self._fail("resume_denied")
+                return
+            if not authorize():
+                self._fail("resume_denied")
+                return
+            if self.job.kernel.ResumeThread(self.process.info.thread) != 1:
+                raise IsolationError("native resume unknown")
+            self._resumed = True
+            self._append("resumed")
+
+    def _receive(self, name, data):
+        if data:
+            self._append(name, data)
+
+    def _completion(self, name, result):
+        if result is None:
+            return
+        kind, size, data, error = result
+        if kind == "write" and not error:
+            if size <= 0:
+                raise IsolationError("Fake write made no progress")
+            with self._lock:
+                self._input = self._input[size:]
+                self._write_offset = 0
+            self._writes += 1
+        elif kind == "read":
+            self._receive(name, data)
+            pipe = self.pipes[name]
+            if pipe.eof:
+                if name == "stdout" and self._frame:
+                    self._fail("protocol")
+                self._append(name + "_eof")
+        if kind == "write" and error in (109, 232) and not self._stop.is_set():
+            self._fail("stdin_closed")
+
+    def _io(self):
+        for name, pipe in self.pipes.items():
+            if self._stop.is_set():
+                try:
+                    pipe.close_child()
+                except Exception as error:
+                    self._fail("io." + name, cleanup=True, error=error)
+            try:
+                self._pipe_io(name, pipe)
+            except Exception as error:
+                self._fail("io." + name, cleanup=True, error=error)
+
+    def _pipe_io(self, name, pipe):
+        created = self._created
+        if not created:
+            if pipe.pending:
+                pipe.cancel()
+                pipe.poll()
+            if not pipe.pending:
+                pipe.close()
+            return
+        self._completion(name, pipe.poll())
+        if pipe.pending:
+            self._pending_write_ticks += name == "stdin" and pipe.kind == "write"
+        if self._stop.is_set() and name not in self._cancelled:
+            pipe.cancel()
+            self._cancelled.add(name)
+        if not pipe.parent or pipe.pending or pipe.eof or pipe.kind == "connect":
+            if pipe.kind == "connect" and not pipe.pending:
+                pipe.kind = None
+            else:
+                return
+        if name == "stdin":
+            if not self._stop.is_set() and self._write_offset < len(self._input):
+                with self._lock:
+                    self._completion(name, pipe.issue(self._input[self._write_offset:self._write_offset + 1024]))
+            elif self._stop.is_set() and not pipe.pending:
+                pipe.close()
+        elif not pipe.eof:
+            self._completion(name, pipe.issue())
+
+    def _stop_native(self):
+        job, process = self.job, self.process
+        if job is None or self._tree_returned:
+            return
+        errors = []
+        if process is not None and process._child_created:
+            if not job.assigned:
+                try:
+                    member = w.BOOL()
+                    if not job.kernel.IsProcessInJob(process._handle, job.handle, ctypes.byref(member)):
+                        raise IsolationError("Fake partial-start membership pending")
+                    job.assigned = bool(member)
+                except Exception as error:
+                    errors.append(error)
+            if not job.assigned:
+                try:
+                    process.kill()
+                except Exception as error:
+                    errors.append(error)
+        if getattr(job, "handle", None):
+            try:
+                job.terminate()  # accounting失敗と独立。BOOL成功だけをlatch。
+                self._terminated = job.stop_operation.state == "succeeded"
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise CleanupPending("Fake stop pending", errors)
+
+    def _settle(self):
+        job, process = self.job, self.process
+        if self._tree_returned and self._evidence is not None:
+            return
+        if job is None or not getattr(job, "handle", None):
+            # No process can have been started before the Job constructor succeeded.
+            self._tree_returned = self._direct_returned = True
+            self._evidence = ()
+            return
+        created = process is not None and process._child_created
+        if not created:
+            self._direct_returned = True
+        if created and not self._direct_returned:
+            self._direct_returned = process.poll() is not None
+        if not self._tree_returned and job.physical_return(process):
+            self._tree_returned = True
+            self._exits = tuple((r.pid, r.exit_code) for r in job.records.values())
+            if not self._stop.is_set() and any(code != 0 for _, code in self._exits):
+                self._fail("worker_exit")
+        if self._tree_returned:
+            self._evidence = job.exception_evidence()
+
+    def _close_native(self):
+        if not self._tree_returned or self._evidence is None:
+            return False
+        for pipe in self.pipes.values():
+            if pipe.pending or (self.process is not None and self.process._child_created and pipe.stream != "stdin" and not pipe.eof):
+                return False
+        actions = [pipe.close for pipe in self.pipes.values()]
+        if self.job is not None:
+            actions.append(self.job.close)
+        if self.process is not None:
+            # direct/tree帰還はここへの入口で既に取得済み。close途中再試行で
+            # 成功済みprocess handleをwaitし直さない。
+            actions.append(self.process.close)
+        release_many(actions)
+        if not self._exit_published:
+            self._append("settled", detail=len(self._exits))
+            self._exit_published = True
+        self._owner_cleaned = True
+        return True
+
+    def _run(self):
+        self.native_thread_id = threading.get_native_id()
+        try:
+            # Job constructor failureより前にreturn observer専有witnessを作る。
+            k = self._witness_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            for name in ("GetCurrentProcess", "GetCurrentThread"):
+                getattr(k, name).argtypes, getattr(k, name).restype = [], w.HANDLE
+            k.DuplicateHandle.argtypes = [w.HANDLE, w.HANDLE, w.HANDLE, ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD]
+            k.DuplicateHandle.restype = w.BOOL
+            k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = [w.HANDLE, w.DWORD], w.DWORD
+            k.GetThreadId.argtypes,k.GetThreadId.restype=[w.HANDLE],w.DWORD
+            k.CloseHandle.argtypes, k.CloseHandle.restype = [w.HANDLE], w.BOOL
+            capture_release(k)
+            self._ensure_thread_witness()
+            self._start_native()
+        except Exception as error:
+            self._fail("start", error=error)
+        deadline = self._deadline
+        published = False
+        while not self._owner_cleaned or not published or self._snapshot.acknowledged != self._snapshot.sequence or not self._witness_known:
+            if not self._witness_known:
+                try:self._ensure_thread_witness()
+                except Exception as error:self._fail('thread_witness',cleanup=True,error=error)
+            if self._receiver_limit.is_set():
+                self._fail("receiver_limit")
+            if time.monotonic() >= deadline and not self._stop.is_set():
+                self._fail("timeout")
+            if self._stop.is_set() and self._primary is None:
+                self._fail("cancelled")
+            if self.job is not None and getattr(self.job, "handle", None) and not self._tree_returned:
+                try:
+                    self.job.pump(2)
+                    self._pump_ticks += 1
+                    self._after_pump()
+                except Exception as error:
+                    self._fail("debug", cleanup=True, error=error)
+            try:
+                self._io()
+            except Exception:
+                self._fail("io", cleanup=True)
+            if self._stop.is_set():
+                try:
+                    self._stop_native()
+                except Exception as error:
+                    self._fail("stop", cleanup=True, error=error)
+            try:
+                self._settle()
+            except Exception as error:
+                self._fail("evidence", cleanup=True, error=error)
+            try:
+                self._close_native()
+            except Exception as error:
+                self._fail("close", cleanup=True, error=error)
+            try:
+                self._publish()
+                published = True
+            except Exception:
+                published = False
+                self._fail("publication", cleanup=True)
+            if not self._owner_cleaned or not published or self._snapshot.acknowledged != self._snapshot.sequence:
+                self._retry.wait(.002 if not self._tree_returned else .02)
+                self._retry.clear()
+        self._witness_ready.set()
+        # 必須evidence/native handle/I/O cleanupはここまで同一creating threadが所有。
+
+    def _ensure_thread_witness(self):
+        k=self._witness_kernel
+        if not self.thread_handle.value:
+            current=k.GetCurrentProcess()
+            if not k.DuplicateHandle(current,k.GetCurrentThread(),current,ctypes.byref(self.thread_handle),0,False,2):
+                raise IsolationError('native thread witness pending')
+        if k.GetThreadId(self.thread_handle)!=self.native_thread_id:
+            raise IsolationError('native thread witness identity unknown')
+        self._witness_known=True
+        self._witness_ready.set()
+
+    def poll_return(self):
+        """GUI owner zero-time observation; no return observer thread."""
+        if self._snapshot.thread_returned:
+            return True
+        if not self._witness_known or not self.thread_handle.value and not self._thread_signaled:
+            return False
+        k = self._witness_kernel
+        if not self._thread_signaled:
+            result = k.WaitForSingleObject(self.thread_handle, 0)
+            if result == 258:
+                return False
+            if result != 0:
+                raise IsolationError("native owner thread return unknown")
+            self._thread_signaled = True
+        if not hasattr(self, "_thread_release"):
+            self._thread_release = Release(self.thread_handle)
+        self._thread_release.run(k.CloseHandle)
+        self.thread_handle.value = None
+        with self._lock:
+            self._snapshot = replace(self._snapshot, thread_returned=True)
+            self._input = b""
+        records = () if self.job is None else tuple(
+            (r.pid,(r.created.dwHighDateTime << 32)|r.created.dwLowDateTime,r.exit_code)
+            for r in self.job.records.values())
+        sys.audit("puella.native_fake_return",None if self.process is None else self.process.pid,
+                  records,self._created,self._resumed,self._snapshot.complete)
+        self._release_if_complete()
+        return True
+
+    _guarded_poll_return_code = poll_return.__code__

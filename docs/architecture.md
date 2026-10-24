@@ -74,7 +74,9 @@ panel描画も既存世代/Navigation effectを検証し、同期再入後の旧
 
 [実TTS実行契約案](real-tts-execution-contract.md)は、既存TtsService/Session/WAV/終了ownerを維持した
 real admission・固定entry・exact process tree帰還の変更案と承認境界を具体化する。
-Proposedの設計文書であり、現行Fake-only契約の変更や実workerの実行承認ではない。
+三差分は[Native接続](real-tts-native-integration.md)としてオフライン範囲だけで採用した。
+既存ownerへ固定Fakeのnative transportを接続し、real source pinは未充填のまま全実行入口を閉鎖する。
+実product/Sony依存の許可境界・実環境・権利は未解決で、実workerの実行承認ではない。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

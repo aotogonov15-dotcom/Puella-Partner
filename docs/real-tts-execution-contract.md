@@ -1,9 +1,11 @@
 # 実TTSのadmission・entry・物理帰還契約案
 
 2026-10-24 JST。調査基準は `6b0de7ae3a433fe44ccb3d485d99ef7292fcef22`。
-**Status: Proposed / 実TTS実行は未認可。** 本書のレビュー完了は、設計変更の採用・実装・実行承認ではない。
+**Status: 三差分は後続Taskでオフライン実装範囲に限定して採用 / 実TTS実行は未認可。**
+現在の実装・検証範囲は[Native接続の報告](real-tts-native-integration.md)を参照する。
+以下の「候補」「未実装・未承認」は本書作成時の設計記録で、後続の限定採用状況は同報告を正本とする。
 現行の[Fake-only admission](product-tts-admission.md)、[ADR-0001](decisions/0001-activation-authority.md)、
-[ADR-0002](decisions/0002-physical-ownership.md)は変更しない。real分岐・新worker・新cleanupは実装していない。
+[ADR-0002](decisions/0002-physical-ownership.md)の権限・owner・帰還条件は緩めない。
 モデル・依存・許諾の既存調査は[前Task](real-tts-offline-preparation.md)を再利用する。
 
 ## 最小構成の選択

@@ -480,6 +480,10 @@ for raw_line in sys.stdin:
     malformed_generation = malformed_generation_fields.get(text)
     if malformed_generation is not None:
         response[malformed_generation[0]] = malformed_generation[1]
+    if text == "__descendant_after_success__":
+        # Fixed stdlib child; the native test guard wraps it before execution.
+        import subprocess
+        subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"])
     write_response(response)
-    if text == "__success_then_exit__":
+    if text in {"__success_then_exit__", "__descendant_after_success__"}:
         raise SystemExit(0)

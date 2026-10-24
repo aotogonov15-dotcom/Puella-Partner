@@ -88,10 +88,20 @@ class TtsFakeWorkerLaunch:
         return cls("contract_tests")
 
     @classmethod
+    def native_contract_tests(cls) -> TtsFakeWorkerLaunch:
+        return cls("native_contract_tests")
+
+    @classmethod
     def isolated_smoke(cls, root: Path, environment: Mapping[str, str]) -> TtsFakeWorkerLaunch:
         return cls("isolated_smoke", root.resolve(), tuple(sorted(environment.items())))
 
     def tts_options(self) -> dict[str, Any]:
+        if self.kind == "native_contract_tests" and self.root is None and self.environment is None:
+            from app.services.tts_native_transport import native_fake_options
+            python, arguments, cwd, environment = native_fake_options()
+            return dict(tts_root=cwd, python_executable=python, worker_arguments=arguments,
+                        worker_cwd=cwd, worker_environment=environment,
+                        fake_worker_launch=self, native_transport=True)
         if self.kind == "contract_tests" and self.root is None and self.environment is None:
             source = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
             cwd = PROJECT_ROOT
@@ -1080,6 +1090,8 @@ class TtsService(QObject):
         start_timeout_ms: int = DEFAULT_START_TIMEOUT_MS,
         shutdown_timeout_ms: int = DEFAULT_SHUTDOWN_TIMEOUT_MS,
         process: QProcess | None = None,
+        native_transport: bool = False,
+        real_worker_launch: object | None = None,
         timer: Callable[[], float] = perf_counter,
         parent: QObject | None = None,
     ) -> None:
@@ -1114,8 +1126,18 @@ class TtsService(QObject):
         self._shutdown_timeout_ms = max(1, shutdown_timeout_ms)
         self._timer = timer
 
-        self._process = process or QProcess(self)
-        self._external_process = process is not None
+        self._native_transport = native_transport
+        self._native_generation_sequence = None
+        self._real_worker_launch = real_worker_launch
+        self._real_phase_orders: dict[str, int] = {}
+        if native_transport:
+            from app.services.tts_native_transport import NativeTtsProcess
+            if process is not None:
+                raise ValueError("native process injection is not supported")
+            self._process = NativeTtsProcess(self, real_launch=real_worker_launch)
+        else:
+            self._process = process or QProcess(self)
+        self._external_process = process is not None or native_transport
         self._worker_generation = 0
         self._current_worker: _WorkerGenerationRecord | None = None
 
@@ -1440,6 +1462,8 @@ class TtsService(QObject):
         with self._admission_guard():
             if not self._accepts_new_requests:
                 return
+            if self._native_transport:
+                self._process.close_start_gate()
             gate = self._product_speech_start_gate
             if gate is not None:
                 gate.close_source_admission()
@@ -1564,14 +1588,24 @@ class TtsService(QObject):
         """Fresh, fail-closed check; never cache a positive launch verdict."""
 
         try:
-            recipe = self._fake_worker_launch
-            if type(recipe) is not TtsFakeWorkerLaunch:
-                return False
+            if self._real_worker_launch is not None:
+                from app.smoke.tts_real_entry import RealTtsLaunch
+                recipe=self._real_worker_launch
+                if self._fake_worker_launch is not None or type(recipe) is not RealTtsLaunch or not recipe.admitted():return False
+                plan=json.loads(recipe.plan_bytes)
+                if (self._output_dir!=Path(plan['root'])/'wav'
+                        or (self._start_timeout_ms,self._preload_timeout_ms,self._generation_timeout_ms,self._shutdown_timeout_ms)
+                        !=tuple(plan['timeouts'][k] for k in ('start','preload','generate','shutdown'))):return False
+            else:
+                recipe = self._fake_worker_launch
+                if type(recipe) is not TtsFakeWorkerLaunch:return False
             if type(self._worker_arguments) is not list or any(
                 type(argument) is not str for argument in self._worker_arguments
             ):
                 return False
             expected = recipe.tts_options()
+            if self._native_transport != bool(expected.get("native_transport", False)):
+                return False
             if not (
                 self._tts_root == expected["tts_root"]
                 and self._python_executable == expected["python_executable"]
@@ -1594,6 +1628,18 @@ class TtsService(QObject):
             return False
 
     def _admit_worker_request(self, request: _QueuedRequest) -> bool:
+        if self._real_worker_launch is not None:
+            if not self._worker_launch_admitted() or not self._real_request_matches(request):
+                self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                                   stage="worker_admission", reason="bounded_real_request_denied")
+                return False
+        if self._native_transport and isinstance(request, _QueuedGenerationRequest):
+            if (self._native_generation_sequence is not None
+                    and self._native_generation_sequence != request.request_sequence):
+                self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                                   stage="worker_admission", reason="single_generation_consumed")
+                return False
+            self._native_generation_sequence = request.request_sequence
         # Preserve the established path failure codes for explicit Fake callers.
         # These are read-only checks, and can only reject, never grant admission.
         try:
@@ -1615,6 +1661,29 @@ class TtsService(QObject):
         self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
                            stage="worker_admission", reason="real_worker_disabled")
         return False
+
+    def _real_request_matches(self, request: _QueuedRequest, *, consume_order=None) -> bool:
+        from app.smoke.tts_real_entry import match_request
+        plan=json.loads(self._real_worker_launch.plan_bytes)
+        view=dict(kind={'claim_character':'claim','prepare_voice':'prepare'}.get(request.kind,request.kind),
+                  order=request.acceptance_order,explicit=request.activation_context is not None)
+        if isinstance(request,_QueuedPreloadRequest):
+            view.update(reference=str(request.reference_audio),explicit=view['explicit'] and request.character_session_mode=='explicit' and bool(request.lifecycle_owner_id))
+        elif isinstance(request,_QueuedCharacterClaimRequest):
+            view.update(base=request.character_voice.protocol_payload()=={'kind':'base'})
+        else:
+            snapshot=request.reference if isinstance(request,_QueuedPrepareVoiceRequest) else request.reference_snapshot
+            expected=VoiceReferenceSnapshot.create(plan['voice']['reference'],plan['voice']['settings'])
+            view.update(reference=str(snapshot.reference_audio) if snapshot else None,
+                        settings=plan['voice']['settings'] if snapshot==expected else None,
+                        fallback=request.speculative if isinstance(request,_QueuedPrepareVoiceRequest) else request.no_ref,
+                        explicit=view['explicit'] and bool(request.character_session_id) and bool(request.runtime_generation)
+                                 and request.required_worker_generation==1)
+            if isinstance(request,_QueuedGenerationRequest):
+                import hashlib
+                view.update(settings=request.settings if snapshot==expected else None,
+                            text_sha256=hashlib.sha256(request.text.encode('utf-8')).hexdigest())
+        return match_request(plan,view,self._real_phase_orders,consume_order=consume_order)
 
     def _admit_worker_dispatch(self, process: QProcess | None = None) -> bool:
         if self._worker_launch_admitted(process):
@@ -1795,7 +1864,8 @@ class TtsService(QObject):
         self._last_preload_failure = None
         # Queue ownership must be established before the synchronous state
         # notification can reenter shutdown().
-        self._register_request(request)
+        if not self._register_request(request):
+            return request_id
         if not self._request_admission_open(request):
             self._terminalize_frozen_cancellations(
                 (request,),
@@ -2392,8 +2462,10 @@ class TtsService(QObject):
                 or (context is not None and not context.conversation_current())
             ):
                 return False
-            if boundary in {"process-start", "wire-send"} and not self._worker_launch_admitted(
-                self._process if boundary == "process-start" else None
+            if self._real_worker_launch is not None and not self._real_request_matches(request):
+                return False
+            if boundary in {"process-start", "native-resume", "wire-send"} and not self._worker_launch_admitted(
+                self._process if boundary != "wire-send" else None
             ):
                 return False
             if (
@@ -2633,7 +2705,8 @@ class TtsService(QObject):
             )
             return request_id
 
-        self._register_request(request)
+        if not self._register_request(request):
+            return request_id
         if not self._request_admission_open(request):
             self._terminalize_frozen_cancellations(
                 (request,),
@@ -2789,7 +2862,8 @@ class TtsService(QObject):
             )
             return request_id
 
-        self._register_request(request)
+        if not self._register_request(request):
+            return request_id
         if not self._request_admission_open(request):
             self._terminalize_frozen_cancellations(
                 (request,),
@@ -3054,7 +3128,8 @@ class TtsService(QObject):
             output_path=output_path,
         )
 
-        self._register_request(request)
+        if not self._register_request(request):
+            return request_id
         if not self._request_admission_open(request):
             self._terminalize_frozen_cancellations(
                 (request,),
@@ -3784,6 +3859,9 @@ class TtsService(QObject):
         )
 
     def _start_process(self) -> None:
+        if self._native_transport and self._worker_generation != 0:
+            self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
+            return
         if not self._admit_worker_dispatch():
             return
         if not self._tts_root.is_dir():
@@ -3857,6 +3935,8 @@ class TtsService(QObject):
         self._connect_process(worker)
 
         process = worker.process
+        if self._native_transport:
+            process.start_domain_lock = self._admission_guard()
         process.setProgram(str(self._python_executable))
         process.setArguments(self._worker_arguments)
         process.setWorkingDirectory(str(self._tts_root if self._worker_cwd is None else self._worker_cwd))
@@ -3967,6 +4047,8 @@ class TtsService(QObject):
 
     def _connect_process(self, worker: _WorkerGenerationRecord) -> None:
         process = worker.process
+        if self._native_transport:
+            process.resumeRequested.connect(lambda owned=worker: self._resume_native_worker(owned))
         process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         process.started.connect(
             lambda owned_worker=worker: self._on_process_started(owned_worker)
@@ -3990,6 +4072,15 @@ class TtsService(QObject):
                 error,
             )
         )
+
+    def _resume_native_worker(self, worker: _WorkerGenerationRecord) -> None:
+        # Evaluate current authority in the same owner frame immediately before
+        # ResumeThread, under the existing Product admission lock. No queued bool.
+        worker.process.resume(lambda: (
+            self._worker_callback_may_mutate(worker)
+            and self._worker_launch_admitted(worker.process)
+            and self._try_commit_request_start(worker.startup_request, "native-resume")
+        ))
 
     def _matches_worker_identity(self, worker: _WorkerGenerationRecord) -> bool:
         """Return whether *worker* is the exact current generation record."""
@@ -5532,7 +5623,24 @@ class TtsService(QObject):
         self._dispatch_next()
         return True
 
-    def _register_request(self, request: _QueuedRequest) -> None:
+    def _register_request(self, request: _QueuedRequest) -> bool:
+        if self._real_worker_launch is not None and (
+                not self._worker_launch_admitted() or not self._real_request_matches(request,consume_order=self._acceptance_sequence+1)):
+            if isinstance(request,_QueuedGenerationRequest) and request.reservation_key is not None:
+                # Existing batch holds the unaccepted submission across cleanup
+                # and synchronous failure/close callbacks. Do not invent receipt
+                # acceptance merely because a WAV reservation was made.
+                batch=self._begin_terminal_batch('registration_denied',(request,))
+                try:
+                    failure=self._prepare_failure(request,WORKER_ADMISSION_CODE,WORKER_ADMISSION_MESSAGE,
+                        stage='worker_admission',reason='bounded_real_phase_consumed')
+                    request.cleanup_handed_off=self._cleanup_generation_after_terminal(request)
+                    if failure is not None:self._emit_claimed_failure(request,failure)
+                finally:self._finish_terminal_batch(batch)
+            else:
+                self._emit_failure(request,WORKER_ADMISSION_CODE,WORKER_ADMISSION_MESSAGE,
+                                   stage="worker_admission",reason="bounded_real_phase_consumed")
+            return False
         self._acceptance_sequence += 1
         request.acceptance_order = self._acceptance_sequence
         if request.activation_context is None:
@@ -5550,6 +5658,7 @@ class TtsService(QObject):
             ownership = self._initialize_preload_physical_ownership(request)
             if ownership is not None:
                 self._sync_preload_receipt(ownership)
+        return True
 
     def _emit_generation_request_accepted(
         self,
@@ -6637,7 +6746,9 @@ class TtsService(QObject):
         obligation.persisted_facts.update(ack.persisted_facts)
         if OwnedWavFact.CLEANUP_REQUESTED in obligation.accepted_facts:
             obligation.cleanup_receipt._accept()
-            for request in tuple(self._accepted_requests.values()):
+            retained={id(r):r for r in (*self._accepted_requests.values(),
+                *(r for batch in self._terminal_batches for r in batch.requests))}
+            for request in tuple(retained.values()):
                 if (
                     isinstance(request, _QueuedGenerationRequest)
                     and request.reservation_key == obligation.reservation_key
@@ -6755,10 +6866,10 @@ class TtsService(QObject):
             or request.notification_state is not _NotificationState.EMITTED
         ):
             return
-        if request.reservation_key is None:
-            # A pre-admission rejection owns no process, writer, or output.
-            # It must not impersonate an accepted request that reused the same
-            # caller-provided textual ID.
+        if request.reservation_key is None or request.acceptance_order == 0:
+            # A rejected submission emits no accepted physical completion.
+            # A pre-registration reservation, if any, remains under the existing
+            # terminal batch/Registry cleanup rather than an accepted identity.
             return
         obligation = self._find_output_obligation(
             reservation_key=request.reservation_key
@@ -7014,7 +7125,7 @@ class TtsService(QObject):
             timing=self._complete_timing(request),
             accepted_request=(
                 self._accepted_request_identity(request)
-                if request.reservation_key is not None
+                if request.reservation_key is not None and request.acceptance_order > 0
                 else None
             ),
             submission_token=request.submission_token,

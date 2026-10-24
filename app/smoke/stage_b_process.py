@@ -1,6 +1,6 @@
-"""独立診断processだけの寿命管理。Product/TTS/AppClose ownerへ接続しない。"""
+"""診断とTtsService内部で共用するnative primitive。FakeLoadRun自体は独立CLI owner。"""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import ctypes
 from ctypes import wintypes as w
 import json
@@ -14,6 +14,7 @@ from uuid import uuid4
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b import STAGES
 from app.smoke.stage_b_diagnostics import DIAGNOSTICS_VERSION, valid_diagnostics
+from app.smoke.native_release import CleanupPending, Stop, capture_release, release_slot, release_many
 
 
 class _Basic(ctypes.Structure):
@@ -98,6 +99,8 @@ class _DiagnosticProcess:
         self._attributes = None
         self._attributes_initialized = False
         self._termination_requested = False
+        self.stop_operation = Stop()
+        self._releases = {}
 
     @property
     def _child_created(self):
@@ -143,6 +146,8 @@ class _DiagnosticProcess:
             raise IsolationError("diagnostic creation failed")
         self.close_auxiliary()
 
+    _guarded_start_code = start.__code__
+
     def close_auxiliary(self):
         if self._attributes_initialized:
             self.kernel.DeleteProcThreadAttributeList(self._attributes)
@@ -165,12 +170,10 @@ class _DiagnosticProcess:
         return self.returncode
 
     def kill(self):
-        if not self._termination_requested and self.poll() is None:
-            # A repeated TerminateProcess can return ACCESS_DENIED while kernel
-            # return still waits for EXIT/Continue. Keep pumping the same record.
-            self._termination_requested = True
-            if not self.kernel.TerminateProcess(self._handle, 124):
-                raise IsolationError("diagnostic direct termination pending")
+        # accounting/exit-code取得は独立停止の前提ではない。
+        if self.returncode is None:
+            self.stop_operation.run(self.kernel.TerminateProcess, self._handle)
+            self._termination_requested = self.stop_operation.state == "succeeded"
 
     def wait(self, timeout=0):
         if self.poll() is None:
@@ -179,12 +182,8 @@ class _DiagnosticProcess:
 
     def close(self):
         self.close_auxiliary()
-        for name in ('thread', 'process'):
-            handle = getattr(self.info, name)
-            if handle:
-                if not self.kernel.CloseHandle(handle):
-                    raise IsolationError("diagnostic direct handle close pending")
-                setattr(self.info, name, None)
+        release_many(lambda name=name: release_slot(self._releases, name, self.info, name,
+                     self.kernel.CloseHandle) for name in ('thread', 'process'))
 
 
 class DiagnosticJob:
@@ -198,7 +197,10 @@ class DiagnosticJob:
         self._continue_status = 0x00010002
         self._thread = threading.get_ident()
         self.verified = False
+        self.captured_exceptions = None
         self.assigned = False
+        self.stop_operation = Stop()
+        self._releases = {}
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         signatures = {
             "CreateJobObjectW": ([ctypes.c_void_p, w.LPCWSTR], w.HANDLE),
@@ -226,14 +228,14 @@ class DiagnosticJob:
         for name, (args, result) in signatures.items():
             function = getattr(self.kernel, name)
             function.argtypes, function.restype = args, result
+        capture_release(self.kernel)
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise IsolationError("diagnostic Job unavailable")
         limits = _Extended()
         limits.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE, diagnostic process tree only.
         if not self.kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-            self.kernel.CloseHandle(self.handle)
-            self.handle = None
+            # 部分構築ownerが取得済みhandleを保持する。二次closeは外側cleanupへ。
             raise IsolationError("diagnostic Job configuration failed")
 
     def assign_and_resume(self, process):
@@ -289,13 +291,9 @@ class DiagnosticJob:
                     if not self.kernel.IsProcessInJob(record.handle, self.handle, ctypes.byref(member)) or not member:
                         raise IsolationError("diagnostic descendant membership unknown")
                 if event.data.create.file:
-                    if not self.kernel.CloseHandle(event.data.create.file):
-                        raise IsolationError("diagnostic image handle pending")
-                    event.data.create.file = None
+                    release_slot(self._releases, "image", event.data.create, "file", self.kernel.CloseHandle)
             elif event.code == 6 and event.data.file:  # LOAD_DLL_DEBUG_EVENT
-                if not self.kernel.CloseHandle(event.data.file):
-                    raise IsolationError("diagnostic image handle pending")
-                event.data.file = None
+                release_slot(self._releases, "image", event.data, "file", self.kernel.CloseHandle)
             elif event.code == 5:  # EXIT_PROCESS is logical; duplicate may still WAIT_TIMEOUT.
                 self.records[event.pid].exit_seen = True
                 self.records[event.pid].exit_code = event.data.exit_code
@@ -314,6 +312,7 @@ class DiagnosticJob:
         if not self.kernel.ContinueDebugEvent(event.pid, event.tid, self._continue_status):
             raise IsolationError("diagnostic event continuation pending")
         self._event = None
+        self._releases.pop("image", None)  # Continue成功後だけ次のdebug eventへ。
         return True
 
     def physical_return(self, process):
@@ -345,34 +344,50 @@ class DiagnosticJob:
         return True
 
     def terminate(self):
-        if not self.kernel.TerminateJobObject(self.handle, 124):
-            raise IsolationError("diagnostic termination not confirmed")
+        self.stop_operation.run(self.kernel.TerminateJobObject, self.handle)
 
     def exception_evidence(self):
         if not self.verified:
             raise IsolationError("diagnostic physical return unconfirmed")
+        if self.captured_exceptions is not None:
+            return self.captured_exceptions
         evidence = []
         for record in self.records.values():
             if record.exit_code in record.second_chance:
                 code = w.DWORD()
-                if (self.kernel.GetExitCodeProcess(record.handle, ctypes.byref(code))
-                        and code.value == record.exit_code):
-                    evidence.append((record.pid, (record.created.dwHighDateTime << 32) |
-                                     record.created.dwLowDateTime, code.value))
-        return tuple(evidence)
+                if not self.kernel.GetExitCodeProcess(record.handle, ctypes.byref(code)):
+                    raise IsolationError("diagnostic native exception evidence pending")
+                if code.value != record.exit_code:
+                    raise IsolationError("diagnostic native exception evidence conflict")
+                evidence.append((record.pid, (record.created.dwHighDateTime << 32) |
+                                 record.created.dwLowDateTime, code.value))
+        # None is acquisition pending; () is a successfully captured empty snapshot.
+        self.captured_exceptions = tuple(evidence)
+        return self.captured_exceptions
 
     def close(self):
+        if not self.handle and not self.records:
+            return
         if not self.verified:
             raise IsolationError("diagnostic physical return unconfirmed")
-        for record in self.records.values():
-            if record.handle.value:
-                if not self.kernel.CloseHandle(record.handle):
-                    raise IsolationError("diagnostic process handle close unconfirmed")
-                record.handle.value = None
-        if self.handle:
-            if not self.kernel.CloseHandle(self.handle):
-                raise IsolationError("diagnostic Job close unconfirmed")
-            self.handle = None
+        if self.captured_exceptions is None:
+            self.exception_evidence()
+        # 一つのclose不明が他の取得済みresourceの回収を妨げない。
+        operations = self.__dict__.setdefault("_releases", {})
+        actions = [lambda r=r: release_slot(operations, ("record", r.pid), r.handle,
+                   "value", self.kernel.CloseHandle) for r in self.records.values()]
+        actions.append(lambda: release_slot(operations, "job", self, "handle", self.kernel.CloseHandle))
+        release_many(actions)
+
+
+@dataclass(frozen=True)
+class _CleanupFailure:
+    first: Exception
+    last: Exception
+    attempts: int
+    first_outcome: str
+    last_outcome: str
+    last_winerror: int | None
 
 
 class FakeLoadRun:
