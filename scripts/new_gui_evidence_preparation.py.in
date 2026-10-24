@@ -1,0 +1,124 @@
+"""Approved Response05 evidence only; no key, T0, registry write or source apply."""
+import ast
+from contextlib import closing
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+REPO=Path(r'C:\onseiAi\Puella-Partner')
+OUT=REPO/'outputs/send-recovery-real-run-05'
+ROOT=Path(r'C:\onseiAi\PuellaPartner-NormalGui-20261024-Response05')
+AUTHORITY=Path(r'C:\onseiAi\PuellaPartner-Trial-Authority')
+TRIAL='bc2c8c5fcc07467988fbd9c782a1400d'
+HEAD='<NEW_EVIDENCE_APPROVAL_HEAD>'
+CURRENT_MANAGEMENT=None
+OPERATOR_READY=None
+facts={'phase':'PREFLIGHT','credential_reads':0,'helper_runs':0,'t0_generated':0,
+       'initialize':0,'issue':0,'source_applied':False,'api_sends':0,'directory_used':False}
+
+
+def publish(name,value):
+    raw=json.dumps(value,indent=2).encode('utf-8')+b'\n'
+    with (OUT/name).open('xb') as f:
+        f.write(raw);f.flush();os.fsync(f.fileno())
+    if (OUT/name).read_bytes()!=raw:raise ValueError('evidence readback failed')
+    privacy.check(OUT/name)
+
+
+def observe(frame,event,arg):
+    # Fixed operational facts only; no values from SID/project/digest variables.
+    if frame.f_code.co_filename.endswith('fresh_private_directory.py'):
+        if event=='exception' and frame.f_code.co_name=='fresh_directory':
+            code=frame.f_locals.get('code')
+            if type(code) is int:facts['native_create_status']=code
+        if event=='call' and frame.f_code.co_name=='_hold_unknown':
+            print(json.dumps({'state':'NATIVE_CUSTODY_UNKNOWN','no_retry':True}),flush=True)
+    return observe
+
+
+try:
+    if not(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):raise ValueError('isolated entry required')
+    flags={'exact_project_key','key_active_responses_permission','exact_gpt_5_mini_eligible','windows_hkcu_project_unchanged'}
+    if (type(CURRENT_MANAGEMENT) is not dict or set(CURRENT_MANAGEMENT)!=flags|{'trial','source','checked_at_utc'}
+            or CURRENT_MANAGEMENT['trial']!=TRIAL or CURRENT_MANAGEMENT['source']!='direct-human-confirmation-in-this-chat'
+            or any(CURRENT_MANAGEMENT[k] is not True for k in flags)
+            or type(CURRENT_MANAGEMENT['checked_at_utc']) is not str):raise ValueError('fresh human management confirmation required')
+    if (type(OPERATOR_READY) is not dict or OPERATOR_READY.get('trial')!=TRIAL
+            or OPERATOR_READY.get('ready') is not True
+            or OPERATOR_READY.get('source')!='direct-human-confirmation-in-this-chat'
+            or type(OPERATOR_READY.get('received_at_utc')) is not str):raise ValueError('GUI operator readiness required')
+    os.environ.clear();os.environ.update(SystemRoot=r'C:\Windows',WINDIR=r'C:\Windows',PATH=r'C:\Windows\System32')
+    git=r'C:\Program Files\Git\cmd\git.exe'
+    def read_git(*args):
+        return subprocess.check_output([git,'-C',str(REPO),*args],env=dict(os.environ))
+    if read_git('rev-parse','HEAD').decode().strip()!=HEAD:raise ValueError('head mismatch')
+    if read_git('branch','--show-current').decode().strip()!='codex/current-v2-bounded-real-llm-prep':raise ValueError('branch mismatch')
+    if read_git('diff','HEAD','--name-only'):raise ValueError('tracked worktree changed')
+    config=read_git('config','--null','--list','--show-origin','--show-scope').decode('utf-8').split('\0')
+    if config.pop()!='' or len(config)%3:raise ValueError('git config unknown')
+    for i in range(0,len(config),3):
+        key,_,value=config[i+2].partition('\n')
+        if key.lower()=='core.fsmonitor' and value.lower() not in ('','false','0','off','no'):raise ValueError('active git hook')
+    baseline=json.loads((REPO/'outputs/normal-gui-first-response-phase-a-05/evidence-creation-baseline.private.json').read_text(encoding='utf-8'))
+    for name,expected in baseline['prior']['protected'].items():
+        if sha256((REPO/name).read_bytes()).hexdigest()!=expected:raise ValueError('protected file changed')
+    for name,expected in baseline['prior']['evidence'].items():
+        p=REPO/name;s=p.stat()
+        if [s.st_size,s.st_mtime_ns,sha256(p.read_bytes()).hexdigest()]!=expected:raise ValueError('old evidence changed')
+    if ROOT.exists() or OUT.exists() or (AUTHORITY/TRIAL).exists():raise ValueError('fresh destinations required')
+    registry=AUTHORITY/'registry.sqlite3'
+    def registry_facts():
+        s=registry.stat();return [s.st_size,s.st_mtime_ns,sha256(registry.read_bytes()).hexdigest()]
+    before=registry_facts()
+    if before!=baseline['prior']['registry']:raise ValueError('registry changed')
+    if any(Path(str(registry)+x).exists() for x in ('-journal','-wal','-shm')):raise ValueError('registry sidecar present')
+    with closing(sqlite3.connect(registry.as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+        db.execute('PRAGMA query_only=ON')
+        if db.execute('PRAGMA quick_check').fetchone()!=('ok',):raise ValueError('registry integrity')
+        if db.execute('SELECT count(*) FROM trials WHERE trial_id=? OR root=?',(TRIAL,str(ROOT))).fetchone()[0]:raise ValueError('trial already exists')
+    if before!=registry_facts():raise ValueError('registry changed during observation')
+    sys.path.insert(0,str(REPO));sys.path.append(str(REPO/'.venv/Lib/site-packages'))
+    from app.services.emergency_files import WindowsPrivacy
+    from app.smoke.paths import check_path,_canonical_directory
+    for p in (OUT,ROOT):
+        check_path(p)
+        if _canonical_directory(p)!=p:raise ValueError('canonical destination required')
+    raw=(REPO/'outputs/normal-gui-first-real-20261023-01/trusted-identity.local.json').read_bytes()
+    if sha256(raw).hexdigest().upper()!='F594418CDF8808135524DDC05C5BBFA0349F2BD7EC11BA970F46B504331BBFF5':raise ValueError('trusted metadata changed')
+    meta=json.loads(raw)
+    facts['phase']='SID_OBSERVATION'
+    sys.settrace(observe)
+    privacy=WindowsPrivacy(strict_release=True)
+    if privacy.sid!=meta['windows_user_identity']:raise ValueError('current identity differs')
+    facts['sid_matches_trusted_metadata']=True
+    facts['phase']='PRIVATE_EVIDENCE_CREATION'
+    with privacy.fresh_directory(OUT):
+        privacy.check(OUT,directory=True)
+        facts['directory_used']=True
+        publish('directory-verification.json',dict(state='PRIVATE_EVIDENCE_DIRECTORY_VERIFIED',
+            fresh_creation=True,creation_time_private_dacl=True,strict_release=True,
+            current_user_system_only=True,parent_reparse_and_identity_checked=True,
+            root_precreated=False,credential_reads=0))
+        publish('current-user-management-confirmation.json',CURRENT_MANAGEMENT)
+        publish('operator-readiness.json',OPERATOR_READY)
+        template=(REPO/'scripts/new_gui_pin_preparation.py.in').read_bytes()
+        if template.count(b'<NEW_EXECUTION_APPROVAL_HEAD>')!=1:raise ValueError('exact helper placeholder required')
+        helper=template.replace(b'<NEW_EXECUTION_APPROVAL_HEAD>',HEAD.encode('ascii'))
+        ast.parse(helper)
+        with (OUT/'prepare_pin.py').open('xb') as f:f.write(helper);f.flush();os.fsync(f.fileno())
+        privacy.check(OUT/'prepare_pin.py')
+        if (OUT/'prepare_pin.py').read_bytes()!=helper:raise ValueError('helper readback mismatch')
+        publish('helper-materialization.json',dict(head=HEAD,trial=TRIAL,only_head_placeholder_filled=True,
+            template_sha256=sha256(template).hexdigest(),helper_sha256=sha256(helper).hexdigest(),not_executed=True))
+    sys.settrace(None)
+    facts.update(phase='FINISHED',state='PRIVATE_EVIDENCE_READY',native_handles_returned=True)
+    print(json.dumps(facts),flush=True)
+except BaseException as error:
+    sys.settrace(None)
+    facts.update(state='STOPPED',error_class=type(error).__name__,no_retry=True)
+    print(json.dumps(facts),flush=True)
+    raise SystemExit(2)

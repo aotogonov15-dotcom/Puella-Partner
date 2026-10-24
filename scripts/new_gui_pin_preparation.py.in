@@ -13,10 +13,10 @@ import subprocess
 import sys
 
 REPO = Path(r"C:\onseiAi\Puella-Partner")
-OUT = REPO / "outputs/send-recovery-real-run-04"
+OUT = REPO / "outputs/send-recovery-real-run-05"
 HEAD = "<NEW_EXECUTION_APPROVAL_HEAD>"
-TRIAL = "5c588a2e3d454e999bd206044c934abf"
-ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response04")
+TRIAL = "bc2c8c5fcc07467988fbd9c782a1400d"
+ROOT = Path(r"C:\onseiAi\PuellaPartner-NormalGui-20261024-Response05")
 AUTHORITY = Path(r"C:\onseiAi\PuellaPartner-Trial-Authority")
 SOURCE = REPO / "app/smoke/scoped_activation.py"
 PROGRESS = None

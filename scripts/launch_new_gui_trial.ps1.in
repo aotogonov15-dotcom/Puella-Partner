@@ -2,17 +2,17 @@
 param([Parameter(Mandatory=$true)][ValidateSet('initialize','issue','resume')][string]$Phase)
 $ErrorActionPreference = 'Stop'
 $launchRepo = 'C:\onseiAi\Puella-Partner'
-$launchDriver = Join-Path $launchRepo 'outputs/send-recovery-real-run-04/run_normal_gui.py'
-$phaseEvidence = Join-Path $launchRepo ('outputs/send-recovery-real-run-04/process-' + $Phase + '.json')
+$launchDriver = Join-Path $launchRepo 'outputs/send-recovery-real-run-05/run_normal_gui.py'
+$phaseEvidence = Join-Path $launchRepo ('outputs/send-recovery-real-run-05/process-' + $Phase + '.json')
 if (Test-Path -LiteralPath $phaseEvidence) { throw 'Existing process evidence: do not relaunch.' }
-$attemptEvidence = Join-Path $launchRepo ('outputs/send-recovery-real-run-04/attempt-' + $Phase + '.started')
+$attemptEvidence = Join-Path $launchRepo ('outputs/send-recovery-real-run-05/attempt-' + $Phase + '.started')
 if (Test-Path -LiteralPath $attemptEvidence) { throw 'Existing attempt evidence: do not relaunch.' }
 $attemptFile = [System.IO.File]::Open($attemptEvidence, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
 $attemptFile.Dispose()
 $processInfo = [System.Diagnostics.ProcessStartInfo]::new()
 $processInfo.FileName = Join-Path $launchRepo '.venv/Scripts/python.exe'
 $processInfo.Arguments = '-I -S -B "' + $launchDriver + '" ' + $Phase
-$processInfo.WorkingDirectory = Join-Path $launchRepo 'outputs/send-recovery-real-run-04'
+$processInfo.WorkingDirectory = Join-Path $launchRepo 'outputs/send-recovery-real-run-05'
 $processInfo.UseShellExecute = $false
 $processInfo.CreateNoWindow = $true
 $processInfo.RedirectStandardOutput = $true

@@ -82,7 +82,13 @@ def run(directory):
                         conversation_id=selection.conversation.conversation_id.value)))
                     QTest.keyClicks(window.message_input,'synthetic full wrapper input')
                     window.setWindowTitle(window.windowTitle()+' OpenAI / Real (bounded trial)')
-                    QTest.mouseClick(window.send_button,Qt.MouseButton.LeftButton)
+                    facts['stage']='sending'
+                    QTest.mousePress(window.send_button,Qt.MouseButton.LeftButton)
+                    assert window.send_button.isDown()
+                    QTest.qWait(180)
+                    facts['down_after_hold']=window.send_button.isDown()
+                    assert facts['down_after_hold']
+                    QTest.mouseRelease(window.send_button,Qt.MouseButton.LeftButton)
                     facts['send_clicks']+=1
                     facts['stage']='response'
                 elif facts['stage']=='response' and (wrapper.EVIDENCE/'gui-response-verification.json').is_file():
