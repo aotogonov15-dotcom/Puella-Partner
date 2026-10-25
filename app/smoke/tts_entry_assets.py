@@ -112,7 +112,6 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
     # independent expected value; hold this control file just like other inputs.
     items=[*plan['files'],dict(role='plan',kind='raw',path=plan['pin'],
                               size=len(pin_bytes),sha256=hashlib.sha256(pin_bytes).hexdigest())]
-    paths = [dependency_path(item['path']) for item in items]
     # GUI used to physically validate these directories synchronously. Move the
     # whole check, not only inventory ancestors, into this retained creator scope.
     import os
@@ -121,6 +120,26 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
                        ('HOME','USERPROFILE','TEMP','TMP','HF_HOME','TORCH_HOME','NUMBA_CACHE_DIR','SystemRoot','WINDIR'))
     launch_dirs.extend(Path(p) for p in plan['environment']['PATH'].split(os.pathsep))
     os_dirs={Path(plan['environment'][k]) for k in ('SystemRoot','WINDIR')}
+    with retain_items(items, pin_bytes, directories=launch_dirs, os_dirs=os_dirs,
+                      cancelled=cancelled, require_active=require_active):
+        yield
+
+
+@contextmanager
+def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
+                 cancelled=lambda:False, require_active=False):
+    """Same native custody primitive for parent inputs, without child DLL paths.
+
+    This is a read lease, never launch authority. The caller frame retains every
+    handle, including UNKNOWN releases, just as the worker inventory does.
+    """
+    import ctypes
+    from app.smoke.paths import _kernel32, check_path
+    from app.smoke.tts_source_pin import lexical_path
+    from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
+    from app.services.fresh_private_directory import _facts, _close, _hold_unknown
+    paths = [dependency_path(item['path']) for item in items]
+    launch_dirs = list(directories)
     for path in launch_dirs:
         if cancelled():raise ValueError('verification cancelled')
         # OS metadata may be C:\Windows. Dedicated roots retain depth >= 3;

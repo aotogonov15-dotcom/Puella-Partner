@@ -1,0 +1,542 @@
+"""One operator frame around existing preparation, source and product owners.
+
+No source activation writer, new authority, GPU probe or cleanup worker. Real
+use requires a separately approved exact recipe and externally reviewed source
+transition. Default imports are stdlib only; Qt follows retained parent inputs.
+"""
+from contextlib import contextmanager, ExitStack
+from datetime import datetime, timezone, timedelta
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+
+class TrialStopped(RuntimeError):
+    pass
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+
+
+def pin(path, data, role='notice'):
+    return dict(path=str(path), role=role, kind='raw', size=len(data),
+                sha256=hashlib.sha256(data).hexdigest())
+
+
+@contextmanager
+def exclusive_stream(path):
+    stream = Path(path).open('xb')
+    try:
+        yield stream
+    finally:
+        try:
+            stream.close()
+        except BaseException:
+            from app.services.fresh_private_directory import _hold_unknown
+            _hold_unknown()  # same writer, never infer release or close twice
+
+
+def exclusive(path, data):
+    with exclusive_stream(path) as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def source_item(plan):
+    items = [p for p in plan['files'] if p['kind'] == 'seal']
+    if len(items) != 1:
+        raise TrialStopped()
+    return items[0]
+
+
+def check_window(plan, now):
+    start, end = (datetime.strptime(plan[k], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                  for k in ('started_utc', 'expires_utc'))
+    if now.tzinfo is None or not start <= now < end or not 0 < (end-start).total_seconds() <= 3600:
+        raise TrialStopped()
+
+
+def publish_window(plan, now, writer=exclusive):
+    """Called exactly once after confirmation; no retry/reset on partial writes."""
+    from app.smoke.tts_personal_contract import record_documents
+    from app.smoke.tts_source_pin import transitions, render_changes
+    root, evidence = Path(plan['root']), Path(plan['evidence'])
+    if (evidence/'t0.json').exists() or Path(plan['pin']).exists():
+        raise TrialStopped()
+    start = now.replace(microsecond=0)
+    plan['started_utc'] = start.strftime('%Y-%m-%dT%H:%M:%SZ')
+    plan['expires_utc'] = (start+timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    writer(evidence/'t0.json', encoded(dict(started_utc=plan['started_utc'], expires_utc=plan['expires_utc'])))
+    for path, data in record_documents(plan).items():
+        writer(path, data)
+        plan['files'].append(pin(path, data))
+    plan['activation_diff'], plan['reseal_diff'] = transitions(plan)
+    sealed = Path(source_item(plan)['path']).read_bytes()
+    changes = render_changes(sealed, plan)
+    writer(Path(plan['pin']), encoded(plan))
+    for name, data in changes.items():
+        writer(evidence/(name+'.review'), data)
+    return changes
+
+
+def fresh_real_factory(plan_bytes):
+    """No warmed from-import class, no in-memory seal assignment or CLI grant."""
+    if 'app.smoke.tts_first_trial' in sys.modules:
+        raise TrialStopped()
+    module = importlib.reload(importlib.import_module('app.smoke.tts_real_entry'))
+    launch = module.RealTtsLaunch(plan_bytes)
+    if not launch.admitted():
+        raise TrialStopped()
+    factory = importlib.import_module('app.smoke.tts_first_trial')
+    if factory.RealTtsLaunch is not type(launch):
+        raise TrialStopped()
+    return factory, launch
+
+
+def failure_close(graph):
+    """Only request the existing AppClose once; no alternative shutdown path."""
+    window, close, sessions, orchestrator = graph
+    tts, player = window.product_composition.tts, window.product_composition.player
+    facts = dict(failed=False, close_requests=0)
+    def stop(*_):
+        if facts['failed']:
+            return
+        facts['failed'] = True
+        if close.is_closing:
+            return
+        facts['close_requests'] += 1  # claim before synchronous callback/reentry
+        close.request_close()
+    for name in ('preload_failed', 'preload_cancelled', 'character_claim_failed',
+                 'character_claim_cancelled', 'prepare_failed', 'prepare_cancelled',
+                 'generation_failed', 'generation_cancelled', 'runtime_lost'):
+        getattr(tts, name).connect(stop)
+    player.playback_failed.connect(stop)
+    player.source_release_failed.connect(stop)
+    return facts, stop
+
+
+def run_gui(plan, *, factory=None, launch=None, paths=None, drive=None,
+            now=lambda: datetime.now(timezone.utc)):
+    """The same live product owner handles exceptions and unexpected loop exit."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    captured = []
+    graph = observer = None
+    try:
+        app = QApplication.instance() or QApplication([])
+        if paths is None:
+            graph, observer = factory.compose_first_trial(app, launch, composition_observer=captured.append)
+        else:
+            graph, observer = factory.compose_fake_first_trial(app, paths, composition_observer=captured.append)
+        facts, stop = failure_close(graph)
+        window, close, sessions, orchestrator = graph
+        from app.services.offline_responses import FirstTtsTrialStream
+        display = [False]
+        def closing(state):
+            if getattr(state, 'value', None) == 'draining':
+                display[0] = FirstTtsTrialStream.TEXT in window.history_edit.toPlainText()
+        close.state_changed.connect(closing)
+        timer = QTimer(window)
+        end = datetime.strptime(plan['expires_utc'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        ticket = [None]
+        def progress():
+            try:
+                process = window.product_composition.tts._process
+                if (getattr(process, 'poll_error', None) is not None
+                        or getattr(process, 'return_unknown', False)):
+                    stop()
+                if close.is_closing:
+                    return
+                startup = window.persistent_startup
+                persistence = window.persistence_product
+                if now() >= end or startup.error is not None:
+                    stop(); return
+                intent = persistence.editor._intent
+                accepted = getattr(getattr(intent, 'receipt', None), 'accepted', None)
+                execution = getattr(accepted, 'execution', None)
+                if execution is not None:
+                    ticket[0] = execution.ticket  # identity only, not the body
+                if ticket[0] is not None:
+                    observed = persistence.core.inspect(ticket[0])
+                    semantic = observed.semantic
+                    if observed.block is not None or (semantic is not None and semantic.state.value != 'SUCCEEDED'):
+                        stop()
+            except Exception:
+                stop()
+        timer.setInterval(25)
+        timer.timeout.connect(progress)
+        window.persistence_product.bridge.progressed.connect(progress)
+        timer.start()
+        window.show()
+        if drive is not None:
+            drive(app, graph, observer, stop)
+        app.exec()
+        snapshot = observer.snapshot()
+        if snapshot.get('observation') != 'observed' or not snapshot.get('qt_disposed'):
+            facts['failed'] = True
+            # Existing factory failure loop owns every partial resource; if it
+            # cannot settle, it blocks here rather than releasing caller custody.
+            window.product_composition.abort_factory()
+            snapshot = observer.snapshot()
+        physical = all(snapshot.get(k) is True for k in (
+            'qt_disposed', 'store_closed', 'settings_closed', 'persistence_settled',
+            'tts_quiet', 'player_quiet', 'speech_quiet', 'queue_quiet',
+            'wav_registry_closed', 'activation_retired', 'natives_disposed'))
+        native = window.product_composition.tts._process
+        resources = getattr(native, 'resources', None)
+        native_facts = dict(process_tree_returned=True, pipes_returned=True, thread_returned=True,
+                            worker_exit_code=None, return_unknown=False, poll_unknown=False,
+                            native_failed=False)
+        if resources is not None:
+            returned, _ = resources.observe()
+            native_facts = dict(process_tree_returned=returned.tree_returned,
+                pipes_returned=all(not p.pending for p in resources.pipes.values()) and returned.owner_cleaned,
+                thread_returned=returned.thread_returned and not resources._thread.is_alive(),
+                worker_exit_code=None if resources.process is None else resources.process.returncode,
+                return_unknown=getattr(native, 'return_unknown', False),
+                poll_unknown=getattr(native, 'poll_error', None) is not None,
+                native_failed=bool(returned.primary_failure or returned.cleanup_errors
+                    or resources.process is not None and resources.process.returncode != 0))
+            physical = physical and returned.complete and all(native_facts[k] for k in (
+                'process_tree_returned', 'pipes_returned', 'thread_returned'))
+        if any(native_facts[k] for k in ('return_unknown', 'poll_unknown', 'native_failed')):
+            facts['failed'] = True
+        success = (not facts['failed'] and snapshot.get('observation') == 'observed'
+                   and all(snapshot.get(k) == 1 for k in ('generation_accepted', 'generated',
+                       'playback_started', 'playback_finished', 'source_released'))
+                   and snapshot.get('generation_failed', 0) == 0
+                   and snapshot.get('generated_wavs_deleted') is True and display[0])
+        if paths is None:
+            success = success and snapshot.get('watermark_encode_reported') == 1
+        saved = _saved_response(plan, FirstTtsTrialStream.TEXT,
+                                window.product_composition.store.storage_location) if physical else False
+        return dict(physical=physical, succeeded=bool(success and saved),
+                    saved=saved, displayed=display[0], close_requests=facts['close_requests'],
+                    **native_facts)
+    except BaseException:
+        if captured:
+            captured[0].abort_factory()
+        return dict(physical=bool(captured and captured[0].qt_disposed), succeeded=False, close_requests=0)
+
+
+def _saved_response(plan, expected, path):
+    """After the Store owner returned, a short read-only check, no body output."""
+    import sqlite3
+    # Same dedicated product path as ConversationStore, never an old user DB.
+    if path is None or not Path(path).is_relative_to(Path(plan['root'])/'PuellaPartner'):
+        return False
+    path = Path(path)
+    connection = sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)
+    try:
+        rows = connection.execute('SELECT status,assistant_text FROM turns ORDER BY turn_seq LIMIT 2').fetchall()
+        return len(rows) == 1 and rows[0] == ('SUCCEEDED', expected)
+    finally:
+        try:
+            connection.close()
+        except BaseException:
+            from app.services.fresh_private_directory import _hold_unknown
+            _hold_unknown()
+
+
+class NativeBindings:
+    def __init__(self, confirm, publish, *, writer=exclusive):
+        self.confirm, self.publish, self.writer = confirm, publish, writer
+
+    @staticmethod
+    def now():
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def creation_clock():
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def hold_unknown():
+        from app.services.fresh_private_directory import _hold_unknown
+        _hold_unknown()
+
+    @contextmanager
+    def runtime_scope(self, recipe):
+        """Process-local stdio capture, same caller frame, no logging service."""
+        from app.services.fresh_private_directory import _hold_unknown
+        path = Path(recipe['plan']['evidence'])/'parent-runtime.private.log'
+        stream = path.open('xb', buffering=0)
+        saved = []
+        try:
+            sys.stdout.flush(); sys.stderr.flush()
+            for descriptor in (1, 2):
+                saved.append((descriptor, os.dup(descriptor)))
+                os.dup2(stream.fileno(), descriptor)
+            yield
+        finally:
+            try:
+                sys.stdout.flush(); sys.stderr.flush()
+                for descriptor, original in reversed(saved):
+                    os.dup2(original, descriptor)
+                    os.close(original)
+                stream.close()
+            except BaseException:
+                _hold_unknown()  # exact stream/descriptors stay in this frame
+
+    @staticmethod
+    def host():
+        """Normal-user preflight only; no SID, ACL mutation or GPU observation."""
+        import ctypes as c
+        from ctypes import wintypes as w
+        from app.services.fresh_private_directory import _close
+        kernel, security = c.WinDLL('kernel32', use_last_error=True), c.WinDLL('advapi32', use_last_error=True)
+        kernel.GetCurrentProcess.restype = w.HANDLE
+        kernel.CloseHandle.argtypes = [w.HANDLE]
+        security.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+        security.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, c.POINTER(w.DWORD)]
+        token = w.HANDLE()
+        if not security.OpenProcessToken(kernel.GetCurrentProcess(), 8, c.byref(token)):
+            raise TrialStopped()
+        try:
+            for kind in (20, 29):  # elevation, AppContainer; no identity values
+                value, size = w.DWORD(), w.DWORD()
+                if (not security.GetTokenInformation(token, kind, c.byref(value), c.sizeof(value), c.byref(size))
+                        or value.value):
+                    raise TrialStopped()
+        finally:
+            _close(kernel, token)
+
+    @contextmanager
+    def parent_scope(self, recipe):
+        from app.smoke.tts_entry_assets import retain_items
+        parent = recipe['parent_files']
+        if not parent or any(p['kind'] != 'raw' for p in parent):
+            raise TrialStopped()
+        target = Path(source_item(recipe['plan'])['path'])
+        if Path(recipe['plan']['repo']) != Path(__file__).resolve().parents[2]:
+            raise TrialStopped()
+        if any(Path(p['path']) == target for p in parent):
+            raise TrialStopped()
+        site = Path(recipe['parent_site'])
+        required = {Path(sys.executable), Path(__file__),
+                    Path(recipe['plan']['repo'])/'scripts/run_real_tts_first_trial.py',
+                    site/'PySide6/QtCore.pyd', site/'PySide6/Qt6Core.dll'}
+        if not required <= {Path(p['path']) for p in parent}:
+            raise TrialStopped()
+        with retain_items(parent):
+            self.host()
+            site = recipe['parent_site']
+            before = list(sys.path)
+            try:
+                sys.path.insert(0, site)
+                yield
+            finally:
+                sys.path[:] = before
+
+    @contextmanager
+    def prepare(self, recipe):
+        from app.services.emergency_files import WindowsPrivacy
+        from app.smoke.paths import SmokePaths, check_path
+        from app.smoke.tts_entry_assets import asset_inventory, check_item
+        from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
+        plan = recipe['plan']
+        root, evidence = Path(plan['root']), Path(plan['evidence'])
+        if root.exists() or evidence.exists() or root == evidence or not evidence.is_relative_to(Path(plan['repo'])/'outputs'):
+            raise TrialStopped()
+        from app.smoke.tts_source_pin import slot_span
+        from app.smoke.tts_source_pin import lexical_path
+        for path in (root, evidence, Path(plan['repo'])):
+            if lexical_path(path) != path:
+                raise TrialStopped()
+        if re.fullmatch('[0-9a-f]{32}', recipe['trial_id']) is None:
+            raise TrialStopped()
+        source = source_item(plan)
+        if (Path(source['path']) != Path(plan['repo'])/'app/smoke/tts_real_entry.py'
+                or Path(plan['pin']) != root/'real-tts-pin.json'):
+            raise TrialStopped()
+        sealed = Path(source['path']).read_bytes()
+        if (slot_span(sealed)[2] is not None or len(sealed) != source['size']
+                or hashlib.sha256(sealed).hexdigest() != source['sha256']):
+            raise TrialStopped()
+        wanted = asset_inventory(plan, inspect=False)
+        copies = recipe['copies']
+        destinations = {Path(p['destination']) for p in copies}
+        notices = {Path(p['path']) for p in plan['files'] if p['role'] == 'notice'}
+        if len(copies) != 25 or len(destinations) != 25 or not wanted <= destinations or not destinations <= wanted | notices:
+            raise TrialStopped()
+        pins = {Path(p['path']): p for p in plan['files']}
+        if (any(not dst.is_relative_to(root) for dst in destinations)
+                or any(lexical_path(p['destination']) != Path(p['destination']) for p in copies)
+                or any(not lexical_path(p['source']).is_absolute() for p in copies)
+                or any(Path(p['source']).is_relative_to(root) for p in copies)):
+            raise TrialStopped()
+        for document in recipe['documents']:
+            path = lexical_path(document['path'])
+            if not path.is_relative_to(root/'licenses') or path in destinations:
+                raise TrialStopped()
+        paths = SmokePaths(root)  # refuse product/source roots before creation
+        required = sum(pins[p]['size'] for p in destinations) + 10*1024**3
+        if shutil.disk_usage(root.parent).free < required:
+            raise TrialStopped()
+        privacy = WindowsPrivacy(strict_release=True)
+        with ExitStack() as held:
+            held.enter_context(privacy.fresh_directory(evidence))
+            created = self.creation_clock().replace(microsecond=0)
+            self.writer(evidence/'coordinator-started.json', encoded(dict(started=True,
+                created_utc=created.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                retain_until_utc=(created+timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                automatic_delete_authorized=False)))
+            held.enter_context(privacy.fresh_directory(root))
+            for rel in ('characters', 'voices', 'assets', 'wav', 'tmp', 'worker', 'diagnostics',
+                        'cache/hf/hub', 'cache/torch', 'cache/numba', 'home', 'licenses'):
+                (root/rel).mkdir(parents=True, exist_ok=True)
+                check_path(root/rel)
+            for item in copies:
+                src = dependency_path(item['source'])
+                dst = Path(item['destination'])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                check_path(dst.parent)
+                expected = pins[dst]
+                with _opened(src, strict_release=True) as (handle, stream):
+                    before = _snapshot(handle, stream, src)
+                    if before[4] != 1:
+                        raise TrialStopped()
+                    digest = hashlib.sha256(); size = 0
+                    with exclusive_stream(dst) as target:
+                        for block in iter(lambda: stream.read(4*1024*1024), b''):
+                            target.write(block); digest.update(block); size += len(block)
+                        target.flush(); os.fsync(target.fileno())
+                    if (size != expected['size'] or digest.hexdigest() != expected['sha256']
+                            or _snapshot(handle, stream, src) != before):
+                        raise TrialStopped()
+                with _opened(dst, strict_release=True) as (handle, stream):
+                    before = _snapshot(handle, stream, dst)
+                    check_item(dst, expected, b'', file=stream)
+                    if before[4] != 1 or _snapshot(handle, stream, dst) != before:
+                        raise TrialStopped()
+            for item in recipe['documents']:
+                path, data = Path(item['path']), item['text'].encode('utf-8')
+                if not path.is_relative_to(root/'licenses'):
+                    raise TrialStopped()
+                expected = pins[path]
+                if pin(path, data) != expected:
+                    raise TrialStopped()
+                self.writer(path, data)
+            configs = self._layout(paths, recipe['trial_id'])
+            recipe['prepared_parent_files'] = configs
+            parent_record = root/'licenses/parent-inputs.json'
+            data = encoded([*recipe['parent_files'], *configs])
+            self.writer(parent_record, data)
+            plan['files'].append(pin(parent_record, data))
+            paths.validate()
+            yield plan
+
+    def _layout(self, paths, identity):
+        from app.smoke.budget import RequestBudget
+        paths.identity = identity
+        RequestBudget.initialize(paths)  # layout only, NOT a TTS/real-LLM grant
+        character = dict(character_id='smoke-test', display_name='Smoke Test', first_person='私',
+            personality=['テスト'], speaking_style=['簡潔'], relationship='テスト',
+            response_rules=['合成テスト入力だけを使用する'], voice_profile_id='smoke-voice')
+        configs = [(paths.characters/'smoke-test.json', encoded(character)),
+                   (paths.voices/'smoke-voice.json', encoded(dict(voice_profile_id='smoke-voice',
+                       revision=1, neutral=dict(reference_audio='reference.wav'))))]
+        for path, data in configs:
+            self.writer(path, data)
+        self.writer(paths.root/paths.MARKER, encoded(dict(format='puella-isolated-smoke-v1', id=identity)))
+        return [pin(path, data, role='dependency') for path, data in configs]
+
+    @contextmanager
+    def config_scope(self, recipe):
+        from app.smoke.tts_entry_assets import retain_items
+        with retain_items(recipe['prepared_parent_files']):
+            yield
+
+    @staticmethod
+    def validate(plan, now):
+        from app.smoke.tts_real_entry import validate_plan
+        validate_plan(plan, now=now)
+
+    @contextmanager
+    def active_scope(self, plan):
+        from app.smoke.tts_entry_assets import retain_items
+        with retain_items([source_item(plan)], encoded(plan), require_active=True):
+            yield
+
+    @staticmethod
+    def gui(plan):
+        try:
+            factory, launch = fresh_real_factory(encoded(plan))
+        except Exception:
+            return dict(physical=True, succeeded=False)  # before Qt allocation
+        return run_gui(plan, factory=factory, launch=launch)
+
+
+def coordinate(recipe, bindings):
+    """Straight one-shot order, using scoped resources; no resumable state DB.
+
+    Source changes are external operator checkpoints. Confirmations cannot
+    enable a sealed launch; every real GUI still requires actual source admission.
+    """
+    recipe = json.loads(encoded(recipe))
+    phase = 'preparation'
+    plan = recipe['plan']
+    gui = dict(physical=True, succeeded=False)
+    result = None
+    try:
+        with bindings.parent_scope(recipe):
+            with bindings.prepare(recipe) as plan, bindings.runtime_scope(recipe):
+                with bindings.config_scope(recipe):
+                    if bindings.confirm('before_t0') is not True:
+                        raise TrialStopped()
+                    phase = 'publish_window'
+                    changes = publish_window(plan, bindings.now(), bindings.writer)
+                    bindings.validate(plan, bindings.now())
+                    phase = 'review_and_source'
+                    bindings.publish('review_ready')
+                    # Operator performs independent full review + applies the exact
+                    # reviewed source elsewhere. No review_pass bool is authority.
+                    if bindings.confirm('before_source_resume') is not True:
+                        raise TrialStopped()
+                    check_window(plan, bindings.now())
+                    if Path(source_item(plan)['path']).read_bytes() != changes['active']:
+                        raise TrialStopped()
+                    phase = 'gui'
+                    with bindings.active_scope(plan):
+                        try:
+                            gui = bindings.gui(plan)
+                        except BaseException:
+                            bindings.publish('cleanup_unknown')
+                            bindings.hold_unknown()
+                            raise
+                        if gui.get('physical') is not True:
+                            bindings.publish('cleanup_unknown')
+                            bindings.hold_unknown()  # same live caller/lease frame
+                            raise TrialStopped()
+                        bindings.writer(Path(plan['evidence'])/'gui-result.json', encoded(gui))
+                    phase = 'reseal'
+                    bindings.publish('reseal_ready')
+                    if bindings.confirm('after_physical_return') is not True:
+                        raise TrialStopped()
+                    if Path(source_item(plan)['path']).read_bytes() != changes['resealed']:
+                        raise TrialStopped()
+                    result = dict(status='SUCCEEDED' if gui.get('succeeded') else 'STOPPED',
+                                  physical_return=True, resealed=True)
+        # Both fresh directory and every parent/source lease returned first.
+        bindings.writer(Path(plan['evidence'])/'coordinator-result.json', encoded(result))
+        return result
+    except Exception as error:
+        # No payload, path, exception repr or inferred cleanup success.
+        from app.smoke.stage_b_diagnostics import TYPES
+        trace = BaseException.__traceback__.__get__(error)
+        line = 0
+        while trace is not None:
+            if trace.tb_frame.f_code.co_filename == __file__:
+                line = trace.tb_lineno
+            trace = trace.tb_next
+        result = dict(status='STOPPED', phase=phase, physical_return=False, resealed=False,
+                      error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
+        bindings.publish('stopped')
+        return result

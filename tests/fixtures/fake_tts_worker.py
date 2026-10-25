@@ -317,6 +317,11 @@ for raw_line in sys.stdin:
         "__slow_id_mismatch__",
     }:
         time.sleep(0.15)
+    if text == "__cuda_oom__":
+        # Structured OOM-equivalent only; this stdlib Fake never imports torch.
+        write_response({"id": request_id, "ok": False,
+                        "error": {"code": "cuda_failed", "message": "synthetic CUDA out of memory"}})
+        continue
     if text == "__error__":
         write_response(
             {

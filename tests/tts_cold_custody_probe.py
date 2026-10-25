@@ -49,6 +49,7 @@ def run(mode, directory):
     import hashlib
     from types import SimpleNamespace
     from app.smoke import tts_entry_assets as assets
+    from app.smoke import tts_first_trial_coordinator  # same stdlib-only cold boundary
     from app.smoke.tts_entry_policy import ProductReadPolicy
     from app.smoke.tts_real_entry import _EntryBindings, RealTtsLaunch, canonical
     from app.smoke import tts_real_entry

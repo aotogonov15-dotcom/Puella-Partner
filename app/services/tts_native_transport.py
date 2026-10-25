@@ -60,6 +60,7 @@ class NativeTtsProcess(QObject):
         self._poll_active = False
         self._delivered_sequence = 0
         self.poll_error = None
+        self.return_unknown = False  # historical fact; later return cannot erase it
         self._stdout = bytearray()
         self._stderr = bytearray()
         self._resume_requested = self._failure_emitted = self._finished_emitted = False
@@ -176,6 +177,7 @@ class NativeTtsProcess(QObject):
         try:
             returned = run.poll_return()
         except Exception:
+            self.return_unknown = True
             return  # Keep timer, witness, exact slot and all barriers alive.
         snapshot, _ = run.observe()
         if returned and snapshot.complete:

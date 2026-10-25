@@ -220,7 +220,8 @@ def compose_startup_application(app, character_profile, *, settings_path=None, *
 
 
 def compose_persistent_application(app, character_profile, *, persistence_store=None,
-                                   settings_path=None, character_catalogue=None, **owners):
+                                   settings_path=None, character_catalogue=None,
+                                   composition_observer=None, **owners):
     """Explicit persistent startup; the default composition remains legacy."""
     store = persistence_store if persistence_store is not None else ConversationStore()
     from app.services.conversation_store import StoragePhase
@@ -239,6 +240,8 @@ def compose_persistent_application(app, character_profile, *, persistence_store=
     from app.product_composition import ProductComposition
     composition = ProductComposition(app, store=store, startup_required=True)
     try:
+        if composition_observer is not None:
+            composition_observer(composition)
         for role, key in (("tts", "tts_service"), ("player", "audio_player")):
             if owners.get(key) is not None:
                 composition.retain_runtime(role, owners[key])
