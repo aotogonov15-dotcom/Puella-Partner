@@ -942,6 +942,7 @@ class _WorkerGenerationRecord:
     start_handoff_in_flight: bool = False
     stdout_buffer: bytes = b""
     stderr_tail: str = ""
+    diagnostic_prefix: int = 0
     active_request: _QueuedRequest | None = None
     startup_request: _QueuedRequest | None = None
     readiness_state: TtsPreloadState = TtsPreloadState.NOT_STARTED
@@ -1072,6 +1073,7 @@ class TtsService(QObject):
     shutdown_started = Signal()
     process_started = Signal()
     stderr_received = Signal(str)
+    worker_diagnostic = Signal(object)
     shutdown_finished = Signal()
     quiescence_changed = Signal()
 
@@ -6164,11 +6166,16 @@ class TtsService(QObject):
         text = raw.decode("utf-8", errors="replace")
         worker.stderr_tail = (worker.stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
         self._stderr_tail = (self._stderr_tail + text)[-MAX_STDERR_TAIL_CHARS:]
+        from app.smoke.tts_diagnostics import scan_marker, WorkerDiagnostic
+        worker.diagnostic_prefix,count=scan_marker(worker.diagnostic_prefix,text)
+        diagnostics=tuple(WorkerDiagnostic(worker.generation) for _ in range(count))
         # Worker stderr can contain request bodies, private reference paths or
         # upstream exception text. Keep the existing bounded in-memory/test
         # diagnostic surface, but publish only a count to ordinary logs.
         logger.info("Irodori-TTS worker stderr drained (bytes=%s)", len(raw))
         self.stderr_received.emit(text)
+        for diagnostic in diagnostics:
+            self.worker_diagnostic.emit(diagnostic)
 
     def _on_start_timeout(self, worker: _WorkerGenerationRecord) -> None:
         if not self._worker_callback_may_mutate(worker):

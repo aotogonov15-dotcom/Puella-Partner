@@ -299,7 +299,13 @@ class _EntryBindings:
             raise RealTtsNotAuthorized()
         validate_plan(json.loads(_APPROVED_REAL_PIN),now=datetime.now(timezone.utc),verify_files=False)
     @staticmethod
-    def observe(event):pass
+    def observe(event):
+        _EntryBindings._check()
+        if event!='watermark_encoded':raise ValueError('unknown diagnostic event')
+        import sys
+        from app.smoke.tts_diagnostics import WATERMARK_MARKER
+        sys.stderr.write(WATERMARK_MARKER)
+        sys.stderr.flush()
 
 
 def main(*arguments):

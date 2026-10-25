@@ -126,13 +126,14 @@ class OpenAIChatService:
             raise OpenAIChatServiceError(REAL_API_NOT_AUTHORIZED)
 
     @classmethod
-    def offline_fake(cls):
+    def offline_fake(cls, *, first_tts_trial=False):
         """Explicit fixed Fake on the same Responses parser/worker/UI path."""
         from app.services.offline_responses import FakeClient
-        service = cls(client=FakeClient(record_requests=False), model_name=CAPACITY.model,
+        service = cls(client=FakeClient(record_requests=False, first_tts_trial=first_tts_trial), model_name=CAPACITY.model,
                       reasoning_effort="minimal", store=False,
                       max_output_tokens=CAPACITY.output_reservation)
         service.provider_label = "Fake / Offline"
+        if first_tts_trial:service._before_send=service.close_admission
         return service
 
     @property

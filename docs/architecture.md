@@ -90,6 +90,10 @@ GUIでの同期file検証を除き、現在source/期限照合と全物理帰還
 実環境・完全pin・操作上限・一括承認案を分けて扱う。技術のOffline VERIFIEDを権利上の許可へ変換せず、
 権利/実環境の未確認が残る現在は実試験NOT READYとする。
 
+[個人ローカル初回TTS準備](personal-local-real-tts-preparation.md)は、非公開MVP向けの最小compositionと
+本文なし受動診断を接続する。Sony UNKNOWNを別の限定判断と分ける案は未採用で、現rights gate/source sealを維持する。
+実private資産・実pin・実証拠はGitに含めない。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

@@ -27,7 +27,7 @@ from app.smoke.worker_launch import worker_launch
 from scripts.normal_gui_send_observer import NormalGuiSendObserver
 
 
-def run(mode, directory):
+def run(mode, directory, *, first_tts_trial=False):
     # This entry is intentionally unusable outside the pre-import isolation runner.
     assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
     assert os.environ.get("PUELLA_NATIVE_TEST_ROOT")
@@ -39,28 +39,42 @@ def run(mode, directory):
     app = QApplication([])
     assert app.platformName() == "windows"
     fake = mode in {"fake", "fake_hold"}
+    if first_tts_trial and not fake:raise ValueError('fixed Fake trial only')
     sealed = mode == "sealed"
     if sealed:
         from test_normal_chat_integration import sealed_service
         service = sealed_service()
     else:
         service = OpenAIChatService.offline_fake() if fake else OpenAIChatService()
+    trial_observer=None
+    if first_tts_trial:
+        from app.smoke.tts_first_trial import compose_fake_first_trial
+        graph,trial_observer=compose_fake_first_trial(app,paths)
+        window,close,sessions,orchestrator=graph
+        service=window._chat_service;store=window.product_composition.store
+        tts=window.product_composition.tts;player=window.product_composition.player
     wire = []
     if fake:
-        class Stream(FakeStream):
+        from app.services.offline_responses import FirstTtsTrialStream
+        stream_type=FirstTtsTrialStream if first_tts_trial else FakeStream
+        class Stream(stream_type):
             def __iter__(self):
                 yield SimpleNamespace(type="response.output_text.delta", delta="synthetic preview differs from final")
         def stream(**kwargs):
             wire.append(kwargs)
+            if first_tts_trial:
+                return original_stream(**kwargs) # Preserve real one-shot Fake client.
             return Stream()
+        original_stream=service._client.stream
         service._client.stream = stream
-    store = ConversationStore(app_root=paths.app)
-    tts = TtsService(output_dir=paths.wav, parent=app, **worker_launch(paths).tts_options())
-    player = AudioPlayer(audio_output=object(), media_player_factory=FakeMediaPlayer, parent=app)
-    window, close, sessions, orchestrator = compose_persistent_application(
-        app, catalogue[0][0], persistence_store=store, settings_path=paths.settings,
-        character_catalogue=catalogue, voice_profile_loader=voices, legacy_project_root=paths.root,
-        chat_service=service, tts_service=tts, audio_player=player)
+    if not first_tts_trial:
+        store = ConversationStore(app_root=paths.app)
+        tts = TtsService(output_dir=paths.wav, parent=app, **worker_launch(paths).tts_options())
+        player = AudioPlayer(audio_output=object(), media_player_factory=FakeMediaPlayer, parent=app)
+        window, close, sessions, orchestrator = compose_persistent_application(
+            app, catalogue[0][0], persistence_store=store, settings_path=paths.settings,
+            character_catalogue=catalogue, voice_profile_loader=voices, legacy_project_root=paths.root,
+            chat_service=service, tts_service=tts, audio_player=player)
     startup, p, root = window.persistent_startup, window.persistence_product, window.product_composition
     window.show()
     out = dict(mode=mode, pid=os.getpid(), platform=app.platformName(), visible=window.isVisible(),
@@ -256,13 +270,22 @@ def run(mode, directory):
                 out["exact_request"] = intent.receipt.accepted.binding.request is execution.request
                 out["attempts_settled"] = True
                 if fake:
-                    assert saved[0][0] == "SUCCEEDED" and saved[0][2] == FakeStream.TEXT
-                    assert FakeStream.TEXT in window.history_edit.toPlainText()
-                    assert finals == [FakeStream.TEXT] and speech and playback
+                    expected=stream_type.TEXT
+                    assert saved[0][0] == "SUCCEEDED" and saved[0][2] == expected
+                    assert expected in window.history_edit.toPlainText()
+                    assert finals == [expected] and speech and playback
                     assert len(wire) == 1 and wire[0]["input"] == [dict(role="user", content=submit_text)]
                     assert wire[0]["store"] is False and wire[0]["truncation"] == "disabled"
                     assert wire[0]["max_output_tokens"] == CAPACITY.output_reservation
                     out["display_matches_store"] = out["final_only_speech"] = True
+                    if first_tts_trial:
+                        assert not service.accepts_new_requests
+                        from app.services.openai_chat_service import OpenAIChatServiceCancelled
+                        try:service.stream_reply_with_metrics('synthetic second send')
+                        except OpenAIChatServiceCancelled:pass
+                        else:raise AssertionError('second Fake response accepted')
+                        assert len(wire)==1
+                        out['provider_entry_closed_after_first']=not service.accepts_new_requests
                 else:
                     assert saved[0][0] == "FAILED" and saved[0][3] == "provider_error" and saved[0][2] is None
                     assert service._budget_blocked and service._credential_source.mock_calls == []
@@ -307,6 +330,10 @@ def run(mode, directory):
         playback_starts=len(playback), saved_draft_matches=destination.exists() and
             destination.read_bytes() == submit_text.encode("utf-8"))
     out["send_diagnostics"] = diagnostics.records
+    if trial_observer is not None:
+        out['first_tts_trial']=trial_observer.snapshot()
+        assert out['speech_requests']==out['playback_starts']==1
+        assert out['first_tts_trial']['observation']=='observed'
     assert submit_text not in json.dumps(diagnostics.records) and FakeStream.TEXT not in json.dumps(diagnostics.records)
     assert not out["failures"] and "watchdog" not in out
     assert all(out["checks"].values()) and out["destroyed_on_owner_thread"]
