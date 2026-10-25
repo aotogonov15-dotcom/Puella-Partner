@@ -15,13 +15,19 @@ import sqlite3
 from time import monotonic
 from uuid import uuid4
 
-from app.services.conversation_store import _reject_reparse_components
 from app.services.conversation_schema_v2 import verify_known as verify
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_FILES = 2048
 NAME = re.compile(r"([0-9a-f]{32})\.([0-9]{16})\.([0-9a-f]{64})\.json")
+
+
+def _reject_reparse_components(path):
+    # Bootstrap privacy creation needs only stdlib/native primitives. Keep the
+    # existing Store guard and its exception contract at the point of use.
+    from app.services.conversation_store import _reject_reparse_components as reject
+    return reject(path)
 
 
 class EmergencyQuotaExceeded(OSError):

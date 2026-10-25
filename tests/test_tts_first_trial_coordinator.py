@@ -54,8 +54,11 @@ def recipe_for(directory):
     plan['argv'] = ['-I','-S','-B',plan['entry'],'--reviewed-real',str(root),plan['pin']]
     parent = seed/'synthetic-parent.dll'
     parent.write_bytes(b'synthetic parent dependency')
-    return dict(plan=plan, copies=copies, documents=[], parent_files=[coordinator.pin(parent,parent.read_bytes(),'dependency')],
-                parent_site=str(seed), trial_id='2'*32)
+    parents=[coordinator.pin(parent,parent.read_bytes(),'dependency')]
+    return dict(plan=plan, copies=copies, documents=[], parent_files=parents,
+                parent_site=str(seed), trial_id='2'*32, launch_directory=str(directory/'launch'),
+                dependency_sets=dict(parent=[p['path']for p in parents],worker=[p['path']for p in plan['files']
+                    if p['role']in{'interpreter','entry','source','dependency','dll'}]))
 
 
 class HoldFrame(BaseException):
@@ -78,6 +81,16 @@ class FakeBindings(coordinator.NativeBindings):
 
     def creation_clock(self):
         return NOW
+
+    @contextmanager
+    def launch_directory(self,path):
+        from app.services.emergency_files import WindowsPrivacy
+        self.launch_path=path
+        self.privacy=WindowsPrivacy(strict_release=True)  # existing synthetic substitute
+        with self.privacy.fresh_directory(path):yield path
+
+    def recipe_acl(self,handle):
+        self.privacy.check(self.launch_path/'recipe.json')
 
     def write(self, path, data):
         coordinator.exclusive(path, data)
@@ -105,6 +118,9 @@ class FakeBindings(coordinator.NativeBindings):
 
     def confirmation(self, stage):
         self.events.append(stage)
+        if stage=='before_recipe':
+            coordinator.exclusive(self.launch_path/'recipe.json',coordinator.encoded(self.recipe))
+            return True
         root = Path(self.recipe['plan']['root'])
         evidence = Path(self.recipe['plan']['evidence'])
         source = Path(coordinator.source_item(self.recipe['plan'])['path'])
@@ -159,7 +175,7 @@ def test_refusals_keep_failure_evidence_and_never_claim_success(tmp_path,mode,ca
     recipe=recipe_for(tmp_path);binding=FakeBindings(recipe,mode)
     result=coordinator.coordinate(recipe,binding)
     assert result['status']=='STOPPED'
-    assert not (Path(recipe['plan']['evidence'])/'coordinator-result.json').exists()
+    assert not (Path(recipe['plan']['evidence'])/'product-result.json').exists()
     assert PRIVATE not in capsys.readouterr().out
     if mode=='unavailable':
         assert not (Path(recipe['plan']['evidence'])/'t0.json').exists() and binding.clock_calls==0
@@ -183,7 +199,7 @@ def test_unknown_holds_same_source_scope_without_reseal(tmp_path):
     assert 'unknown_held_before_source_release' in binding.events
     assert 'reseal_ready' not in binding.events
     # Sentinel unwinds only this unit fixture; actual primitive does not return.
-    assert not (Path(recipe['plan']['evidence'])/'coordinator-result.json').exists()
+    assert not (Path(recipe['plan']['evidence'])/'product-result.json').exists()
 
 
 def test_real_factory_rejects_warmed_alias_before_reload(monkeypatch):
@@ -274,7 +290,7 @@ def test_windows_fake_gui_whole_coordinator(qapp,tmp_path,monkeypatch,case):
                 timer=QTimer(window);timer.setInterval(10)
                 def release():
                     assert self.active and 'reseal_ready' not in self.events
-                    assert not (Path(plan['evidence'])/'coordinator-result.json').exists()
+                    assert not (Path(plan['evidence'])/'product-result.json').exists()
                     observations.append('unknown_blocked_before_release')
                     held[0]=False
                 def tick():
@@ -305,10 +321,14 @@ def test_windows_fake_gui_whole_coordinator(qapp,tmp_path,monkeypatch,case):
             observations.append(result)
             return result
     binding=QtBindings(recipe)
-    result=coordinator.coordinate(recipe,binding)
+    result=coordinator.launch(Path(recipe['launch_directory']),binding.confirmation,binding.events.append,
+                              bindings_type=lambda *_:binding)
     assert result['physical_return'] and result['resealed']
     assert result['status']==('SUCCEEDED' if case=='success' else 'STOPPED')
     assert binding.gui_calls==1
+    product=json.loads(Path(recipe['plan']['evidence'],'product-result.json').read_bytes())
+    assert product['launch_return_pending'] is True
+    assert result['outer_returned'] is True
     gui=observations[-1]
     assert gui['physical']
     assert gui['process_tree_returned'] and gui['pipes_returned'] and gui['thread_returned']
@@ -399,6 +419,29 @@ def test_copy_close_unknown_holds_writer_before_any_custody_return(tmp_path,monk
     finally:
         # Unit sentinel unwinds; never a production UNKNOWN recovery rule.
         for file in opened:file.close()
+
+
+@pytest.mark.parametrize('mode',['acl','noncanonical','stale_t0','preexisting'])
+def test_launch_recipe_refusals_precede_copy_and_t0(tmp_path,mode):
+    recipe=recipe_for(tmp_path)
+    class Refusing(FakeBindings):
+        def recipe_acl(self,handle):
+            super().recipe_acl(handle)
+            if mode=='acl':raise OSError(PRIVATE)
+        def confirmation(self,stage):
+            if stage=='before_recipe':
+                if mode=='stale_t0':self.recipe['plan']['started_utc']='2020-01-01T00:00:00Z'
+                data=coordinator.encoded(self.recipe)+(b'\n'if mode=='noncanonical'else b'')
+                coordinator.exclusive(self.launch_path/'recipe.json',data)
+                return True
+            return super().confirmation(stage)
+    binding=Refusing(recipe)
+    if mode=='preexisting':Path(recipe['launch_directory']).mkdir()
+    result=coordinator.launch(Path(recipe['launch_directory']),binding.confirmation,binding.events.append,
+                              bindings_type=lambda *_:binding)
+    assert result['status']=='STOPPED' and result['outer_returned']
+    assert binding.clock_calls==binding.gui_calls==0
+    assert not Path(recipe['plan']['root']).exists() and not Path(recipe['plan']['evidence']).exists()
 
 
 def test_failure_close_claims_before_synchronous_reentry():

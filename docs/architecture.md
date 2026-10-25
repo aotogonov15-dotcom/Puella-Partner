@@ -98,6 +98,8 @@ GUIでの同期file検証を除き、現在source/期限照合と全物理帰還
 [First-02 coordinator](real-tts-first02-coordinator.md)は既存ownerのまま、親依存custody、
 fresh準備、本人確認後のT0、外部sourceレビューcheckpoint、Qt/AppClose帰還、再閉鎖確認を接続する。
 終了時のUNKNOWN・非zero exit・cleanup異常を成功判定から除外する。実sourceは閉鎖、実試験は未認可。
+起動境界の補強では、別fresh private Launchでrecipeを保持し、第三者import前からprocess終了まで
+CRT／Win32標準出力を保護する。親／子の宣言依存集合と充填pinを照合し、実閉包の完全性は適用前レビューを要する。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

@@ -1,6 +1,7 @@
 """Emergency files and isolated real-product restart / physical-close probes."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -83,13 +84,18 @@ def test_private_checkpoint_and_scan_support_windows_long_paths(tmp_path):
     assert not issues and len(snapshots) == 1 and snapshots[0][0] == path
 
 
-def test_old_unknown_format_and_broad_acl_preserved(tmp_path):
+def test_old_unknown_format_preserved(tmp_path):
     files = EmergencyFiles(tmp_path / "private")
     files.prepare()
     invalid = files.root / "old-v0.json"
     Path(_native_path(invalid)).write_bytes(b"synthetic-invalid-format")
     snapshots, issues = files.scan(uuid4().hex)
     assert not snapshots and issues == 1 and Path(_native_path(invalid)).exists()
+
+
+@pytest.mark.skipif('PUELLA_NATIVE_TEST_ROOT' in os.environ,
+                   reason='Real broad DACL observation is outside synthetic privacy; mocked DACL rejection is tested separately')
+def test_broad_acl_preserved(tmp_path):
     broad = tmp_path / "broad"
     broad.mkdir()
     with pytest.raises(OSError):

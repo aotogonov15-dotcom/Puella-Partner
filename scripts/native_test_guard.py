@@ -95,6 +95,10 @@ class NativeTestGuard:
         if event in {"os.system", "os.startfile", "os.posix_spawn", "os.spawn", "os.exec", "os.fork"}:
             self.deny("unguarded-child")
         if event == "open" and isinstance(args[0], (str, bytes)):
+            # Fixed discard device only: no filesystem object, SID/ACL, native
+            # execution or private-data read. Alias/device paths still refuse.
+            if os.fsdecode(args[0]).casefold() == os.devnull.casefold():
+                return
             path = self.path(args[0])
             fixed = Path("C:/onseiAi/PuellaPartner-Trial-Authority")
             repo = self.bootstrap.parents[1]

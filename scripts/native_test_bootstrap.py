@@ -130,7 +130,8 @@ def main():
         elif (mode == "exec" and len(arguments) == 3
               and arguments[0] in {
                   str(guard.bootstrap.parents[1] / "tests/candidate_environment_probe.py"),
-                  str(guard.bootstrap.parents[1] / "tests/tts_cold_custody_probe.py")}):
+                  str(guard.bootstrap.parents[1] / "tests/tts_cold_custody_probe.py"),
+                  str(guard.bootstrap.parents[1] / "tests/tts_launch_boundary_probe.py")}):
             # Fixed probes must observe the FIRST dependency import.
             # Keep the already-installed native/credential/network guard; only
             # skip prepare_offline(), whose own imports would mask PATH changes.

@@ -235,7 +235,9 @@ finally: k.CloseHandle(h)
         def hook(event):
             if event == 'after_publish':
                 path = next(reader.root.glob(f'{session}.{revision:016d}.*.json')); paths.append(path)
-                child = subprocess.Popen([sys.executable, '-u', '-c', code, str(path)],
+                # The protocol already flushes LOCKED explicitly. No extra
+                # interpreter flag outside the fixed native test bootstrap.
+                child = subprocess.Popen([sys.executable, '-c', code, str(path)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 children.append(child); assert child.stdout.readline().strip() == 'LOCKED'
         reader.hook = hook

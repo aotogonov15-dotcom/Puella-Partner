@@ -91,7 +91,7 @@ def _facts(kernel, handle, expected):
     return key
 
 
-def _acl(privacy, handle):
+def _acl(privacy, handle, *, directory=True):
     from app.services.emergency_files import check_private_dacl
 
     descriptor, text = w.LPVOID(), w.LPWSTR()
@@ -102,7 +102,7 @@ def _acl(privacy, handle):
         if not privacy.a.ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor, 1, 4, c.byref(text), None):
             raise OSError("private directory ACL unavailable")
-        check_private_dacl(privacy.sid, text.value, directory=True)
+        check_private_dacl(privacy.sid, text.value, directory=directory)
     finally:
         _free(privacy.k, text)
         _free(privacy.k, descriptor)

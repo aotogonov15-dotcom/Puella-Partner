@@ -1,100 +1,114 @@
-# First-02の最小coordinator
+# First-02の起動境界
 
-本変更はオフライン実装であり、実試験の認可ではない。source sealは`None`を維持する。
-[実行契約](real-tts-execution-contract.md)、[個人ローカル案B](personal-local-tts-contract-b.md)、
-[準備時の出力規則](real-tts-preparation-checklist.md)を再利用する。
-新たなAuthority、Session、Worker owner、cleanup serviceは追加しない。
+オフライン実装の手順書であり、実試験の認可ではない。source sealは`None`を維持する。
+[既存実行契約](real-tts-execution-contract.md)、[個人ローカル案B](personal-local-tts-contract-b.md)、
+[出力規則](real-tts-preparation-checklist.md)と既存TtsService／Session／WAV／Store／AppCloseを再利用する。
+新しいAuthority、Worker owner、cleanup serviceは追加しない。
 
-## 一つの親フレームで保持する順序
+## 外側の保護とprivate recipe
 
-`scripts/run_real_tts_first_trial.py`は、別途承認されたprivate recipe一つだけを受け取る。
-引数なしでは実行しない。`CONFIRM`は本人の操作対応確認であり、source認可を発行しない。
-本人が通常・非管理者・非AppContainerのWindows PowerShellから起動する。
-Codex隔離環境の解除や昇格をcoordinatorから行わない。
+本人が通常・非管理者・非AppContainerのWindows PowerShellから
+`<承認canonical Python> -I -S -B scripts/run_real_tts_first_trial.py <承認済み新規Launch directory>`を一度起動する。
+isolated／no-site／no-bytecodeでないentryは拒否する。site／.pth／sitecustomizeをmainより前に動かす
+通常Python起動は承認経路に含めない。親もplanと同じcanonical interpreterであることを照合する。
+引数は既存recipeファイルから新規Launch directoryへ変更した。引数なし／既存directory／
+別namespaceは拒否する。古いコマンドをそのまま再実行しない。sandbox解除・昇格・代替起動は行わない。
 
-1. 操作者がroot・branch・status・承認commitを既存Git確認手順で照合する。
-   private recipe、coordinator、launch、全依存pinの適用前Astra最終レビューを行う。
-   この時点では時刻欄とsource差分は未確定であり、充填後にも最終確認が必要となる。
-2. 親runtime／source／Qtのraw pinを既存read custodyで保持し、host tokenを最小照合する。
-   親site-packagesは保持成立後に設定する。mutable seal sourceは親raw leaseから分離する。
-3. fresh EvidenceとRootを既存private-directory primitiveで作成し、25ファイルを各一度だけ
-   排他コピー・hash/readback照合する。既存Rootは採用・修復しない。空き容量はpayload＋10 GiB以上。
-   準備の最初の作成時刻から30日という保持記録を残す。自動削除権限は付与しない。
-4. 本人のGUI・音響操作対応を確認した直後にだけT0を一度生成する。
-   `t0.json`排他永続記録→windowに結合したSony facts／個人ローカル判断→完全pin→
-   activation／reseal全文の順に公開する。途中失敗は再生成しない。
-5. `review_ready`で待機する。充填済み完全pin、親依存記録、coordinator／launch、
-   activation／reseal全文を実Astra / Highでレビューする。
-   PASS後、別途承認された操作者がexact source差分を適用する。
-   coordinator自身はsourceを書き換えず、`review_pass`の自己申告も認可にしない。
-6. 待機後に本人対応を再確認する。5分超過・離席・無回答なら再確認まで進まない。
-   期限とactual source postimageの完全一致を検査し、source leaseを保持する。
-   entry再読込→新しい`RealTtsLaunch`生成→初回factory importの順序を維持する。
-   warmed factoryは拒否する。完全pin/source admissionを既存serviceで再検査する。
-7. 同じ親フレームでQApplicationを実行する。既存TtsService／Session／WAV／Media／
-   Store／AppCloseだけが資源を所有する。LLMは固定Fake応答であり、実APIを利用しない。
-   失敗・cancel・OOM・期限到来・保存異常で既存AppCloseを一度要求し、再試行しない。
-8. 実再生後、本人が通常AppCloseを行う。Storeの物理閉鎖後、専用DBを短時間read-onlyで
-   照合し、SUCCEEDED保存と履歴表示を別々に記録する。Workerのtree／Pipe／Thread帰還、
-   WAV削除、全製品barrierの成立を検査する。
-9. 物理帰還後だけsource leaseを解放し、`reseal_ready`で待機する。操作者がレビュー済み
-   resealを適用する。coordinatorはsealed postimageとの完全一致を確認する。
-   親依存・config・fresh-directory custodyの帰還後にだけ最終成功記録を書く。
+LaunchはRoot／Evidenceと独立した新規private directoryとする。次回候補は
+`C:\onseiAi\Puella-Partner\outputs\real-tts-first-launch-02`。
+次の実行承認には、このpathの新規作成・DACL検査・recipe排他保存も含める必要がある。
+既存ACLの修復や旧証拠directoryへの追加保存で代替しない。
 
-UNKNOWN中は同じowner／呼出しフレームを維持し、正常終了やreseal成功を記録しない。
-後に物理帰還してもUNKNOWN履歴は成功へ変換しない。異常後はcleanupと保全だけを行う。
-source適用後にcheckpoint外で停止した場合も、自動再起動しない。実行担当が既存の保全・
-reseal契約を継続し、sealed状態を独立確認するまで成功扱いにしない。
+1. 既存Git verifierでrepo／branch／承認commit／変更と保護対象を確認する。
+   最終commitのbootstrap／親／子の宣言inventoryとlaunch全文を先にレビューする。
+2. CLIがstdlibだけをimportし、CRT fdとWin32標準handleを固定NULへ退避する。
+   privacy初回import・directory作成失敗も保護する。WindowsPrivacyのStore guardは利用時の
+   遅延importとし、privacy作成自体はQtを要求しない。
+3. 既存fresh_directoryでLaunchを本人／SYSTEM限定DACL付きで排他作成し、private logを排他作成する。
+   同じstdio primitiveで記録先を切り替え、ExitStack.pop_allで同じfresh scopeを移す。
+   その返却もprivate captureの内側へ置く。
+4. recipe_ready／before_recipeで待つ。承認された操作者がLaunch内recipe.jsonをcanonical JSONで
+   排他保存一度だけ行う。本文・path・hashをconsoleへ貼り付けない。上書き・旧recipe採用・
+   Root／Evidence先行作成は禁止。CONFIRMは受渡し確認だけであり、source grantではない。
+5. recipeを既存_opened(strict_release=True)で読み取り保持する。identity、single-link、16 MiB、
+   canonical bytes、handle DACL（本人／SYSTEMの継承ACE）を検査する。Launch／Root／Evidenceの
+   包含・重複、充填済みT0、自己を含む循環pinを拒否する。recipeとLaunch作成記録のraw pinは
+   読込み後に親inventoryへ追加する。generated parent notice経由で最終source pinへ結合する。
+6. 親pinのread custody成立後に親site-packagesを設定する。fresh Evidence／Rootを既存primitiveで
+   作成し、固定25fileを各一度コピー・hash/readback照合する。空きはpayload＋10 GiB以上。
+   保持期限はLaunchの最初の作成から30日。Root／Evidenceも同じ起点を記録し、自動削除しない。
+7. 本人GUI・音響対応確認後だけT0を一度作る。t0.json排他永続記録→権利事実／個人判断→完全pin→
+   activation／reseal全文の順に公開する。部分失敗・UNKNOWNでは再生成しない。
+8. review_readyで待つ。充填済み完全pin・親notice・recipe・完成coordinator／launch・activation／
+   reseal全文を実Astra / Highで最終レビューする。PASS後だけ承認操作者がexact差分を適用する。
+   coordinatorはsourceを書かず、自己申告boolも認可にしない。
+9. 本人対応を再確認する。5分超過・離席・無回答なら待機する。期限とactual sourceを検査し、
+   entry再読込→新RealTtsLaunch→初回factory importの順で起動する。warmed factoryは拒否する。
+10. 同じ親frameでQtを実行する。LLMは固定Fake final。失敗・OOM・cancel・期限・保存異常では
+    既存AppCloseへ一度だけ進み、再試行・fallbackしない。
+11. 本人が通常AppCloseを行う。保存／表示・生成／透かし通知／再生を別々に照合し、tree／Pipe／
+    Thread、全製品barrier、WAV削除を確認する。UNKNOWN中は同じframe／leaseを維持する。
+12. 製品物理帰還後だけsource leaseを解放し、reseal_readyで待つ。操作者のレビュー済みresealと
+    actual sealed bytesを照合する。親／config／fresh製品custody帰還後、product-result.jsonを
+    launch_return_pending:true付きで記録する。これをtrial全体成功の証拠にしない。
+13. recipe／Launch custodyの返却までprivate captureを維持する。その後のlog／stdio返却も外側NULで
+    保護する。本番CLIは元fdの保存dupを閉じ、process所有のfd1/2とWin32標準handleをNULのままにする。
+    Pythonのatexit／module teardownを通常実行し、その出力もconsoleへ戻さない。強制exitは使わない。
+    別dup consoleは固定phase／結果専用。全scopeが返るまでouter_returned:trueを出さず、最後の
+    固定JSONと本人hostのprocess帰還を照合する。埋込み用の通常restoreと本番permanentを区別する。
 
-## private recipeとpinの分離
+capture setup／restore／closeやnative releaseがUNKNOWNなら、既存_hold_unknownが同じstream／fd／
+handle／frameを保持する。正常exit・final witness・reseal成功を推定しない。source適用後の異常では
+cleanupと保全だけを継続する。product物理帰還不明中にsourceを書き換えない。
 
-recipeは`plan`（既存v4、T0空欄）、`trial_id`、`copies`（source/destination25件）、
-`documents`（path/textの非秘密notice）、`parent_files`（raw pin）、`parent_site`を持つ。
-実値はGitへ保存しない。既存モデル／参照音声からダミーを派生しない。
-parentは実行中のPython、coordinator、script、製品source／stdlib／Qt・Media・DLL閉包を
-適用前レビューで固定する。最小必須fileの存在検査だけを完全閉包の証明にしない。
-GUI生成configは生成後にraw pinを作り、親custodyで保持する。
-その親pin一覧を子の`notice`として結合するが、親Qt DLLを子の`role=dll`へ追加しない。
-子は従来どおりcanonical Python、`-I -S -B`、固定stdlib／DLL・upstream・資産custodyと
-private環境だけを使用する。親Qt importによるPATH差分は子へ継承しない。
+## 最終commitに対する依存pinの充填
 
-親stdout／stderrはprivate Evidenceへfd単位で退避する。CLIの別fdには固定phaseと
-bool/count/既知終了codeだけを出す。path、hash、識別metadata、例外本文は出さない。
-Qt／native第三者libraryの全出力経路をこのfd検証だけで証明したとは扱わず、
-実環境の最終pinレビューでnative出力先も確認する。
+recipeはplan（既存v4、T0空）、trial_id、launch_directory、copies25件、documents、parent_files、
+parent_site、dependency_sets（parent／worker宣言path集合）を持つ。宣言は新しい認可ではない。
+check_dependency_setsは宣言と充填pinの集合一致、重複／欠落、WorkerへのPySide6／shiboken混入を
+拒否する。宣言の完全性そのものは独立レビュー対象。必須数fileやroleの存在だけで完全閉包PASSにしない。
 
-## オフライン検証と実環境の境界
+承認された限定read-only範囲の既存manifest／静的import・PE依存情報を起点に、以下を親／子別の
+宣言inventoryへ列挙する。モデルやGPUをimportして探索しない。
 
-既存Native Isolation／network／credential guardを検査してから、Windows Qt、合成25file、
-Mock時計、Fake Worker／Mediaで同じcoordinatorを通す。実SID／ACLは合成bindingへ置換する。
-正式T0、real source、実資産、GPU／NVML、推論、APIには触れない。
-正常系は固定Fake final→生成→再生→SUCCEEDED保存／表示→通常AppClose→物理帰還→合成reseal。
-OOM相当、短縮Fake TIMEOUT、部分起動、UNKNOWN帰還、対応不可、容量不足、期限切れ、
-T0部分公開、source未適用／reseal不一致、親custody帰還失敗を別々に検証する。
-UNKNOWN unit sentinelによる巻戻しは、実UNKNOWNが解放できる証拠ではない。
-Stop／切替／draft／factory部分失敗は既存関連回帰で確認する。
-continuous full suite、実Windows DACL、host ABI／GPU、透かし品質、実音響は未検証を維持する。
+| 対象 | 固定する内容 |
+|---|---|
+| bootstrap／親 | canonical exe／Python DLL／必要stdlib・extension、CLI／coordinator、privacy・custody・pin helpers、製品source、Qt／shiboken／Media／plugin、package code・data・dist-infoとnative DLL |
+| Worker子 | canonical exe／Python DLL／stdlib・extension、-I -S -B entry・guard・product/upstream source、Runtimeのcode／data／metadata、torch／torchaudio／torchcodec／Tokenizer等、FFmpeg／CUDA・driver依存 |
+| 資産／権利 | 固定25file・revision refs、本人参照音声、独立reference権利記録、Sony UNKNOWN facts／個人判断。コピー先raw pinが既存asset_inventoryと一致 |
+| 生成control | T0、完成plan、親notice、Character／voice config、review postimage全文。自己参照slotは既存正規化契約でsource全体と結合 |
 
-最終の限定検証はfocused 35件、TTS関連137件、GUI／AppClose関連161件の333 PASS。
-各groupでhost正常帰還・guard成立を確認した。最初の関連まとめ実行はJUnit 298 PASSでも
-hostが180秒TIMEOUTとなったため、全体PASSへ読み替えず失敗履歴として保持する。
-途中の新fixture失敗、UNKNOWN履歴の判定失敗も後続PASSで消さない。
+各宣言fileの現物を既存dependency_path／check_item／read custodyでsize／hash／identity照合する。
+親GUI DLLを子のrole=dllへコピーしない。子entryは全role=dllのparentを探索先へ加えるため、
+共有Python／OS依存とGUI専用依存を区別する。親Qt importのPATH差分を子へ継承しない。
+PATH制限だけをloader閉包の証明にせず、未解決dynamic import／LoadLibraryは必要resource・探索rootを
+特定して宣言する。OS／driver loaderへの既存trustと個別hash対象を分ける。PE importsやPython audit
+だけでnative全呼出しの封じ込めを証明しない。曖昧さを理由に全OS／全cache／全site-packagesを無断走査しない。
+範囲外の追加観測、未充填・不一致・UNKNOWNが残れば適用前に停止する。
 
-## 次の一括承認に必要な固定対象
+最終Astraは閉包根拠、宣言とactual pin、正規runtime／ABI、loader／標準handle、三directory、commitと
+source全体、rights／window／予算を確認する。Offlineは手順と拒否動作の証明であり、実閉包の充填、
+host ABI、GPU、実音響・透かし品質の成功証明ではない。continuous full suiteも未確認のまま。
 
-local commitの完全SHAに更新し、候補trial `6d99305cab804db2979b075e619e98cc`、
+## オフライン検証と次の承認
+
+既存Native Isolation／network／credential guard成立後、合成recipe・Mock時刻・Windows実Qt・Fake
+Worker／Mediaを使用する。SID／DACLは合成bindingのみ。親の実stdout／stderr Pipe、os.write、
+Win32 WriteFile(GetStdHandle)、継承するguard付き子の固有sentinelを照合する。初回import・準備失敗・
+例外・TIMEOUT・custody返却失敗・UNKNOWN、通常会話→生成→再生→保存→AppCloseを検証する。
+private bufferを失敗messageへ出さない。UNKNOWN fixtureはcontrollerが終了するまで成功witnessを出さない。
+fixture用BaseExceptionによる終了を実UNKNOWNの解消や実handle releaseの証拠にしない。
+guardのNUL例外は固定os.devnullだけで、任意device／pathへの書込み許可ではない。
+実DACL専用検査は合成privacyではSKIPし、Mockの拒否検証と区別する。既存Recoveryの意図的
+os._exit 9ケースはordinary childのfinally証拠と非互換のため今回の選択回帰から除外する。
+そのgroupのFAIL／TIMEOUT／proof不成立を後続PASSで消さず、continuous full suite未確認を維持する。
+
+次回は新commit、未登録候補trial `6d99305cab804db2979b075e619e98cc`、
 `C:\onseiAi\PuellaPartner-RealTTS-First-02`、
-`C:\onseiAi\Puella-Partner\outputs\real-tts-first-run-02`を指定する。
-このTaskでは候補は未登録のままで、Root／Evidenceも作らない。
-旧First-01、旧コピー、T0、枠を再利用しない。
-
-別途承認する操作は、必要最小限のSID／ACL観測、新規private directory、固定25fileの
-各最大1コピー、coordinator／T0／GUI／Worker／Runtime／preload／claim／prepare／生成／
-実再生各最大1、レビュー済みsource適用・再閉鎖と既存owner cleanupに限定する。
-外部GPU照会0、実API／credential／download／依存変更0。GPUは本人申告の6 GiBを前提とし、
-空き／peak VRAMはUNKNOWN。`cuda:0`／BF16固定で、OOMはcleanupのみ、fallback・再推論なし。
-T0から最大60分、最初の作成から30日保持、削除は別途明示承認。
-API費用0、電力等の実費は未計測。Sony許諾UNKNOWNと個人ローカル限定案B判断を分離する。
-参照音声は本人録音・本人の声という申告を再利用する。
-明確な禁止、不一致、TIMEOUT、UNKNOWN、保存異常、cleanup未完で停止・保全する。
-完全pinと実値差分の適用前最終独立レビューPASSまでは実起動しない。
+`C:\onseiAi\Puella-Partner\outputs\real-tts-first-run-02`と前記Launchを一括承認対象にする。
+新規private三directory・recipe受渡し、固定25copy各1、起動／T0／GUI／Worker／Runtime／preload／claim／
+prepare／生成／実再生各1、60分、削除別承認を明記する。外部GPU照会／実API／credential／download／
+依存変更0、API費用0、電力実費未計測。cuda:0／BF16、6 GiB前提、OOM時cleanupのみ。
+Sony許諾UNKNOWNは案Bの個人判断と分離し、参照は本人録音・本人の声という申告を再利用する。
+旧trial／旧コピー／T0／枠を再利用しない。実値完全pinとactivation／resealの適用前最終レビューは、
+新たな実操作承認後にも必須である。

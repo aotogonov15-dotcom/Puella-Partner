@@ -8,25 +8,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main():
-    if len(sys.argv) != 2:
-        print('{"status":"RECIPE_REQUIRED_NO_EXECUTION"}')
+    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+        print('{"status":"ISOLATED_NO_SITE_NO_BYTECODE_REQUIRED"}')
         return 2
-    from app.smoke.tts_first_trial_coordinator import NativeBindings, coordinate
+    if len(sys.argv) != 2:
+        print('{"status":"FRESH_LAUNCH_DIRECTORY_REQUIRED_NO_EXECUTION"}')
+        return 2
+    from app.smoke.tts_first_trial_coordinator import launch
+    from app.services.fresh_private_directory import _hold_unknown
     try:
-        with Path(sys.argv[1]).open('rb') as stream:
-            data = stream.read(16*1024*1024+1)
-        if len(data) > 16*1024*1024:
-            raise ValueError()
-        recipe = json.loads(data)
-        with os.fdopen(os.dup(1), 'w', encoding='utf-8', buffering=1) as console:
+        duplicate = os.dup(1)
+        try:
+            console = os.fdopen(duplicate, 'w', encoding='utf-8', buffering=1)
+        except BaseException:
+            _hold_unknown()
+        try:
             def publish(phase):
                 console.write(json.dumps(dict(phase=phase))+'\n')
             def confirm(stage):
                 publish(stage)
                 # Human availability/control only, never source authority.
                 return sys.stdin.readline().strip() == 'CONFIRM'
-            result = coordinate(recipe, NativeBindings(confirm, publish))
+            result = launch(Path(sys.argv[1]), confirm, publish, permanent=True)
             console.write(json.dumps(result)+'\n')
+        except BaseException:
+            console.write('{"status":"STOPPED"}\n')
+            return 1
+        finally:
+            try:
+                console.close()
+            except BaseException:
+                _hold_unknown()
         return 0 if result['status'] == 'SUCCEEDED' else 1
     except BaseException:
         print('{"status":"STOPPED"}')

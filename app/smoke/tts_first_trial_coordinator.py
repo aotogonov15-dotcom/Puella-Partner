@@ -29,6 +29,29 @@ def pin(path, data, role='notice'):
                 sha256=hashlib.sha256(data).hexdigest())
 
 
+def check_dependency_sets(recipe):
+    """Check filled pins against separately reviewed parent/worker inventories.
+
+    Set equality detects omissions during filling; inventory completeness still
+    requires the applicable source/stdlib/package/DLL review, not a boolean.
+    """
+    from app.smoke.tts_source_pin import lexical_path
+    declared = recipe['dependency_sets']
+    actual = dict(parent=recipe['parent_files'], worker=[p for p in recipe['plan']['files']
+        if p['role'] in {'interpreter','entry','source','dependency','dll'}])
+    if set(declared) != set(actual):
+        raise TrialStopped()
+    for kind, records in actual.items():
+        paths = [lexical_path(p['path']) for p in records]
+        expected = [lexical_path(p) for p in declared[kind]]
+        if not expected or len(set(expected)) != len(expected) or len(set(paths)) != len(paths) or set(paths) != set(expected):
+            raise TrialStopped()
+    qt = Path(recipe['parent_site'])/'PySide6'
+    shiboken = Path(recipe['parent_site'])/'shiboken6'
+    if any(Path(p['path']).is_relative_to(root) for p in actual['worker'] for root in (qt,shiboken)):
+        raise TrialStopped()  # no GUI DLL/search directories in the worker profile
+
+
 @contextmanager
 def exclusive_stream(path):
     stream = Path(path).open('xb')
@@ -47,6 +70,62 @@ def exclusive(path, data):
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+@contextmanager
+def protected_stdio(stream, *, restore=True):
+    """Existing fd capture extended to Win32 standard handles, same frame.
+
+    A NUL outer scope covers bootstrap/last release; a private file inner scope
+    records product work. Never restore either boundary on UNKNOWN release.
+    """
+    import ctypes as c
+    from ctypes import wintypes as w
+    import msvcrt
+    from app.services.fresh_private_directory import _hold_unknown
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    kernel.GetStdHandle.argtypes = [w.DWORD]
+    kernel.GetStdHandle.restype = w.HANDLE
+    kernel.SetStdHandle.argtypes = [w.DWORD, w.HANDLE]
+    kernel.SetStdHandle.restype = w.BOOL
+    saved = []
+    try:
+        sys.stdout.flush(); sys.stderr.flush()
+        for descriptor, standard in ((1, 0xfffffff5), (2, 0xfffffff4)):
+            native = kernel.GetStdHandle(standard)
+            if native in (None, c.c_void_p(-1).value):
+                raise TrialStopped()
+            old_fd_handle = msvcrt.get_osfhandle(descriptor)
+            original = os.dup(descriptor)
+            saved.append((descriptor, standard, original, native, old_fd_handle))
+            os.dup2(stream.fileno(), descriptor)
+            if not kernel.SetStdHandle(standard, msvcrt.get_osfhandle(descriptor)):
+                raise TrialStopped()
+    except BaseException:
+        _hold_unknown()  # possibly partial fd/native handoff; no imports follow
+    try:
+        yield
+    finally:
+        try:
+            sys.stdout.flush(); sys.stderr.flush()
+            for descriptor, standard, original, native, old_fd_handle in reversed(saved):
+                if not restore:
+                    # Production CLI keeps its process standard streams on NUL
+                    # through Python atexit/module teardown. Only these saved
+                    # duplicates are ours to close; fd1/2 remain process-owned.
+                    os.close(original)
+                    continue
+                # The old CRT handle may have been closed by dup2. Temporarily
+                # point to its owned duplicate, then to the restored CRT handle.
+                if not kernel.SetStdHandle(standard, msvcrt.get_osfhandle(original)):
+                    raise TrialStopped()
+                os.dup2(original, descriptor)
+                restored = msvcrt.get_osfhandle(descriptor) if native == old_fd_handle else native
+                if not kernel.SetStdHandle(standard, restored):
+                    raise TrialStopped()
+                os.close(original)
+        except BaseException:
+            _hold_unknown()  # exact descriptors/stream remain in this frame
 
 
 def source_item(plan):
@@ -262,25 +341,63 @@ class NativeBindings:
         from app.services.fresh_private_directory import _hold_unknown
         _hold_unknown()
 
+    def launch_directory(self, path):
+        # Bootstrap uses stdlib-only Privacy; no Qt or parent site is needed.
+        from app.services.emergency_files import WindowsPrivacy
+        from app.smoke.tts_source_pin import lexical_path
+        path = lexical_path(path)
+        repo = Path(__file__).resolve().parents[2]
+        if path.parent != repo/'outputs':
+            raise TrialStopped()
+        self.privacy = WindowsPrivacy(strict_release=True)
+        return self.privacy.fresh_directory(path)
+
+    def recipe_acl(self, handle):
+        from app.services.fresh_private_directory import _acl
+        _acl(self.privacy, handle, directory=False)
+
+    @contextmanager
+    def private_recipe(self, directory):
+        from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
+        path = dependency_path(directory/'recipe.json')
+        with _opened(path, strict_release=True) as (handle, stream):
+            before = _snapshot(handle, stream, path)
+            if before[2] > 16*1024*1024 or before[4] != 1:
+                raise TrialStopped()
+            self.recipe_acl(handle)
+            raw = stream.read(16*1024*1024+1)
+            recipe = json.loads(raw)
+            if encoded(recipe) != raw or _snapshot(handle, stream, path) != before:
+                raise TrialStopped()
+            from app.smoke.tts_source_pin import lexical_path
+            root, evidence = (lexical_path(recipe['plan'][k]) for k in ('root','evidence'))
+            if (recipe['launch_directory'] != str(directory)
+                    or any(directory == p or directory.is_relative_to(p) or p.is_relative_to(directory)
+                           for p in (root, evidence))
+                    or any(recipe['plan'][k] != '' for k in ('started_utc','expires_utc'))
+                    or any(Path(p['path']) == path for p in recipe['parent_files'])):
+                raise TrialStopped()
+            # Bind immutable input bytes through the generated parent notice,
+            # not a self-containing hash inside the input recipe itself.
+            for item in (pin(path, raw, 'dependency'),
+                         pin(directory/'launch-created.json', self.launch_record, 'dependency')):
+                recipe['parent_files'].append(item)
+                recipe['dependency_sets']['parent'].append(item['path'])
+            yield recipe
+            if _snapshot(handle, stream, path) != before:
+                raise TrialStopped()
+
     @contextmanager
     def runtime_scope(self, recipe):
         """Process-local stdio capture, same caller frame, no logging service."""
         from app.services.fresh_private_directory import _hold_unknown
         path = Path(recipe['plan']['evidence'])/'parent-runtime.private.log'
         stream = path.open('xb', buffering=0)
-        saved = []
         try:
-            sys.stdout.flush(); sys.stderr.flush()
-            for descriptor in (1, 2):
-                saved.append((descriptor, os.dup(descriptor)))
-                os.dup2(stream.fileno(), descriptor)
-            yield
+            with protected_stdio(stream):
+                yield
         finally:
             try:
-                sys.stdout.flush(); sys.stderr.flush()
-                for descriptor, original in reversed(saved):
-                    os.dup2(original, descriptor)
-                    os.close(original)
                 stream.close()
             except BaseException:
                 _hold_unknown()  # exact stream/descriptors stay in this frame
@@ -311,11 +428,14 @@ class NativeBindings:
     @contextmanager
     def parent_scope(self, recipe):
         from app.smoke.tts_entry_assets import retain_items
+        check_dependency_sets(recipe)
         parent = recipe['parent_files']
         if not parent or any(p['kind'] != 'raw' for p in parent):
             raise TrialStopped()
         target = Path(source_item(recipe['plan'])['path'])
         if Path(recipe['plan']['repo']) != Path(__file__).resolve().parents[2]:
+            raise TrialStopped()
+        if Path(sys.executable) != Path(recipe['plan']['interpreter']):
             raise TrialStopped()
         if any(Path(p['path']) == target for p in parent):
             raise TrialStopped()
@@ -383,7 +503,7 @@ class NativeBindings:
         privacy = WindowsPrivacy(strict_release=True)
         with ExitStack() as held:
             held.enter_context(privacy.fresh_directory(evidence))
-            created = self.creation_clock().replace(microsecond=0)
+            created = self.launch_created if hasattr(self, 'launch_created') else self.creation_clock().replace(microsecond=0)
             self.writer(evidence/'coordinator-started.json', encoded(dict(started=True,
                 created_utc=created.strftime('%Y-%m-%dT%H:%M:%SZ'),
                 retain_until_utc=(created+timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ'),
@@ -487,7 +607,7 @@ def coordinate(recipe, bindings):
     result = None
     try:
         with bindings.parent_scope(recipe):
-            with bindings.prepare(recipe) as plan, bindings.runtime_scope(recipe):
+            with bindings.prepare(recipe) as plan:
                 with bindings.config_scope(recipe):
                     if bindings.confirm('before_t0') is not True:
                         raise TrialStopped()
@@ -525,7 +645,8 @@ def coordinate(recipe, bindings):
                     result = dict(status='SUCCEEDED' if gui.get('succeeded') else 'STOPPED',
                                   physical_return=True, resealed=True)
         # Both fresh directory and every parent/source lease returned first.
-        bindings.writer(Path(plan['evidence'])/'coordinator-result.json', encoded(result))
+        bindings.writer(Path(plan['evidence'])/'product-result.json',
+                        encoded(dict(result, launch_return_pending=True)))
         return result
     except Exception as error:
         # No payload, path, exception repr or inferred cleanup success.
@@ -540,3 +661,47 @@ def coordinate(recipe, bindings):
                       error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
         bindings.publish('stopped')
         return result
+
+
+def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permanent=False):
+    """The operator's one frame; bootstrap NUL -> private log -> NUL -> console.
+
+    Existing fresh-directory/strict file/read scopes retain ownership. pop_all
+    only transfers that exact scope so its return stays inside private capture.
+    No detached thread, alternate AppClose or new execution authority is added.
+    """
+    from app.services.fresh_private_directory import _hold_unknown
+    result = dict(status='STOPPED', outer_returned=False)
+    sink = open(os.devnull, 'wb', buffering=0)
+    try:
+        with protected_stdio(sink, restore=not permanent):
+            try:
+                bindings = bindings_type(confirm, publish)
+                directory = Path(directory)
+                with ExitStack() as bootstrap:
+                    bootstrap.enter_context(bindings.launch_directory(directory))
+                    with exclusive_stream(directory/'parent-runtime.private.log') as stream:
+                        with protected_stdio(stream):
+                            with bootstrap.pop_all():
+                                created = bindings.creation_clock().replace(microsecond=0)
+                                bindings.launch_created = created
+                                bindings.launch_record = encoded(dict(
+                                    created_utc=created.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                    retain_until_utc=(created+timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                    automatic_delete_authorized=False))
+                                bindings.writer(directory/'launch-created.json', bindings.launch_record)
+                                publish('recipe_ready')
+                                if confirm('before_recipe') is not True:
+                                    raise TrialStopped()
+                                with bindings.private_recipe(directory) as recipe:
+                                    result = coordinate(recipe, bindings)
+            except Exception:
+                result = dict(status='STOPPED', outer_returned=False)
+    finally:
+        try:
+            sink.close()
+        except BaseException:
+            _hold_unknown()
+    # Every release, including log/fresh recipe custody and both stdio scopes,
+    # has returned before this public fixed-field witness becomes possible.
+    return dict(result, outer_returned=True)
