@@ -82,9 +82,16 @@ def validate_plan(plan, *, now, verify_files=True):
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
               "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
-    if type(plan) is not dict or set(plan) != fields or type(plan["version"]) is not int or plan["version"] != 3:
+    if type(plan) is not dict or type(plan.get('version')) is not int or plan['version'] not in (3,4):
         raise ValueError("real TTS candidate schema mismatch")
-    if plan["scope"] != "real-tts-first" or not re.fullmatch(r"[0-9a-f]{40}",plan["commit"]):
+    personal=plan['version']==4
+    if set(plan)!=(fields|{'personal_local'} if personal else fields):
+        raise ValueError("real TTS candidate schema mismatch")
+    scope='real-tts-first'
+    if personal:
+        from app.smoke.tts_personal_contract import SCOPE
+        scope=SCOPE
+    if plan["scope"] != scope or not re.fullmatch(r"[0-9a-f]{40}",plan["commit"]):
         raise ValueError("candidate target mismatch")
     if type(plan['text_sha256']) is not str or not re.fullmatch('[0-9a-f]{64}',plan['text_sha256']):raise ValueError('candidate text pin missing')
     start,end = (datetime.strptime(plan[k],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -105,9 +112,9 @@ def validate_plan(plan, *, now, verify_files=True):
     limits={"worker":1,"runtime":1,"preload":1,"claim":1,"prepare":1,"generate":1,"play":1,"api":0,"credential":0}
     if plan["limits"] != limits or any(type(v) is not int for v in plan["limits"].values()):
         raise ValueError("candidate limits mismatch")
-    if (plan["gpu"] != {"device":"cuda:0","precision":"bf16"} or
-            plan["rights"] != {"base":True,"codec":True,"tokenizer":True,"sony":True,"reference":True}
-            or any(v is not True for v in plan['rights'].values())):
+    expected_rights={"base":True,"codec":True,"tokenizer":True,"sony":'UNKNOWN' if personal else True,"reference":True}
+    if (plan["gpu"] != {"device":"cuda:0","precision":"bf16"}
+            or canonical(plan['rights'])!=canonical(expected_rights)):
         raise ValueError("candidate prerequisites incomplete")
     env=plan["environment"]
     required={"HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1"}
@@ -164,6 +171,9 @@ def validate_plan(plan, *, now, verify_files=True):
     notices={p['path'] for p in files if p['role']=='notice'}
     if any(type(p) is not str or p not in notices for p in records.values()):
         raise ValueError('rights evidence not pinned')
+    if personal:
+        from app.smoke.tts_personal_contract import validate_personal
+        validate_personal(plan)
     return RealTtsLaunch(canonical(plan))
 
 

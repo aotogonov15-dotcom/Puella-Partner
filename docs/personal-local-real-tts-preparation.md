@@ -1,5 +1,8 @@
 # Personal Local Real TTS — First Trial Preparation
 
+本書は655fec1時点の準備・提案記録。後続の明示承認で案Bを限定採用した現在契約は
+[契約Bの限定採用](personal-local-tts-contract-b.md)を参照する。実試験・実資産アクセスは引き続き未認可。
+
 2026-10-25 JST。基準 `c2762a53b1a9786709ae60efc7ecbc183f2a3af6`。
 本人専用PCの個人ローカルMVPを対象とし、公開・共有・配布・販売を行わない。
 **承認範囲内の準備完了対象 / 実試験NOT READY・未認可。**
