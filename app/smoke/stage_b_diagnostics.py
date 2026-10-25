@@ -229,3 +229,51 @@ def valid_diagnostics(value):
             and all(valid_exception_diagnostic(item, version=value["version"]) and item["boundary"].endswith("_cleanup") for item in value["cleanup"]))
     except (TypeError, ValueError):
         return False
+
+
+def gpu_inventory_summary(record):
+    """Saved observation only; never return stdout, device identity or authority.
+
+    An exit-zero record is not GPU readiness or proof of native dependency pins.
+    Unknown fields (including paths/digests) are deliberately not traversed.
+    """
+    result = dict(status="UNKNOWN", exit_code="UNKNOWN", returned=False,
+                  error="UNKNOWN")
+    if type(record) is not dict:
+        return result
+    returned = record.get("returned") is True
+    code = record.get("exit_code")
+    stdout = record.get("stdout")
+    result["returned"] = returned
+    if type(code) is int and code in {0, 2, 3, 4, 6, 8, 9, 10, 12, 13, 14, 15, 255}:
+        result["exit_code"] = code
+    if (type(stdout) is str and len(stdout) <= 1024
+            and stdout.strip() == "Failed to initialize NVML: Unknown Error"):
+        result["error"] = "NVML_UNKNOWN_ERROR"
+    if returned and type(code) is int and 0 <= code <= 0xFFFFFFFF:
+        if code:
+            result["status"] = "FAILED"
+        elif result["error"] == "UNKNOWN":
+            result["status"] = "EXIT_ZERO"
+    return result
+
+
+def copy_manifest_summary(record):
+    """Count recorded metadata, without exposing or authenticating file pins."""
+    unknown = dict(recorded_files="UNKNOWN", recorded_bytes="UNKNOWN")
+    if type(record) is not dict:
+        return unknown
+    files = record.get("files")
+    if type(files) is not list or len(files) > 25:
+        return unknown
+    total = 0
+    for item in files:
+        if type(item) is not dict:
+            return unknown
+        size = item.get("size")
+        if type(size) is not int or not 0 <= size <= 2**40:
+            return unknown
+        total += size
+        if total > 2**40:
+            return unknown
+    return dict(recorded_files=len(files), recorded_bytes=total)
