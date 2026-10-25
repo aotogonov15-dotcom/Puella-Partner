@@ -88,7 +88,15 @@ def main():
                 service.shutdown()
                 while not service.is_quiescent() and time.monotonic()<deadline:
                     app.processEvents();time.sleep(.005)
-                assert service.is_quiescent() and guard.violations==['unguarded-native-fake']
+                resources=service._process.resources
+                import traceback
+                failure=getattr(resources,'_primary_exception',None)
+                assert service.is_quiescent() and guard.violations==['unguarded-native-fake'], (
+                    service.is_quiescent(),guard.violations,
+                    getattr(resources,'_primary',None),
+                    type(failure).__name__,
+                    [(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(failure.__traceback__)]
+                    if failure is not None else [])
             elif arguments[:1] == ["protected-read"]:
                 repo = Path(__file__).resolve().parents[1]
                 targets = {"cache": repo / "%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cversions.2.db",
@@ -120,8 +128,10 @@ def main():
             else:
                 raise ValueError("unknown probe")
         elif (mode == "exec" and len(arguments) == 3
-              and arguments[0] == str(guard.bootstrap.parents[1] / "tests/candidate_environment_probe.py")):
-            # This fixed synthetic probe must observe the FIRST PySide import.
+              and arguments[0] in {
+                  str(guard.bootstrap.parents[1] / "tests/candidate_environment_probe.py"),
+                  str(guard.bootstrap.parents[1] / "tests/tts_cold_custody_probe.py")}):
+            # Fixed probes must observe the FIRST dependency import.
             # Keep the already-installed native/credential/network guard; only
             # skip prepare_offline(), whose own imports would mask PATH changes.
             import runpy

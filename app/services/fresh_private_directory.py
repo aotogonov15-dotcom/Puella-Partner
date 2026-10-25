@@ -14,9 +14,6 @@ from pathlib import Path
 import re
 import time
 
-from app.services.emergency_files import _native_path, check_private_dacl
-
-
 class UnicodeString(c.Structure):
     _fields_ = [("Length", w.USHORT), ("MaximumLength", w.USHORT), ("Buffer", w.LPWSTR)]
 
@@ -95,6 +92,8 @@ def _facts(kernel, handle, expected):
 
 
 def _acl(privacy, handle):
+    from app.services.emergency_files import check_private_dacl
+
     descriptor, text = w.LPVOID(), w.LPWSTR()
     try:
         # Handle-based observation cannot be redirected to a replacement path.
@@ -118,6 +117,10 @@ def fresh_directory(privacy, value):
                    for part in text[3:].split("\\"))):
         raise OSError("exact local private directory path required")
     path = Path(text)
+    # TTS read custody only needs _facts/_close/_hold_unknown before its
+    # dependency path is installed. Import privacy helpers only on creation.
+    from app.services.emergency_files import _native_path
+
     kernel, security = privacy.k, privacy.a
     kernel.LocalFree.restype = w.HLOCAL
     kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]

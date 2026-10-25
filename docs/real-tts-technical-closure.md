@@ -1,9 +1,32 @@
 # 実TTS起動経路の四技術差分
 
-2026-10-25 JST。基準 `fd2af33e70b14fd59e4d5d4cb296411aa2221966`。
+2026-10-25 JST。四技術差分の基準 `fd2af33e70b14fd59e4d5d4cb296411aa2221966`。
 [前Task](real-tts-entry-assets.md)で残った四点を限定オフライン範囲で修正する。
 実source sealはNone、実TTS/GPU/API/credential・実モデルload・資産copy・環境変更は未認可である。
 既存TtsService owner、Session、WAV、native transport、AppClose、資産custodyの帰還条件を維持する。
+
+## cold childのcustody import境界（2026-10-25追補）
+
+`-I -S -B`の新規childでは、`_EntryBindings.dependency_scope`が資産保持へ入る時点では
+site-packagesをまだ追加しない。`fresh_private_directory`のmodule-level importが
+`emergency_files → conversation_store → PySide6`へ進むため、完全pinを充填しても
+第三者依存の設定前に失敗するP1があった。
+
+`check_private_dacl`は`_acl`内、`_native_path`は`fresh_directory`内の初回使用前だけに
+importする。TTSが保持に使う既存`_facts`／`_close`／`_hold_unknown`はstdlibだけで利用できる。
+site-packagesや第三者importをcustody前へ移さず、DACL判定・handle所有権・UNKNOWN保持・
+release順・source seal・認可・保存・AppCloseの契約を変えない。
+
+回帰は既存Native Isolation guardの固定probe入口を使う新規childで行う。
+親pytestのimport状態を継承せず、test discovery用siteパスもcustody前に除く。
+実`retain_inventory`／`retain_scratch`と製品の依存パス設定順を通し、設定後の合成libraryと
+Qt importをpositive controlにする。Qtはこのprobeの確認用であり、実TTS childの必須依存を
+自動的に増やす根拠ではない。候補・認可のtest stubは合成scopeだけで、実source sealはNoneのまま。
+
+実行用pinは修正後に到達するsource／stdlib／package code・data・metadata／必要DLLへ絞る。
+この修正により到達しなくなるQt／SQLiteの連鎖をTTS childへ残す必要はない。
+guard自身のstdlibを含むprobeの観測一覧も、実workerの完全・最小閉包とは扱わない。
+実モデル・GPU・ABI・JIT・参照decode・透かし・実Media・完全pin・start期限内成立は別の未検証事項である。
 
 ## 1. 完全pinの自己参照
 
