@@ -27,8 +27,8 @@ LaunchはRoot／Evidenceと独立した新規private directoryとする。次回
 3. 既存fresh_directoryでLaunchを本人／SYSTEM限定DACL付きで排他作成し、private logを排他作成する。
    同じstdio primitiveで記録先を切り替え、ExitStack.pop_allで同じfresh scopeを移す。
    その返却もprivate captureの内側へ置く。
-4. recipe_ready／before_recipeで待つ。承認された操作者がLaunch内recipe.jsonをcanonical JSONで
-   排他保存一度だけ行う。本文・path・hashをconsoleへ貼り付けない。上書き・旧recipe採用・
+4. recipe_ready／before_recipeで待つ。承認された操作者が下記の固定保存entryでLaunch内recipe.jsonを
+   canonical JSONで排他保存一度だけ行う。本文・path・hashをconsoleへ貼り付けない。上書き・旧recipe採用・
    Root／Evidence先行作成は禁止。CONFIRMは受渡し確認だけであり、source grantではない。
 5. recipeを既存_opened(strict_release=True)で読み取り保持する。identity、single-link、16 MiB、
    canonical bytes、handle DACL（本人／SYSTEMの継承ACE）を検査する。Launch／Root／Evidenceの
@@ -60,6 +60,64 @@ LaunchはRoot／Evidenceと独立した新規private directoryとする。次回
 capture setup／restore／closeやnative releaseがUNKNOWNなら、既存_hold_unknownが同じstream／fd／
 handle／frameを保持する。正常exit・final witness・reseal成功を推定しない。source適用後の異常では
 cleanupと保全だけを継続する。product物理帰還不明中にsourceを書き換えない。
+
+## Cold保存と依存設定の限定契約
+
+保存子がsite未設定で`WindowsPrivacy.check()`を使うと、path検査からStoreを遅延importし、
+Qt依存に到達する。過去の停止は保存前の`ModuleNotFoundError`で、missing moduleのexact nameは
+未保存のためUNKNOWNを維持する。合成cold childでの再現結果は過去の実記録を置き換えない。
+製品Coordinator自体のcold失敗と、外側で組み立てた保存手順の不整合を区別する。
+
+固定保存entryは同じscriptの次の形式である。これ自体は実操作の承認ではない。
+
+```text
+<approved canonical Python> -I -S -B scripts/run_real_tts_first_trial.py --save-recipe <current Launch directory>
+```
+
+本人CLIが`before_recipe`で保持・待機している間だけ、既存のprivate binary stdin受渡しで
+レビュー対象のcanonical bytesを渡す。任意Python片、consoleへのJSON貼付け、PowerShellの
+文字列pipelineによる再encodeを使わない。保存entryはstdinを16 MiB＋1までしか読まず、
+超過・非canonical・T0充填・namespace不一致・実行interpreter不一致を拒否する。
+
+`NativeBindings.save_recipe`は既存のread custodyでLaunchと全祖先を保持し、同一directoryの
+handle identity・本人/SYSTEM DACLを確認する。creation recordもsingle-link・canonical・30日保持を
+照合してread leaseを保持する。その内側で一度だけexclusive write／flush／fsyncし、fileの
+DACL・identity・single-link・完全readbackを検査する。既存ACLの修復・directory作成・上書き・
+部分fileの採用・削除・retryはない。strict close未確認では同じframeを保持する。
+
+writer自身のleaseはidentityと保持の証拠であり、別processの生存証明や認可ではない。
+現在のLaunchであることには、既存CLIのfresh排他作成・保持と本人の`before_recipe`確認を要する。
+保存entryは新runを採用せず、Root/Evidence不存在を確認するだけで、copy・T0・source・GUIへ進まない。
+`RECIPE_SAVED`＋`outer_returned:true`と保存子の実帰還を照合してから、本人CLIへCONFIRMを案内する。
+これは親Coordinatorや製品cleanupの帰還証拠とは別である。保存子の失敗・UNKNOWNでも再実行しない。
+
+保存entryも最外側から既存`protected_stdio`でCRT／Win32出力をNULへ保護し、CLI終了時まで戻さない。
+通常consoleには固定status／error type／製品coordinatorの整数source line／outer witnessだけを出す。
+raw例外・stdin・path・hashは出さない。
+`WindowsPrivacy.check`／従来`directory`はStore/Qt設定後のAPIとして維持し、cold保存には使わない。
+`fresh_directory`／handle `_acl`を使う低水準境界と分離する。GetSecurityInfoのhandle ABIも
+WindowsPrivacyの初期化時に設定し、fresh作成関数を先に呼ぶことへ依存させない。
+
+| 順序 | 必要な依存・条件 | 次段階へ進める根拠 |
+|---|---|---|
+| Python／CLI | `-I -S -B`、canonical exe、Python DLL・stdlib・OS loader trust | 承認されたbootstrap inventory。site／.pthは実行しない |
+| Launch／保存／recipe読込み | ctypes・hashlib・path・JSON、privacyのsqlite3／schema依存、native kernel/ACL API | fresh lease、handle identity/DACL、single-link・canonical bytes。Qtなし |
+| 親custody | raw parent source・stdlib/extension・package/data・DLLの完全pin | 全read lease保持→通常非昇格host照合→parent_site設定の順 |
+| Root／Evidence・copy | 上記site内、既存fresh primitive、固定資産と空き容量 | 各copyのhash／readback・config保持。正式T0はまだない |
+| T0／pin公開 | 本人GUI・聴取対応、Mockでない一度の時刻 | T0排他記録→rights→完全pin→activation/reseal全文。60分内 |
+| source／GUI | 実値最終Astra PASS、exact source、期限 | source lease→entry再読込→新launch→factory初回import→Qt |
+| AppClose／reseal | 既存TtsService/Session/WAV/Store ownerと全物理barrier | 製品帰還後にsource leaseを返し、reseal。最後に外側帰還 |
+
+privacyのmodule importは`sqlite3/_sqlite3`とschemaを、dependency helperはkernel32 bindingを必要とする。
+これらは標準/native依存としてbootstrap/親pinへ含める。標準依存の存在をQtやGPUの初期化成功にしない。
+RECORDやsuffixだけでruntime resourceを除外しない。例えばlibrosaの`attach_stub`が読む4つの
+`.pyi`もWorker pin対象であり、model/音声ファイルのreadを追加する理由にはしない。
+
+合成検証では同じcold childで固定保存entry、本物の`private_recipe`、本物の`parent_scope`を
+連続実行する。SID/DACL/hostは合成bindingとし、nativeなfile/ancestor read leaseは保持・帰還を
+照合する。site前に第三者importがないこと、保持後の合成module import、例外時のsys.path復帰、
+親console／native標準handleへの漏洩拒否を確認する。合成UNKNOWNをcontrollerが終えた結果は
+実UNKNOWNの解消証拠にしない。実DACL／ABI／全runtime閉包／GPU／音響／10秒成立は別の実ゲートである。
 
 ## 最終commitに対する依存pinの充填
 

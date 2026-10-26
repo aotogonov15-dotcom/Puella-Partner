@@ -141,6 +141,8 @@ class WindowsPrivacy:
             ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD)]
         self.a.GetNamedSecurityInfoW.argtypes = [w.LPWSTR, ctypes.c_int, w.DWORD, w.LPVOID,
             w.LPVOID, w.LPVOID, w.LPVOID, ctypes.POINTER(w.LPVOID)]
+        self.a.GetSecurityInfo.argtypes = [w.HANDLE, ctypes.c_int, w.DWORD, w.LPVOID,
+            w.LPVOID, w.LPVOID, w.LPVOID, ctypes.POINTER(w.LPVOID)]
         self.a.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [w.LPVOID, w.DWORD,
             w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.POINTER(w.DWORD)]
 
@@ -166,6 +168,8 @@ class WindowsPrivacy:
         return self.k.CloseHandle(handle)
 
     def check(self, path, *, directory=False):
+        # Store/Qt path validation is intentional here. Cold launch/recipe
+        # operations use fresh_directory and handle _acl, never this API.
         native = Path(_native_path(path))
         _reject_reparse_components(native)
         info = native.stat(follow_symlinks=False)

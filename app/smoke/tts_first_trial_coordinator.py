@@ -52,6 +52,28 @@ def check_dependency_sets(recipe):
         raise TrialStopped()  # no GUI DLL/search directories in the worker profile
 
 
+MAX_RECIPE = 16*1024*1024
+
+
+def decode_private_recipe(directory, raw):
+    """Pure input checks shared by the one-shot writer and retained reader."""
+    from app.smoke.tts_source_pin import lexical_path
+    if type(raw) is not bytes or len(raw) > MAX_RECIPE:
+        raise TrialStopped()
+    recipe = json.loads(raw)
+    if encoded(recipe) != raw:
+        raise TrialStopped()
+    directory = lexical_path(directory)
+    root, evidence = (lexical_path(recipe['plan'][k]) for k in ('root','evidence'))
+    if (recipe['launch_directory'] != str(directory)
+            or any(directory == p or directory.is_relative_to(p) or p.is_relative_to(directory)
+                   for p in (root,evidence))
+            or any(recipe['plan'][k] != '' for k in ('started_utc','expires_utc'))
+            or any(Path(p['path']) == directory/'recipe.json' for p in recipe['parent_files'])):
+        raise TrialStopped()
+    return recipe
+
+
 @contextmanager
 def exclusive_stream(path):
     stream = Path(path).open('xb')
@@ -353,8 +375,84 @@ class NativeBindings:
         return self.privacy.fresh_directory(path)
 
     def recipe_acl(self, handle):
+        self.recipe_input_acl(handle)
+
+    def recipe_input_acl(self, handle, *, directory=False):
         from app.services.fresh_private_directory import _acl
-        _acl(self.privacy, handle, directory=False)
+        _acl(self.privacy, handle, directory=directory)
+
+    @contextmanager
+    def recipe_destination(self, directory):
+        """Observe an existing operator-held Launch; never create/adopt a run.
+
+        Caller still needs the live CLI's before_recipe checkpoint. Our exact
+        read leases prove identity/custody, not another process's liveness.
+        """
+        import ctypes
+        from app.smoke.paths import _kernel32
+        from app.smoke.tts_entry_assets import retain_items
+        from app.smoke.stage_b_dependencies import _opened, _snapshot
+        from app.services.fresh_private_directory import _facts, _close, _hold_unknown
+        with retain_items([], directories=(directory,)):
+            try:
+                handle = _kernel32.CreateFileW(str(directory),0x20080,3,None,3,0x02200000,None)
+            except BaseException:
+                _hold_unknown()
+            if handle in (None,ctypes.c_void_p(-1).value):
+                raise TrialStopped()
+            try:
+                before = _facts(_kernel32,handle,directory)
+                self.recipe_input_acl(handle,directory=True)
+                record = directory/'launch-created.json'
+                with _opened(record,strict_release=True) as (record_handle, stream):
+                    observed = _snapshot(record_handle,stream,record)
+                    if observed[2] > 4096 or observed[4] != 1:
+                        raise TrialStopped()
+                    self.recipe_input_acl(record_handle)
+                    raw = stream.read(4097)
+                    facts = json.loads(raw)
+                    if (encoded(facts) != raw or set(facts) != {
+                            'created_utc','retain_until_utc','automatic_delete_authorized'}
+                            or facts['automatic_delete_authorized'] is not False):
+                        raise TrialStopped()
+                    start,end = (datetime.strptime(facts[k],'%Y-%m-%dT%H:%M:%SZ')
+                                 for k in ('created_utc','retain_until_utc'))
+                    if end-start != timedelta(days=30):
+                        raise TrialStopped()
+                    yield
+                    if _snapshot(record_handle,stream,record) != observed:
+                        raise TrialStopped()
+                    self.recipe_input_acl(record_handle)
+                if _facts(_kernel32,handle,directory) != before:
+                    raise TrialStopped()
+                self.recipe_input_acl(handle,directory=True)
+            finally:
+                _close(self.privacy.k,handle)
+
+    def save_recipe(self, directory, raw):
+        """Cold one-shot save only; no site, fresh root, clock or authority."""
+        from app.services.emergency_files import WindowsPrivacy
+        from app.smoke.tts_source_pin import lexical_path
+        from app.smoke.stage_b_dependencies import _opened, _snapshot
+        directory = lexical_path(directory)
+        repo = Path(__file__).resolve().parents[2]
+        recipe = decode_private_recipe(directory,raw)
+        if (directory.parent != repo/'outputs' or Path(recipe['plan']['repo']) != repo
+                or Path(recipe['plan']['interpreter']) != Path(sys.executable)
+                or any(Path(recipe['plan'][k]).exists() for k in ('root','evidence'))):
+            raise TrialStopped()
+        check_dependency_sets(recipe)
+        self.privacy = WindowsPrivacy(strict_release=True)
+        with self.recipe_destination(directory):
+            path = directory/'recipe.json'
+            self.writer(path,raw)  # exclusive + flush/fsync; never repair/retry
+            with _opened(path,strict_release=True) as (handle,stream):
+                before = _snapshot(handle,stream,path)
+                if before[2] != len(raw) or before[4] != 1:
+                    raise TrialStopped()
+                self.recipe_input_acl(handle)
+                if stream.read(MAX_RECIPE+1) != raw or _snapshot(handle,stream,path) != before:
+                    raise TrialStopped()
 
     @contextmanager
     def private_recipe(self, directory):
@@ -362,20 +460,12 @@ class NativeBindings:
         path = dependency_path(directory/'recipe.json')
         with _opened(path, strict_release=True) as (handle, stream):
             before = _snapshot(handle, stream, path)
-            if before[2] > 16*1024*1024 or before[4] != 1:
+            if before[2] > MAX_RECIPE or before[4] != 1:
                 raise TrialStopped()
             self.recipe_acl(handle)
-            raw = stream.read(16*1024*1024+1)
-            recipe = json.loads(raw)
-            if encoded(recipe) != raw or _snapshot(handle, stream, path) != before:
-                raise TrialStopped()
-            from app.smoke.tts_source_pin import lexical_path
-            root, evidence = (lexical_path(recipe['plan'][k]) for k in ('root','evidence'))
-            if (recipe['launch_directory'] != str(directory)
-                    or any(directory == p or directory.is_relative_to(p) or p.is_relative_to(directory)
-                           for p in (root, evidence))
-                    or any(recipe['plan'][k] != '' for k in ('started_utc','expires_utc'))
-                    or any(Path(p['path']) == path for p in recipe['parent_files'])):
+            raw = stream.read(MAX_RECIPE+1)
+            recipe = decode_private_recipe(directory,raw)
+            if _snapshot(handle, stream, path) != before:
                 raise TrialStopped()
             # Bind immutable input bytes through the generated parent notice,
             # not a self-containing hash inside the input recipe itself.
@@ -661,6 +751,30 @@ def coordinate(recipe, bindings):
                       error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
         bindings.publish('stopped')
         return result
+
+
+def save_private_recipe(directory, source, *, bindings_type=NativeBindings, permanent=False):
+    """Fixed stdin writer entry; protect even failures before ACL observation."""
+    from app.services.fresh_private_directory import _hold_unknown
+    result = dict(status='STOPPED')
+    sink = open(os.devnull,'wb',buffering=0)
+    try:
+        with protected_stdio(sink,restore=not permanent):
+            try:
+                raw = source.read(MAX_RECIPE+1)
+                bindings = bindings_type(None,None)
+                bindings.save_recipe(Path(directory),raw)
+                result = dict(status='RECIPE_SAVED')
+            except Exception as error:
+                frame=error.__traceback__;line=0
+                while frame is not None:
+                    if frame.tb_frame.f_globals is globals():line=frame.tb_lineno
+                    frame=frame.tb_next
+                result = dict(status='STOPPED',error_type=type(error).__name__,source_line=line)
+    finally:
+        try:sink.close()
+        except BaseException:_hold_unknown()
+    return dict(result,outer_returned=True)
 
 
 def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permanent=False):

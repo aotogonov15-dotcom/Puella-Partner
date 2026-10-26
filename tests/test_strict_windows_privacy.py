@@ -22,7 +22,8 @@ class Model:
             'GetCurrentProcess':lambda:1,'LocalFree':self.free,'CloseHandle':self.close}.items()})
         self.a=SimpleNamespace(**{n:Mock(side_effect=f) for n,f in {
             'OpenProcessToken':self.token,'GetTokenInformation':self.info,'ConvertSidToStringSidW':self.sid,
-            'GetNamedSecurityInfoW':self.acl,'ConvertSecurityDescriptorToStringSecurityDescriptorW':self.sddl,
+            'GetNamedSecurityInfoW':self.acl,'GetSecurityInfo':self.acl,
+            'ConvertSecurityDescriptorToStringSecurityDescriptorW':self.sddl,
             'ConvertStringSecurityDescriptorToSecurityDescriptorW':lambda *a:True}.items()})
         fake_c=SimpleNamespace(**{n:getattr(c,n) for n in ('POINTER','byref','c_int','cast','create_string_buffer')},
             WinDLL=lambda n,**_:self.k if n=='kernel32' else self.a)
@@ -79,6 +80,7 @@ class Model:
 def test_strict_privacy_reuses_checked_release_and_refuses_adopting_directory():
     m=Model();p=m.Privacy(strict_release=True);p.check('synthetic',directory=True)
     assert p.sid==SID and m.k.LocalFree.restype is w.HLOCAL
+    assert m.a.GetSecurityInfo.argtypes[0] is w.HANDLE  # configured without fresh creation
     assert m.events==['token','token-info','sid','free-sid','close-token','acl','sddl','free-sddl','free-acl']
     with pytest.raises(OSError,match='exclusive private creation required'):p.directory('synthetic')
 

@@ -13,7 +13,8 @@ import sys
 
 
 def run(mode, directory):
-    if mode not in {'success','missing','partial','unknown'}:
+    launch_modes={'launch-success','launch-legacy','launch-missing','launch-partial','launch-cli','launch-unknown'}
+    if mode not in {'success','missing','partial','unknown'} | launch_modes:
         raise ValueError('fixed synthetic probe case required')
     if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
         raise RuntimeError('cold interpreter flags required')
@@ -26,6 +27,8 @@ def run(mode, directory):
     # cold entry warm; no prepare_offline/pytest/PySide import has run here.
     sys.path[:]=[str(repo),*(p for p in sys.path if p and 'site-packages' not in Path(p).parts
                           and not Path(p).is_relative_to(repo))]
+    if mode in launch_modes:
+        return launch_probe(mode,directory,repo)
     forbidden_before=('PySide6','shiboken6','pytest','torch','torchaudio','irodori_tts',
                       'app.services.emergency_files','app.services.conversation_store','sqlite3')
     def loaded_before():
@@ -168,6 +171,174 @@ def run(mode, directory):
               'unknown':'SYNTHETIC_UNKNOWN_HELD'}[mode]
     return 0 if (outcome==expected and path_restored and leases_returned and not blocked
                  and (mode!='unknown'or fake_close_calls==[123456]and fake_hold==['held'])) else 2
+
+
+def launch_probe(mode,directory,repo):
+    """Real writer/reader/parent scopes; only identity/ACL/host are synthetic."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    from datetime import datetime,timedelta,timezone
+    import hashlib
+    import io
+    import time
+    from types import SimpleNamespace
+    from app.smoke import tts_first_trial_coordinator as module,tts_real_entry
+    from app.services import emergency_files,fresh_private_directory as fresh
+    from app.smoke.paths import _kernel32
+    assert not any(n in sys.modules for n in ('PySide6','shiboken6','app.services.conversation_store'))
+    assert not any('site-packages' in Path(p).parts for p in sys.path if p)
+    if mode=='launch-legacy':
+        # Exact original method, no WindowsPrivacy constructor/SID/API call.
+        # check() reaches the hidden Store import before its native ACL code.
+        try:emergency_files.WindowsPrivacy.check(object(),directory,directory=True)
+        except ModuleNotFoundError as error:
+            facts=dict(mode=mode,legacy_error=type(error).__name__,observed_missing_module=error.name,
+                       historical_missing_module='UNKNOWN',model_gpu_credential_sid_acl=0)
+        else:raise AssertionError('legacy hidden dependency was not reproduced')
+        assert facts['observed_missing_module']=='PySide6'
+        (directory/'result.json').write_text(json.dumps(facts))
+        print(json.dumps(facts),flush=True)
+        return 0
+    console=os.fdopen(os.dup(1),'w',encoding='utf-8',buffering=1)
+    fake_repo=directory/'repo'
+    fake_module=fake_repo/'app/smoke/tts_first_trial_coordinator.py'
+    site=directory/'site'
+    launch=fake_repo/'outputs/launch'
+    launch.mkdir(parents=True)
+    files={fake_module:b'# synthetic coordinator identity\n',
+           fake_repo/'scripts/run_real_tts_first_trial.py':b'# synthetic CLI identity\n',
+           site/'PySide6/QtCore.pyd':b'synthetic-Qt-pyd-never-loaded',
+           site/'PySide6/Qt6Core.dll':b'synthetic-Qt-dll-never-loaded',
+           site/'launch_fake_dependency.py':b'VALUE = "retained-parent-site"\n'}
+    for path,data in files.items():path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
+    parents=[module.pin(path,data,'dependency') for path,data in files.items()]
+    # The running test interpreter is read-only, never overwritten or launched
+    # as a TTS Runtime. Its equality check is the real parent_scope check.
+    parents.append(module.pin(Path(sys.executable),Path(sys.executable).read_bytes(),'interpreter'))
+    worker=fake_repo/'app/smoke/tts_real_entry.py'
+    worker.write_bytes(b'# synthetic seal source, never executed\n_APPROVED_REAL_PIN = None\n')
+    recipe=dict(plan=dict(repo=str(fake_repo),interpreter=sys.executable,root=str(directory/'fresh'),
+        evidence=str(fake_repo/'outputs/evidence'),started_utc='',expires_utc='',
+        files=[dict(module.pin(worker,worker.read_bytes(),'source'),kind='seal')]),
+        trial_id='1'*32,launch_directory=str(launch),copies=[],documents=[],
+        parent_site=str(site),parent_files=parents,
+        dependency_sets=dict(parent=[p['path']for p in parents],worker=[str(worker)]))
+    if mode=='launch-partial':parents[0]['sha256']='0'*64
+    raw=module.encoded(recipe)
+    now=datetime(2020,1,1,tzinfo=timezone.utc)
+    record=module.encoded(dict(created_utc=now.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        retain_until_utc=(now+timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ'),automatic_delete_authorized=False))
+    module.exclusive(launch/'launch-created.json',record)
+    original_privacy=emergency_files.WindowsPrivacy
+    original_file=module.__file__
+    original_close=fresh._close
+    original_hold=fresh._hold_unknown
+    events=[];directory_handles=[];close_losses=[];observed_before=[]
+    class Privacy:
+        def __init__(self,**_):
+            self.k=c.WinDLL('kernel32',use_last_error=True);self.k.CloseHandle.argtypes=[w.HANDLE]
+    class Bindings(module.NativeBindings):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs);self.writing=True
+        def recipe_input_acl(self,handle,*,directory=False):
+            events.append('synthetic-directory-acl' if directory else 'synthetic-file-acl')
+            if self.writing:
+                sentinel=b'SYNTHETIC_PRIVATE_RECIPE_SENTINEL'
+                kernel=c.WinDLL('kernel32',use_last_error=True)
+                kernel.GetStdHandle.argtypes=[w.DWORD];kernel.GetStdHandle.restype=w.HANDLE
+                kernel.WriteFile.argtypes=[w.HANDLE,w.LPCVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID]
+                for fd,key in ((1,0xfffffff5),(2,0xfffffff4)):
+                    os.write(fd,sentinel);count=w.DWORD()
+                    assert kernel.WriteFile(kernel.GetStdHandle(key),sentinel,len(sentinel),c.byref(count),None)
+                    assert count.value==len(sentinel)
+                events.append('private-native-write-suppressed')
+            if directory:directory_handles.append(handle)
+        def host(self):
+            assert str(site) not in sys.path
+            events.append('synthetic-host-before-site')
+    class FixtureEnd(BaseException):pass
+    def held():
+        # No witness escapes while the SAME writer frame owns its handles.
+        import inspect
+        frames=[f.frame for f in inspect.stack()]
+        assert any(f.f_code.co_name=='recipe_destination'and 'handle'in f.f_locals for f in frames)
+        (directory/'unknown-ready').write_bytes(b'synthetic')
+        while not (directory/'end-fixture').exists():time.sleep(.01)
+        raise FixtureEnd()
+    def close(kernel,handle):
+        if directory_handles and handle==directory_handles[0] and not close_losses:
+            close_losses.append(handle)
+            held()  # synthetic non-return, native CloseHandle NOT called
+        original_close(kernel,handle)
+    emergency_files.WindowsPrivacy=Privacy
+    module.__file__=str(fake_module)  # fixture namespace only, code methods unchanged
+    before=list(sys.path);result=None;outcome='UNEXPECTED';leases=False
+    try:
+        if mode=='launch-unknown':fresh._close=close;fresh._hold_unknown=held
+        if mode=='launch-cli':
+            from importlib import util
+            entry=repo/'scripts/run_real_tts_first_trial.py'
+            spec=util.spec_from_file_location('cold_save_cli',entry)
+            cli=util.module_from_spec(spec)
+            bootstrap_before=list(sys.path)
+            spec.loader.exec_module(cli)
+            assert sys.path==[str(repo),*bootstrap_before]  # reviewed CLI bootstrap only
+            before=list(sys.path)  # parent_scope must restore THIS post-bootstrap path
+            saving=module.save_private_recipe;launching=module.launch;argv=sys.argv;stdin=sys.stdin
+            def save(path,source,*,permanent=False):
+                assert permanent is True
+                return saving(path,source,bindings_type=Bindings,permanent=True)
+            module.save_private_recipe=save;sys.argv=[str(entry),'--save-recipe',str(launch)]
+            def no_launch(*a,**k):raise AssertionError('save CLI entered coordinator launch')
+            module.launch=no_launch
+            sys.stdin=SimpleNamespace(buffer=io.BytesIO(raw))
+            try:assert cli.main()==0
+            finally:module.save_private_recipe=saving;module.launch=launching;sys.argv=argv;sys.stdin=stdin
+            result=dict(status='RECIPE_SAVED',outer_returned=True)
+        else:
+            result=module.save_private_recipe(launch,io.BytesIO(raw),bindings_type=Bindings)
+        assert result==dict(status='RECIPE_SAVED',outer_returned=True)
+        observed_before=[n for n in sys.modules if n.split('.')[0] in {'PySide6','shiboken6','torch','torchaudio','transformers','irodori_tts'}]
+        assert not observed_before and sys.path==before
+        binding=Bindings(None,None);binding.privacy=Privacy();binding.launch_record=record;binding.writing=False
+        try:
+            with binding.private_recipe(launch) as decoded:
+                assert str(site) not in sys.path
+                with binding.parent_scope(decoded):
+                    assert sys.path[0]==str(site)
+                    try:fake_module.write_bytes(b'forbidden-during-custody')
+                    except OSError:events.append('parent-write-refused')
+                    else:raise AssertionError('parent custody was not retained')
+                    if mode=='launch-missing':importlib.import_module('missing_launch_synthetic_dependency')
+                    assert importlib.import_module('launch_fake_dependency').VALUE=='retained-parent-site'
+                    events.append('synthetic-site-imported')
+            outcome='COMPLETED'
+        except ModuleNotFoundError:outcome='DEPENDENCY_REFUSED'
+        except ValueError:outcome='PARENT_PIN_REFUSED'
+    except FixtureEnd:
+        outcome='SYNTHETIC_UNKNOWN_HELD'
+        assert result is None and len(close_losses)==1
+    finally:
+        emergency_files.WindowsPrivacy=original_privacy;module.__file__=original_file
+        fresh._close=original_close;fresh._hold_unknown=original_hold
+        # Test-only teardown: the fake close above never called the native API.
+        for handle in close_losses:original_close(Privacy().k,handle)
+    assert sys.path==before
+    for path,data in files.items():path.write_bytes(data)
+    (launch/'recipe.json').write_bytes(raw)
+    leases=True
+    expected={'launch-success':'COMPLETED','launch-cli':'COMPLETED','launch-missing':'DEPENDENCY_REFUSED',
+              'launch-partial':'PARENT_PIN_REFUSED','launch-unknown':'SYNTHETIC_UNKNOWN_HELD'}[mode]
+    assert outcome==expected
+    facts=dict(mode=mode,outcome=outcome,flags=dict(isolated=sys.flags.isolated,no_site=sys.flags.no_site,
+        no_bytecode=sys.dont_write_bytecode),source_seal_closed=tts_real_entry._APPROVED_REAL_PIN is None,
+        third_party_imports_before_site=observed_before,path_restored=True,fixture_read_leases_returned=leases,
+        real_private_recipe=mode!='launch-unknown',real_parent_scope=mode!='launch-unknown',events=events,
+        fake_unknown_close_calls=len(close_losses),actual_native_unknown=False,
+        model_gpu_credential_sid_acl=0)
+    (directory/'result.json').write_text(json.dumps(facts))
+    console.write(json.dumps({k:v for k,v in facts.items()if k!='events'})+'\n');console.close()
+    return 0
 
 
 if __name__=='__main__':

@@ -444,6 +444,72 @@ def test_launch_recipe_refusals_precede_copy_and_t0(tmp_path,mode):
     assert not Path(recipe['plan']['root']).exists() and not Path(recipe['plan']['evidence']).exists()
 
 
+@pytest.mark.parametrize('mode',['success','noncanonical','oversize','stale_t0','wrong_executable',
+    'existing','acl','record','record_links','identity','write','readback'])
+def test_bounded_recipe_save_refusals_preserve_inputs_without_execution(tmp_path,monkeypatch,mode):
+    import ctypes
+    from ctypes import wintypes
+    import io
+    import sys
+    from app.services import emergency_files,fresh_private_directory
+    from app.smoke import stage_b_dependencies
+    recipe=recipe_for(tmp_path)
+    repo=Path(recipe['plan']['repo'])
+    launch=repo/'outputs/launch';launch.mkdir()
+    recipe['launch_directory']=str(launch)
+    recipe['plan']['interpreter']=sys.executable
+    monkeypatch.setattr(coordinator,'__file__',str(repo/'app/smoke/tts_first_trial_coordinator.py'))
+    created=coordinator.encoded(dict(created_utc='2020-01-01T00:00:00Z',
+        retain_until_utc='2020-01-31T00:00:00Z',automatic_delete_authorized=False))
+    (launch/'launch-created.json').write_bytes(created if mode!='record'else b'{}')
+    target=launch/'recipe.json'
+    if mode=='existing':target.write_bytes(b'previous-synthetic-recipe')
+    if mode=='stale_t0':recipe['plan']['started_utc']='2020-01-01T00:00:00Z'
+    if mode=='wrong_executable':recipe['plan']['interpreter']=str(tmp_path/'not-python.exe')
+    raw=coordinator.encoded(recipe)
+    if mode=='noncanonical':raw+=b'\n'
+    if mode=='oversize':raw=b'x'*(coordinator.MAX_RECIPE+1)
+    class Privacy:
+        def __init__(self,**_):
+            self.k=ctypes.WinDLL('kernel32',use_last_error=True)
+            self.k.CloseHandle.argtypes=[wintypes.HANDLE]
+    monkeypatch.setattr(emergency_files,'WindowsPrivacy',Privacy)
+    writes=[];acl=[]
+    class Binding(coordinator.NativeBindings):
+        def recipe_input_acl(self,handle,*,directory=False):
+            acl.append(directory)
+            if mode=='acl':raise OSError(PRIVATE)
+    binding=Binding(None,None)
+    def writer(path,data):
+        writes.append(path)
+        if mode=='write':
+            coordinator.exclusive(path,data[:7]);raise OSError(PRIVATE)
+        coordinator.exclusive(path,data+(b'changed'if mode=='readback'else b''))
+    binding.writer=writer
+    snapshot=stage_b_dependencies._snapshot
+    def observed(handle,file,path):
+        values=snapshot(handle,file,path)
+        return (*values[:4],2) if mode=='record_links'and path.name=='launch-created.json'else values
+    monkeypatch.setattr(stage_b_dependencies,'_snapshot',observed)
+    facts=fresh_private_directory._facts
+    def changed(kernel,handle,path):
+        result=facts(kernel,handle,path)
+        return (result[0]+1,result[1]) if mode=='identity'and path==launch and writes else result
+    monkeypatch.setattr(fresh_private_directory,'_facts',changed)
+    result=coordinator.save_private_recipe(launch,io.BytesIO(raw),bindings_type=lambda *_:binding)
+    assert result['status']==('RECIPE_SAVED'if mode=='success'else 'STOPPED')
+    assert result['outer_returned'] and len(writes)<=1
+    assert PRIVATE not in json.dumps(result)
+    if mode!='success':assert type(result['source_line'])is int and result['source_line']>0
+    assert not Path(recipe['plan']['root']).exists() and not Path(recipe['plan']['evidence']).exists()
+    if mode in {'success','identity','write','readback'}:assert len(writes)==1 and acl[0]is True
+    if mode=='existing':assert target.read_bytes()==b'previous-synthetic-recipe'
+    if mode in {'noncanonical','oversize','stale_t0','wrong_executable','acl','record','record_links'}:
+        assert not target.exists() and not writes
+    # Read scopes really returned; same synthetic record can be reopened to write.
+    (launch/'launch-created.json').write_bytes((launch/'launch-created.json').read_bytes())
+
+
 def test_failure_close_claims_before_synchronous_reentry():
     class Signal:
         def __init__(self):self.slots=[]
