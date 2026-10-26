@@ -18,6 +18,40 @@ from app.services.tts_service import TtsFakeWorkerLaunch
 from test_tts_service import service_factory, reference_audio, wait_until
 
 
+@pytest.mark.parametrize('code',[0,5,87])
+def test_pipe_server_error_is_retained_before_cleanup_without_retry(monkeypatch,code):
+    import ctypes
+    from types import SimpleNamespace
+    from app.smoke.tts_native_pipe import Pipe, INVALID
+    calls=[]
+    def convert(sddl,revision,pointer,size):
+        assert sddl=='D:P(A;;GA;;;SY)(A;;GA;;;OW)' and revision==1 and size is None
+        pointer._obj.value=123  # Synthetic descriptor, never passed to Windows.
+        return True
+    def create(*args):
+        calls.append('create')
+        ctypes.set_last_error(code)
+        return INVALID
+    def free(value):
+        assert value==123
+        calls.append('free')
+        ctypes.set_last_error(99)
+        return None
+    def no_close(value):pytest.fail('unallocated pipe handle closed')
+    kernel=SimpleNamespace(CreateNamedPipeW=create,LocalFree=free,CloseHandle=no_close)
+    before=ctypes.get_last_error()
+    try:
+        with monkeypatch.context() as model:
+            model.setattr(ctypes,'WinDLL',lambda name,**kw:SimpleNamespace(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW=convert))
+            pipe=Pipe(kernel,'stdin')
+            with pytest.raises(IsolationError,match='overlapped pipe unavailable'):pipe.prepare()
+            assert pipe.server_error==code and pipe.parent is None and not pipe.pending
+            pipe.close();pipe.close()
+            assert calls==['create','free'] and pipe.server_error==code
+    finally:ctypes.set_last_error(before)
+
+
 def test_native_preload_generate_and_exact_return(qapp, service_factory, reference_audio):
     service = service_factory(**TtsFakeWorkerLaunch.native_contract_tests().tts_options())
     results = []

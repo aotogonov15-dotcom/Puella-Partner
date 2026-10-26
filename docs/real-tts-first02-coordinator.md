@@ -93,7 +93,10 @@ host ABI、GPU、実音響・透かし品質の成功証明ではない。contin
 ## オフライン検証と次の承認
 
 既存Native Isolation／network／credential guard成立後、合成recipe・Mock時刻・Windows実Qt・Fake
-Worker／Mediaを使用する。SID／DACLは合成bindingのみ。親の実stdout／stderr Pipe、os.write、
+Worker／Mediaを使用する。WindowsPrivacyのSID／既存DACL検査は合成bindingとする。
+ただし新規pipe kernel objectの固定SDDLと、stock pytestが使う新規directoryの`mkdir(0o700)`は
+nativeなアクセス制御処理を伴う。既存ACL変更・権限拡張とは区別し、「全ACL処理0」とは主張しない。
+親の実stdout／stderr Pipe、os.write、
 Win32 WriteFile(GetStdHandle)、継承するguard付き子の固有sentinelを照合する。初回import・準備失敗・
 例外・TIMEOUT・custody返却失敗・UNKNOWN、通常会話→生成→再生→保存→AppCloseを検証する。
 private bufferを失敗messageへ出さない。UNKNOWN fixtureはcontrollerが終了するまで成功witnessを出さない。
@@ -112,3 +115,94 @@ prepare／生成／実再生各1、60分、削除別承認を明記する。外�
 Sony許諾UNKNOWNは案Bの個人判断と分離し、参照は本人録音・本人の声という申告を再利用する。
 旧trial／旧コピー／T0／枠を再利用しない。実値完全pinとactivation／resealの適用前最終レビューは、
 新たな実操作承認後にも必須である。
+
+## fixture／native回帰の診断と通常Windowsでの確認
+
+本節はFake回帰専用の手順であり、上の旧版trial候補・Launchの再利用や実TTS起動を認可しない。
+run固有の結果・実行記録はignored outputsだけへ保存する。
+
+### 変更した範囲
+
+- Pipe.prepareのserver `CreateNamedPipeW`とclient `CreateFileW`の拒否を区別する。
+  API失敗直後の数値だけを保持し、cleanup後のlast-errorから原因を推測しない。
+  code 0／未観測も成功へ変換せず、SDDL・CreateProcess前の検査・既存cleanup ownerは維持する。
+- 既存runnerのfixture-writable preflightは、guard成立後に新規合成directoryを
+  pytestと同じ`mode=0o700`で作り、その子directory、排他file、readbackを確認する。
+  失敗は固定phaseと整数errno／winerrorだけを保存し、target収集前に停止する。
+  既存directoryの修復・再利用・削除、権限調整によるretryは行わない。
+- basetempのchild名を`t`へ短縮する。stock pytestのfactory／retention／cleanup、
+  file名・全pin対象・正規path検査は変更しない。long-path設定変更、junction、短縮aliasで回避しない。
+- `tests/...`の相対node-idはrunnerの隔離working directoryを基準に解釈されるため、
+  呼出し側でrepository基準の**絶対node-id**へ組み立てる。CLI parser／guard例外は増やさない。
+
+Windows Pythonの`0o700`は新規directoryへアクセス制御を設定する
+（[公式仕様](https://docs.python.org/3.10/library/os.html#os.mkdir)、3.10.15以降）。
+ctypes hookだけでC実装内の全native処理を観測したとは扱わない。
+新規の合成fixture作成を承認対象に含め、既存の実asset／RootのACL検査・変更や
+製品private DACL成立の証明と混同しない。
+
+### 通常Windows用の最小承認案（未実行）
+
+現Codex境界でnative通信やhardlinkが拒否される場合、境界を変えず、本人による
+通常・非昇格PowerShellから**同じrunner／guard／SDDL**を一度実行する案とする。
+Codex側のsandbox解除・代替実行は行わない。実行には別途明示承認を必要とする。
+
+| 対象 | 固定条件 |
+|---|---|
+| commit | この修正Taskの終了報告に記載する完全SHA、現在branch一致・tracked/index差分なし |
+| Evidence候補 | `C:\onseiAi\Puella-Partner\outputs\tts-regression-host-01`（新規のみ） |
+| 合成fixture候補 | `C:\onseiAi\PuellaPartner-OfflineRegression-01`（新規、repository外、短い正規path） |
+| Runtime | 既存repository `.venv`の検証用CPython 3.10。依存追加・更新0 |
+| 操作 | runner最大1回、既存guard preflight＋下記固定Fakeテストだけ。失敗後の再実行0 |
+| 書込み | 新規Evidence／fixtureの合成data・WAV・logのみ。新規pipe／pytest directoryの固定DACLを含む |
+| 禁止 | 実GPU／NVML／TTS／model load／実asset copy／API／credential／正式T0／source適用はすべて0 |
+| 期限 | 既存host各180秒、製品start 10秒等の既存短い期限を維持。TIMEOUT／UNKNOWNで停止・保全 |
+| 保持 | 全証拠をlocal限定で保全。既存証拠の上書き・既存directory採用・自動削除は承認しない |
+
+事前にverify_repo_state.ps1へ承認文の固定untracked allowlistを渡し、root／branch／remote／
+HEADを照合する。Evidence／fixtureの不存在と既存祖先の非reparse／正規pathを確認する。
+不一致なら作成しない。下の`<承認SHA>`は終了報告の完全SHAで固定してから使う。
+
+```powershell
+$repo = 'C:\onseiAi\Puella-Partner'
+Set-Location -LiteralPath $repo
+if ((git rev-parse HEAD) -cne '<承認SHA>') { throw 'Commit mismatch' }
+if ((git branch --show-current) -cne 'codex/current-v2-bounded-real-llm-prep') { throw 'Branch mismatch' }
+git diff --exit-code
+if ($LASTEXITCODE -ne 0) { throw 'Tracked changes' }
+git diff --cached --exit-code
+if ($LASTEXITCODE -ne 0) { throw 'Staged changes' }
+$evidence = Join-Path $repo 'outputs\tts-regression-host-01'
+$fixture = 'C:\onseiAi\PuellaPartner-OfflineRegression-01'
+if ((Test-Path -LiteralPath $evidence) -or (Test-Path -LiteralPath $fixture)) { throw 'Fresh paths required' }
+$cases = @(
+  'tests\test_native_evidence_offsets.py',
+  'tests\test_tts_technical_four.py',
+  'tests\test_tts_entry_assets.py',
+  'tests\test_tts_personal_contract.py::test_personal_custody_returns_on_same_native_fake_owner',
+  'tests\test_personal_tts_preparation.py::test_first_trial_composition_reuses_windows_gui_store_native_and_cleanup',
+  'tests\test_personal_tts_preparation.py::test_first_trial_partial_constructor_uses_existing_factory_cleanup',
+  'tests\test_tts_native_integration.py::test_pipe_server_error_is_retained_before_cleanup_without_retry',
+  'tests\test_tts_native_integration.py::test_native_preload_generate_and_exact_return',
+  'tests\test_tts_native_integration.py::test_partial_native_start_returns_all_owned_resources',
+  'tests\test_tts_native_integration.py::test_native_failure_timeout_and_protocol_close_without_restart',
+  'tests\test_tts_native_integration.py::test_unknown_thread_return_blocks_quiescence_until_exact_observation',
+  'tests\test_tts_native_integration.py::test_native_session_ready_and_character_retirement',
+  'tests\test_tts_native_integration.py::test_native_appclose_reuses_existing_global_barrier',
+  'tests\test_tts_native_integration.py::test_native_stop_retires_exact_inflight_request',
+  'tests\test_tts_native_integration.py::test_existing_normal_gui_path_with_native_fake_and_fake_media'
+) | ForEach-Object { Join-Path $repo $_ }
+& (Join-Path $repo '.venv\Scripts\python.exe') -I -S -B `
+  (Join-Path $repo 'scripts\run_native_isolated_tests.py') $evidence $fixture --windows-gui @cases
+# 終了コードと結果を観測し、非zero／UNKNOWNなら再実行しない。
+```
+
+通常GUIの表示・SUCCEEDED保存・Fake生成／再生・AppCloseと、native tree／Pipe／Thread／
+handle・snapshot ack／custody帰還を別々に判定する。guard proof／host帰還も必須である。
+失敗したpreflightの期待guard違反に未到達なら、targetを通過させたとは記録しない。
+後続PASSは旧FAIL／ERROR／UNKNOWNの記録を置換しない。
+
+pinの合成CPU計測は実asset hash・handle取得・CreateProcess・Resumeを含まない。
+全物理検証を含む実start 10秒の成立は未測定で、延長・対象削減を自動で行わない。
+このFake回帰が成立しても、実TTSには新規対象の明示承認、実値完全pinとactivation／resealの
+適用前最終Astraレビュー、本人GUI／音響対応のT0直前確認が引き続き必要である。

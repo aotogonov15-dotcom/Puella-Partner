@@ -4,6 +4,7 @@ import json
 import pytest
 
 from scripts.run_native_isolated_tests import boundary_events_since
+from scripts.native_test_bootstrap import fixture_write_probe
 
 
 def append(path, kinds):
@@ -41,3 +42,40 @@ def test_uncertain_boundary_evidence_fails_closed(tmp_path, damage):
             file.write('invalid-json\n')
     with pytest.raises((RuntimeError,ValueError)):
         boundary_events_since(tmp_path,before)
+
+
+def test_fixture_write_probe_is_fresh_and_never_repairs_existing_data(tmp_path):
+    assert fixture_write_probe(tmp_path)==dict(probe='fixture-writable',status='OK')
+    target=tmp_path/'preflight-write/child/probe.bin'
+    assert target.read_bytes()==b'synthetic'
+    failed=fixture_write_probe(tmp_path)
+    assert failed['status']=='FAILED' and failed['phase']=='mkdir'
+    assert target.read_bytes()==b'synthetic'
+    assert set(failed)=={'probe','status','phase','errno','winerror'}
+
+
+def test_fixture_write_failure_keeps_numeric_cause_and_no_path(tmp_path,monkeypatch):
+    from pathlib import Path
+    def denied(*_a,**_k):
+        error=PermissionError(13,'synthetic private detail',str(tmp_path))
+        error.winerror='synthetic private detail'
+        raise error
+    with monkeypatch.context() as model:
+        model.setattr(Path,'mkdir',denied)
+        result=fixture_write_probe(tmp_path)
+    assert result==dict(probe='fixture-writable',status='FAILED',phase='mkdir',errno=13,winerror=None)
+    assert str(tmp_path) not in json.dumps(result) and 'synthetic private detail' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('phase',['write','readback'])
+def test_fixture_write_late_failure_keeps_phase_without_retry(tmp_path,monkeypatch,phase):
+    from pathlib import Path
+    calls=[]
+    def failed(*_a,**_kw):
+        calls.append(phase)
+        raise PermissionError(13,'synthetic private detail',str(tmp_path))
+    with monkeypatch.context() as model:
+        model.setattr(Path,'open' if phase=='write' else 'read_bytes',failed)
+        result=fixture_write_probe(tmp_path)
+    assert result==dict(probe='fixture-writable',status='FAILED',phase=phase,errno=13,winerror=None)
+    assert calls==[phase] and (tmp_path/'preflight-write').is_dir()

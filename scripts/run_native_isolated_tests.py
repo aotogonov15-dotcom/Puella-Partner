@@ -82,6 +82,7 @@ def main():
     for label, boundary in (("credential", "credential-or-network"),
                             ("network", "credential-or-network"), ("sdk", "sdk-constructor")):
         run("reject-" + label, "probe", [label], 86, (boundary, None))
+    run("fixture-writable", "probe", ["fixture-writable"], 0)
     for label in ("sid", "acl", "ordinal", "raw-library", "unguarded-child", "raw-child"):
         expected = {"sid": ("native-library", "advapi32.dll"), "acl": ("native-library", "advapi32.dll"),
                     "raw-library": ("native-library", "advapi32.dll"), "ordinal": ("native-symbol", "#ordinal"),
@@ -116,7 +117,7 @@ def main():
     # may reuse a PID, so excluding an entire existing filename loses evidence.
     arguments = ["-p", "no:cacheprovider", "-vv", "--durations=10",
                  "--log-file=" + str(root / "pytest.log"),
-                 "--basetemp=" + str(fixture_root / "pytest-tmp"),
+                 "--basetemp=" + str(fixture_root / "t"),
                  "--junitxml=" + str(root / "result.xml"), *arguments]
     run("pytest", "pytest", arguments, 0)
     evidence = boundary_events_since(root, preflight_offsets)

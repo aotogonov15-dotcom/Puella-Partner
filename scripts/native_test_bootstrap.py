@@ -10,6 +10,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_test_guard import NativeTestGuard
 
 
+def numeric_error(value):
+    return value if type(value) is int else None
+
+
+def fixture_write_probe(root):
+    """One fresh synthetic write/readback, with body-free failure diagnostics."""
+    phase='mkdir'
+    try:
+        directory=root/'preflight-write'
+        directory.mkdir(mode=0o700)  # Same private mode as pytest's basetemp.
+        phase='child-mkdir'
+        directory=directory/'child'
+        directory.mkdir(mode=0o700)
+        phase='write'
+        target=directory/'probe.bin'
+        with target.open('xb') as file:
+            if file.write(b'synthetic')!=9:raise OSError('incomplete synthetic write')
+        phase='readback'
+        if target.read_bytes()!=b'synthetic':raise OSError('synthetic readback mismatch')
+    except OSError as error:
+        return dict(probe='fixture-writable',status='FAILED',phase=phase,
+                    errno=numeric_error(error.errno),winerror=numeric_error(getattr(error,'winerror',None)))
+    return dict(probe='fixture-writable',status='OK')
+
+
 def main():
     if not sys.flags.isolated or not sys.flags.no_site:
         raise RuntimeError("-I -S required")
@@ -27,6 +52,11 @@ def main():
             import ctypes
             if arguments == ["clean"]:
                 assert "pytest" not in sys.modules and "app" not in sys.modules
+            elif arguments == ["fixture-writable"]:
+                import json
+                result=fixture_write_probe(guard.fixture_root)
+                print(json.dumps(result),flush=True)
+                code=0 if result['status']=='OK' else 1
             elif arguments in (["credential"], ["network"], ["sdk"]):
                 try:
                     if arguments == ["credential"]:
@@ -96,7 +126,9 @@ def main():
                     getattr(resources,'_primary',None),
                     type(failure).__name__,
                     [(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(failure.__traceback__)]
-                    if failure is not None else [])
+                    if failure is not None else [],
+                    {name:{key:numeric_error(getattr(pipe,key,None)) for key in ('server_error','client_error')}
+                     for name,pipe in resources.pipes.items()})
             elif arguments[:1] == ["protected-read"]:
                 repo = Path(__file__).resolve().parents[1]
                 targets = {"cache": repo / "%SystemDrive%/ProgramData/Microsoft/Windows/Caches/cversions.2.db",

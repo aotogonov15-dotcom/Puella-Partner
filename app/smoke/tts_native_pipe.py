@@ -72,6 +72,7 @@ class Pipe:
         self.parent = k.CreateNamedPipeW(name, (2 if self.stream == "stdin" else 1) | 0x40000000 | 0x80000,
                                         8, 1, 4096, 4096, 0, ctypes.byref(security))
         if self.parent == INVALID:
+            self.server_error = ctypes.get_last_error()  # scalar only, before cleanup can replace it
             self.parent = None
             raise IsolationError("Fake overlapped pipe unavailable")
         self.overlapped.event = k.CreateEventW(None, True, False, None)
