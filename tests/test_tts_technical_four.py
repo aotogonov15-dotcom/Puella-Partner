@@ -72,22 +72,131 @@ def test_source_slot_recipe_and_actual_artefact_tampering_is_refused(tmp_path,mo
 
 def test_gui_admission_and_live_witness_do_no_file_or_native_observation(tmp_path,monkeypatch):
     p,launch,source,sealed,artefacts,clock=active_fixture(tmp_path,monkeypatch)
+    # The coordinator validates the plan before importing/starting the GUI.
+    # Bootstrap validator/stdlib imports independently of test ordering; keep
+    # this launch's facts cold, and do not retain/hash any file here.
+    validate_plan(p,now=NOW,verify_files=False)
+    assert launch._facts is None
     run=_NativeResources(real_launch=launch)
     # Synthetic retained-scope receipt; this test asserts the fresh predicates
     # perform no I/O. Actual Windows retention is tested separately below.
     run._started=True;run._verification_stack=object();run._assets_verified=True
     run._verified_target=(run.generation,id(launch),launch.plan_bytes);run._deadline=time.monotonic()+60
     run._verification_deadline=time.monotonic()+10;run._resumed=False
-    for name in ['open','read_bytes','stat','lstat','rglob']:
-        monkeypatch.setattr(Path,name,lambda *a,**k:pytest.fail('I/O on GUI admission'))
-    assert launch.admitted()
+    with monkeypatch.context() as no_io:
+        for name in ['open','read_bytes','stat','lstat','rglob']:
+            no_io.setattr(Path,name,lambda *a,**k:pytest.fail('I/O on GUI admission'))
+        assert launch.admitted()
+        assert launch.matches((p['interpreter'],*p['argv']),p['cwd'],p['environment'])
+        assert run.verification_current(launch)
+        other=_NativeResources(real_launch=launch)
+        assert not other.verification_current(launch)
+        run.stop();assert not run.verification_current(launch)
+        no_io.setattr(tts_real_entry,'_APPROVED_REAL_PIN',None)
+        assert not launch.admitted()
+
+
+def test_cold_large_inventory_keeps_all_rows_without_revalidating_each_checkpoint(tmp_path,monkeypatch,record_property):
+    p,_,_,_,_,_=active_fixture(tmp_path,monkeypatch)
+    # Metadata-only synthetic dependency rows, not private assets or a claim
+    # that all these files have been physically retained. No real hash scan.
+    wanted=6279
+    for i in range(wanted-len(p['files'])):
+        p['files'].append(dict(role='dependency',path=str(Path(p['root'])/'synthetic-code'/f'{i}.py'),
+                               size=1,sha256=hashlib.sha256(b'x').hexdigest(),kind='raw'))
+    wire=canonical(p)
+    # Separate equal bytes exercise exact source comparison too, not just `is`.
+    monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',wire.decode().encode())
+    launch=RealTtsLaunch(wire)
+    validate=tts_real_entry._validate_plan;checks=[]
+    def counted(plan,**kw):
+        checks.append((len(plan['files']),kw['verify_files']))
+        return validate(plan,**kw)
+    monkeypatch.setattr(tts_real_entry,'_validate_plan',counted)
+    run=_NativeResources(real_launch=launch)
+    started=time.monotonic()
+    run._verification_deadline=started+10
+    for _ in range(4*wanted):assert not run._verification_cancelled()
+    elapsed=time.monotonic()-started
+    assert elapsed<10 and checks==[(wanted,False)]
+    assert not run._started and not run._assets_verified and not run._created
     assert launch.matches((p['interpreter'],*p['argv']),p['cwd'],p['environment'])
-    assert run.verification_current(launch)
-    other=_NativeResources(real_launch=launch)
-    assert not other.verification_current(launch)
-    run.stop();assert not run.verification_current(launch)
-    monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',None)
+    assert launch.remaining_seconds()==1800
+    assert checks==[(wanted,False)]
+    for key,value in dict(synthetic_file_rows=wanted,cancellation_checks=4*wanted,
+                          full_structural_validations=len(checks),cold_seconds=elapsed).items():
+        record_property(key,value)
+
+
+@pytest.mark.parametrize('change',['revoke','expire','before-start'])
+def test_static_facts_do_not_cache_live_source_or_time(tmp_path,monkeypatch,change):
+    p,launch,_,_,_,clock=active_fixture(tmp_path,monkeypatch)
+    assert launch.admitted()
+    if change=='revoke':monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',None)
+    if change=='expire':clock[0]=datetime(2020,1,1,1,tzinfo=NOW.tzinfo)
+    if change=='before-start':clock[0]=datetime(2019,12,31,23,59,tzinfo=NOW.tzinfo)
     assert not launch.admitted()
+    assert not launch.matches((p['interpreter'],*p['argv']),p['cwd'],p['environment'])
+    with pytest.raises(tts_real_entry.RealTtsNotAuthorized):launch.remaining_seconds()
+
+
+@pytest.mark.parametrize('change',['revoke','expire','error'])
+def test_cold_compile_rechecks_live_conditions_and_fails_closed(tmp_path,monkeypatch,change):
+    p,launch,_,_,_,clock=active_fixture(tmp_path,monkeypatch)
+    validate=tts_real_entry._validate_plan
+    def changed(plan,**kwargs):
+        validate(plan,**kwargs)
+        if change=='revoke':monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',None)
+        if change=='expire':clock[0]=datetime(2020,1,1,1,tzinfo=NOW.tzinfo)
+        if change=='error':raise RuntimeError('synthetic validation unavailable')
+    monkeypatch.setattr(tts_real_entry,'_validate_plan',changed)
+    assert not launch.admitted()
+
+
+@pytest.mark.parametrize('change',['command','cwd','environment'])
+def test_warm_static_facts_still_compare_exact_launch_target(tmp_path,monkeypatch,change):
+    p,launch,*_=active_fixture(tmp_path,monkeypatch)
+    assert launch.admitted()
+    command=(p['interpreter'],*p['argv']);cwd=p['cwd'];env=dict(p['environment'])
+    if change=='command':command=(*command,'--unapproved')
+    if change=='cwd':cwd=p['root']
+    if change=='environment':env['OPENAI_API_KEY']='synthetic-forbidden'
+    assert not launch.matches(command,cwd,env)
+
+
+def test_static_facts_are_bound_to_instance_bytes_not_mutable_input_or_old_source(tmp_path,monkeypatch):
+    p,launch,*_=active_fixture(tmp_path,monkeypatch)
+    assert launch.admitted()
+    p['limits']['generate']=2
+    # Mutating the caller's dict cannot mutate the launch or grant new limits.
+    assert launch.admitted()
+    invalid=RealTtsLaunch(canonical(p))
+    monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',invalid.plan_bytes)
+    assert not launch.admitted() and not invalid.admitted()
+    assert not RealTtsLaunch(b'{}').admitted()
+    with pytest.raises(AttributeError):launch._facts.end=NOW
+
+
+@pytest.mark.parametrize('change',['equal','different','none','mutable','subclass'])
+def test_source_reference_fastpath_requires_current_exact_immutable_bytes(tmp_path,monkeypatch,change):
+    p,launch,*_=active_fixture(tmp_path,monkeypatch)
+    assert launch.admitted()
+    original=tts_real_entry._APPROVED_REAL_PIN
+    class BytesSubclass(bytes):pass
+    other={'equal':original.decode().encode(),'different':original+b' ',
+           'none':None,'mutable':bytearray(original),'subclass':BytesSubclass(original)}[change]
+    assert other is not original
+    monkeypatch.setattr(tts_real_entry,'_APPROVED_REAL_PIN',other)
+    assert launch.admitted() is (change=='equal')
+
+
+def test_cached_structure_never_substitutes_for_retained_file_validation(tmp_path,monkeypatch):
+    p,launch,*_=active_fixture(tmp_path,monkeypatch)
+    assert launch.admitted()
+    path=Path(next(i['path'] for i in p['files'] if i['role']=='dependency'))
+    path.write_bytes(b'synthetic tamper after metadata validation')
+    with pytest.raises(ValueError):
+        with launch.verification_scope(lambda:False):pytest.fail('physical check was cached')
 
 
 def test_scratch_reads_are_live_scoped_and_never_persistent_inputs(tmp_path,monkeypatch):

@@ -3,7 +3,7 @@
 No environment variable, JSON field, or recipe can authorize real execution.
 Import is stdlib-only. Dependency bindings are tested with synthetic modules.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -23,29 +23,64 @@ class RealTtsNotAuthorized(RuntimeError):
     def __init__(self): super().__init__("real TTS execution not authorized")
 
 
+@dataclass(frozen=True, repr=False)
+class _LaunchFacts:
+    """Pure facts about immutable bytes, never file custody or authority."""
+    start: datetime
+    end: datetime
+    command: tuple
+    cwd: Path
+    environment: tuple
+    source_bytes: bytes
+
+
 @dataclass(frozen=True)
 class RealTtsLaunch:
     """Offline immutable candidate, never an execution capability."""
     plan_bytes: bytes
+    _facts: _LaunchFacts | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self):
         if type(self.plan_bytes) is not bytes:raise ValueError('immutable canonical pin required')
 
     def admitted(self):
-        if _APPROVED_REAL_PIN is None or self.plan_bytes != _APPROVED_REAL_PIN:
+        facts=self._facts
+        source=_APPROVED_REAL_PIN
+        if not self._same_source(source,facts):
             return False
         try:
-            plan=json.loads(self.plan_bytes)
-            if canonical(plan)!=self.plan_bytes:return False
-            validate_plan(plan,now=datetime.now(timezone.utc),verify_files=False)
-            return datetime.now(timezone.utc)<datetime.strptime(plan['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+            if facts is None:
+                plan=json.loads(self.plan_bytes)
+                if canonical(plan)!=self.plan_bytes:return False
+                _validate_plan(plan,now=datetime.now(timezone.utc),verify_files=False)
+                start,end=(datetime.strptime(plan[k],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                           for k in ('started_utc','expires_utc'))
+                facts=_LaunchFacts(start,end,(plan['interpreter'],*plan['argv']),Path(plan['cwd']),
+                                   tuple(sorted((k.upper(),v) for k,v in plan['environment'].items())),source)
+                # Concurrent first readers may derive the same immutable facts.
+                # No successful admission, mutable plan or physical check is cached.
+                object.__setattr__(self,'_facts',facts)
+            # Compilation can consume time or synchronously revoke the source.
+            # Both clocks bounds and current source remain live at every call.
+            return (self._same_source(_APPROVED_REAL_PIN,facts)
+                    and facts.start<=datetime.now(timezone.utc)<facts.end)
         except Exception:
             return False
 
+    def _same_source(self, source, facts):
+        # A fresh source snapshot must still be the exact immutable bytes.
+        # Retained reference identity proves content equality; changed objects
+        # still require full comparison. Never use an id/digest or mutable bytes.
+        return (type(source) is bytes
+                and (facts is not None and source is facts.source_bytes or source==self.plan_bytes))
+
     def matches(self, command, cwd, environment):
         if not self.admitted(): return False
-        return match_target(json.loads(self.plan_bytes),command,cwd,environment,
-                            source_pin=_APPROVED_REAL_PIN,now=datetime.now(timezone.utc))
+        facts=self._facts
+        return (tuple(command)==facts.command and Path(cwd)==facts.cwd
+                and len(environment)==len(facts.environment)
+                and tuple(sorted((k.upper(),v) for k,v in environment.items()))==facts.environment
+                and self.admitted())
 
     def tts_options(self):
         plan=json.loads(self.plan_bytes)
@@ -57,7 +92,7 @@ class RealTtsLaunch:
 
     def remaining_seconds(self):
         if not self.admitted():raise RealTtsNotAuthorized()
-        expires=datetime.strptime(json.loads(self.plan_bytes)['expires_utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        expires=self._facts.end
         return max(0,(expires-datetime.now(timezone.utc)).total_seconds())
 
     def verification_scope(self, cancelled):
@@ -79,6 +114,12 @@ class RealTtsLaunch:
 
 def validate_plan(plan, *, now, verify_files=True):
     """Validate a supplied offline candidate; never grants launch authority."""
+    _validate_plan(plan,now=now,verify_files=verify_files)
+    return RealTtsLaunch(canonical(plan))
+
+
+def _validate_plan(plan, *, now, verify_files):
+    """Complete validation without constructing another launch or caching I/O."""
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
               "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
@@ -174,7 +215,6 @@ def validate_plan(plan, *, now, verify_files=True):
     if personal:
         from app.smoke.tts_personal_contract import validate_personal
         validate_personal(plan)
-    return RealTtsLaunch(canonical(plan))
 
 
 def match_target(plan,command,cwd,environment,*,source_pin,now):

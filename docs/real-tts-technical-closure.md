@@ -5,6 +5,75 @@
 実source sealはNone、実TTS/GPU/API/credential・実モデルload・資産copy・環境変更は未認可である。
 既存TtsService owner、Session、WAV、native transport、AppClose、資産custodyの帰還条件を維持する。
 
+## pin構造検証の重複除去（2026-10-26追補）
+
+基準は `f31f6f719745bcebf43b36a1e05285dd49a4318c`。実First-02の準備起動枠は
+消費済みのまま保持する。旧Launch／trialの再実行、T0開始、source適用、実資産の全件再hashは行わない。
+
+### 確認した負荷と期限
+
+候補6,279行に対する最低25,116回は、hash回数ではなく停止確認callbackの保守的な下限である。
+`retain_items`の各file、`check_item`の入口・streaming block／EOF・出口、祖先・inventory走査で
+Stop／起動期限／現在sourceを照合する。そのcallbackの`admitted()`が同じcanonical JSONのdecode・
+全行のschema／role／path／rights／transition／scratch制約まで毎回検証していた。
+以前の候補では、これだけで12回／10.017秒となった。
+
+起動10秒はcreator開始時の既存期限で、全file／pin JSON／祖先・launch directoryの物理検証、
+CreateProcess、GUIからのResumeを含む。TtsService側のstart timerも維持する。
+静的検証やhashを期限外へ移して成功扱いにする変更は行わない。
+
+### 最小変更と安全性
+
+`RealTtsLaunch`が同じimmutable `plan_bytes`の完全な非物理検証に成功した後だけ、
+private frozen factsとしてwindow・command・cwd・environmentを保持し、確定後は再利用する。
+constructorは従来どおりbytes型だけを検査し、closed sourceはdecode前に拒否する。
+並行した初回callerは同じcompileを重複実行し得る。厳密な単回実行や認可receiptは追加しない。
+
+現在sourceは各callbackで読み直し、exact `bytes`型と完全内容一致を要求する。
+完全一致済みの同じimmutable source参照が現在値なら、参照同一性が内容一致の証明になる。
+別objectは全bytes比較へ戻り、`None`・異なる内容・mutable bytes・bytes subclassは拒否する。
+compile後にも現在sourceと`started_utc <= now < expires_utc`を再確認する。
+matchesはexact command／cwd／environmentと、比較後のlive admissionも確認する。
+成功admission、時刻、認可、file hash、physical custodyはcacheしない。
+
+事前準備で検査できる不変bytesを再利用するが、実fileの成功判定を期限外へ移す案は採用しない。
+同じnative creator frameで全対象のhash、source slot、identity、single-link条件、
+非reparse／正規名と祖先handleを従来どおり検査・保持する。
+書換え・rename／置換拒否、scope退出時のidentity確認、UNKNOWN保持、live witnessの
+generation／launch object結合、解放前の無効化、OS thread帰還とackは変更しない。
+親と子のcustodyを省略せず、ACL事前検査だけをTOCTOU対策と扱わない。
+
+候補集合が必要最小の依存閉包であることは未証明だが、性能のために対象を削減しない。
+親Qtと子Workerの実到達source／stdlib／DLL／package dataの完全pinは次回適用前レビューで充填する。
+追加owner、Authority、cleanup機構、試験runner、期限延長は製品へ追加しない。
+
+### 検証と残る限界
+
+既存NativeTestGuardをcollection前に有効にし、既存VerificationHostでtreeを回収した限定検証を使用した。
+合成6,279行・25,116回の実callbackは、coldなlaunch factsの初回完全検証を含めて
+1.219秒、完全構造検証1回だった。実資産や実file保持の速度測定ではない。
+source差替え、compile中失効／例外、時刻逆行、exact target変更、caller dict変更、
+静的検証後の合成file改変拒否、authorize同期callback後・Resume前の再照合を確認した
+（focused-06: 22 PASS／0 FAIL／0 ERROR／0 SKIP、guard違反0、host物理帰還・job active 0）。
+
+途中結果はignored `outputs/tts-pin-performance-01`に保存する。
+full runner事前検査は既存Fake named-pipe作成で停止した。limited-02はlog先指定漏れをguardが拒否、
+limited-03はtest path指定誤り、focused-05は既存GUI無I/O testのbootstrap import順依存と
+global Path monkeypatchによる報告ERRORで停止した。testはcoordinatorと同じ事前validator import順を
+明示し、対象launch factsをcoldに保ったまま監視hookをreport前に戻すよう修正した。
+limited-04の199 PASS／7 FAIL（hardlink作成4件のWinError5、既存native／GUI assertion3件）も保全する。
+related-07は6 PASS／7 FAIL。coordinator／通常Fake GUIの拒否は、fixtureがrepository内であることを
+SmokePathsが正しく拒否した試験設定エラーと確認した。repository外の新規tempを使うrelated-08も
+fixture子directory作成エラーで1 PASS／16 ERRORとなり、GUI／native回帰は今回成立していない。
+権限・guard・SmokePathsを変更して通さない。途中FAIL／ERRORを後続PASSで解消したとは扱わない。
+診断時の既存runtime path出力逸脱もlocal記録へ残す。
+
+Astra実subagentのxhigh設計評価とhighコード審査は、code＋focused限定Offline GO、blocking 0。
+CPU改善は実起動10秒、実ABI／GPU／model／Media／cleanup成立の証明ではない。
+実hash／handle取得を含む総起動時間、native pipeとhardlink fixtureの現環境不成立、continuous full suiteは
+未確認として残す。実試験には新たな対象commit／trial／fresh領域／上限への明示承認と、
+実値完全pin・activation／reseal全文の適用前最終Astraレビューが必要である。
+
 ## cold childのcustody import境界（2026-10-25追補）
 
 `-I -S -B`の新規childでは、`_EntryBindings.dependency_scope`が資産保持へ入る時点では
