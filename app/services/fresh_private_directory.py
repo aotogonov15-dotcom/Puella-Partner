@@ -62,13 +62,23 @@ def _free(kernel, pointer):
             _hold_unknown()
 
 
-def _close(kernel, handle):
+def _hold_reported(notify, reason):
+    # Publication is diagnostic only. Even a failed publisher cannot release
+    # the caller's exact UNKNOWN handle or turn this into a normal return.
+    try:
+        if notify is not None:
+            notify(reason)
+    finally:
+        _hold_unknown()
+
+
+def _close(kernel, handle, *, on_unknown=None):
     try:
         closed = kernel.CloseHandle(handle)
     except BaseException:
-        _hold_unknown()
+        _hold_reported(on_unknown, 'close_unknown')
     if not closed:
-        _hold_unknown()  # Same frame, no second CloseHandle.
+        _hold_reported(on_unknown, 'close_unknown')  # No second CloseHandle.
 
 
 def _facts(kernel, handle, expected):

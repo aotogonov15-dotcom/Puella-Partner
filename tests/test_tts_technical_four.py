@@ -326,11 +326,15 @@ def test_two_component_os_directory_keeps_physical_checks_without_real_os_access
             if access!=0x81:
                 return kernel.CreateFileW(path,access,share,security,disposition,flags,template)
             assert share==3 and disposition==3
-            opened.append(Path(path));return len(opened)+100
+            opened.append(Path(path));return len(opened)+0x70000000
     monkeypatch.setattr(paths,'check_path',inspect)
     monkeypatch.setattr(paths,'_kernel32',Model())
     monkeypatch.setattr(fresh,'_facts',lambda kernel,handle,path:(handle,str(path)))
-    monkeypatch.setattr(fresh,'_close',lambda kernel,handle:closed.append(handle))
+    original_close=fresh._close
+    def close(kernel,handle,**kwargs):
+        if 0x70000000 < handle <= 0x70000000+len(opened):closed.append(handle)
+        else:original_close(kernel,handle,**kwargs)  # File leases now close natively too.
+    monkeypatch.setattr(fresh,'_close',close)
     with tts_entry_assets.retain_inventory(p):
         assert target in checked and target in opened
     assert len(closed)==len(opened)
@@ -344,12 +348,21 @@ def test_plan_file_is_exact_retained_input_without_self_hash(tmp_path,monkeypatc
     if change=='corrupt':pin.write_bytes(pin.read_bytes()+b' ')
     if change=='hardlink':os.link(pin,pin.with_suffix('.alias'))
     if change=='reparse':
-        original=Path.lstat
-        def alias(path,*a,**kw):
-            info=original(path,*a,**kw)
-            if path==pin:return SimpleNamespace(st_mode=info.st_mode,st_nlink=info.st_nlink,st_file_attributes=0x400)
-            return info
-        monkeypatch.setattr(Path,'lstat',alias)
+        # Bulk checks now bind native HANDLE metadata rather than trusting a
+        # repeated pre-open lstat. Inject at that actual observation boundary.
+        import ctypes
+        from app.smoke import paths
+        kernel=paths._kernel32
+        class Alias:
+            def __getattr__(self,name):return getattr(kernel,name)
+            def GetFileInformationByHandleEx(self,handle,kind,value,size):
+                result=kernel.GetFileInformationByHandleEx(handle,kind,value,size)
+                name=ctypes.create_unicode_buffer(32768)
+                length=kernel.GetFinalPathNameByHandleW(handle,name,len(name),0)
+                if result and kind==9 and length and name.value[4:]==str(pin):
+                    ctypes.cast(value,ctypes.POINTER(paths._FileAttributeTagInfo)).contents.attributes |= 0x400
+                return result
+        monkeypatch.setattr(paths,'_kernel32',Alias())
     with pytest.raises((ValueError,OSError)):
         with launch.verification_scope(lambda:False):pytest.fail('changed plan admitted')
 

@@ -19,6 +19,11 @@ NOW = datetime(2020, 1, 1, tzinfo=timezone.utc)
 PRIVATE = 'SYNTHETIC_PRIVATE_FAILURE_DO_NOT_PRINT'
 
 
+@pytest.fixture(name='tmp_path')
+def short_case_directory(tmp_path_factory):
+    return tmp_path_factory.mktemp('c')
+
+
 def recipe_for(directory):
     seed = directory/'seed'
     seed.mkdir(parents=True)

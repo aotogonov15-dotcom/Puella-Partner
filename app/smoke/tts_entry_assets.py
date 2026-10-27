@@ -127,7 +127,7 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
 
 @contextmanager
 def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
-                 cancelled=lambda:False, require_active=False):
+                 cancelled=lambda:False, require_active=False, on_unknown=None):
     """Same native custody primitive for parent inputs, without child DLL paths.
 
     This is a read lease, never launch authority. The caller frame retains every
@@ -136,9 +136,12 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
     import ctypes
     from app.smoke.paths import _kernel32, check_path
     from app.smoke.tts_source_pin import lexical_path
-    from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
-    from app.services.fresh_private_directory import _facts, _close, _hold_unknown
-    paths = [dependency_path(item['path']) for item in items]
+    from app.smoke.stage_b_dependencies import _retained, _snapshot, READ_BUFFER_SIZE
+    from app.services.fresh_private_directory import _facts, _close, _hold_reported
+    # Check every lexical name, then bind every ancestor top-down below. The
+    # held ancestor _facts + exact leaf _snapshot supply the physical checks;
+    # repeating an unretained full ancestor walk twice per file adds no lease.
+    paths = [lexical_path(item['path']) for item in items]
     launch_dirs = list(directories)
     for path in launch_dirs:
         if cancelled():raise ValueError('verification cancelled')
@@ -149,6 +152,8 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
     parents = sorted({p for path in paths for p in path.parents}
                      | {p for path in launch_dirs for p in (path,*path.parents)}, key=lambda p: (len(p.parts), str(p)))
     with ExitStack() as stack:
+        # One bounded work buffer per scope, not one buffer/file/CRT fd per pin.
+        buffer = ctypes.create_string_buffer(READ_BUFFER_SIZE)
         directories = []
         for path in parents:
             if cancelled():raise ValueError('verification cancelled')
@@ -157,16 +162,20 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
                 # do not participate in Windows share-access/delete exclusion.
                 handle = _kernel32.CreateFileW(str(path), 0x81, 3, None, 3, 0x02200000, None)
             except BaseException:
-                _hold_unknown()
+                _hold_reported(on_unknown, 'directory_open_unknown')
             if handle in (None, ctypes.c_void_p(-1).value):
                 raise OSError('asset ancestor lock unavailable')
-            stack.callback(_close, _kernel32, handle)
+            if on_unknown is None:
+                stack.callback(_close, _kernel32, handle)
+            else:
+                stack.callback(_close, _kernel32, handle,
+                               on_unknown=lambda _: on_unknown('directory_close_unknown'))
             directories.append((handle, path, _facts(_kernel32, handle, path)))
         retained = []
         for item, path in zip(items, paths):
             if cancelled():raise ValueError('verification cancelled')
-            dependency_path(path)
-            handle, file = stack.enter_context(_opened(path, strict_release=True))
+            handle, file = stack.enter_context(_retained(path, buffer, cancelled=cancelled,
+                                                        on_unknown=on_unknown))
             before = _snapshot(handle, file, path)
             # Trial assets never share another name; read-only runtime deps may.
             if item['role'] in {'base', 'codec', 'tokenizer', 'hub_ref', 'sony', 'reference', 'notice', 'plan'} and before[4] != 1:

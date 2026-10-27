@@ -20,6 +20,18 @@ class TrialStopped(RuntimeError):
     pass
 
 
+def _stopped(error, phase):
+    """Fixed diagnostics only; never serialize exception text or private paths."""
+    from app.smoke.stage_b_diagnostics import TYPES
+    trace, line = BaseException.__traceback__.__get__(error), 0
+    while trace is not None:
+        if trace.tb_frame.f_code.co_filename == __file__:
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    return dict(status='STOPPED', phase=phase,
+                error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
 
@@ -458,7 +470,8 @@ class NativeBindings:
     def private_recipe(self, directory):
         from app.smoke.stage_b_dependencies import dependency_path, _opened, _snapshot
         path = dependency_path(directory/'recipe.json')
-        with _opened(path, strict_release=True) as (handle, stream):
+        with _opened(path, strict_release=True,
+                     on_unknown=lambda reason: self.publish('private_recipe_' + reason)) as (handle, stream):
             before = _snapshot(handle, stream, path)
             if before[2] > MAX_RECIPE or before[4] != 1:
                 raise TrialStopped()
@@ -535,7 +548,7 @@ class NativeBindings:
                     site/'PySide6/QtCore.pyd', site/'PySide6/Qt6Core.dll'}
         if not required <= {Path(p['path']) for p in parent}:
             raise TrialStopped()
-        with retain_items(parent):
+        with retain_items(parent, on_unknown=lambda reason: self.publish('parent_custody_' + reason)):
             self.host()
             site = recipe['parent_site']
             before = list(sys.path)
@@ -661,7 +674,8 @@ class NativeBindings:
     @contextmanager
     def config_scope(self, recipe):
         from app.smoke.tts_entry_assets import retain_items
-        with retain_items(recipe['prepared_parent_files']):
+        with retain_items(recipe['prepared_parent_files'],
+                          on_unknown=lambda reason: self.publish('config_custody_' + reason)):
             yield
 
     @staticmethod
@@ -672,7 +686,8 @@ class NativeBindings:
     @contextmanager
     def active_scope(self, plan):
         from app.smoke.tts_entry_assets import retain_items
-        with retain_items([source_item(plan)], encoded(plan), require_active=True):
+        with retain_items([source_item(plan)], encoded(plan), require_active=True,
+                          on_unknown=lambda reason: self.publish('active_custody_' + reason)):
             yield
 
     @staticmethod
@@ -691,14 +706,20 @@ def coordinate(recipe, bindings):
     enable a sealed launch; every real GUI still requires actual source admission.
     """
     recipe = json.loads(encoded(recipe))
-    phase = 'preparation'
+    phase = 'parent_custody'
     plan = recipe['plan']
     gui = dict(physical=True, succeeded=False)
     result = None
     try:
+        bindings.publish('parent_custody_started')
         with bindings.parent_scope(recipe):
+            phase = 'prepare_assets'
+            bindings.publish('prepare_assets_started')
             with bindings.prepare(recipe) as plan:
+                phase = 'config_custody'
+                bindings.publish('config_custody_started')
                 with bindings.config_scope(recipe):
+                    phase = 'before_t0'
                     if bindings.confirm('before_t0') is not True:
                         raise TrialStopped()
                     phase = 'publish_window'
@@ -740,15 +761,7 @@ def coordinate(recipe, bindings):
         return result
     except Exception as error:
         # No payload, path, exception repr or inferred cleanup success.
-        from app.smoke.stage_b_diagnostics import TYPES
-        trace = BaseException.__traceback__.__get__(error)
-        line = 0
-        while trace is not None:
-            if trace.tb_frame.f_code.co_filename == __file__:
-                line = trace.tb_lineno
-            trace = trace.tb_next
-        result = dict(status='STOPPED', phase=phase, physical_return=False, resealed=False,
-                      error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
+        result = dict(_stopped(error, phase), physical_return=False, resealed=False)
         bindings.publish('stopped')
         return result
 
@@ -786,6 +799,7 @@ def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permane
     """
     from app.services.fresh_private_directory import _hold_unknown
     result = dict(status='STOPPED', outer_returned=False)
+    phase = 'launch_directory'
     sink = open(os.devnull, 'wb', buffering=0)
     try:
         with protected_stdio(sink, restore=not permanent):
@@ -794,9 +808,11 @@ def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permane
                 directory = Path(directory)
                 with ExitStack() as bootstrap:
                     bootstrap.enter_context(bindings.launch_directory(directory))
+                    phase = 'private_log'
                     with exclusive_stream(directory/'parent-runtime.private.log') as stream:
                         with protected_stdio(stream):
                             with bootstrap.pop_all():
+                                phase = 'launch_record'
                                 created = bindings.creation_clock().replace(microsecond=0)
                                 bindings.launch_created = created
                                 bindings.launch_record = encoded(dict(
@@ -805,12 +821,17 @@ def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permane
                                     automatic_delete_authorized=False))
                                 bindings.writer(directory/'launch-created.json', bindings.launch_record)
                                 publish('recipe_ready')
+                                phase = 'before_recipe'
                                 if confirm('before_recipe') is not True:
                                     raise TrialStopped()
+                                phase = 'private_recipe'
+                                publish('private_recipe_started')
                                 with bindings.private_recipe(directory) as recipe:
+                                    phase = 'coordinate'
                                     result = coordinate(recipe, bindings)
-            except Exception:
-                result = dict(status='STOPPED', outer_returned=False)
+            except Exception as error:
+                result = dict(_stopped(error, phase), outer_returned=False)
+                publish('stopped_' + phase)
     finally:
         try:
             sink.close()

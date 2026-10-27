@@ -264,3 +264,10 @@ pinの合成CPU計測は実asset hash・handle取得・CreateProcess・Resumeを
 全物理検証を含む実start 10秒の成立は未測定で、延長・対象削減を自動で行わない。
 このFake回帰が成立しても、実TTSには新規対象の明示承認、実値完全pinとactivation／resealの
 適用前最終Astraレビュー、本人GUI／音響対応のT0直前確認が引き続き必要である。
+
+## Bulk custodyと準備失敗の表示
+
+bulkの長期CRT保持をWin32 read leaseへ変更し、既存owner／ExitStackが全pinを保持する。
+準備phaseとUNKNOWN通知、検査の集約範囲、合成検証と実起動時間の区別は
+[共通bulk custodyの契約](bulk-custody.md)を参照する。
+既存trialの再実行権限、T0、source activation、実TTS実行権限は追加しない。

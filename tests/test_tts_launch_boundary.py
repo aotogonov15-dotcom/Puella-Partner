@@ -10,6 +10,11 @@ import pytest
 SENTINEL=b'SYNTHETIC_PRIVATE_BOUNDARY_SENTINEL'
 
 
+@pytest.fixture(name='tmp_path')
+def short_case_directory(tmp_path_factory):
+    return tmp_path_factory.mktemp('l')
+
+
 @pytest.mark.parametrize('case',['success','shutdown','cli_shutdown','import_error','partial','timeout','return_error','unknown','capture_unknown','setup_unknown'])
 def test_cold_parent_console_and_inherited_child_are_protected(tmp_path,case):
     probe=Path(__file__).with_name('tts_launch_boundary_probe.py')
@@ -52,6 +57,7 @@ def test_cold_parent_console_and_inherited_child_are_protected(tmp_path,case):
                 records=[json.loads(line)for line in lines[:-2]]
                 public_only=(lines[-2:]==[b'PUBLIC_NATIVE_WITNESS',b'PUBLIC_FINAL_WITNESS']
                     and records==[dict(phase='recipe_ready'),dict(phase='before_recipe'),
+                                  dict(phase='private_recipe_started'),
                                   dict(status='SUCCEEDED',physical_return=True,resealed=True,outer_returned=True)])
             no_errors=not err
             assert public_only and no_errors, 'unexpected output retained privately'

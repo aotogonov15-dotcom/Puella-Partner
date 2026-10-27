@@ -13,6 +13,86 @@ from app.smoke.paths import (IsolationError, _canonical_directory, _check_window
                              check_path, normalized_absolute)
 
 
+READ_BUFFER_SIZE = 4 * 1024 * 1024
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_longlong) for name in
+                ('created', 'accessed', 'written', 'changed')] + [('attributes', w.DWORD)]
+
+
+class _FileStandardInfo(ctypes.Structure):
+    _fields_ = [('allocation', ctypes.c_longlong), ('end', ctypes.c_longlong),
+                ('links', w.DWORD), ('delete_pending', w.BYTE), ('directory', w.BYTE)]
+
+
+class _NativeReader:
+    """Private sequential reader; buffer belongs to this retain_items scope.
+
+    It never adopts a CRT descriptor, owns/ closes no handle and exposes no
+    fileno. Readers in one scope are used sequentially before yielding custody;
+    overlapping scopes have separate buffers and independent kernel cursors.
+    """
+    def __init__(self, kernel, handle, buffer, cancelled, on_unknown):
+        self.kernel, self.handle, self.buffer = kernel, handle, buffer
+        self.cancelled, self.on_unknown = cancelled, on_unknown
+
+    def read(self, size):
+        from app.services.fresh_private_directory import _hold_reported
+        if not isinstance(size, int) or size < 0:
+            raise ValueError('bounded native read required')
+        blocks, remaining = [], size
+        while remaining:
+            if self.cancelled():
+                raise IsolationError('verification cancelled')
+            count = min(remaining, ctypes.sizeof(self.buffer))
+            received = w.DWORD()
+            try:
+                returned = self.kernel.ReadFile(self.handle, self.buffer, count,
+                                                ctypes.byref(received), None)
+            except BaseException:
+                _hold_reported(self.on_unknown, 'file_read_unknown')
+                raise
+            if not returned:
+                if ctypes.get_last_error() == 997:  # Unexpected pending synchronous IO.
+                    _hold_reported(self.on_unknown, 'file_read_pending')
+                raise IsolationError('native dependency read failed')
+            if received.value > count:
+                _hold_reported(self.on_unknown, 'file_read_unknown')
+            if not received.value:
+                break
+            blocks.append(ctypes.string_at(self.buffer, received.value))
+            remaining -= received.value
+        return b''.join(blocks)
+
+
+@contextmanager
+def _retained(path, buffer, *, cancelled=lambda: False, on_unknown=None):
+    """Same read/delete exclusion as _opened, without a CRT handoff.
+
+    Existing caller/ExitStack owns this exact native handle until its scope
+    returns. Allocation/read/close failure never introduces another owner.
+    """
+    from app.smoke.paths import _kernel32
+    from app.services.fresh_private_directory import _close, _hold_reported
+    _kernel32.ReadFile.argtypes = [w.HANDLE, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD), w.LPVOID]
+    _kernel32.ReadFile.restype = w.BOOL
+    try:
+        handle = _kernel32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
+    except BaseException:
+        _hold_reported(on_unknown, 'file_open_unknown')
+        raise
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise IsolationError('read-only dependency handle unavailable')
+    try:
+        yield handle, _NativeReader(_kernel32, handle, buffer, cancelled, on_unknown)
+    finally:
+        if on_unknown is None:
+            _close(_kernel32, handle)
+        else:
+            _close(_kernel32, handle, on_unknown=lambda _: on_unknown('file_close_unknown'))
+
+
 def dependency_path(value):
     """leafのhardlinkだけを許容する。全祖先/reparse/曖昧表記は従来同様拒否。"""
     raw, path = str(value), Path(value)
@@ -46,12 +126,19 @@ def _snapshot(handle, file, expected):
         raise IsolationError("dependency real path or 8.3 alias refused")
     if not identity.volume or not any(identity.identifier):
         raise IsolationError("dependency identity unknown")
-    info = os.fstat(file.fileno())
-    return (identity.volume, bytes(identity.identifier).hex(), info.st_size, info.st_mtime_ns, info.st_nlink)
+    # Both legacy short reads and native bulk leases inspect the exact HANDLE.
+    basic, standard = _FileBasicInfo(), _FileStandardInfo()
+    for kind, value in ((0, basic), (1, standard)):
+        if not _kernel32.GetFileInformationByHandleEx(handle, kind, ctypes.byref(value), ctypes.sizeof(value)):
+            raise IsolationError('dependency metadata unknown')
+    if standard.directory or standard.delete_pending or standard.end < 0 or standard.links < 1:
+        raise IsolationError('dependency metadata refused')
+    unix_ns = (basic.written - 116444736000000000) * 100
+    return (identity.volume, bytes(identity.identifier).hex(), standard.end, unix_ns, standard.links)
 
 
 @contextmanager
-def _opened(path, *, strict_release=False):
+def _opened(path, *, strict_release=False, on_unknown=None):
     import msvcrt
     from app.smoke.paths import _kernel32
     # GENERIC_READ / FILE_SHARE_READ only / OPEN_EXISTING / OPEN_REPARSE_POINT.
@@ -60,8 +147,8 @@ def _opened(path, *, strict_release=False):
         handle = _kernel32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
     except BaseException:
         if strict_release:
-            from app.services.fresh_private_directory import _hold_unknown
-            _hold_unknown()
+            from app.services.fresh_private_directory import _hold_reported
+            _hold_reported(on_unknown, 'file_open_unknown')
         raise
     if handle == ctypes.c_void_p(-1).value:
         raise IsolationError("read-only dependency handle unavailable")
@@ -69,8 +156,8 @@ def _opened(path, *, strict_release=False):
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
         if strict_release:
-            from app.services.fresh_private_directory import _hold_unknown
-            _hold_unknown()  # Descriptor may own the handle; never close twice.
+            from app.services.fresh_private_directory import _hold_reported
+            _hold_reported(on_unknown, 'descriptor_adoption_unknown')  # Never close twice.
         else:
             _kernel32.CloseHandle(handle)
         raise
@@ -78,8 +165,8 @@ def _opened(path, *, strict_release=False):
         file = os.fdopen(fd, "rb")  # fd/file now owns the exact handle.
     except BaseException:
         if strict_release:
-            from app.services.fresh_private_directory import _hold_unknown
-            _hold_unknown()  # Descriptor adoption not proven; keep exact frame.
+            from app.services.fresh_private_directory import _hold_reported
+            _hold_reported(on_unknown, 'stream_adoption_unknown')
         os.close(fd)
         raise
     try:
@@ -89,8 +176,8 @@ def _opened(path, *, strict_release=False):
             file.close()
         except BaseException:
             if strict_release:
-                from app.services.fresh_private_directory import _hold_unknown
-                _hold_unknown()  # Same file/handle; no second close or safe return.
+                from app.services.fresh_private_directory import _hold_reported
+                _hold_reported(on_unknown, 'stream_close_unknown')
             raise
 
 

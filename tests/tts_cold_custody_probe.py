@@ -265,11 +265,11 @@ def launch_probe(mode,directory,repo):
         (directory/'unknown-ready').write_bytes(b'synthetic')
         while not (directory/'end-fixture').exists():time.sleep(.01)
         raise FixtureEnd()
-    def close(kernel,handle):
+    def close(kernel,handle,**kwargs):
         if directory_handles and handle==directory_handles[0] and not close_losses:
             close_losses.append(handle)
             held()  # synthetic non-return, native CloseHandle NOT called
-        original_close(kernel,handle)
+        original_close(kernel,handle,**kwargs)
     emergency_files.WindowsPrivacy=Privacy
     module.__file__=str(fake_module)  # fixture namespace only, code methods unchanged
     before=list(sys.path);result=None;outcome='UNEXPECTED';leases=False

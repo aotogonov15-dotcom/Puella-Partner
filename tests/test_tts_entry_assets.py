@@ -11,6 +11,11 @@ from app.smoke.tts_entry_assets import retain_inventory, check_pin_stream
 from app.smoke.tts_entry_policy import ProductReadPolicy
 
 
+@pytest.fixture(name='tmp_path')
+def short_case_directory(tmp_path_factory):
+    return tmp_path_factory.mktemp('a')
+
+
 @pytest.mark.parametrize('change', ['sony-missing','sony-extra','revision','reference','notice','rights-record','unknown-role','old-version','lexical-path','env-traversal','extra-cache','base-repin','role-smuggling'])
 def test_asset_closure_is_not_an_arbitrary_self_pinned_file_list(tmp_path, change):
     plan=candidate(tmp_path)

@@ -8,6 +8,11 @@ import time
 import pytest
 
 
+@pytest.fixture(name='tmp_path')
+def short_case_directory(tmp_path_factory):
+    return tmp_path_factory.mktemp('k')
+
+
 @pytest.mark.parametrize('mode',['success','missing','partial','unknown'])
 def test_cold_custody_precedes_dependency_paths_and_returns(mode,tmp_path):
     script=Path(__file__).with_name('tts_cold_custody_probe.py')
