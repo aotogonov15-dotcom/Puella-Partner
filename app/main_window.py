@@ -518,6 +518,21 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage("終了処理中です…")
 
+    def show_tts_startup_status(self, status) -> None:
+        if status is None or not isValid(self) or not self.accepts_new_interactions:return
+        labels={'awaiting_asset_preparation':'安全確認の開始待ち','asset_preparing':'安全確認中','prepared_starting':'起動中',
+                'base_preload_started':'モデル読み込み中','base_preload_completed':'モデル読み込み完了',
+                'character_claim_started':'声の設定中','character_claim_locked':'声の設定完了',
+                'neutral_prepare_started':'声の準備中','neutral_prepare_completed':'声の準備完了',
+                'session_active':'使用できます','session_ready_timeout':'準備が制限時間を超えました'}
+        label=labels.get(status['stage'],'音声の準備中')
+        if status['state']=='closing':label='停止処理中（回収を確認しています）'
+        elif status['state']=='failed':label='音声の準備に失敗しました'
+        elapsed=int(status['elapsed'])
+        remaining=status['remaining']
+        budget='未確認' if remaining is None else f'{int(remaining)//60:02}:{int(remaining)%60:02}'
+        self.statusBar().showMessage(f"{label} — 準備開始から{elapsed//60:02}:{elapsed%60:02} / 残り上限{budget}")
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         """Convert the first window close into asynchronous app shutdown."""
 

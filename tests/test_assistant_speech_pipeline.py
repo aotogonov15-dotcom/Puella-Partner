@@ -386,6 +386,9 @@ def publish_test_readiness(attempt: ActivationAttempt) -> None:
         return
 
     class Session:
+        def initialization_current(self) -> bool:
+            return True  # Legacy fixture has no prepared-startup deadline.
+
         def __init__(self) -> None:
             self.character_session_id = f"fixture-{attempt.activation_id.value}"
             self.worker_generation = 1

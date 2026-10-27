@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
@@ -127,6 +128,11 @@ class CharacterSessionManager(QObject):
         self._preload_completion_receipts: WeakKeyDictionary[
             CharacterSession, TtsPreloadCompletionReceipt
         ] = WeakKeyDictionary()
+        self._initialization_timer=QTimer(self)
+        self._initialization_timer.setInterval(100)
+        self._initialization_timer.timeout.connect(self._observe_initialization)
+        progress=getattr(tts_service,'startup_progress',None)
+        if progress is not None:progress.connect(self._on_startup_progress)
 
         tts_service.preload_succeeded.connect(self._on_preload_succeeded)
         tts_service.preload_failed.connect(self._on_preload_failed)
@@ -314,6 +320,18 @@ class CharacterSessionManager(QObject):
             return SessionBeginResult.STALE_TARGET
 
         expected_session.mark_initialization_begun()
+        if getattr(self._tts_service,'prepared_startup',False) is True:
+            expected_session.initialization_started_at=time.monotonic()
+            expected_session._initialization_authorized=self._tts_service.initialization_source_current
+            try:
+                expected_session.initialization_deadline=min(
+                    expected_session.initialization_started_at+1200,
+                    self._tts_service.initialization_deadline())
+            except Exception:
+                self._fail_without_runtime(expected_session,code='worker_not_admitted',stage='asset_preparation_failed',
+                                           reason='initialization_window_unavailable',message='音声の起動条件を確認できません。')
+                return SessionBeginResult.STARTED
+            self._initialization_timer.start()
         self.current_session_changed.emit(expected_session)
         if not self._can_continue_initialization(expected_session):
             return SessionBeginResult.STARTED
@@ -345,7 +363,9 @@ class CharacterSessionManager(QObject):
         expected_session.preload_attempt_id = request_id
         expected_session.preload_attempt_phase = CharacterPreloadAttemptPhase.RESERVED
         expected_session.pending_preload_request_id = request_id
-        expected_session.progress_stage = "base_preload_started"
+        expected_session.progress_stage = (
+            'awaiting_asset_preparation' if expected_session.initialization_deadline is not None
+            else 'base_preload_started')
         self._publish(expected_session, expected_session.progress_stage)
         if not self._owns_pending(
             expected_session, "pending_preload_request_id", request_id
@@ -375,6 +395,7 @@ class CharacterSessionManager(QObject):
                     admission[0],
                     operation_id=request_id,
                     character_session_id=expected_session.character_session_id,
+                    initialization_deadline=expected_session.initialization_deadline,
                 )
             )
         acceptance = self._tts_service.preload_character_session(**preload_kwargs)
@@ -489,6 +510,7 @@ class CharacterSessionManager(QObject):
         self,
         expected_session: CharacterSession,
         reason: str,
+        *, failure: CharacterSessionFailure | None = None,
     ) -> tuple[CloseRequestResult, bool]:
         if not self._owns_session(expected_session):
             return CloseRequestResult.STALE_TARGET, False
@@ -529,7 +551,8 @@ class CharacterSessionManager(QObject):
                     worker_generation=worker_generation,
                     character_session_id=session.character_session_id,
                 )
-            session.begin_closing(terminal_state=CharacterSessionState.CLOSED)
+            if failure is not None:session.failure=failure
+            session.begin_closing(terminal_state=CharacterSessionState.FAILED if failure is not None else CharacterSessionState.CLOSED)
         session._retirement_handoff_in_flight = True
         session._targeted_close_in_flight = True
         try:
@@ -545,6 +568,7 @@ class CharacterSessionManager(QObject):
         first_request: bool,
     ) -> tuple[CloseRequestResult, bool]:
         if first_request:
+            if session.failure is not None:self._publish(session,session.failure.stage)
             self._publish(session, "session_closing")
         result = (
             CloseRequestResult.ACCEPTED
@@ -664,6 +688,7 @@ class CharacterSessionManager(QObject):
             and expected_session is self._current
             and self._work_admission_open(expected_session)
             and expected_session.state is CharacterSessionState.ACTIVE
+            and expected_session.initialization_current()
             and expected_session.can_accept_speech
             and binding is not None
             and self._service_accepts_session_work()
@@ -1160,7 +1185,10 @@ class CharacterSessionManager(QObject):
                 )
                 return
         else:
-            session.activate(binding)
+            try:session.activate(binding)
+            except RuntimeError:
+                if not self._check_initialization_deadline(session):return
+                raise
         self._publish(session, "session_active")
         if (
             session is self._current
@@ -1416,6 +1444,7 @@ class CharacterSessionManager(QObject):
             session is None
             or session.state is not CharacterSessionState.INITIALIZING
             or getattr(session, pending_name) != request_id
+            or not self._check_initialization_deadline(session)
         ):
             return None
         return session
@@ -1430,7 +1459,7 @@ class CharacterSessionManager(QObject):
         )
 
     def _can_continue_initialization(self, session: CharacterSession) -> bool:
-        return self._is_current_initializing(session) and self._work_admission_open(
+        return self._check_initialization_deadline(session) and self._is_current_initializing(session) and self._work_admission_open(
             session
         )
 
@@ -1461,7 +1490,43 @@ class CharacterSessionManager(QObject):
             admission[0],
             operation_id=request_id,
             character_session_id=session.character_session_id,
+            initialization_deadline=session.initialization_deadline,
         )
+
+    def _check_initialization_deadline(self, session):
+        if session.initialization_current():return True
+        if self._is_current_initializing(session):
+            expired=session.initialization_deadline is not None and time.monotonic()>=session.initialization_deadline
+            self._request_session_close(session,'session_initialization_failed',failure=CharacterSessionFailure(
+                code='session_ready_timeout' if expired else 'worker_not_admitted',
+                stage='session_ready_timeout' if expired else 'initialization_authority_lost',
+                reason='initialization_deadline_expired' if expired else 'initialization_source_expired',
+                message='音声の準備期限または起動条件が失効しました。'))
+        return False
+
+    def _observe_initialization(self):
+        session=self._current
+        if session is None or session.state is not CharacterSessionState.INITIALIZING:
+            self._initialization_timer.stop()
+            return
+        if self._check_initialization_deadline(session):self._publish(session,session.progress_stage)
+
+    def _on_startup_progress(self, generation, stage):
+        session=self._current
+        if (session is not None and session.worker_generation==generation
+                and self._is_current_initializing(session) and self._check_initialization_deadline(session)):
+            session.progress_stage=stage
+            self._publish(session,stage)
+
+    def startup_status(self):
+        session=self._current
+        if session is None or session.initialization_started_at is None:return None
+        now=time.monotonic()
+        end=now if session.initialization_completed_at is None else session.initialization_completed_at
+        return dict(stage=session.progress_stage,elapsed=max(0,end-session.initialization_started_at),
+                    remaining=None if session.initialization_deadline is None else max(0,session.initialization_deadline-now),state=session.state.value,
+                    phases=dict(session.initialization_phase_times),
+                    native=self._tts_service.startup_metrics(session.worker_generation))
 
     def _preload_worker_generation(
         self,
@@ -1525,12 +1590,14 @@ class CharacterSessionManager(QObject):
         binding: PreparedVoiceBinding,
     ) -> bool:
         return (
-            self._work_admission_open(session)
+            self._check_initialization_deadline(session)
+            and self._work_admission_open(session)
             and self._service_accepts_session_work()
             and self._tts_service.worker_generation == session.worker_generation
             and self._tts_service.runtime_generation == session.runtime_generation
             and self._tts_service.character_session_id == session.character_session_id
             and self._tts_service.is_prepared_voice_binding_current(binding)
+            and self._check_initialization_deadline(session)
         )
 
     def _begin_service_unavailable_close(
@@ -1779,6 +1846,10 @@ class CharacterSessionManager(QObject):
             session.mark_retirement_handed_off()
 
     def _publish(self, session: CharacterSession, stage: str) -> None:
+        if session is self._current and session.state is not CharacterSessionState.INITIALIZING:
+            self._initialization_timer.stop()
+        if session.initialization_started_at is not None:
+            session.initialization_phase_times.setdefault(stage,time.monotonic())
         if session.failure is not None and not self._handoff_failure_before_publish(
             session
         ):

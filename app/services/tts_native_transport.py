@@ -46,8 +46,9 @@ class NativeTtsProcess(QObject):
     finished = Signal(int, object)
     errorOccurred = Signal(object)
     resumeRequested = Signal()
+    preparedRequested = Signal()
 
-    def __init__(self, parent=None, *, real_launch=None):
+    def __init__(self, parent=None, *, real_launch=None, prepared_startup=False):
         super().__init__(parent)
         self._program = ""
         self._arguments = []
@@ -56,6 +57,9 @@ class NativeTtsProcess(QObject):
         self._state = QProcess.ProcessState.NotRunning
         self.resources = None
         self._real_launch = real_launch
+        self.prepared_startup = bool(prepared_startup)
+        self.startup_ready_deadline = float('inf')
+        self._start_invocation_consumed = False
         self.start_domain_lock = threading.RLock()
         self._poll_active = False
         self._delivered_sequence = 0
@@ -92,21 +96,33 @@ class NativeTtsProcess(QObject):
         return -1 if self.resources is None else self.resources.write(bytes(data))
 
     def start(self):
+        if self.prepared_startup:
+            if self._start_invocation_consumed:
+                self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
+                return
+            self._start_invocation_consumed = True
         env = {k: self._environment.value(k) for k in self._environment.keys()}
         command = (self._program, *self._arguments)
         if self.resources is not None or not self._admitted(command, Path(self._cwd), env):
             self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
             return
         self._state = QProcess.ProcessState.Starting
-        self.resources = _NativeResources(real_launch=self._real_launch)  # Slot precedes Thread.start.
+        self.resources = _NativeResources(real_launch=self._real_launch,prepared_startup=self.prepared_startup)
         self.resources.start_domain_lock = self.start_domain_lock
-        self._timer.start()
+        self.resources.startup_ready_deadline = self.startup_ready_deadline
         try:
             remaining=3600 if self._real_launch is None else self._real_launch.remaining_seconds()
             self.resources.start(command, Path(self._cwd), env, self._admitted,timeout=remaining)
         except Exception:
+            if self.resources.conclusively_unsubmitted():
+                self.resources.discard_unsubmitted()
+                self.resources=None
+                self._state=QProcess.ProcessState.NotRunning
+                self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
+                return
             # Thread.start return loss is NOT FailedToStart/no physical process.
             self.resources.stop()
+        self._timer.start()
 
     def _admitted(self,command,cwd,environment):
         if self._real_launch is None:return _admitted(command,cwd,environment)
@@ -116,6 +132,9 @@ class NativeTtsProcess(QObject):
 
     def resume(self, authorize):
         self.resources.resume(authorize)
+
+    def commit_prepared_start(self, started_at, authorize):
+        return self.resources is not None and self.resources.commit_prepared_start(started_at,authorize)
 
     def close_start_gate(self):
         if self.resources is not None:
@@ -163,6 +182,8 @@ class NativeTtsProcess(QObject):
             if event.kind == "resumed":
                 self._state = QProcess.ProcessState.Running
                 self.started.emit()
+            elif event.kind == 'prepared':
+                self.preparedRequested.emit()
             elif event.kind == "stdout":
                 self._stdout.extend(event.data)
                 self.readyReadStandardOutput.emit()

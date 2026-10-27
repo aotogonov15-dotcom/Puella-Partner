@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -101,6 +102,11 @@ class CharacterSession:
         "state",
         "worker_generation",
         "_speech_start_gate",
+        "initialization_started_at",
+        "initialization_deadline",
+        "initialization_completed_at",
+        "initialization_phase_times",
+        "_initialization_authorized",
     )
 
     def __init__(self, spec: CharacterSessionSpec) -> None:
@@ -122,6 +128,11 @@ class CharacterSession:
         self._retirement_handoff_in_flight = False
         self._targeted_close_in_flight = False
         self._speech_start_gate = None
+        self.initialization_started_at = None
+        self.initialization_deadline = None
+        self.initialization_completed_at = None
+        self.initialization_phase_times = {}
+        self._initialization_authorized = None
         self._terminal_after_retirement: CharacterSessionState | None = None
 
     @property
@@ -170,6 +181,8 @@ class CharacterSession:
         self.progress_stage = "session_created"
 
     def activate(self, binding: PreparedVoiceBinding) -> None:
+        if not self.initialization_current():
+            raise RuntimeError('Session READY deadline expired')
         if self.state is not CharacterSessionState.INITIALIZING:
             raise RuntimeError(f"cannot activate session from {self.state.value}")
         if self.worker_generation is None or self.runtime_generation is None:
@@ -180,9 +193,22 @@ class CharacterSession:
             raise RuntimeError("Prepared voice runtime generation mismatch")
         if binding.character_session_id != self.character_session_id:
             raise RuntimeError("Prepared voice character session mismatch")
+        if not self.initialization_current():raise RuntimeError('Session initialization authority expired')
+        completed_at = time.monotonic()
+        if self.initialization_deadline is not None and completed_at >= self.initialization_deadline:
+            raise RuntimeError('Session READY deadline expired')
         self.neutral_binding = binding
+        self.initialization_completed_at = completed_at
         self.state = CharacterSessionState.ACTIVE
         self.progress_stage = "session_active"
+
+    def initialization_current(self) -> bool:
+        # This is a veto from the existing source owner, never launch authority.
+        try:
+            if self._initialization_authorized is not None and not self._initialization_authorized():return False
+        except Exception:return False
+        return (self.initialization_completed_at is not None or self.initialization_deadline is None
+                or time.monotonic()<self.initialization_deadline)
 
     def begin_closing(
         self,

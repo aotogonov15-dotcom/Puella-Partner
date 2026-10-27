@@ -119,6 +119,9 @@ class _Binding:
 
 
 class _Session:
+    def initialization_current(self) -> bool:
+        return True  # Legacy fixture has no prepared-startup deadline.
+
     def __init__(self, session_id: str = "session-b1") -> None:
         self.character_session_id = session_id
         self.worker_generation = 1

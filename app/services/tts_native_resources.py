@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import ctypes
 from ctypes import wintypes as w
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -68,7 +69,7 @@ class Snapshot:
 
 class _NativeResources:
     """既存TtsServiceだけが駆動する単一generation・一回起動の内部資源slot。"""
-    def __init__(self, *, real_launch=None):
+    def __init__(self, *, real_launch=None, prepared_startup=False):
         if os.name != "nt":
             raise IsolationError("Windows Fake native owner required")
         self.generation = uuid4().hex
@@ -82,6 +83,7 @@ class _NativeResources:
         self._notifier = None
         self._wake_pending = False
         self._started = False
+        self._thread_start_invoked = False
         self._delivery_sequence = self._delivery_confirmed = 0
         self.job = self.process = None
         self.pipes = {}
@@ -115,6 +117,15 @@ class _NativeResources:
         self._assets_verified = False
         self._verification_stack = None
         self._verified_target = None
+        self.prepared_startup = bool(prepared_startup)
+        self._prepared_at = None
+        self._preparation_started_at = None
+        self._start_committed_at = None
+        self._resumed_at = None
+        self._started_received_at = None
+        self._verification_timeout = None
+        self._prepared_continue = threading.Event()
+        self.startup_ready_deadline = float('inf')
         self.start_domain_lock = threading.RLock()
 
     def start(self, command, cwd, environment, validate, *, timeout=3600):
@@ -124,15 +135,87 @@ class _NativeResources:
             self._started = True
             self._command, self._cwd, self._environment = tuple(command), cwd, dict(environment)
             self._validate = validate
-            self._deadline = time.monotonic()+min(3600,max(0,timeout))
-            self._verification_deadline = min(self._deadline,time.monotonic()+10)
+            self._preparation_started_at = time.monotonic()
+            self._deadline = self._preparation_started_at+min(3600,max(0,timeout))
+            self._verification_deadline = min(self._deadline,self.startup_ready_deadline,
+                                              self._preparation_started_at+(300 if self.prepared_startup else 10))
             self._input = b""
             self._resume_ready = False
             self._resumed = False
             with _live_lock:
                 _live[self.generation] = self
         # The slot remains owned on Thread.start return loss. Never retry start.
+        self._thread_start_invoked = True
         self._thread.start()
+
+    def conclusively_unsubmitted(self):
+        with self._lock:
+            return (not self._thread_start_invoked and self.job is None and self.process is None
+                    and not self.pipes and not self.thread_handle.value)
+
+    def discard_unsubmitted(self):
+        if not self.conclusively_unsubmitted():raise IsolationError('native submission may exist')
+        with _live_lock:
+            if _live.get(self.generation) is self:_live.pop(self.generation)
+
+    def startup_metrics(self):
+        with self._lock:
+            def duration(start,end):return None if start is None or end is None else max(0,end-start)
+            return dict(asset_prepare_seconds=duration(self._preparation_started_at,self._prepared_at),
+                        prepared_hold_seconds=duration(self._prepared_at,self._start_committed_at),
+                        prepared_start_seconds=duration(self._start_committed_at,self._started_received_at),
+                        resume_seconds=duration(self._start_committed_at,self._resumed_at))
+
+    def start_delivery_current(self):
+        with self._lock:
+            source_current=self._real_launch is None or self._real_launch.admitted()
+            return (not self._stop.is_set() and self._resumed
+                    and source_current and time.monotonic()<self._verification_deadline)
+
+    def accept_started_delivery(self):
+        with self._lock:
+            if not self.start_delivery_current():return False
+            received=time.monotonic()
+            if received>=self._verification_deadline:return False
+            if self._started_received_at is None:self._started_received_at=received
+            return True
+
+    def commit_prepared_start(self, started_at, authorize):
+        """Same live slot, one continuation; the GUI performs no physical I/O."""
+        with self.start_domain_lock, self._lock:
+            now=time.monotonic()
+            if (not self.prepared_startup or self._prepared_at is None
+                    or self._start_committed_at is not None or self._stop.is_set()
+                    or self._verification_cancelled()
+                    or type(started_at) not in (int,float) or not math.isfinite(started_at)
+                    or started_at<self._prepared_at or started_at>now or now >= min(self._prepared_at+5,started_at+10,
+                                                   self._deadline,self.startup_ready_deadline)):
+                return False
+            allowed=authorize()
+            cancelled=self._verification_cancelled()
+            if not allowed or cancelled:return False
+            if (not self._target_current()
+                    or time.monotonic()>=min(self._prepared_at+5,started_at+10,self._deadline,self.startup_ready_deadline)):
+                self.stop()
+                return False
+            self._start_committed_at=started_at
+            self._verification_deadline=min(started_at+10,self._deadline,self.startup_ready_deadline)
+            self._prepared_continue.set()
+            return True
+
+    def _continue_prepared(self, recheck):
+        with self._lock:
+            if self._verification_cancelled():raise IsolationError('asset preparation expired')
+            completed_at=time.monotonic()
+            if completed_at>=self._verification_deadline:raise IsolationError('asset preparation expired')
+            self._prepared_at=completed_at
+            self._verification_deadline=min(self._prepared_at+5,self._deadline,self.startup_ready_deadline)
+            self._append('prepared')
+        while not self._prepared_continue.wait(.005):
+            if self._verification_cancelled():raise IsolationError('prepared hold expired')
+        if self._verification_cancelled():raise IsolationError('prepared start cancelled')
+        if recheck is not None:recheck()  # Same creator, still inside the original ExitStack.
+        if self._verification_cancelled():raise IsolationError('prepared recheck expired')
 
     def write(self, data):
         with self.start_domain_lock, self._lock:
@@ -153,8 +236,21 @@ class _NativeResources:
                     and launch.admitted())
 
     def _verification_cancelled(self):
-        return (self._stop.is_set() or time.monotonic()>=self._verification_deadline
-                or self._real_launch is not None and not self._real_launch.admitted())
+        source_current=self._real_launch is None or self._real_launch.admitted()
+        stopped=self._stop.is_set()
+        expired=time.monotonic()>=min(self._verification_deadline,getattr(self,'_deadline',float('inf')),self.startup_ready_deadline)
+        if self.prepared_startup and source_current and not stopped and expired:
+            with self._lock:
+                if self._verification_timeout is None:
+                    self._verification_timeout=('asset_prepare_timeout' if self._prepared_at is None else
+                                                'prepared_hold_timeout' if self._start_committed_at is None else
+                                                'process_start_timeout')
+        return not source_current or stopped or expired
+
+    def _target_current(self):
+        valid=self._validate(self._command,self._cwd,self._environment)
+        cancelled=self._verification_cancelled()  # Also classify an expired false verdict.
+        return valid and not cancelled
 
     def _verification_scope(self):
         # Same creator thread and owner slot; no additional executor/observer.
@@ -290,11 +386,12 @@ class _NativeResources:
             pipe = self.pipes[name] = Pipe(k, name)
             pipe.prepare()
         self.process = _DiagnosticProcess(k)
-        if not self._validate(self._command, self._cwd, self._environment) or self._verification_cancelled():
+        if not self._target_current():
             raise IsolationError("native launch no longer admitted")
         try:
             self.process.start(self._command, self._cwd, self._environment,
-                               stdio_handles=tuple(self.pipes[n].child for n in ("stdin", "stdout", "stderr")))
+                               stdio_handles=tuple(self.pipes[n].child for n in ("stdin", "stdout", "stderr")),
+                               before_create=self._target_current)
         finally:
             self._created = self.process._child_created
         for pipe in self.pipes.values():
@@ -324,22 +421,28 @@ class _NativeResources:
             if not self._resume_ready or self._resumed or self._stop.is_set():
                 return
             if time.monotonic()>=self._verification_deadline:
-                self._fail('start_timeout')
+                self._fail('process_start_timeout' if self.prepared_startup else 'start_timeout')
                 return
-            if not self._validate(self._command, self._cwd, self._environment):
-                self._fail("resume_denied")
+            if not self._target_current():
+                self._fail(self._verification_timeout or "resume_denied")
                 return
-            if not authorize():
-                self._fail("resume_denied")
+            allowed=authorize()
+            cancelled=self._verification_cancelled()
+            if not allowed or cancelled:
+                self._fail(self._verification_timeout or "resume_denied")
                 return
             # Authority callbacks can synchronously stop/revoke or consume wall
             # time. A lock does not freeze either clock or source permission.
-            if self._verification_cancelled() or not self._validate(self._command,self._cwd,self._environment):
-                self._fail('resume_denied_after_authorize')
+            if not self._target_current():
+                self._fail(self._verification_timeout or 'resume_denied_after_authorize')
                 return
             if self.job.kernel.ResumeThread(self.process.info.thread) != 1:
                 raise IsolationError("native resume unknown")
             self._resumed = True
+            self._resumed_at = time.monotonic()
+            if self._resumed_at>=self._verification_deadline:
+                self._fail('process_start_timeout' if self.prepared_startup else 'start_timeout_after_resume')
+                return
             self._append("resumed")
 
     def _receive(self, name, data):
@@ -493,15 +596,16 @@ class _NativeResources:
             capture_release(k)
             self._ensure_thread_witness()
             self._verification_stack = ExitStack()
-            self._verification_stack.enter_context(self._verification_scope())
+            recheck=self._verification_stack.enter_context(self._verification_scope())
             if self._verification_cancelled():raise IsolationError('verification cancelled')
             with self._lock:
                 self._assets_verified=True
                 if self._real_launch is not None:
                     self._verified_target=(self.generation,id(self._real_launch),self._real_launch.plan_bytes)
+            if self.prepared_startup:self._continue_prepared(recheck)
             self._start_native()
         except Exception as error:
-            self._fail("start", error=error)
+            self._fail(self._verification_timeout or "start", error=error)
         deadline = self._deadline
         published = False
         while not self._owner_cleaned or not published or self._snapshot.acknowledged != self._snapshot.sequence or not self._witness_known:

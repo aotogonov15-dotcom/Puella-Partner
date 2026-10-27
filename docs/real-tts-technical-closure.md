@@ -18,6 +18,9 @@ Stop／起動期限／現在sourceを照合する。そのcallbackの`admitted()
 全行のschema／role／path／rights／transition／scratch制約まで毎回検証していた。
 以前の候補では、これだけで12回／10.017秒となった。
 
+以下は既存cold契約の記録である。別途採用された[二段階起動契約](real-tts-prepared-startup.md)の
+準備済み起動10秒と区別し、この過去の判断・測定結果は変更しない。
+
 起動10秒はcreator開始時の既存期限で、全file／pin JSON／祖先・launch directoryの物理検証、
 CreateProcess、GUIからのResumeを含む。TtsService側のstart timerも維持する。
 静的検証やhashを期限外へ移して成功扱いにする変更は行わない。

@@ -114,7 +114,7 @@ class _DiagnosticProcess:
     def pid(self):
         return self.info.pid or None
 
-    def start(self, args, cwd, environment, *, stdio_handles=None):
+    def start(self, args, cwd, environment, *, stdio_handles=None, before_create=None):
         import msvcrt
         startup = _StartupEx()
         startup.info.cb = ctypes.sizeof(startup)
@@ -140,6 +140,8 @@ class _DiagnosticProcess:
         env = ctypes.create_unicode_buffer('\0'.join(f'{k}={v}' for k, v in sorted(environment.items())) + '\0\0')
         # SUSPENDED + DEBUG_PROCESS + NO_WINDOW + UNICODE_ENVIRONMENT + EXTENDED_STARTUPINFO.
         # No Python tuple/local handoff between OS creation and owner registration.
+        if before_create is not None and not before_create():
+            raise IsolationError('diagnostic creation no longer admitted')
         if not self.kernel.CreateProcessW(str(args[0]), command, None, None, True,
                 0x4 | 0x1 | 0x08000000 | 0x400 | 0x80000, env, str(cwd),
                 ctypes.byref(startup), ctypes.byref(self.info)):

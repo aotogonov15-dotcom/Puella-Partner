@@ -277,6 +277,18 @@ def test_windows_fake_gui_whole_coordinator(qapp,tmp_path,monkeypatch,case):
             raise RuntimeError(PRIVATE)
         monkeypatch.setattr(_NativeResources,'_configure_job',partial)
     held=[False]
+    preparing=__import__('threading').Event()
+    if case=='close_preparing':
+        original_scope=_NativeResources._verification_scope
+        @contextmanager
+        def preparing_scope(resource):
+            with original_scope(resource) as check:
+                preparing.set()
+                while not resource._stop.wait(.005):
+                    if resource._verification_cancelled():break
+                raise IsolationError('synthetic close during preparation')
+                yield check
+        monkeypatch.setattr(_NativeResources,'_verification_scope',preparing_scope)
     if case=='unknown':
         original=_NativeResources.poll_return
         def unknown(self):
@@ -300,6 +312,11 @@ def test_windows_fake_gui_whole_coordinator(qapp,tmp_path,monkeypatch,case):
                     held[0]=False
                 def tick():
                     if close.is_closing:return
+                    if case=='close_preparing' and preparing.is_set():
+                        observations.append('close_owned_preparation')
+                        stage[0]='closing';window.close()
+                        assert not window.product_composition.tts.is_quiescent()
+                        return
                     if stage[0]=='startup' and startup.settings is not None and startup._start_result is not None:
                         if startup.page=='title':startup.title_screen.enter.click()
                         stage[0]='selecting'
@@ -339,6 +356,7 @@ def test_windows_fake_gui_whole_coordinator(qapp,tmp_path,monkeypatch,case):
     assert gui['process_tree_returned'] and gui['pipes_returned'] and gui['thread_returned']
     if case=='success':assert gui['saved'] and gui['displayed']
     if case=='unknown':assert 'unknown_blocked_before_release' in observations
+    if case=='close_preparing':assert 'close_owned_preparation' in observations
     if case=='late_poll_error':assert gui['poll_unknown']
     if case in {'late_exit','late_primary','late_cleanup'}:assert gui['native_failed']
     if case in {'oom','timeout','partial'}:assert gui['close_requests']==1

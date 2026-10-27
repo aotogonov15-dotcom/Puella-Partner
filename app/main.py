@@ -168,6 +168,7 @@ def _build_application(app, character_profile, *, persistence_store, chat_servic
         session_options["legacy_project_root"] = legacy_project_root
     session_manager = construct(CharacterSessionManager, tts_service,
         **session_options, parent=app, role="sessions")
+    session_manager.session_event.connect(lambda _event:window.show_tts_startup_status(session_manager.startup_status()))
     activation_orchestrator = construct(CharacterActivationOrchestrator,
         window.activation_coordinator,
         session_manager,

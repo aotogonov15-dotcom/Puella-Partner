@@ -86,6 +86,11 @@ Stage B既定のproduct/Sony拒否は維持する。実pin・許諾・参照権�
 決定的activation/reseal recipe、既存native creator内の資産保持とlive witness、generation専用scratchを接続する。
 GUIでの同期file検証を除き、現在source/期限照合と全物理帰還を維持する。実sourceは閉鎖のままである。
 
+[準備済みleaseの二段階起動](real-tts-prepared-startup.md)は採用済みの別契約であり、
+同じcreatorの資産準備300秒、短い自動継続5秒、準備済み起動10秒、総Session READY1,200秒を定義する。
+既存cold 10秒達成とは扱わず、全pin・子独立検証・物理帰還・source認可を維持する。
+合成WindowsホストのNative/Qt/Fake統合は確認済み。実資産・GPU・TTS・実Mediaは未検証・未認可である。
+
 [実TTS初回の承認準備評価](real-tts-first-trial-readiness.md)は、Sony重みと参照音声の権利、
 実環境・完全pin・操作上限・一括承認案を分けて扱う。技術のOffline VERIFIEDを権利上の許可へ変換せず、
 権利/実環境の未確認が残る現在は実試験NOT READYとする。

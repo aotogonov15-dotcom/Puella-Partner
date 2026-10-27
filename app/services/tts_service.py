@@ -8,6 +8,8 @@ import ntpath
 import os
 import re
 import sys
+import time
+import math
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -92,16 +94,23 @@ class TtsFakeWorkerLaunch:
         return cls("native_contract_tests")
 
     @classmethod
+    def prepared_native_contract_tests(cls) -> TtsFakeWorkerLaunch:
+        return cls("prepared_native_contract_tests")
+
+    @classmethod
     def isolated_smoke(cls, root: Path, environment: Mapping[str, str]) -> TtsFakeWorkerLaunch:
         return cls("isolated_smoke", root.resolve(), tuple(sorted(environment.items())))
 
     def tts_options(self) -> dict[str, Any]:
-        if self.kind == "native_contract_tests" and self.root is None and self.environment is None:
+        if self.kind in {"native_contract_tests","prepared_native_contract_tests"} and self.root is None and self.environment is None:
             from app.services.tts_native_transport import native_fake_options
             python, arguments, cwd, environment = native_fake_options()
-            return dict(tts_root=cwd, python_executable=python, worker_arguments=arguments,
+            options = dict(tts_root=cwd, python_executable=python, worker_arguments=arguments,
                         worker_cwd=cwd, worker_environment=environment,
                         fake_worker_launch=self, native_transport=True)
+            if self.kind=='prepared_native_contract_tests':
+                options.update(start_timeout_ms=10000,preload_timeout_ms=600000,generation_timeout_ms=600000)
+            return options
         if self.kind == "contract_tests" and self.root is None and self.environment is None:
             source = PROJECT_ROOT / "tests" / "fixtures" / "fake_tts_worker.py"
             cwd = PROJECT_ROOT
@@ -248,8 +257,13 @@ class ActivationOwnedTtsRequestContext:
     character_session_id: str | None = None
     voice_authority: ExactVoiceStartAuthority | None = None
     chat_request: object | None = field(default=None, repr=False)
+    initialization_deadline: float | None = None
 
     def __post_init__(self) -> None:
+        if self.initialization_deadline is not None and (
+                type(self.initialization_deadline) not in (int,float)
+                or not math.isfinite(self.initialization_deadline)):
+            raise ValueError('finite initialization deadline required')
         if self.chat_request is not None:
             from app.services.activation_owned_chat import ActivationOwnedChatRequest
             if (type(self.chat_request) is not ActivationOwnedChatRequest
@@ -278,6 +292,7 @@ class ActivationOwnedTtsRequestContext:
         *,
         operation_id: str,
         character_session_id: str | None = None,
+        initialization_deadline: float | None = None,
     ) -> ActivationOwnedTtsRequestContext:
         activation_id = getattr(activation, "activation_id", None)
         admission = getattr(activation, "admission", None)
@@ -290,6 +305,7 @@ class ActivationOwnedTtsRequestContext:
             admission,
             operation_id,
             character_session_id,
+            initialization_deadline=initialization_deadline,
         )
 
     @classmethod
@@ -320,12 +336,15 @@ class ActivationOwnedTtsRequestContext:
 
     @property
     def is_open(self) -> bool:
-        return self.conversation_current() and self.admission.is_open and (
+        return self.initialization_current() and self.conversation_current() and self.admission.is_open and (
             self.voice_authority is None or self.voice_authority.is_open
-        ) and self.conversation_current()
+        ) and self.conversation_current() and self.initialization_current()
+
+    def initialization_current(self) -> bool:
+        return self.initialization_deadline is None or time.monotonic()<self.initialization_deadline
 
     def try_commit(self, boundary: str) -> bool:
-        if not self.conversation_current():
+        if not self.conversation_current() or not self.initialization_current():
             return False
         if self.voice_authority is not None:
             committed = self.voice_authority.try_commit_start(
@@ -335,7 +354,7 @@ class ActivationOwnedTtsRequestContext:
         else:
             committed = self.admission.try_commit_start(
                 self.activation_id, f"{self.operation_id}:{boundary}")
-        return committed and self.conversation_current()
+        return committed and self.conversation_current() and self.initialization_current()
 
     def conversation_current(self) -> bool:
         """Pure monotonic veto carried to queued TTS start; grants no authority."""
@@ -945,6 +964,7 @@ class _WorkerGenerationRecord:
     diagnostic_prefix: int = 0
     active_request: _QueuedRequest | None = None
     startup_request: _QueuedRequest | None = None
+    request_deadline: tuple[str,float] | None = None
     readiness_state: TtsPreloadState = TtsPreloadState.NOT_STARTED
     readiness_request_id: str | None = None
     protocol_version: int | None = None
@@ -1076,6 +1096,7 @@ class TtsService(QObject):
     worker_diagnostic = Signal(object)
     shutdown_finished = Signal()
     quiescence_changed = Signal()
+    startup_progress = Signal(object,str)
 
     def __init__(
         self,
@@ -1131,12 +1152,17 @@ class TtsService(QObject):
         self._native_transport = native_transport
         self._native_generation_sequence = None
         self._real_worker_launch = real_worker_launch
+        self._prepared_startup = bool(type(fake_worker_launch) is TtsFakeWorkerLaunch
+                                      and fake_worker_launch.kind=='prepared_native_contract_tests')
+        if real_worker_launch is not None:
+            from app.smoke.tts_real_entry import RealTtsLaunch
+            self._prepared_startup = type(real_worker_launch) is RealTtsLaunch and real_worker_launch.prepared_startup
         self._real_phase_orders: dict[str, int] = {}
         if native_transport:
             from app.services.tts_native_transport import NativeTtsProcess
             if process is not None:
                 raise ValueError("native process injection is not supported")
-            self._process = NativeTtsProcess(self, real_launch=real_worker_launch)
+            self._process = NativeTtsProcess(self, real_launch=real_worker_launch,prepared_startup=self._prepared_startup)
         else:
             self._process = process or QProcess(self)
         self._external_process = process is not None or native_transport
@@ -1606,6 +1632,9 @@ class TtsService(QObject):
             ):
                 return False
             expected = recipe.tts_options()
+            expected_prepared = (recipe.prepared_startup if self._real_worker_launch is not None
+                                 else recipe.kind=='prepared_native_contract_tests')
+            if self._prepared_startup != expected_prepared:return False
             if self._native_transport != bool(expected.get("native_transport", False)):
                 return False
             if not (
@@ -1630,6 +1659,12 @@ class TtsService(QObject):
             return False
 
     def _admit_worker_request(self, request: _QueuedRequest) -> bool:
+        if self._prepared_startup and isinstance(request,_QueuedPreloadRequest):
+            context=request.activation_context
+            if context is None or context.initialization_deadline is None or not context.initialization_current():
+                self._emit_failure(request,WORKER_ADMISSION_CODE,WORKER_ADMISSION_MESSAGE,
+                                   stage='worker_admission',reason='prepared_session_deadline_required')
+                return False
         if self._real_worker_launch is not None:
             if not self._worker_launch_admitted() or not self._real_request_matches(request):
                 self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
@@ -2452,6 +2487,7 @@ class TtsService(QObject):
         ):
             return False
         context = request.activation_context
+        if context is not None and not context.initialization_current():return False
         # Exact voice readiness may invoke a bound predicate. Evaluate it
         # outside the shared gate, then commit against AppClose below.
         if context is not None and not context.try_commit(boundary):
@@ -2462,11 +2498,12 @@ class TtsService(QObject):
                 or request.acceptance_order == 0
                 or request.terminal_kind is not None
                 or (context is not None and not context.conversation_current())
+                or (context is not None and not context.initialization_current())
             ):
                 return False
             if self._real_worker_launch is not None and not self._real_request_matches(request):
                 return False
-            if boundary in {"process-start", "native-resume", "wire-send"} and not self._worker_launch_admitted(
+            if boundary in {"process-start", "prepared-start", "native-resume", "wire-send"} and not self._worker_launch_admitted(
                 self._process if boundary != "wire-send" else None
             ):
                 return False
@@ -2474,6 +2511,7 @@ class TtsService(QObject):
                 not self._accepts_new_requests
                 or request.terminal_kind is not None
                 or (context is not None and not context.admission.is_open)
+                or (context is not None and not context.initialization_current())
             ):
                 return False
             if context is None:
@@ -3966,7 +4004,16 @@ class TtsService(QObject):
         if not self._admit_worker_dispatch(process):
             self._finalize_denied_worker_start(worker)
             return
-        worker.start_timer.start(self._start_timeout_ms)
+        if not self._prepared_startup:
+            worker.start_timer.start(self._start_timeout_ms)
+        else:
+            context=startup_request.activation_context
+            deadline=None if context is None else context.initialization_deadline
+            if deadline is None or not 0 < deadline-time.monotonic() <= 1200:
+                self._finalize_denied_worker_start(worker)
+                self._cancel_revoked_requests()
+                return
+            process.startup_ready_deadline=deadline
         # The successful exact-authority check records this worker's committed
         # start handoff before a reentrant observer can retire the generation.
         if not self._try_commit_request_start(startup_request, "process-start"):
@@ -3986,6 +4033,8 @@ class TtsService(QObject):
             worker.start_handoff_in_flight = False
             self._resolve_committed_start_handoff(worker)
         self._emit_preload_worker_materialized(worker)
+        if self._prepared_startup and self._worker_callback_may_mutate(worker):
+            self.startup_progress.emit(worker.generation,'asset_preparing')
 
     def _resolve_committed_start_handoff(self, worker: _WorkerGenerationRecord) -> None:
         """Re-drive this generation's pending stop after the start call returns."""
@@ -4022,6 +4071,9 @@ class TtsService(QObject):
 
         if not self._matches_worker_identity(worker) or worker.authoritatively_finalized:
             return
+        if self._native_transport and worker.process.resources is not None:
+            worker.process.terminate()
+            return  # The same slot must publish exact physical return first.
         if worker.process_start_committed:
             raise RuntimeError("committed worker cannot be finalized as denied")
         owner = worker.lifecycle_owner
@@ -4051,6 +4103,7 @@ class TtsService(QObject):
         process = worker.process
         if self._native_transport:
             process.resumeRequested.connect(lambda owned=worker: self._resume_native_worker(owned))
+            process.preparedRequested.connect(lambda owned=worker: self._continue_prepared_worker(owned))
         process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         process.started.connect(
             lambda owned_worker=worker: self._on_process_started(owned_worker)
@@ -4074,6 +4127,46 @@ class TtsService(QObject):
                 error,
             )
         )
+
+    def _continue_prepared_worker(self, worker: _WorkerGenerationRecord) -> None:
+        if worker.process.resources is not None and worker.process.resources._start_committed_at is not None:
+            return  # Duplicate notification is not a new clock or authority.
+        if (not self._worker_callback_may_mutate(worker) or worker.lifecycle is not _WorkerLifecycle.STARTING
+                or worker.start_timer.isActive()):
+            worker.process.close_start_gate()
+            return
+        started_at=time.monotonic()
+        worker.start_timer.start(self._start_timeout_ms)
+        def authorize():
+            return (self._worker_callback_may_mutate(worker)
+                    and self._try_commit_request_start(worker.startup_request,'prepared-start')
+                    and self._worker_callback_may_mutate(worker)
+                    and worker.lifecycle is _WorkerLifecycle.STARTING)
+        if not worker.process.commit_prepared_start(started_at,authorize):
+            worker.process.close_start_gate()
+            return
+        self.startup_progress.emit(worker.generation,'prepared_starting')
+
+    @property
+    def prepared_startup(self):
+        return self._prepared_startup
+
+    def initialization_deadline(self):
+        now=time.monotonic()
+        remaining=1200 if self._real_worker_launch is None else min(1200,self._real_worker_launch.remaining_seconds())
+        if remaining <= 0:raise ValueError('initialization window expired')
+        return now+remaining
+
+    def initialization_source_current(self):
+        if self._real_worker_launch is None:return True
+        from app.smoke.tts_real_entry import RealTtsLaunch
+        return type(self._real_worker_launch) is RealTtsLaunch and self._real_worker_launch.admitted()
+
+    def startup_metrics(self, generation):
+        worker=self._current_worker
+        if (not self._prepared_startup or worker is None or worker.generation!=generation
+                or worker.process.resources is None):return None
+        return worker.process.resources.startup_metrics()
 
     def _resume_native_worker(self, worker: _WorkerGenerationRecord) -> None:
         # Evaluate current authority in the same owner frame immediately before
@@ -4723,6 +4816,9 @@ class TtsService(QObject):
             or worker.lifecycle is not _WorkerLifecycle.STARTING
         ):
             return
+        if self._prepared_startup and not worker.process.resources.accept_started_delivery():
+            self._on_start_timeout(worker)
+            return
         if worker.start_timer is not None:
             worker.start_timer.stop()
         worker.lifecycle = _WorkerLifecycle.RUNNING
@@ -4962,11 +5058,20 @@ class TtsService(QObject):
             self._dispatch_next()
             return
 
+        if self._prepared_startup:
+            deadline=time.monotonic()+timeout_ms/1000
+            context_deadline=None if request.activation_context is None else request.activation_context.initialization_deadline
+            if context_deadline is not None:deadline=min(deadline,context_deadline)
+            worker.request_deadline=(request.request_id,deadline)
         if worker.process.write(encoded) < 0:
             self._protocol_failure("TTS workerへrequestを書き込めませんでした。")
             return
         if worker.request_timer is not None:
+            if self._prepared_startup:
+                timeout_ms=max(1,int((worker.request_deadline[1]-time.monotonic())*1000))
             worker.request_timer.start(timeout_ms)
+        if self._prepared_startup and isinstance(request,_QueuedPreloadRequest):
+            self.startup_progress.emit(worker.generation,'base_preload_started')
 
     def _read_stdout(self, worker: _WorkerGenerationRecord) -> None:
         if not self._worker_callback_may_mutate(worker):
@@ -5049,6 +5154,9 @@ class TtsService(QObject):
             return False
         if response_id != request.request_id:
             self._protocol_failure("TTS workerのresponse IDが一致しません。")
+            return False
+        if self._prepared_request_expired(request):
+            self._on_generation_timeout(worker)
             return False
 
         if isinstance(request, _QueuedPrepareVoiceRequest) and request.retired:
@@ -6233,8 +6341,17 @@ class TtsService(QObject):
                     self._source_generation += 1
                     if gate is not None:
                         gate.revoke_realization()
+            if self._prepared_startup:
+                primary=worker.process.resources.observe()[0].primary_failure
+                if primary in {'asset_prepare_timeout','prepared_hold_timeout','process_start_timeout'}:
+                    self._fail_and_force_stop(primary,'音声の準備または起動が制限時間を超えました。')
             return
         if error == QProcess.ProcessError.FailedToStart:
+            if (self._native_transport and worker.process.resources is not None):
+                # A private creator/lease may exist without an OS child. Only
+                # transport's exact post-return finished can settle that slot.
+                worker.process.terminate()
+                return
             if worker.start_timer is not None:
                 worker.start_timer.stop()
             code = "process_start_failed"
@@ -7180,9 +7297,17 @@ class TtsService(QObject):
             request.notification_state = _NotificationState.EMITTED
             self._settle_request(request)
 
-    @staticmethod
-    def _claim_terminal(request: _QueuedRequest, kind: str) -> bool:
+    def _prepared_request_expired(self, request):
+        worker=self._current_worker
+        return (self._prepared_startup and worker is not None and worker.request_deadline is not None
+                and worker.request_deadline[0]==request.request_id
+                and time.monotonic()>=worker.request_deadline[1])
+
+    def _claim_terminal(self, request: _QueuedRequest, kind: str) -> bool:
         if request.terminal_kind is not None:
+            return False
+        if kind=='succeeded' and self._prepared_request_expired(request):
+            self._on_generation_timeout(self._current_worker)
             return False
         request.terminal_kind = kind
         request.lifecycle = _RequestLifecycle.TERMINAL

@@ -95,6 +95,13 @@ class RealTtsLaunch:
         expires=self._facts.end
         return max(0,(expires-datetime.now(timezone.utc)).total_seconds())
 
+    @property
+    def prepared_startup(self):
+        try:
+            plan=json.loads(self.plan_bytes)
+            return type(plan) is dict and plan.get('version')==5 and plan.get('startup_contract')=='prepared-lease-v1'
+        except Exception:return False
+
     def verification_scope(self, cancelled):
         """Entered only on the existing native creator thread, never the GUI."""
         from contextlib import contextmanager
@@ -104,11 +111,19 @@ class RealTtsLaunch:
             from app.smoke.tts_entry_assets import retain_inventory, asset_inventory
             from app.smoke.tts_entry_policy import retain_scratch
             plan=json.loads(self.plan_bytes)
-            with retain_inventory(plan,cancelled=cancelled,require_active=True):
+            with retain_inventory(plan,cancelled=cancelled,require_active=True) as retained:
                 asset_inventory(plan,cancelled=cancelled)
                 with retain_scratch(plan):
                     if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
-                    yield
+                    def recheck():
+                        if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
+                        retained()
+                        asset_inventory(plan,cancelled=cancelled)
+                        from app.smoke.tts_entry_policy import scratch_roots
+                        if any(list(p.iterdir()) for p in scratch_roots(plan)):
+                            raise ValueError('fresh empty scratch required before start')
+                        if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
+                    yield recheck
         return held()
 
 
@@ -123,11 +138,15 @@ def _validate_plan(plan, *, now, verify_files):
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
               "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
-    if type(plan) is not dict or type(plan.get('version')) is not int or plan['version'] not in (3,4):
+    if type(plan) is not dict or type(plan.get('version')) is not int or plan['version'] not in (3,4,5):
         raise ValueError("real TTS candidate schema mismatch")
-    personal=plan['version']==4
-    if set(plan)!=(fields|{'personal_local'} if personal else fields):
+    personal=plan['version'] in (4,5)
+    prepared=plan['version']==5
+    expected_fields=fields | ({'personal_local'} if personal else set()) | ({'startup_contract'} if prepared else set())
+    if set(plan)!=expected_fields:
         raise ValueError("real TTS candidate schema mismatch")
+    if prepared and plan['startup_contract'] != 'prepared-lease-v1':
+        raise ValueError('prepared startup contract mismatch')
     scope='real-tts-first'
     if personal:
         from app.smoke.tts_personal_contract import SCOPE
@@ -170,6 +189,8 @@ def _validate_plan(plan, *, now, verify_files):
         raise ValueError('dedicated cache layout mismatch')
     for key in ('SystemRoot','WINDIR'):lexical_path(env[key],min_parts=2)
     expected_timeouts={"start":10000,"preload":600000,"claim":600000,"prepare":600000,"generate":600000,"shutdown":2000,"kill":1000,"cleanup":10000,"drain":2000}
+    if prepared:
+        expected_timeouts.update(asset_prepare=300000,prepared_hold=5000,session_ready=1200000)
     if plan["timeouts"] != expected_timeouts or any(type(v) is not int for v in plan['timeouts'].values()): raise ValueError("candidate timeouts mismatch")
     if type(plan["voice"]) is not dict or set(plan["voice"]) != {"reference","settings","lora"} or plan["voice"]["lora"] is not None:
         raise ValueError("candidate voice mismatch")

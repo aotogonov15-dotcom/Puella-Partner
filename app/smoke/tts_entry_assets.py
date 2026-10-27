@@ -121,8 +121,8 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
     launch_dirs.extend(Path(p) for p in plan['environment']['PATH'].split(os.pathsep))
     os_dirs={Path(plan['environment'][k]) for k in ('SystemRoot','WINDIR')}
     with retain_items(items, pin_bytes, directories=launch_dirs, os_dirs=os_dirs,
-                      cancelled=cancelled, require_active=require_active):
-        yield
+                      cancelled=cancelled, require_active=require_active) as recheck:
+        yield recheck
 
 
 @contextmanager
@@ -184,9 +184,25 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
             if _snapshot(handle, file, path) != before:
                 raise ValueError('asset changed during retention')
             retained.append((handle, file, path, before))
+        import threading
+        creator = threading.get_ident()
+        active = True
+        def recheck():
+            # Borrowed evidence only: no handle ownership transfer or reopen.
+            if not active or threading.get_ident() != creator:
+                raise ValueError('retained scope is not current on its creator')
+            for handle, file, path, before in retained:
+                if cancelled():raise ValueError('verification cancelled')
+                if _snapshot(handle, file, path) != before:
+                    raise ValueError('retained asset identity changed')
+            for handle, path, before in directories:
+                if cancelled():raise ValueError('verification cancelled')
+                if _facts(_kernel32, handle, path) != before:
+                    raise ValueError('retained ancestor identity changed')
         try:
-            yield
+            yield recheck
         finally:
+            active = False
             for handle, file, path, before in retained:
                 if _snapshot(handle, file, path) != before:
                     raise ValueError('retained asset identity changed')

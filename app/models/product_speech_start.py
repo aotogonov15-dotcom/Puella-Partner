@@ -218,6 +218,7 @@ class ProductSpeechStartGate:
                 or session.worker_generation != binding.worker_generation
                 or session.runtime_generation != binding.runtime_generation
                 or session.state.value not in {"initializing", "active"}
+                or not session.initialization_current()
                 or (
                     session.state.value == "active"
                     and session.neutral_binding != binding
@@ -230,7 +231,8 @@ class ProductSpeechStartGate:
                 if not open_admission:
                     return None
                 if session.state.value == "initializing":
-                    session.activate(binding)
+                    try:session.activate(binding)
+                    except RuntimeError:return None
                 self._revision += 1
                 publication = ReadinessPublication(
                     attempt,

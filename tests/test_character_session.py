@@ -119,6 +119,12 @@ def test_failed_and_closed_sessions_cannot_revive(tmp_path: Path) -> None:
 
 
 class FakeTtsService(QObject):
+    def initialization_source_current(self):
+        return True  # No real source or execution permission in this test double.
+
+    def startup_metrics(self, generation):
+        return None
+
     preload_succeeded = Signal(object)
     preload_failed = Signal(object)
     preload_cancelled = Signal(object)
