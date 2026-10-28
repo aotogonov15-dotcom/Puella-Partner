@@ -98,6 +98,12 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
     def audit(event, args):
         if event == "import" and denied(str(args[0])):
             raise GuardRefusal("import", "import", "module", module=args[0], source="audit")
+        if event == 'import' and product_policy is not None and args[1] is not None:
+            # CPython extension loads expose the resolved filename here, but
+            # need not emit a Python open event. Do not infer coverage from
+            # import names, search-root membership or a suffix allowlist.
+            if not product_policy.allows_native(args[1]):
+                raise GuardRefusal('import','file_boundary','file',source='audit')
         if event == "open" and not isinstance(args[0], int):
             if null_token is not None and type(args[0]) is str and args[0] == null_token:
                 if (args[1] is None or type(args[1]) is str) and type(args[2]) is int and (args[1], args[2]) in null_opens:
@@ -131,9 +137,12 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
               or event in {"subprocess.Popen", "os.system", "os.startfile", "os.posix_spawn"}):
             category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"
             raise GuardRefusal(category, "external_effect", "external", source="audit")
-        elif event=='ctypes.dlopen' and product_policy is not None and args[0] is not None:
-            if product_policy.in_scratch(Path(os.path.abspath(os.fsdecode(args[0])))):
+        elif event=='ctypes.dlopen' and product_policy is not None:
+            if not product_policy.allows_native(args[0]):
                 raise GuardRefusal('open','file_boundary','file',source='audit')
+        elif event=='os.add_dll_directory' and product_policy is not None:
+            if not product_policy.allows_dll_directory(args[0]):
+                raise GuardRefusal('open','directory_boundary','directory',source='audit')
     sys.addaudithook(audit)
     if real:
         mask_openai_availability()

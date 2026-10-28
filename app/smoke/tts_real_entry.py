@@ -199,6 +199,9 @@ def _validate_plan(plan, *, now, verify_files):
     files=plan["files"]
     if type(files) is not list or not files: raise ValueError("candidate file pins missing")
     roles=set(); seen=set()
+    # One immutable expected byte string per physical scan. Each file still
+    # receives its own real check; no hash/identity/custody result is cached.
+    pin_bytes = canonical(plan) if verify_files else None
     for item in files:
         if type(item) is not dict or set(item)!={"role","path","size","sha256","kind"}: raise ValueError("candidate file pin malformed")
         path=lexical_path(item['path'])
@@ -215,7 +218,7 @@ def _validate_plan(plan, *, now, verify_files):
             from app.smoke.stage_b_dependencies import dependency_path
             dependency_path(path)
             from app.smoke.tts_entry_assets import check_item
-            check_item(path,item,canonical(plan))
+            check_item(path,item,pin_bytes)
     if not {"interpreter","entry","source","dependency","dll","base","codec","tokenizer","sony","reference","notice"} <= roles:
         raise ValueError("candidate dependency closure incomplete")
     for role,target in (('interpreter',plan['interpreter']),('entry',plan['entry']),('reference',plan['voice']['reference'])):

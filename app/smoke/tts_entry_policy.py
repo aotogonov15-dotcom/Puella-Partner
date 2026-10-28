@@ -65,6 +65,15 @@ def retain_scratch(plan, *, policy=None):
 class ProductReadPolicy:
     plan_bytes: bytes
     _scratch_ready: bool = field(default=False,init=False,compare=False)
+    _inputs: frozenset = field(init=False,repr=False,compare=False)
+    _dll_roots: frozenset = field(init=False,repr=False,compare=False)
+
+    def __post_init__(self):
+        if type(self.plan_bytes) is not bytes:
+            raise ValueError('immutable plan bytes required')
+        plan = self.plan
+        object.__setattr__(self, '_inputs', frozenset(Path(p['path']) for p in plan['files']))
+        object.__setattr__(self, '_dll_roots', frozenset(Path(p['path']).parent for p in plan['files'] if p.get('role') == 'dll'))
 
     def authorized(self):
         from app.smoke.tts_real_entry import RealTtsLaunch
@@ -75,7 +84,26 @@ class ProductReadPolicy:
         return json.loads(self.plan_bytes)
 
     def allows_read(self, path):
-        return Path(path) in {Path(self.plan['pin']),*(Path(p['path']) for p in self.plan['files'])} or self.scratch_access(path,body=True)
+        return Path(path) in self._inputs or Path(path) == Path(self.plan['pin']) or self.scratch_access(path,body=True)
+
+    def allows_native(self, value):
+        """Exact pinned filename only; no ambient DLL search or scratch code.
+
+        This checks the Python audit boundary, not native transitive loads or
+        PE validity. Existing retained pin/identity checks remain independent.
+        """
+        from app.smoke.tts_source_pin import lexical_path
+        try:
+            return value is not None and lexical_path(value) in self._inputs
+        except (TypeError, ValueError):
+            return False
+
+    def allows_dll_directory(self, value):
+        from app.smoke.tts_source_pin import lexical_path
+        try:
+            return lexical_path(value) in self._dll_roots
+        except (TypeError, ValueError):
+            return False
 
     def in_scratch(self,path):
         return any(Path(path)==p or Path(path).is_relative_to(p) for p in scratch_roots(self.plan))

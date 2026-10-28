@@ -106,6 +106,10 @@ fresh準備、本人確認後のT0、外部sourceレビューcheckpoint、Qt/App
 起動境界の補強では、別fresh private Launchでrecipeを保持し、第三者import前からprocess終了まで
 CRT／Win32標準出力を保護する。親／子の宣言依存集合と充填pinを照合し、実閉包の完全性は適用前レビューを要する。
 
+[First-05依存閉包評価](real-tts-dependency-completeness.md)は、限定実行経路の探索先台帳と
+全file censusをpin照合から区別する。Python guardの未pin native load拒否を補強したが、
+native動的依存・metadata／plugin探索の完全性は未証明であり、実TTSはNO-GOを維持する。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
