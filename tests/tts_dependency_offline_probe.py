@@ -161,6 +161,17 @@ def generate(x=prepare_default()):
                 with self.subTest(value=value), self.assertRaises(GuardRefusal):
                     audit('ctypes.dlopen', (value,))
 
+        def test_direct_loader_symbols_and_environment_mutation_are_refused(self):
+            policy, *_ = self.policy()
+            audit = self.hooks(policy)
+            for event in ('ctypes.dlsym', 'ctypes.dlsym/handle'):
+                for symbol in ('LoadLibraryW','LoadLibraryExW','GetProcAddress','LdrLoadDll',17):
+                    with self.subTest(event=event,symbol=symbol), self.assertRaises(GuardRefusal):
+                        audit(event, (None,symbol))
+                audit(event, (None,'ReadFile'))  # Existing custody primitive unchanged.
+            for event in ('os.putenv','os.unsetenv'):
+                with self.subTest(event=event), self.assertRaises(GuardRefusal): audit(event, ('PATH','synthetic'))
+
         def test_unlisted_extension_origin_is_refused(self):
             policy, native, *_ = self.policy()
             with self.assertRaises(GuardRefusal):
@@ -222,6 +233,11 @@ def generate(x=prepare_default()):
             hooks[0]('ctypes.dlopen', ('synthetic-unlisted.dll',))
             hooks[0]('import', ('synthetic', str(native.with_name('foreign.pyd')), None, None, None))
             hooks[0]('os.add_dll_directory', (str(native.parent/'unlisted'),))
+            for event in ('ctypes.dlsym','ctypes.dlsym/handle'):
+                hooks[0](event,(None,'LoadLibraryW'))
+                hooks[0](event,(None,17))
+            hooks[0]('os.putenv',('PATH','synthetic'))
+            hooks[0]('os.unsetenv',('PATH',))
 
         def test_full_plan_bytes_are_reused_but_every_file_is_rechecked(self):
             from dataclasses import replace
@@ -255,7 +271,11 @@ def generate(x=prepare_default()):
 
     try:
         with (root/'unittest.log').open('x', encoding='utf-8') as log:
-            result = unittest.TextTestRunner(stream=log, verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests))
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests)
+            if len(sys.argv) == 2:
+                from test_tts_runtime_dependencies import RuntimeDependencyTests
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RuntimeDependencyTests))
+            result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
     finally:
         guard.record('finished', violations=len(guard.violations))
     report = dict(tests=result.testsRun, failures=len(result.failures), errors=len(result.errors),

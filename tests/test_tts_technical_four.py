@@ -23,6 +23,12 @@ from app.services.tts_service import TtsFakeWorkerLaunch
 
 
 def active_fixture(tmp_path,monkeypatch):
+    from app.smoke import tts_runtime_dependencies
+    # This fixture exercises source/custody/lease ownership with synthetic
+    # non-PE placeholders. It does not certify a runtime ledger. The separate
+    # runtime dependency suite exercises the mandatory inspector and rejection.
+    monkeypatch.setattr(tts_runtime_dependencies,'worker_runtime_inspector',
+                        lambda plan,**kwargs:lambda read_at:None)
     plan=candidate(tmp_path)
     source=Path(next(p['path'] for p in plan['files'] if p['kind']=='seal'))
     sealed=source.read_bytes()

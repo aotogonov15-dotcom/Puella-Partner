@@ -220,3 +220,23 @@ def test_custody_scope_encloses_worker_and_dependency_teardown(tmp_path,monkeypa
     monkeypatch.setattr(os,'add_dll_directory',dll)
     with adapter.dependency_scope(p):events.append('worker-loop')
     assert events==['held','dll-open','worker-loop','dll-close','released']
+
+
+def test_windows_retained_pe_inspection_borrows_same_handle_and_expires(tmp_path):
+    """Requires a separately approved Native host run; never loads this image."""
+    from test_tts_runtime_dependencies import pe_image
+    from app.smoke.tts_runtime_dependencies import inspect_pe
+    from app.smoke.tts_entry_assets import retain_items
+    path=tmp_path/'synthetic.dll';data=pe_image('unresolved.dll');path.write_bytes(data)
+    item=dict(path=str(path),role='dll',kind='raw',size=len(data),sha256=hashlib.sha256(data).hexdigest())
+    borrowed=[]
+    def inspect(read):
+        borrowed.append(read)
+        facts=inspect_pe(lambda offset,size:read(path,offset,size),len(data))
+        assert facts.edges==( ('import','unresolved.dll'), )
+    with retain_items([item],inspect=inspect) as recheck:
+        recheck()
+        with pytest.raises(OSError):path.write_bytes(b'changed')
+        with pytest.raises(ValueError):borrowed[0](path,0,2)
+    with pytest.raises(ValueError):borrowed[0](path,0,2)
+    path.write_bytes(data)  # Same owner returned custody; no retained HANDLE.

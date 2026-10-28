@@ -140,6 +140,19 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
         elif event=='ctypes.dlopen' and product_policy is not None:
             if not product_policy.allows_native(args[0]):
                 raise GuardRefusal('open','file_boundary','file',source='audit')
+        elif event in {'ctypes.dlsym', 'ctypes.dlsym/handle'} and product_policy is not None:
+            # Resolving an exact pinned library must not become permission to
+            # invoke a second ambient loader through ctypes. Already-cached
+            # pointers/native extension syscalls remain separate review gates.
+            symbol = args[1]
+            blocked = {'loadlibrarya', 'loadlibraryw', 'loadlibraryexa', 'loadlibraryexw',
+                       'loadpackagedlibrary', 'getprocaddress', 'ldrloaddll', 'ldrgetprocedureaddress',
+                       'setdlldirectorya', 'setdlldirectoryw', 'adddlldirectory', 'removedlldirectory',
+                       'setdefaultdlldirectories'}
+            if type(symbol) is not str or symbol.lower() in blocked:
+                raise GuardRefusal('open','file_boundary','file',source='audit')
+        elif event in {'os.putenv', 'os.unsetenv'} and product_policy is not None:
+            raise GuardRefusal('open','file_boundary','file',source='audit')
         elif event=='os.add_dll_directory' and product_policy is not None:
             if not product_policy.allows_dll_directory(args[0]):
                 raise GuardRefusal('open','directory_boundary','directory',source='audit')

@@ -94,7 +94,7 @@ def check_item(path, item, pin_bytes, *, file=None, cancelled=lambda:False, requ
 
 
 @contextmanager
-def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
+def retain_inventory(plan, *, cancelled=lambda:False, require_active=False, inspect=None):
     """Existing native pin primitives, held through worker/dependency teardown.
 
     Actual calls require the sealed production entry. Synthetic Windows tests
@@ -121,13 +121,13 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False):
     launch_dirs.extend(Path(p) for p in plan['environment']['PATH'].split(os.pathsep))
     os_dirs={Path(plan['environment'][k]) for k in ('SystemRoot','WINDIR')}
     with retain_items(items, pin_bytes, directories=launch_dirs, os_dirs=os_dirs,
-                      cancelled=cancelled, require_active=require_active) as recheck:
+                      cancelled=cancelled, require_active=require_active, inspect=inspect) as recheck:
         yield recheck
 
 
 @contextmanager
 def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
-                 cancelled=lambda:False, require_active=False, on_unknown=None):
+                 cancelled=lambda:False, require_active=False, on_unknown=None, inspect=None):
     """Same native custody primitive for parent inputs, without child DLL paths.
 
     This is a read lease, never launch authority. The caller frame retains every
@@ -187,6 +187,25 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
         import threading
         creator = threading.get_ident()
         active = True
+        inspecting = False
+        by_path = {path: (handle, file, before) for handle, file, path, before in retained}
+        def read_at(path, offset, size):
+            # Only this synchronous inspection may borrow the already hashed
+            # HANDLE. Not usable after callback, on another thread or generation.
+            if not active or not inspecting or threading.get_ident() != creator:
+                raise ValueError('retained inspection is not current on its creator')
+            if cancelled():raise ValueError('verification cancelled')
+            path = lexical_path(path)
+            handle, file, before = by_path[path]
+            if (type(offset) is not int or type(size) is not int or offset < 0
+                    or not 0 <= size <= 32 * 1024 * 1024 or offset + size > before[2]):
+                raise ValueError('retained inspection range refused')
+            if _snapshot(handle, file, path) != before:
+                raise ValueError('retained asset identity changed')
+            data = file.read_at(offset, size)
+            if len(data) != size or _snapshot(handle, file, path) != before:
+                raise ValueError('retained inspection changed/short read')
+            return data
         def recheck():
             # Borrowed evidence only: no handle ownership transfer or reopen.
             if not active or threading.get_ident() != creator:
@@ -200,6 +219,13 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
                 if _facts(_kernel32, handle, path) != before:
                     raise ValueError('retained ancestor identity changed')
         try:
+            if inspect is not None:
+                inspecting = True
+                try:
+                    inspect(read_at)
+                finally:
+                    inspecting = False
+                recheck()
             yield recheck
         finally:
             active = False

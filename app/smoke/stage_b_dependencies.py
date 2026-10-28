@@ -65,6 +65,39 @@ class _NativeReader:
             remaining -= received.value
         return b''.join(blocks)
 
+    def read_at(self, offset, size):
+        """Borrow the same HANDLE/cursor for bounded inspection, then restore it."""
+        from app.services.fresh_private_directory import _hold_reported
+        if (type(offset) is not int or offset < 0 or type(size) is not int
+                or not 0 <= size <= 32 * 1024 * 1024):
+            raise ValueError('bounded native inspection required')
+        if self.cancelled():
+            raise IsolationError('verification cancelled')
+        seek = self.kernel.SetFilePointerEx
+        seek.argtypes = [w.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), w.DWORD]
+        seek.restype = w.BOOL
+        position = ctypes.c_longlong()
+        try:
+            current = seek(self.handle, 0, ctypes.byref(position), 1)
+        except BaseException:
+            _hold_reported(self.on_unknown, 'file_cursor_unknown')
+            raise
+        if not current:
+            raise IsolationError('native dependency cursor unknown')
+        try:
+            if not seek(self.handle, offset, None, 0):
+                raise IsolationError('native dependency seek failed')
+            return self.read(size)
+        finally:
+            # An indeterminate restore cannot escape this exact owner frame.
+            try:
+                restored = seek(self.handle, position.value, None, 0)
+            except BaseException:
+                _hold_reported(self.on_unknown, 'file_cursor_unknown')
+                raise
+            if not restored:
+                _hold_reported(self.on_unknown, 'file_cursor_unknown')
+
 
 @contextmanager
 def _retained(path, buffer, *, cancelled=lambda: False, on_unknown=None):

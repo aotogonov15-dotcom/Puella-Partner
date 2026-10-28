@@ -111,7 +111,9 @@ class RealTtsLaunch:
             from app.smoke.tts_entry_assets import retain_inventory, asset_inventory
             from app.smoke.tts_entry_policy import retain_scratch
             plan=json.loads(self.plan_bytes)
-            with retain_inventory(plan,cancelled=cancelled,require_active=True) as retained:
+            from app.smoke.tts_runtime_dependencies import worker_runtime_inspector
+            with retain_inventory(plan,cancelled=cancelled,require_active=True,
+                                  inspect=worker_runtime_inspector(plan)) as retained:
                 asset_inventory(plan,cancelled=cancelled)
                 with retain_scratch(plan):
                     if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
@@ -349,10 +351,12 @@ class _EntryBindings:
             self._check(plan)
             import sys,os
             from app.smoke.tts_entry_assets import retain_inventory
+            from app.smoke.tts_runtime_dependencies import worker_runtime_inspector
             before=list(sys.path)
             with ExitStack() as stack:
                 try:
-                    stack.enter_context(retain_inventory(plan,require_active=True))
+                    stack.enter_context(retain_inventory(plan,require_active=True,
+                        inspect=worker_runtime_inspector(plan,accept=self._policy.bind_runtime)))
                     from app.smoke.tts_entry_assets import asset_inventory
                     asset_inventory(plan)
                     from app.smoke.tts_entry_policy import retain_scratch
@@ -361,7 +365,9 @@ class _EntryBindings:
                         stack.enter_context(os.add_dll_directory(path))
                     sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
                     yield
-                finally:sys.path[:]=before
+                finally:
+                    self._policy.unbind_runtime()
+                    sys.path[:]=before
         return scope()
     def import_module(self,name):
         self._check()

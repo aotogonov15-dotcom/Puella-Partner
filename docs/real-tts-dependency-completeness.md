@@ -2,6 +2,8 @@
 
 Status: **実TTSはNO-GOを維持**。Offline補強と証拠作成補助の実装。
 本書は試験認可、完成manifest、実環境での完全性証明ではない。
+[後続の限定runtime台帳・DLL解決統合](real-tts-runtime-dependencies.md)は基準6685ca0からの補強を記録する。
+本書の当時の検証・未実施・UNKNOWNは後続PASSで上書きしない。
 [二段階起動](real-tts-prepared-startup.md)と[Coordinator](real-tts-first02-coordinator.md)を適用する。
 
 ## 原因と今回の到達点

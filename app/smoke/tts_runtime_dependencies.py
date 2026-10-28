@@ -1,0 +1,317 @@
+"""Pinned, reviewed runtime evidence; never a new launch authority.
+
+PE facts are derived from borrowed retained readers, without loading code. The
+ledger accounts for every syntactic site, not a computed Python call graph.
+Human source review, OS loader facts and real ABI evidence remain indispensable.
+"""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import struct
+
+
+MAX_LEDGER = 32 * 1024 * 1024
+MAX_SOURCE = 4 * 1024 * 1024
+MAX_PE_TOTAL_READS = 250000
+MAX_PE_TOTAL_BYTES = 128 * 1024 * 1024
+RUNTIME_ROLES = frozenset({'interpreter', 'entry', 'source', 'dependency', 'dll'})
+SEARCH_KINDS = frozenset({'module', 'data', 'metadata', 'plugin', 'dll'})
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _name(value):
+    _require(type(value) is str and re.fullmatch(r'[A-Za-z0-9_+.-]+\.dll', value, re.I)
+             and '..' not in value, 'plain DLL basename required')
+    return value.lower()
+
+
+@dataclass(frozen=True)
+class PeEvidence:
+    edges: tuple  # (import / delay / forwarder, lowercase DLL basename)
+    symbols: tuple  # imported names/ordinals; not a dynamic-call proof
+
+
+def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
+    """Bounded PE32+ AMD64 parser. Unsupported/ambiguous images fail closed.
+
+    read_at borrows the caller's reader; it owns no file/HANDLE. No LoadLibrary,
+    subprocess, package import, recursive filesystem discovery or DLL execution.
+    """
+    _require(type(max_reads) is int and 0 < max_reads <= 100000 and
+             type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
+    remaining = [max_reads, max_bytes]
+    def read(offset, count):
+        _require(type(offset) is int and type(count) is int and
+                 0 <= offset <= size and 0 <= count <= 1024 * 1024 and offset + count <= size,
+                 'PE range refused')
+        remaining[0] -= 1
+        remaining[1] -= count
+        _require(remaining[0] >= 0 and remaining[1] >= 0, 'PE total work budget exceeded')
+        data = read_at(offset, count)
+        _require(type(data) is bytes and len(data) == count, 'PE short read')
+        return data
+
+    _require(read(0, 2) == b'MZ', 'PE DOS header missing')
+    pe = struct.unpack('<I', read(60, 4))[0]
+    _require(64 <= pe <= 1024 * 1024 and read(pe, 4) == b'PE\0\0', 'PE signature refused')
+    machine, count, _, _, _, optional, _ = struct.unpack('<HHIIIHH', read(pe + 4, 20))
+    _require(machine == 0x8664 and 0 < count <= 96 and 240 <= optional <= 4096,
+             'PE AMD64 optional header required')
+    header = read(pe + 24, optional)
+    _require(struct.unpack_from('<H', header)[0] == 0x20b, 'PE32+ required')
+    directories = struct.unpack_from('<I', header, 108)[0]
+    _require(14 <= directories <= 16 and 112 + directories * 8 <= len(header), 'PE directories refused')
+    header_size = struct.unpack_from('<I', header, 60)[0]
+    _require(pe + 24 + optional + count * 40 <= header_size <= size, 'PE headers refused')
+    sections = []
+    for index in range(count):
+        row = read(pe + 24 + optional + index * 40, 40)
+        virtual_size, rva, length, offset = struct.unpack_from('<IIII', row, 8)
+        extent = max(virtual_size, length)
+        _require(extent and rva >= header_size and (not length or offset >= header_size)
+                 and offset + length <= size,
+                 'PE section range refused')
+        _require(all(rva + extent <= a or a + b <= rva for a, b, _, _ in sections), 'PE RVA overlap')
+        _require(not length or all(not d or offset + length <= c or c + d <= offset
+                                  for _, _, c, d in sections), 'PE raw overlap')
+        sections.append((rva, extent, offset, length))
+
+    def mapped(rva, count):
+        matches = [(c + rva - a) for a, _, c, d in sections if a <= rva and rva + count <= a + d]
+        _require(len(matches) == 1, 'PE unmapped/ambiguous RVA')
+        return read(matches[0], count)
+
+    def string(rva, end=None):
+        spans = [a + d - rva for a, _, _, d in sections if a <= rva < a + d]
+        _require(len(spans) == 1, 'PE string RVA refused')
+        count = min(4096, spans[0], 4096 if end is None else end - rva)
+        _require(count > 0, 'PE string outside directory')
+        data = mapped(rva, count)
+        end_string = data.find(b'\0')
+        _require(end_string > 0, 'PE string unterminated/empty')
+        result = data[:end_string]
+        _require(all(32 < c < 127 for c in result), 'PE string refused')
+        return result.decode('ascii')
+
+    edges, symbols = set(), set()
+
+    def thunks(rva, dll):
+        _require(rva != 0, 'PE thunk missing')
+        for index in range(65536):
+            value = struct.unpack('<Q', mapped(rva + index * 8, 8))[0]
+            if not value:
+                return
+            name = '#' + str(value & 0xffff) if value & (1 << 63) else string(value + 2)
+            symbols.add(dll + '!' + name)
+        raise ValueError('PE thunk limit')
+
+    for slot, width, kind in ((1, 20, 'import'), (13, 32, 'delay')):
+        rva, length = struct.unpack_from('<II', header, 112 + slot * 8)
+        _require(bool(rva) == bool(length), 'PE directory incomplete')
+        if not rva:
+            continue
+        _require(width <= length <= 1024 * 1024, 'PE import directory limit')
+        terminated = False
+        for offset in range(0, length - width + 1, width):
+            row = mapped(rva + offset, width)
+            if not any(row):
+                terminated = True
+                break
+            values = struct.unpack('<' + 'I' * (width // 4), row)
+            if kind == 'delay':
+                _require(values[0] == 1, 'PE delay VA/unknown flags refused')
+                name_rva, thunk = values[1], values[4]
+            else:
+                name_rva, thunk = values[3], values[0] or values[4]
+            dll = _name(string(name_rva))
+            edges.add((kind, dll))
+            thunks(thunk, dll)
+        _require(terminated, 'PE import terminator missing')
+
+    rva, length = struct.unpack_from('<II', header, 112)
+    _require(bool(rva) == bool(length), 'PE export directory incomplete')
+    if rva:
+        _require(40 <= length <= 1024 * 1024, 'PE export directory limit')
+        row = mapped(rva, 40)
+        functions, address = struct.unpack_from('<I', row, 20)[0], struct.unpack_from('<I', row, 28)[0]
+        _require(functions <= 65536, 'PE export limit')
+        for index in range(functions):
+            target = struct.unpack('<I', mapped(address + index * 4, 4))[0]
+            if rva <= target < rva + length:
+                forwarder = string(target, rva + length)
+                _require('.' in forwarder, 'PE forwarder malformed')
+                module, symbol = forwarder.rsplit('.', 1)
+                _require(bool(symbol), 'PE forwarder symbol missing')
+                edges.add(('forwarder', _name(module if module.lower().endswith('.dll') else module + '.dll')))
+    return PeEvidence(tuple(sorted(edges)), tuple(sorted(symbols)))
+
+
+def worker_ledger_path(plan):
+    root = Path(plan['root'])
+    return root.with_name(root.name + '.worker-runtime.json')
+
+
+@dataclass(frozen=True)
+class RuntimeLedger:
+    native: frozenset
+    searches: frozenset
+    bindings: tuple
+    unknown: tuple
+    pe: tuple
+
+    def require_closed(self):
+        _require(not self.unknown, 'runtime dependency evidence UNKNOWN')
+        return self
+
+    def resolve_dll(self, name):
+        """Resolve to an exact pinned name, NEVER pass a bare name to a loader.
+
+        This does not itself load anything or override Windows transitive search.
+        Duplicate basenames are rejected during validation, not selected by order.
+        """
+        key = _name(name)
+        matches = [path for dll, path in self.bindings if dll == key]
+        _require(len(matches) == 1, 'undeclared DLL resolution')
+        return matches[0]
+
+
+def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None):
+    """Validate against the SAME held/hash-checked inventory, independently.
+
+    read_at(path, offset, count) must borrow this scope's retained handles.
+    Returns evidence, not source authority; callers must require_closed before
+    third-party import/start. OS/API-set and unresolved dynamic work stay UNKNOWN.
+    """
+    from app.smoke.tts_source_pin import lexical_path
+    from app.smoke.tts_dependency_audit import inspect_python
+    pins = {lexical_path(p['path']): p for p in items}
+    _require(len(pins) == len(items), 'duplicate runtime pin')
+    ledger_path = lexical_path(ledger_path)
+    item = pins.get(ledger_path)
+    _require(item is not None and item['kind'] == 'raw' and item['role'] == 'dependency'
+             and 0 < item['size'] <= MAX_LEDGER, 'pinned runtime ledger missing')
+    raw = read_at(ledger_path, 0, item['size'])
+    data = json.loads(raw)
+    _require(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode() == raw,
+             'canonical runtime ledger required')
+    _require(type(data) is dict and set(data) == {'version', 'scope', 'files', 'sites', 'searches', 'os', 'dynamic'}
+             and data['version'] == 'puella-runtime-ledger-v1' and data['scope'] == scope,
+             'runtime ledger contract mismatch')
+    for field in ('files', 'sites', 'searches', 'os', 'dynamic'):
+        _require(type(data[field]) is list, 'runtime ledger list required')
+    paths, native, python = set(), set(), set()
+    for record in data['files']:
+        _require(type(record) is dict and set(record) == {'path', 'kind', 'reason'} and
+                 type(record['reason']) is str and bool(record['reason'].strip()), 'file evidence required')
+        path = lexical_path(record['path'])
+        _require(path in pins and path != ledger_path and path not in paths, 'runtime file outside pins/duplicate')
+        expected = ('python' if path.suffix.lower() in {'.py', '.pyi'} else 'native'
+                    if path.suffix.lower() in {'.dll', '.pyd', '.exe'} or pins[path]['role'] in {'dll', 'interpreter'}
+                    else 'metadata' if any(p.endswith('.dist-info') for p in path.parts) else 'data')
+        _require(record['kind'] == expected, 'runtime file classification mismatch')
+        paths.add(path)
+        if expected == 'native': native.add(path)
+        if expected == 'python': python.add(path)
+    _require(bool(paths) and paths == set(pins) - {ledger_path}, 'runtime ledger file coverage mismatch')
+    searches = set()
+    for record in data['searches']:
+        _require(type(record) is dict and set(record) == {'path', 'kind', 'reason'} and
+                 record['kind'] in SEARCH_KINDS and type(record['reason']) is str and record['reason'].strip(),
+                 'search evidence required')
+        path = lexical_path(record['path'])
+        key = (record['kind'], path)
+        _require(key not in searches and any(path in p.parents for p in paths), 'search outside runtime pins/duplicate')
+        searches.add(key)
+    _require({p.parent for p in native} <= {p for k, p in searches if k == 'dll'}, 'native search root missing')
+    expected_sites = set()
+    for path in sorted(python):
+        _require(pins[path]['size'] <= MAX_SOURCE, 'source evidence size limit')
+        size = pins[path]['size']
+        if pins[path]['kind'] == 'seal':
+            from app.smoke.tts_source_pin import normalized_source
+            _require(type(pin_bytes) is bytes, 'source binding required')
+            # Existing check_item already verified the active literal on this
+            # exact held file. Inspect normalized source, not a truncated active
+            # source whose embedded canonical plan may be megabytes long.
+            active_size = size - len(b'None') + len(repr(pin_bytes).encode('ascii'))
+            source = normalized_source(read_at(path, 0, active_size), pin_bytes, require_active=True)
+        else:
+            source = read_at(path, 0, size)
+        facts = inspect_python(source)
+        # Deterministic occurrence within the source-hash-bound syntax ledger.
+        # Same-line same-name calls/imports MUST NOT collapse into one set row.
+        expected_sites.update((path, index, s.line, s.kind, s.target, s.deferred)
+                              for index, s in enumerate(facts.sites))
+    observed, unknown = set(), []
+    for record in data['sites']:
+        _require(type(record) is dict and set(record) == {'path', 'site', 'line', 'kind', 'target', 'deferred', 'phase',
+                  'state', 'requires', 'reason'}, 'source site evidence malformed')
+        path = lexical_path(record['path'])
+        _require(type(record['line']) is int and type(record['site']) is int and type(record['deferred']) is bool and
+                 record['state'] in {'reviewed', 'excluded', 'unknown'} and type(record['requires']) is list and
+                 all(type(record[k]) is str and record[k].strip() for k in ('phase', 'reason')), 'source site evidence required')
+        key = (path, record['site'], record['line'], record['kind'], record['target'], record['deferred'])
+        _require(key in expected_sites and key not in observed, 'unmatched/duplicate source site')
+        _require(all(lexical_path(p) in paths for p in record['requires']), 'site dependency outside runtime pins')
+        if record['state'] == 'unknown': unknown.append('source-site')
+        observed.add(key)
+    _require(observed == expected_sites, 'runtime source site coverage mismatch')
+    dynamic = set()
+    for record in data['dynamic']:
+        _require(type(record) is dict and set(record) == {'path', 'state', 'reason'} and
+                 record['state'] in {'reviewed', 'unknown'} and type(record['reason']) is str and record['reason'].strip(),
+                 'native dynamic review required')
+        path = lexical_path(record['path'])
+        _require(path in native and path not in dynamic, 'native dynamic review mismatch')
+        dynamic.add(path)
+        if record['state'] == 'unknown': unknown.append('native-dynamic')
+    _require(dynamic == native, 'native dynamic review missing')
+    bindings = {}
+    for path in native:
+        if path.suffix.lower() == '.dll':
+            name = _name(path.name)
+            _require(name not in bindings, 'ambiguous DLL basename')
+            bindings[name] = path
+    os_names = set()
+    for record in data['os']:
+        _require(type(record) is dict and set(record) == {'name', 'reason'} and
+                 type(record['reason']) is str and record['reason'].strip(), 'OS dependency evidence required')
+        name = _name(record['name'])
+        _require(name not in bindings and name not in os_names, 'ambiguous OS DLL')
+        os_names.add(name)
+        unknown.append('OS-loader')  # No synthetic/offline assertion can certify this host.
+    pe = []
+    remaining = [MAX_PE_TOTAL_READS, MAX_PE_TOTAL_BYTES]  # Aggregate, not per DLL.
+    def read_pe(path, offset, count):
+        remaining[0] -= 1
+        remaining[1] -= count
+        _require(remaining[0] >= 0 and remaining[1] >= 0, 'runtime PE total work budget exceeded')
+        return read_at(path, offset, count)
+    for path in sorted(native):
+        facts = inspect_pe(lambda offset, count: read_pe(path, offset, count), pins[path]['size'])
+        _require(all(name in bindings or name in os_names for _, name in facts.edges), 'unresolved PE dependency')
+        pe.append((path, facts))
+    if native:
+        # Windows can resolve transitive imports via already-loaded modules,
+        # API sets, KnownDLLs, SxS and search order. There is currently NO verified
+        # host-loader witness in this contract. JSON "reviewed" cannot supply it.
+        unknown.append('windows-loader-context')
+    return RuntimeLedger(frozenset(native), frozenset(searches), tuple(sorted(bindings.items())),
+                         tuple(sorted(unknown)), tuple(pe))
+
+
+def worker_runtime_inspector(plan, *, accept=lambda ledger: None):
+    """Use in BOTH creator preparation and child custody; no cross-process cache."""
+    items = [p for p in plan['files'] if p['role'] in RUNTIME_ROLES]
+    from app.smoke.tts_real_entry import canonical
+    pin_bytes = canonical(plan)
+    def inspect(read_at):
+        ledger = validate_runtime_ledger(items, worker_ledger_path(plan), read_at,
+                                        scope='worker', pin_bytes=pin_bytes).require_closed()
+        accept(ledger)
+    return inspect

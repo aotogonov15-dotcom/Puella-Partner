@@ -548,7 +548,12 @@ class NativeBindings:
                     site/'PySide6/QtCore.pyd', site/'PySide6/Qt6Core.dll'}
         if not required <= {Path(p['path']) for p in parent}:
             raise TrialStopped()
-        with retain_items(parent, on_unknown=lambda reason: self.publish('parent_custody_' + reason)):
+        from app.smoke.tts_runtime_dependencies import validate_runtime_ledger
+        def inspect(read_at):
+            validate_runtime_ledger(parent, Path(recipe['launch_directory'])/'parent-runtime.json',
+                                    read_at, scope='parent').require_closed()
+        with retain_items(parent, on_unknown=lambda reason: self.publish('parent_custody_' + reason),
+                          inspect=inspect):
             self.host()
             site = recipe['parent_site']
             before = list(sys.path)

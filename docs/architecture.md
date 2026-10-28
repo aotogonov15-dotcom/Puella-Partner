@@ -110,6 +110,10 @@ CRT／Win32標準出力を保護する。親／子の宣言依存集合と充填
 全file censusをpin照合から区別する。Python guardの未pin native load拒否を補強したが、
 native動的依存・metadata／plugin探索の完全性は未証明であり、実TTSはNO-GOを維持する。
 
+[限定runtime台帳とDLL解決契約](real-tts-runtime-dependencies.md)は、全構文siteとPE import／delay／
+forwarderの対応を既存親／creator／Workerの保持pinへ接続する。台帳欠落・宣言外・未解決を拒否し、
+Windows loader contextはnativeを含む限りUNKNOWNとして起動を閉じる。実runtime互換性は未実証である。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

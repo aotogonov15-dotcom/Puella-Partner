@@ -67,6 +67,8 @@ class ProductReadPolicy:
     _scratch_ready: bool = field(default=False,init=False,compare=False)
     _inputs: frozenset = field(init=False,repr=False,compare=False)
     _dll_roots: frozenset = field(init=False,repr=False,compare=False)
+    _runtime: object = field(default=None,init=False,repr=False,compare=False)
+    _runtime_required: bool = field(default=False,init=False,repr=False,compare=False)
 
     def __post_init__(self):
         if type(self.plan_bytes) is not bytes:
@@ -94,16 +96,38 @@ class ProductReadPolicy:
         """
         from app.smoke.tts_source_pin import lexical_path
         try:
-            return value is not None and lexical_path(value) in self._inputs
+            if self._runtime_required and self._runtime is None:
+                return False
+            path = lexical_path(value) if value is not None else None
+            return path in (self._runtime.native if self._runtime is not None else self._inputs)
         except (TypeError, ValueError):
             return False
 
     def allows_dll_directory(self, value):
         from app.smoke.tts_source_pin import lexical_path
         try:
-            return lexical_path(value) in self._dll_roots
+            if self._runtime_required and self._runtime is None:
+                return False
+            roots = ({p for k, p in self._runtime.searches if k == 'dll'}
+                     if self._runtime is not None else self._dll_roots)
+            return lexical_path(value) in roots
         except (TypeError, ValueError):
             return False
+
+    def bind_runtime(self, ledger):
+        # Derived evidence, not a replacement authority or cached lease. This
+        # object is used only while the child's independently held scope lives.
+        from app.smoke.tts_runtime_dependencies import RuntimeLedger
+        if type(ledger) is not RuntimeLedger or self._runtime is not None:
+            raise ValueError('runtime evidence already bound/invalid')
+        ledger.require_closed()
+        if not ledger.native <= self._inputs:
+            raise ValueError('runtime evidence outside pins')
+        object.__setattr__(self, '_runtime', ledger)
+        object.__setattr__(self, '_runtime_required', True)
+
+    def unbind_runtime(self):
+        object.__setattr__(self, '_runtime', None)
 
     def in_scratch(self,path):
         return any(Path(path)==p or Path(path).is_relative_to(p) for p in scratch_roots(self.plan))
@@ -130,6 +154,16 @@ class ProductReadPolicy:
         path = Path(path)
         plan = self.plan
         root = Path(plan['root'])
+        if self._runtime_required:
+            return (self._runtime is not None and (path == root
+                    or any(path == p for _, p in self._runtime.searches)
+                    # Exact fresh roots may be enumerated to establish empty
+                    # scratch while held; bodies still require _scratch_ready.
+                    or path in scratch_roots(plan)
+                    or self.in_scratch(path) and self._scratch_ready
+                    or any(p.get('role') not in {'interpreter','entry','source','dependency','dll'}
+                           and path in Path(p['path']).parents and path.is_relative_to(root)
+                           for p in plan['files'])))
         return (path == root or path.is_relative_to(root)
                 or any(path in Path(p['path']).parents for p in plan['files']))
 
