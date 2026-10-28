@@ -167,6 +167,7 @@ upstream commit出典UNKNOWN、旧18 sourceの到達網羅性UNKNOWNも維持す
 file／PE／構文siteごとに繰り返さない。GUI checkpointで台帳を再parseしない。
 First-05規模での新AST／PE保持検証の時間と300秒内達成は未測定であり、期限を拡大していない。
 
+以下はc3c3d24実装時点の未実施記録であり、後続V2実測とfixture補正は末尾へ追記する。
 実Windowsでの新read_at／SetFilePointerEx・既存保持scopeの統合、Qt／Fake／prepared leaseの新差分は**未実測**。
 `test_windows_retained_pe_inspection_borrows_same_handle_and_expires`を将来の限定host対象として追加したが、
 今回は実行していない。旧custody試験の合成active_fixtureは非PE placeholderを使うため、
@@ -198,3 +199,51 @@ Restricted既知条件を守り、verify_repo_state.ps1は読み取り、同等�
 | 実装 | app/smoke/tts_runtime_dependencies.py（新規）、stage_b_child.py、stage_b_dependencies.py、tts_entry_assets.py、tts_entry_policy.py、tts_real_entry.py、tts_first_trial_coordinator.py |
 | 回帰 | tests/test_tts_runtime_dependencies.py（新規）、tts_dependency_offline_probe.py、test_tts_entry_assets.py、test_tts_technical_four.py |
 | 文書 | docs/real-tts-runtime-dependencies.md（新規）、real-tts-dependency-completeness.md、architecture.md |
+
+## Windows Native V2とfixture補正（2026-10-29）
+
+本人がcommit `c3c3d24c53bee9047db5d2b35f995b0773076c0a`で承認済みV2を一度実行した。
+`outputs/rtl-host-01`は56件収集、40件実行＝39 PASS／1 FAIL、ERROR／SKIP 0、
+`-x`で16件未実行。旧31件と新same-HANDLE PE読取り1件も**この実行で**PASSしている。
+一方、56件全体のPASSではない。過去の31 PASS、Offline 40 PASSとは別の証拠である。
+
+29 preflightは期待exit、pytest hostは期待0に対しexit 1。
+全30 hostでphysical_return=true／job_active=0／host_error=false／observation_errors=0を確認した。
+原boundary記録を既存の純粋照合関数でメモリ上だけ再照合し、targetの4 Native Fake group・
+12 process記録（3 groupはexit 0、timeout groupは124）、ready=5／finished=4／children=4、
+native_without_finally=1／violations=0の整合を確認した。
+runnerがexit不一致で停止するため`verification.json`は未生成であり、後から生成していない。
+本人の通常PowerShellプロンプトへの帰還確認もある。失敗Evidenceは変更・再利用しない。
+
+失敗は`RuntimeDependencyTests.test_guard_refuses_undeclared_metadata_plugin_search_and_read`。
+Native bootstrapはSDK constructor遮断用に`prepare_offline()`でopenaiをpreloadする。
+新testがそのmoduleを分離せずproduct guardを設置し、既読込SDKの正しい拒否に到達した。
+metadata／plugin探索assertionは未到達だった。Offline probeはprepare_offlineを呼ばないため、
+このfixture前提差を見逃していた。Windows DLL互換性不具合と断定しない。
+
+補正は`tests/test_tts_runtime_dependencies.py`内に限定する。
+既存product_guardと同じMonkeyPatchのcontextで、openaiとopenai.*の保存済みkey／元objectを
+一時分離して復元する。sys.modules全体の差替えやopenai_extra等の広いprefix削除は行わない。
+sys.meta_pathはcopyへ設置し、元list objectと内容、find_spec、addaudithook、authorizedを復元する。
+元metadata／plugin assertionも同じcontext内に置く。製品guard／NativeTestGuard／SDK遮断は変更しない。
+
+- `outputs/rtl-fixture-red01`：合成SDK preload下で元targetを呼ぶ反例。41 test中1 error
+  （同じGuardRefusal）、0 guard violation。旧Native runnerの再実行ではない。
+- `outputs/rtl-fixture-p01`：43 PASS、0 failure／error／guard violation。
+- 実Astra／highの独立`outputs/rtl-fixture-ar01`も43 PASS、同じく異常0。
+  いずれも既存Offline runnerによる16 guard系＋27 runtime testで、Qt／Native Worker／実資産なし。
+- 新3回帰は、bootstrap相当の合成SDK preload下で元targetを完走しmodule／constructor／hookの
+  identityと類似名の保全を確認するもの、guardによる状態変更後のenter例外・body例外で復元するもの、
+  fixtureを使わない既読込SDKのOPENAI／guard_installation拒否を維持するものである。
+
+V2で未実行だった16件も今回Offlineでは実行済みだが、**Native環境での実行は未完了**。
+次回候補は本補正commitに対して同じ23 selector、59ケース（旧31＋same-HANDLE 1＋runtime 27）。
+新規path候補は`outputs/rtl-host-02`と`C:\onseiAi\PP-RtlHost-02`で、作成・実行は別途承認待ち。
+29 preflight＋pytestの30 host、--windows-gui -x、180秒／回収確認10秒、既存guard／SDDLを維持する。
+V2の枠・出力先を再利用せず、失敗・skip・TIMEOUT・UNKNOWNなら再試行せず保全する。
+Restricted対応のinline Git検査と非管理者token確認を維持し、新commitと新件数に結合した全文を使う。
+
+source sealはNone、所有権／prepared lease／schema 5の変更は0。
+実TTS NO-GO、windows-loader-context UNKNOWN、First-04／05のUNKNOWNと旧error 5は維持する。
+Main実効はgpt-6.1-sol／xhigh（推奨high、設定変更なし）、独立review実効はgpt-6-astra／high。
+本補正Task開始時の共有7-day Usageは20%。終了値とcommit SHAはTask報告に記録する。

@@ -18,6 +18,45 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
 
 
+def _sdk_modules():
+    return {name: module for name, module in tuple(sys.modules.items())
+            if name == 'openai' or name.startswith('openai.')}
+
+
+@contextmanager
+def _preloaded_sdk():
+    """Bootstrap-shaped module references, no SDK import/constructor/network."""
+    from pytest import MonkeyPatch
+    sdk, child, nested, neighbor = (types.ModuleType(name) for name in
+        ('openai', 'openai._fixture', 'openai._fixture.client', 'openai_extra'))
+    def blocked(*args, **kwargs):
+        raise RuntimeError('synthetic SDK blocked')
+    sdk.OpenAI = blocked
+    with MonkeyPatch.context() as monkeypatch:
+        for module in (sdk, child, nested, neighbor):
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+        yield sdk, neighbor
+
+
+@contextmanager
+def _captured_product_guard(root, policy):
+    """Reuse product_guard's scoped isolation; production refusal stays intact."""
+    import importlib.util
+    from pytest import MonkeyPatch
+    from app.smoke.stage_b_child import install_guard
+    from app.smoke.tts_entry_policy import ProductReadPolicy
+    hooks = []
+    with MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(sys, 'meta_path', list(sys.meta_path))
+        monkeypatch.setattr(sys, 'addaudithook', hooks.append)
+        monkeypatch.setattr(importlib.util, 'find_spec', importlib.util.find_spec)
+        for name in _sdk_modules():
+            monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setattr(ProductReadPolicy, 'authorized', lambda _: True)
+        install_guard(root, [root], real=True, product_policy=policy)
+        yield hooks[0]
+
+
 def pe_image(imported=None, delay=None, forwarder=None):
     image = bytearray(0x1200)
     image[:2] = b'MZ'
@@ -56,6 +95,92 @@ class RuntimeDependencyTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])/'runtime'/self._testMethodName
         self.directory.mkdir(parents=True)
+
+    def _guard_state(self):
+        import importlib.util
+        from app.smoke.tts_entry_policy import ProductReadPolicy
+        return dict(modules=_sdk_modules(), meta_path=sys.meta_path, meta_items=tuple(sys.meta_path),
+                    find_spec=importlib.util.find_spec, addaudithook=sys.addaudithook,
+                    authorized=ProductReadPolicy.authorized,
+                    neighbor=sys.modules['openai_extra'], constructor=sys.modules['openai'].OpenAI)
+
+    def _assert_guard_state(self, before):
+        import importlib.util
+        from app.smoke.tts_entry_policy import ProductReadPolicy
+        after = _sdk_modules()
+        self.assertEqual(set(after), set(before['modules']))
+        for name, module in before['modules'].items():
+            self.assertIs(after[name], module)
+        self.assertIs(sys.meta_path, before['meta_path'])
+        self.assertEqual(tuple(sys.meta_path), before['meta_items'])
+        self.assertIs(importlib.util.find_spec, before['find_spec'])
+        self.assertIs(sys.addaudithook, before['addaudithook'])
+        self.assertIs(ProductReadPolicy.authorized, before['authorized'])
+        self.assertIs(sys.modules['openai_extra'], before['neighbor'])
+        self.assertIs(sys.modules['openai'].OpenAI, before['constructor'])
+
+    def test_metadata_guard_fixture_restores_bootstrap_preload_and_hooks(self):
+        from app.smoke import stage_b_child
+        original = stage_b_child.install_guard
+        observations = []
+        with _preloaded_sdk() as (sdk, neighbor):
+            before = self._guard_state()
+            def observe(*args, **kwargs):
+                observations.append((_sdk_modules(), sys.modules['openai_extra']))
+                return original(*args, **kwargs)
+            with patch.object(stage_b_child, 'install_guard', observe):
+                self.test_guard_refuses_undeclared_metadata_plugin_search_and_read()
+            self.assertEqual(len(observations), 1)
+            self.assertEqual(observations[0][0], {})
+            self.assertIs(observations[0][1], neighbor)
+            self._assert_guard_state(before)
+            with self.assertRaisesRegex(RuntimeError, 'synthetic SDK blocked'):
+                sdk.OpenAI()
+
+    def test_product_guard_fixture_restores_enter_and_body_exceptions(self):
+        import importlib.util
+        from app.smoke import stage_b_child
+        from app.smoke.tts_entry_policy import ProductReadPolicy
+        original = stage_b_child.install_guard
+        policy = ProductReadPolicy(encoded(dict(root=str(self.directory),
+            pin=str(self.directory/'pin.json'), files=[])))
+        for phase in ('enter', 'body'):
+            with self.subTest(phase=phase), _preloaded_sdk():
+                before = self._guard_state()
+                installed = []
+                def install_then_fail(*args, **kwargs):
+                    original(*args, **kwargs)
+                    installed.append(True)
+                    self.assertEqual(_sdk_modules(), {})
+                    self.assertIsNot(sys.meta_path, before['meta_path'])
+                    self.assertEqual(len(sys.meta_path), len(before['meta_items']) + 1)
+                    self.assertIsNot(importlib.util.find_spec, before['find_spec'])
+                    if phase == 'enter':
+                        raise RuntimeError('synthetic fixture failure')
+                with patch.object(stage_b_child, 'install_guard', install_then_fail):
+                    with self.assertRaisesRegex(RuntimeError, 'synthetic fixture failure'):
+                        with _captured_product_guard(self.directory, policy):
+                            raise RuntimeError('synthetic fixture failure')
+                self.assertEqual(installed, [True])
+                self._assert_guard_state(before)
+
+    def test_product_guard_still_refuses_preloaded_sdk_without_fixture(self):
+        from app.smoke.stage_b_child import install_guard
+        from app.smoke.tts_entry_policy import ProductReadPolicy
+        from app.smoke.stage_b_diagnostics import GuardRefusal
+        policy = ProductReadPolicy(encoded(dict(root=str(self.directory),
+            pin=str(self.directory/'pin.json'), files=[])))
+        with _preloaded_sdk():
+            before = self._guard_state()
+            hooks = []
+            with patch.object(ProductReadPolicy, 'authorized', return_value=True), \
+                    patch.object(sys, 'addaudithook', hooks.append):
+                with self.assertRaises(GuardRefusal) as caught:
+                    install_guard(self.directory, [self.directory], real=True, product_policy=policy)
+            self.assertEqual(caught.exception.guard_source, 'guard_installation')
+            self.assertEqual(caught.exception.guard_denylist_id, 'OPENAI')
+            self.assertEqual(hooks, [])
+            self._assert_guard_state(before)
 
     def fixture(self, files):
         blobs = {self.directory/name: data for name, data in files.items()}
@@ -236,23 +361,17 @@ class RuntimeDependencyTests(unittest.TestCase):
 
     def test_guard_refuses_undeclared_metadata_plugin_search_and_read(self):
         from app.smoke.tts_entry_policy import ProductReadPolicy
-        from app.smoke.stage_b_child import install_guard
         from app.smoke.stage_b_diagnostics import GuardRefusal
-        import importlib.util
         _,blobs,_,validate=self.fixture({'pkg/main.py':b'','pkg-1.dist-info/entry_points.txt':b''})
         plan=dict(root=str(self.directory),pin=str(self.directory/'pin.json'),
                   files=[dict(path=str(p),role='dependency') for p in blobs])
         policy=ProductReadPolicy(encoded(plan));policy.bind_runtime(validate().require_closed())
-        hooks=[]
-        with patch.object(ProductReadPolicy,'authorized',return_value=True),patch.object(sys,'meta_path',list(sys.meta_path)), \
-                patch.object(sys,'addaudithook',hooks.append),patch.object(importlib.util,'find_spec',importlib.util.find_spec):
-            install_guard(self.directory,[self.directory],real=True,product_policy=policy)
-        audit=hooks[0]
-        audit('os.listdir',(str(self.directory/'pkg-1.dist-info'),))
-        for event,value in (('os.listdir','foreign.dist-info'),('os.scandir','plugins')):
-            with self.assertRaises(GuardRefusal):audit(event,(str(self.directory/value),))
-        with self.assertRaises(GuardRefusal):
-            audit('open',(str(self.directory/'foreign.dist-info/entry_points.txt'),'r',os.O_RDONLY))
+        with _captured_product_guard(self.directory, policy) as audit:
+            audit('os.listdir',(str(self.directory/'pkg-1.dist-info'),))
+            for event,value in (('os.listdir','foreign.dist-info'),('os.scandir','plugins')):
+                with self.assertRaises(GuardRefusal):audit(event,(str(self.directory/value),))
+            with self.assertRaises(GuardRefusal):
+                audit('open',(str(self.directory/'foreign.dist-info/entry_points.txt'),'r',os.O_RDONLY))
 
     @contextmanager
     def custody(self, *, inspect, changed=None, cancelled=lambda:False, read=None):
