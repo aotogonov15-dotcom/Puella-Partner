@@ -52,9 +52,14 @@ class _CreateInfo(ctypes.Structure):
                ("local", w.LPVOID), ("start", w.LPVOID), ("image", w.LPVOID), ("unicode", w.WORD)]
 
 
+class _LoadDllInfo(ctypes.Structure):
+    _fields_ = [("file", w.HANDLE), ("base", w.LPVOID), ("offset", w.DWORD),
+               ("size", w.DWORD), ("image", w.LPVOID), ("unicode", w.WORD)]
+
+
 class _DebugUnion(ctypes.Union):
     _fields_ = [("create", _CreateInfo), ("exception", _ExceptionInfo), ("file", w.HANDLE),
-                ("exit_code", w.DWORD)]
+                ("exit_code", w.DWORD), ("load", _LoadDllInfo), ("unload_base", w.LPVOID)]
 
 
 class _DebugEvent(ctypes.Structure):
@@ -189,13 +194,15 @@ class _DiagnosticProcess:
 
 
 class DiagnosticJob:
-    def __init__(self):
+    def __init__(self, *, image_observer=None):
         if os.name != "nt":
             raise IsolationError("Windows diagnostic Job required")
         self.handle = None
         self.records = {}
         self._event = None
         self._event_processed = False
+        self._image_observer = image_observer
+        self._image_observed = False
         self._continue_status = 0x00010002
         self._thread = threading.get_ident()
         self.verified = False
@@ -268,12 +275,20 @@ class DiagnosticJob:
         if self._event is None:
             self._event = _DebugEvent()
             self._event_processed = False
+            self._image_observed = False
             if not self.kernel.WaitForDebugEvent(ctypes.byref(self._event), timeout):
                 self._event = None
                 if ctypes.get_last_error() == 121:  # ERROR_SEM_TIMEOUT, no event.
                     return False
                 raise IsolationError("diagnostic event observation unknown")
         event = self._event
+        if (not self._image_observed and self._image_observer is not None
+                and event.code in (3, 6, 7)):
+            # Borrow only; the existing event owner still closes file HANDLEs.
+            # Latch BEFORE callback. On failure keep this event pending, so the
+            # caller can terminate before cleanup continues it. Never re-observe.
+            self._image_observed = True
+            self._image_observer(event)
         if not self._event_processed:
             if event.code == 3:  # CREATE_PROCESS_DEBUG_EVENT
                 record = self.records.setdefault(event.pid, _ProcessRecord(event.pid))

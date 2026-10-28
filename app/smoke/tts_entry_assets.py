@@ -127,7 +127,7 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False, insp
 
 @contextmanager
 def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
-                 cancelled=lambda:False, require_active=False, on_unknown=None, inspect=None):
+                 cancelled=lambda:False, require_active=False, on_unknown=None, inspect=None, snapshots=None):
     """Same native custody primitive for parent inputs, without child DLL paths.
 
     This is a read lease, never launch authority. The caller frame retains every
@@ -219,6 +219,11 @@ def retain_items(items, pin_bytes=b'', *, directories=(), os_dirs=(),
                 if _facts(_kernel32, handle, path) != before:
                     raise ValueError('retained ancestor identity changed')
         try:
+            if snapshots is not None:
+                # Immutable facts only, no HANDLE/callable/ownership export.
+                # Caller must remain in this SAME creator scope to use them.
+                snapshots(tuple((path, before) for _, _, path, before in retained))
+                recheck()
             if inspect is not None:
                 inspecting = True
                 try:

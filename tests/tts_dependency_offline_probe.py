@@ -277,6 +277,11 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--loader-only':
                 from test_tts_loader_evidence import LoaderEvidenceTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(LoaderEvidenceTests)
+            elif len(sys.argv) == 3 and sys.argv[2] == '--sqlite-observer-only':
+                from test_sqlite_observer_contract import SQLiteContractTests
+                from test_sqlite_loader_observer import SQLiteObserverTests
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(SQLiteContractTests)
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SQLiteObserverTests))
             else:
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests)
             if len(sys.argv) == 2:

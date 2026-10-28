@@ -6,6 +6,10 @@ AGENTS.md、2026-10-17開発運用方針(4)、architecture、ADR-0002／0006、
 [二段階起動](real-tts-prepared-startup.md)、[Coordinator](real-tts-first02-coordinator.md)、
 [依存台帳](real-tts-runtime-dependencies.md)を適用する。
 
+固定SQLite観測器の後続実装・未取得pin・次回承認条件は
+[Bounded SQLite Observer](real-tts-bounded-sqlite-observer.md)を参照する。
+以下の当時の未実装／未実測の記録を遡って成功へ変更しない。
+
 ## 実装・既存実測・不足の区分
 
 | 対象 | 現コード／既存証拠 | 残る証明と本変更の扱い |
