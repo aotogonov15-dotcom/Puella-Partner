@@ -1,0 +1,414 @@
+{
+  "version": 1,
+  "scope": "saved-synthetic-native-v3",
+  "run_commit": "59e958d89bdfd1459475571fb0d3c5f15934db21",
+  "branch": "codex/current-v2-bounded-real-llm-prep",
+  "wrapper_sha256": "2f2d2aaf0dadb290c6b79f1f0a42da690ab0a73d0c56e917056060ace3da46ab",
+  "selectors": [
+    "tests/test_tts_dependency_closure.py",
+    "tests/test_tts_entry_assets.py::test_product_profile_cannot_authorize_itself_or_change_stage_b_default",
+    "tests/test_tts_entry_assets.py::test_existing_guard_hooks_apply_distinct_diagnostic_and_product_profiles",
+    "tests/test_tts_entry_assets.py::test_windows_custody_denies_write_delete_and_parent_swap_until_scope_returns",
+    "tests/test_tts_entry_assets.py::test_partial_custody_failure_releases_only_this_scope",
+    "tests/test_tts_entry_assets.py::test_trial_asset_hardlink_is_refused_under_retained_handle",
+    "tests/test_tts_entry_assets.py::test_readonly_runtime_leaf_hardlink_remains_supported",
+    "tests/test_tts_technical_four.py::test_complete_pin_includes_bound_source_and_reversible_raw_diffs",
+    "tests/test_tts_technical_four.py::test_source_slot_recipe_and_actual_artefact_tampering_is_refused[slot]",
+    "tests/test_tts_technical_four.py::test_source_slot_recipe_and_actual_artefact_tampering_is_refused[outside]",
+    "tests/test_tts_technical_four.py::test_plan_file_is_exact_retained_input_without_self_hash[corrupt]",
+    "tests/test_tts_technical_four.py::test_guard_refuses_scratch_import_search_and_native_library",
+    "tests/test_tts_prepared_startup.py::test_live_retained_recheck_is_creator_scoped_and_not_restorable",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_session_keeps_creator_lease_through_return",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_stop_before_process_creation",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_gui_fake_speech_store_and_appclose[success]",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_gui_fake_speech_store_and_appclose[unknown]",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_gui_fake_speech_store_and_appclose[close_preparing]",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_gui_fake_speech_store_and_appclose[partial]",
+    "tests/test_tts_prepared_startup.py::test_prepared_native_denial_after_attributes_returns_auxiliary_once",
+    "tests/test_tts_native_integration.py::test_native_failure_timeout_and_protocol_close_without_restart[__timeout__]",
+    "tests/test_tts_entry_assets.py::test_windows_retained_pe_inspection_borrows_same_handle_and_expires",
+    "tests/test_tts_runtime_dependencies.py"
+  ],
+
+  "subtests": [
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_missing_transitive_delay_and_forwarder_dependency_refused"
+      ],
+      "parameters": {
+        "arguments": {
+          "imported": "foreign.dll"
+        }
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_missing_transitive_delay_and_forwarder_dependency_refused"
+      ],
+      "parameters": {
+        "arguments": {
+          "delay": "foreign.dll"
+        }
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_missing_transitive_delay_and_forwarder_dependency_refused"
+      ],
+      "parameters": {
+        "arguments": {
+          "forwarder": "foreign.Func"
+        }
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 0
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 132
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 152
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 780
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 276
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_pe_invalid_architecture_ranges_and_terminators_refused"
+      ],
+      "parameters": {
+        "offset": 412
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_product_guard_fixture_restores_enter_and_body_exceptions"
+      ],
+      "parameters": {
+        "phase": "enter"
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_product_guard_fixture_restores_enter_and_body_exceptions"
+      ],
+      "parameters": {
+        "phase": "body"
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_transitive_graph_and_cycles_are_finite_but_not_host_proof"
+      ],
+      "parameters": {
+        "name": "foreign.dll"
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_transitive_graph_and_cycles_are_finite_but_not_host_proof"
+      ],
+      "parameters": {
+        "name": "../b.dll"
+      }
+    },
+    {
+      "case_id": [
+        "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+        "test_transitive_graph_and_cycles_are_finite_but_not_host_proof"
+      ],
+      "parameters": {
+        "name": "C:\\onseiAi\\PP-RtlHost-02\\runtime\\test_transitive_graph_and_cycles_are_finite_but_not_host_proof\\b.dll"
+      }
+    }
+  ],
+  "source_sha256": {
+    "tests/test_tts_dependency_closure.py": "eea3593467674d4e6ff063d2b570b84c6c7781e88a140690f175379e22083604",
+    "tests/test_tts_entry_assets.py": "30c11760382e4d7332d7aceaae2bdee812785f26edb19c89b003e7e36dece09c",
+    "tests/test_tts_technical_four.py": "ccb41ce9d8e27fc8dffe49853797e5facfa4c3a9fdbf6edb85ec8956aca10640",
+    "tests/test_tts_prepared_startup.py": "7a66b09877b8fa2e0a050d73fbbb3f17e2c8684361735457ff553c1a641077ea",
+    "tests/test_tts_native_integration.py": "b308ae041170e34656fc34766ded8ab9288ec2693b85444c56ee9f47327ee7b3",
+    "tests/test_tts_runtime_dependencies.py": "3c2f5084ea3c74e29a35924d8859dac1c3d79b3cc5d7961c288a6ddc05958a9b"
+  },
+  "derivation": "Reviewed V3 selectors and baseline test AST; dynamic self.directory bound to approved PP-RtlHost-02/runtime/method. No result XML/log used.",
+  "case_ids": [
+    [
+      "tests.test_tts_dependency_closure",
+      "test_exact_data_stub_and_metadata_reads_reject_missing_pins"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_physical_validation_serializes_full_plan_once_per_scan"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_dll_search_cannot_expand_beyond_declared_dll_parents"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_guard_checks_resolved_extension_origin_and_accepts_pinned_input"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_guard_refuses_unpinned_native_load_before_loader[bare]"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_guard_refuses_unpinned_native_load_before_loader[none]"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_guard_refuses_unpinned_native_load_before_loader[scratch]"
+    ],
+    [
+      "tests.test_tts_dependency_closure",
+      "test_product_guard_refuses_unpinned_native_load_before_loader[unlisted.dll]"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_existing_guard_hooks_apply_distinct_diagnostic_and_product_profiles[False]"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_existing_guard_hooks_apply_distinct_diagnostic_and_product_profiles[True]"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_partial_custody_failure_releases_only_this_scope"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_product_profile_cannot_authorize_itself_or_change_stage_b_default"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_readonly_runtime_leaf_hardlink_remains_supported"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_trial_asset_hardlink_is_refused_under_retained_handle"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_windows_custody_denies_write_delete_and_parent_swap_until_scope_returns"
+    ],
+    [
+      "tests.test_tts_entry_assets",
+      "test_windows_retained_pe_inspection_borrows_same_handle_and_expires"
+    ],
+    [
+      "tests.test_tts_native_integration",
+      "test_native_failure_timeout_and_protocol_close_without_restart[__timeout__]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_live_retained_recheck_is_creator_scoped_and_not_restorable"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_denial_after_attributes_returns_auxiliary_once"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_gui_fake_speech_store_and_appclose[close_preparing]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_gui_fake_speech_store_and_appclose[partial]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_gui_fake_speech_store_and_appclose[success]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_gui_fake_speech_store_and_appclose[unknown]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_session_keeps_creator_lease_through_return"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_stop_before_process_creation[cancel]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_stop_before_process_creation[shutdown]"
+    ],
+    [
+      "tests.test_tts_prepared_startup",
+      "test_prepared_native_stop_before_process_creation[switch]"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_active_source_is_normalized_without_truncating_embedded_plan"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_borrow_rechecks_identity_short_read_and_late_cancellation"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_bound_guard_restricts_metadata_plugin_roots_and_expires"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_creator_and_worker_cannot_advance_when_ledger_is_missing"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_duplicate_basename_and_missing_dynamic_review_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_exact_python_stub_metadata_and_source_site_coverage"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_failed_inspection_never_yields_and_cancel_is_preserved"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_guard_refuses_undeclared_metadata_plugin_search_and_read"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_metadata_guard_fixture_restores_bootstrap_preload_and_hooks"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_missing_noncanonical_wrong_scope_and_empty_ledger_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_missing_transitive_delay_and_forwarder_dependency_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_native_reader_restores_existing_cursor_and_holds_unknown"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_omitting_one_same_line_call_is_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_os_and_dynamic_review_cannot_self_certify_loader"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_parent_inspector_precedes_host_and_thirdparty_scope"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_pe_invalid_architecture_ranges_and_terminators_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_pe_total_work_budget_rejects_repeated_descriptors"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_pe_work_budget_is_shared_across_ledger_images"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_product_guard_fixture_restores_enter_and_body_exceptions"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_product_guard_still_refuses_preloaded_sdk_without_fixture"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_retained_borrow_same_thread_only_callback_and_identity"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_same_line_repeated_call_sites_remain_distinct"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_section_overlap_and_unterminated_forwarder_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_static_import_delay_forwarder_and_ordinals"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_transitive_graph_and_cycles_are_finite_but_not_host_proof"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_undeclared_file_requirement_search_and_unknown_refused"
+    ],
+    [
+      "tests.test_tts_runtime_dependencies.RuntimeDependencyTests",
+      "test_worker_inspector_is_independent_and_missing_ledger_stops"
+    ],
+    [
+      "tests.test_tts_technical_four",
+      "test_complete_pin_includes_bound_source_and_reversible_raw_diffs"
+    ],
+    [
+      "tests.test_tts_technical_four",
+      "test_guard_refuses_scratch_import_search_and_native_library"
+    ],
+    [
+      "tests.test_tts_technical_four",
+      "test_plan_file_is_exact_retained_input_without_self_hash[corrupt]"
+    ],
+    [
+      "tests.test_tts_technical_four",
+      "test_source_slot_recipe_and_actual_artefact_tampering_is_refused[outside]"
+    ],
+    [
+      "tests.test_tts_technical_four",
+      "test_source_slot_recipe_and_actual_artefact_tampering_is_refused[slot]"
+    ]
+  ]
+}

@@ -247,3 +247,66 @@ source sealはNone、所有権／prepared lease／schema 5の変更は0。
 実TTS NO-GO、windows-loader-context UNKNOWN、First-04／05のUNKNOWNと旧error 5は維持する。
 Main実効はgpt-6.1-sol／xhigh（推奨high、設定変更なし）、独立review実効はgpt-6-astra／high。
 本補正Task開始時の共有7-day Usageは20%。終了値とcommit SHAはTask報告に記録する。
+
+## V3 JUnit集計補正と保存済みEvidence再評価（2026-10-29）
+
+本人実行済みV3の基準は`59e958d89bdfd1459475571fb0d3c5f15934db21`。
+`outputs/rtl-host-02`では59 primaryと14 subtestがPASSし、30 hostも期待終了・物理帰還した。
+pytest 9.1.1のJUnitは同じnodeidのsubtest reportでもpassed統計を増やすため、
+testcase要素59に対してsuite tests属性は73となった。
+元PowerShell wrapperが両者を59に固定したことがSTOPの原因である。
+元wrapper STOP・PASS marker未発行・通常prompt帰還は本人報告として保持する。
+旧条件の再計算も拒否となるが、保存console全文を新たに観測したという主張ではない。
+
+元wrapper `outputs/rtl-fixture-plan01/windows-native-v3.txt`は未変更。
+SHA256 `2f2d2aaf0dadb290c6b79f1f0a42da690ab0a73d0c56e917056060ace3da46ab`を維持する。
+元Evidenceの結果・既存verification.json・単回枠を変更、再発行、再利用しない。
+
+修正は`scripts/native_v3_evidence.py`のread-only再評価に分離した。
+既存`native_boundary_proof`を再利用し、hostの時間窓でPID再利用を区分して原記録を再計算する。
+全30 hostの期待exit／帰還／Job／error／期限、固定interpreter／bootstrap／cwdと
+targetの全引数、preflightの期待拒否、既存target proofの全fieldを照合する。
+入力が持つ任意pathをopenせず、固定root内のJSON／XML／boundaryと、検証したPIDのprocess logだけを読む。
+read-only評価自身は標準出力へ結果を返し、入力へ書き込まない。
+
+`scripts/native_v3_expectations.json`は元23 selectorと基準test sourceのASTから生成した
+59 ID・14 subtest parameterを固定する。結果XML／logから期待集合を逆算していない。
+対象6 sourceの生成時SHA256と生成根拠も記録する。
+`str(self.directory/'b.dll')`だけは承認済みfixture rootとmethod名へ束縛する。
+この期待集合は合成V3の事後評価用であり、新しい実行認可・runtime pinではない。
+
+JUnit判定は次を全て要求する。
+
+- primaryの59 IDが完全一致し、欠落・重複・宣言外を拒否。Runtime 27／same-HANDLE 1も維持。
+- headerと全testcaseにFAIL／ERROR／SKIPがないこと。
+- collected、各primary report、既知owner＋parameterへ結合したsubtest report、最終summaryが一致すること。
+- suite testsが観測primary report数＋subtest report数と一致すること。73固定や下限比較に緩和しない。
+- 未知／失敗／skip／重複subtest、foreign path、余分な失敗summary、途中切れ・不正進捗も拒否すること。
+
+既存Offline probeに`--junit-only`選択を加え、pytestを起動せず合成JUnit／log／host記録だけを検証した。
+`outputs/junit-v3-p01`は合成commandに-xがないfixture不備で12 test中1 errorとして保全。
+修正後`junit-v3-p02`は12 PASS。Astraが見つけた未知outcomeの見逃しとcommand照合不足のP2を
+修正し、最終自己`junit-v3-p03`・独立`junit-v3-ar02`は各14 PASS、failure／error／guard violation 0。
+通常／subtest集計、FAIL／ERROR／SKIP、重複／欠落／不正集計、subtest owner／parameter、
+summary／report／progress、host帰還・argv・proof改変の拒否を含む。Qt／Native Worker／実資産は使わない。
+
+実Astra／highのfocused reviewは2件のP2修正を受入れた。
+同じ判定ロジックを保存済みV3へread-only再適用し、自己結果を別の新規
+`outputs/junit-v3-assessment01/reassessment.json`へ保存した。独立CLI再評価も一致している。
+判定に使用した40入力fileのbytesが評価前後で同じことを検査し、旧wrapperのhashも照合した。
+全Evidence subtreeのhash走査や、署名付きprovenanceの認証をしたという主張ではない。
+
+| 判定対象 | 再評価結果 |
+| --- | --- |
+| 元V3 wrapper | STOP、PASS marker未発行を保持。旧suite-tests条件は不一致 |
+| 保存済みV3の合成テスト | VERIFIED：59 primary、14 subtest、suite reports 73、全期待ID一致、FAIL／ERROR／SKIP 0 |
+| 保存済みNative証拠 | VERIFIED：30 host、Runtime 27／same-HANDLE 1、原boundaryとtarget proof一致 |
+| 実TTS | NO-GO維持 |
+| windows-loader-context | UNKNOWN維持 |
+
+この集計補正のためにNative runner・pytest・本人hostを再実行する必要はなく、実際に再実行していない。
+製品コード、source seal、prepared lease、owner、guard、ACL／Authorityの変更は0。
+First-04／05と旧error 5のUNKNOWNも保持する。
+次は実Windows Loaderの証拠設計へ進める。既ロードmodule／API-set／KnownDLL／SxS／探索順、
+推移DLLの実選択identity、動的load／metadata／pluginとABIの証明方法を設計する段階であり、
+この結果は実DLL loadや実TTS試験の許可にはならない。

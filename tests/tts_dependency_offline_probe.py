@@ -271,7 +271,11 @@ def generate(x=prepare_default()):
 
     try:
         with (root/'unittest.log').open('x', encoding='utf-8') as log:
-            suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests)
+            if len(sys.argv) == 3 and sys.argv[2] == '--junit-only':
+                from test_native_v3_evidence import NativeV3EvidenceTests
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeV3EvidenceTests)
+            else:
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests)
             if len(sys.argv) == 2:
                 from test_tts_runtime_dependencies import RuntimeDependencyTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RuntimeDependencyTests))
