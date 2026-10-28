@@ -163,6 +163,10 @@ class RuntimeLedger:
     bindings: tuple
     unknown: tuple
     pe: tuple
+    scope: str
+    pins: tuple  # Immutable (path, size, hash), from the independently held pins.
+    ledger_path: Path
+    os_names: tuple
 
     def require_closed(self):
         _require(not self.unknown, 'runtime dependency evidence UNKNOWN')
@@ -179,6 +183,15 @@ class RuntimeLedger:
         _require(len(matches) == 1, 'undeclared DLL resolution')
         return matches[0]
 
+    def correlate_loader_evidence(self, held, evidence, *, binding):
+        """Offline record correlation only; NEVER removes a require_closed gate.
+
+        held is an independent caller-supplied same-HANDLE snapshot mapping, not
+        something recovered from evidence. No observer/HANDLE is created here.
+        """
+        from app.smoke.tts_loader_evidence import correlate
+        return correlate(self, held, evidence, binding=binding)
+
 
 def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None):
     """Validate against the SAME held/hash-checked inventory, independently.
@@ -187,6 +200,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     Returns evidence, not source authority; callers must require_closed before
     third-party import/start. OS/API-set and unresolved dynamic work stay UNKNOWN.
     """
+    _require(scope in {'parent', 'worker'}, 'runtime ledger scope refused')
     from app.smoke.tts_source_pin import lexical_path
     from app.smoke.tts_dependency_audit import inspect_python
     pins = {lexical_path(p['path']): p for p in items}
@@ -302,7 +316,9 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         # host-loader witness in this contract. JSON "reviewed" cannot supply it.
         unknown.append('windows-loader-context')
     return RuntimeLedger(frozenset(native), frozenset(searches), tuple(sorted(bindings.items())),
-                         tuple(sorted(unknown)), tuple(pe))
+                         tuple(sorted(unknown)), tuple(pe), scope,
+                         tuple(sorted((p, v['size'], v['sha256']) for p, v in pins.items())),
+                         ledger_path, tuple(sorted(os_names)))
 
 
 def worker_runtime_inspector(plan, *, accept=lambda ledger: None):

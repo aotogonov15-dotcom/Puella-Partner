@@ -5,6 +5,10 @@ Status: **実TTS NO-GOを維持**。schema 5／`prepared-lease-v1`の既存pin�
 [First-05依存閉包評価](real-tts-dependency-completeness.md)、[二段階起動](real-tts-prepared-startup.md)、
 [Coordinator](real-tts-first02-coordinator.md)の安全契約を適用する。
 
+実選択imageと既存pinの非認可照合、および次の限定観測候補は
+[Windows Loader Evidence Bridge](real-tts-windows-loader-evidence.md)を参照する。
+実observerは未実装であり、本書のwindows-loader-context blockingは解除しない。
+
 ## 対象と不足していた根拠
 
 First-05の23,538 file照合は、宣言された集合の現物一致を示した。

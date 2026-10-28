@@ -274,6 +274,9 @@ def generate(x=prepare_default()):
             if len(sys.argv) == 3 and sys.argv[2] == '--junit-only':
                 from test_native_v3_evidence import NativeV3EvidenceTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeV3EvidenceTests)
+            elif len(sys.argv) == 3 and sys.argv[2] == '--loader-only':
+                from test_tts_loader_evidence import LoaderEvidenceTests
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(LoaderEvidenceTests)
             else:
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceTests)
             if len(sys.argv) == 2:
