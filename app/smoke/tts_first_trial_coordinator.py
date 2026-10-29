@@ -30,7 +30,7 @@ def _stopped(error, phase):
         trace = trace.tb_next
     result = dict(status='STOPPED', phase=phase,
                   error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
-    if phase == 'runtime_inputs':
+    if phase in {'runtime_inputs','runtime_parent_layout'}:
         from app.smoke.tts_runtime_inputs import CandidateFailure
         if isinstance(error, CandidateFailure):
             result['runtime_inputs'] = dict(error.facts)
@@ -82,7 +82,10 @@ def decode_private_recipe(directory, raw):
         raise TrialStopped()
     directory = lexical_path(directory)
     if 'stage' in recipe:
-        from app.smoke.tts_runtime_inputs import validate_spec
+        if recipe['stage'] == 'runtime-parent-layout-v1':
+            from app.smoke.tts_runtime_layout import validate_spec
+        else:
+            from app.smoke.tts_runtime_inputs import validate_spec
         validate_spec(recipe, directory)
         return recipe
     root, evidence = (lexical_path(recipe['plan'][k]) for k in ('root','evidence'))
@@ -666,6 +669,55 @@ class NativeBindings:
         return result
 
     @contextmanager
+    def _runtime_layout_writer(self, path, *, cancelled):
+        import threading
+        creator,active=threading.get_ident(),True
+        with exclusive_stream(path) as stream:
+            def write(block):
+                if not active or threading.get_ident()!=creator or cancelled():raise TrialStopped()
+                return stream.write(block)
+            try:
+                yield write
+                if cancelled():raise TrialStopped()
+                stream.flush();os.fsync(stream.fileno())
+            finally:active=False
+
+    def prepare_runtime_layout(self, recipe):
+        """One fixed fresh public placement; transfer equality is not trust."""
+        import threading
+        import time
+        from app.smoke import tts_runtime_layout as layout
+        from app.smoke.tts_entry_assets import retain_items
+        from app.smoke.tts_source_pin import slot_span
+        from app.smoke import tts_real_entry
+        state=getattr(self,'_runtime_input_scope',None)
+        if (state is None or state['used'] or getattr(self,'_runtime_input_attempted',False)
+                or state['creator']!=threading.get_ident() or state['raw']!=encoded(recipe)
+                or not isinstance(self.launch_record,bytes)):raise TrialStopped()
+        state['used']=True;self._runtime_input_attempted=True
+        pairs,directories=layout.validate_spec(recipe,state['directory'])
+        if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+        start=time.monotonic();cancelled=lambda:time.monotonic()-start >= layout.inputs.SECONDS
+        self.host()
+        def closed(read_at):
+            raw=read_at(Path(recipe['closed_source']['path']),0,recipe['closed_source']['size'])
+            if slot_span(raw)[2] is not None or tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+        expected=[recipe['closed_source'],pin(state['directory']/'launch-created.json',self.launch_record,'dependency')]
+        with retain_items(expected,inspect=closed,cancelled=cancelled,
+                          on_unknown=lambda reason:self.publish('runtime_layout_source_'+reason)) as recheck:
+            with ExitStack() as held:
+                for directory in directories:
+                    if cancelled():raise TrialStopped()
+                    held.enter_context(self.privacy.fresh_directory(directory))
+                result=layout.place(recipe,pairs,lambda path:self._runtime_input_reader(path,cancelled=cancelled),
+                    lambda path:self._runtime_layout_writer(path,cancelled=cancelled),cancelled=cancelled)
+                recheck()
+                if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+                self.writer(state['directory']/'parent-layout.candidate.json',encoded(result))
+                recheck()
+        return result
+
+    @contextmanager
     def runtime_scope(self, recipe):
         """Process-local stdio capture, same caller frame, no logging service."""
         from app.services.fresh_private_directory import _hold_unknown
@@ -953,14 +1005,21 @@ def coordinate(recipe, bindings):
     """
     recipe = json.loads(encoded(recipe))
     if 'stage' in recipe:
+        phase='runtime_parent_layout' if recipe['stage']=='runtime-parent-layout-v1' else 'runtime_inputs'
         try:
+            if phase=='runtime_parent_layout':
+                bindings.publish('runtime_parent_layout_started')
+                result=bindings.prepare_runtime_layout(recipe)
+                bindings.publish('runtime_parent_layout_candidate_saved')
+                return dict(status='RUNTIME_PARENT_LAYOUT_CANDIDATE',admission=False,real_tts='NO_GO',
+                            preparation_id=result['preparation_id'])
             bindings.publish('runtime_inputs_started')
             result = bindings.prepare_runtime_inputs(recipe)
             bindings.publish('runtime_inputs_candidate_saved')
             return dict(status='RUNTIME_INPUTS_CANDIDATE', admission=False, real_tts='NO_GO',
                         preparation_id=result['preparation_id'], complete_profiles=False)
         except Exception as error:
-            return _stopped(error,'runtime_inputs')
+            return _stopped(error,phase)
     phase = 'parent_custody'
     plan = recipe['plan']
     gui = dict(physical=True, succeeded=False)

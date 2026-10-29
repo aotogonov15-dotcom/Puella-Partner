@@ -136,6 +136,9 @@ record/独立保持と、独立取得作業の成功receiptを区別する。01/
 [製品準備のruntime候補資料化](real-tts-runtime-input-preparation.md)は、別途承認された限定段階を
 既存coordinatorへ接続する。固定planのfinal target subsetを未審査資料として保存して終了し、
 通常admissionへ自動採用しない。実取得・配置copy・source activation・実TTSは引き続き未承認。
+[最終runtime準備計画](real-tts-final-runtime-preparation.md)は、親の56ファイルだけをfresh配置する
+別stageを既存coordinatorへ追加し、既存候補v1で最終10,346 targetを資料化する操作案を固定する。
+Offline補助だけを実装し、実操作・観測値の信頼固定・実TTSは別承認を維持する。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

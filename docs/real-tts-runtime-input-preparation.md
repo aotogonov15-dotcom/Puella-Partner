@@ -6,6 +6,9 @@
 **実runtime取得、配置copy、実DLL/GPU/TTS、資産操作、source activationは未承認。**
 01/02は消費済み・凍結。02のSTOP原因UNKNOWNを変更せず、成功や原因解明を先行必須にしない。
 
+後続の[最終runtime準備計画](real-tts-final-runtime-preparation.md)では、56件だけを配置する別stageを
+Offline実装した。本書のcandidate v1はcopyせず、最終targetだけを読む意味を維持する。
+
 ## 変更範囲
 
 `tts_first_trial_coordinator.coordinate` は、別stage `runtime-inputs-candidate-v1` だけを

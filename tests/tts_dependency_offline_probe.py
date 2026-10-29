@@ -309,6 +309,8 @@ def generate(x=prepare_default()):
                     if len(data)>16*1024**2:raise ValueError('saved runtime plan bound exceeded')
                     test_tts_runtime_inputs.SAVED_PLAN=json.loads(data)
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(test_tts_runtime_inputs.InputTests))
+                    from test_tts_runtime_layout import LayoutTests
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LayoutTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.
