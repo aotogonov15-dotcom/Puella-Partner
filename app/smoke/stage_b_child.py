@@ -138,7 +138,7 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
             category = "network" if event.startswith("socket.") else "registry" if event.startswith("winreg.") else "process"
             raise GuardRefusal(category, "external_effect", "external", source="audit")
         elif event=='ctypes.dlopen' and product_policy is not None:
-            if not product_policy.allows_native(args[0]):
+            if not product_policy.allows_ctypes_load(args[0]):
                 raise GuardRefusal('open','file_boundary','file',source='audit')
         elif event in {'ctypes.dlsym', 'ctypes.dlsym/handle'} and product_policy is not None:
             # Resolving an exact pinned library must not become permission to

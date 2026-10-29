@@ -99,7 +99,7 @@ class RealTtsLaunch:
     def prepared_startup(self):
         try:
             plan=json.loads(self.plan_bytes)
-            return type(plan) is dict and plan.get('version')==5 and plan.get('startup_contract')=='prepared-lease-v1'
+            return type(plan) is dict and type(plan.get('version')) is int and plan['version'] in (5,6) and plan.get('startup_contract')=='prepared-lease-v1'
         except Exception:return False
 
     def verification_scope(self, cancelled):
@@ -112,8 +112,13 @@ class RealTtsLaunch:
             from app.smoke.tts_entry_policy import retain_scratch
             plan=json.loads(self.plan_bytes)
             from app.smoke.tts_runtime_dependencies import worker_runtime_inspector
+            snapshots={}
+            extra = (dict(snapshots=lambda values:snapshots.update(values))
+                     if plan.get('version')==6 else {})
+            inspector = (worker_runtime_inspector(plan,held=lambda:snapshots)
+                         if plan.get('version')==6 else worker_runtime_inspector(plan))
             with retain_inventory(plan,cancelled=cancelled,require_active=True,
-                                  inspect=worker_runtime_inspector(plan)) as retained:
+                                  inspect=inspector,**extra) as retained:
                 asset_inventory(plan,cancelled=cancelled)
                 with retain_scratch(plan):
                     if cancelled() or not self.admitted():raise RealTtsNotAuthorized()
@@ -140,11 +145,12 @@ def _validate_plan(plan, *, now, verify_files):
     fields = {"version","scope","started_utc","expires_utc","commit","root","evidence",
               "interpreter","entry","argv","cwd","environment","files","gpu","voice",
               "timeouts","limits","rights","rights_records","activation_diff","reseal_diff","pin","repo","upstream","site_packages","text_sha256"}
-    if type(plan) is not dict or type(plan.get('version')) is not int or plan['version'] not in (3,4,5):
+    if type(plan) is not dict or type(plan.get('version')) is not int or plan['version'] not in (3,4,5,6):
         raise ValueError("real TTS candidate schema mismatch")
-    personal=plan['version'] in (4,5)
-    prepared=plan['version']==5
-    expected_fields=fields | ({'personal_local'} if personal else set()) | ({'startup_contract'} if prepared else set())
+    personal=plan['version'] in (4,5,6)
+    prepared=plan['version'] in (5,6)
+    trusted=plan['version']==6
+    expected_fields=fields | ({'personal_local'} if personal else set()) | ({'startup_contract'} if prepared else set()) | ({'runtime_contract'} if trusted else set())
     if set(plan)!=expected_fields:
         raise ValueError("real TTS candidate schema mismatch")
     if prepared and plan['startup_contract'] != 'prepared-lease-v1':
@@ -180,6 +186,8 @@ def _validate_plan(plan, *, now, verify_files):
         raise ValueError("candidate prerequisites incomplete")
     env=plan["environment"]
     required={"HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1"}
+    if trusted:
+        required['TORCH_DEVICE_BACKEND_AUTOLOAD']='0'
     paths={"HOME","USERPROFILE","TEMP","TMP","HF_HOME","TORCH_HOME","NUMBA_CACHE_DIR"}
     if type(env) is not dict or set(env) != set(required)|paths|{"SystemRoot","WINDIR","PATH"}:
         raise ValueError("candidate environment mismatch")
@@ -241,6 +249,9 @@ def _validate_plan(plan, *, now, verify_files):
     if personal:
         from app.smoke.tts_personal_contract import validate_personal
         validate_personal(plan)
+    if trusted:
+        from app.smoke.tts_runtime_trust import validate_runtime_contract
+        validate_runtime_contract(plan)
 
 
 def match_target(plan,command,cwd,environment,*,source_pin,now):
@@ -339,6 +350,11 @@ class _EntryBindings:
         from app.smoke.tts_entry_policy import ProductReadPolicy
         import sys
         self._policy=ProductReadPolicy(canonical(plan))
+        self._loader=None
+        if plan.get('version')==6:
+            from app.smoke.tts_trusted_loader import prepare_loader_bootstrap, TrustedLoaderAdapter
+            bootstrap=prepare_loader_bootstrap(canonical(plan))
+            self._loader=TrustedLoaderAdapter(self._policy,bootstrap)
         install_guard(Path(plan['root']),[Path(plan[k]) for k in ('root','repo','upstream','site_packages')]+[Path(sys.base_prefix)],
                       real=True,model_files=[Path(p['path']) for p in plan['files']],
                       product_policy=self._policy)
@@ -355,12 +371,25 @@ class _EntryBindings:
             before=list(sys.path)
             with ExitStack() as stack:
                 try:
-                    stack.enter_context(retain_inventory(plan,require_active=True,
-                        inspect=worker_runtime_inspector(plan,accept=self._policy.bind_runtime)))
+                    trusted=plan.get('version')==6
+                    snapshots={}
+                    accepted=[]
+                    def bind(evidence):
+                        self._policy.bind_runtime(evidence.ledger,trusted_runtime=evidence)
+                        accepted.append(evidence)
+                    inspector = (worker_runtime_inspector(plan,accept=bind,held=lambda:snapshots)
+                                 if trusted else worker_runtime_inspector(plan,accept=self._policy.bind_runtime))
+                    extra=dict(snapshots=lambda values:snapshots.update(values)) if trusted else {}
+                    recheck=stack.enter_context(retain_inventory(plan,require_active=True,
+                        inspect=inspector,**extra))
                     from app.smoke.tts_entry_assets import asset_inventory
                     asset_inventory(plan)
                     from app.smoke.tts_entry_policy import retain_scratch
                     stack.enter_context(retain_scratch(plan,policy=self._policy))
+                    if trusted:
+                        if self._loader is None or len(accepted)!=1:raise RealTtsNotAuthorized()
+                        stack.enter_context(self._loader.installed())
+                        stack.enter_context(self._loader.activate(accepted[0],recheck=recheck))
                     for path in sorted({str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'}):
                         stack.enter_context(os.add_dll_directory(path))
                     sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before

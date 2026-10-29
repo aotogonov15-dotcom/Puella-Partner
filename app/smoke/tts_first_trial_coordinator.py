@@ -482,13 +482,38 @@ class NativeBindings:
                 raise TrialStopped()
             # Bind immutable input bytes through the generated parent notice,
             # not a self-containing hash inside the input recipe itself.
-            for item in (pin(path, raw, 'dependency'),
-                         pin(directory/'launch-created.json', self.launch_record, 'dependency')):
+            envelope=(pin(path, raw, 'dependency'),
+                      pin(directory/'launch-created.json', self.launch_record, 'dependency'))
+            for item in envelope:
                 recipe['parent_files'].append(item)
                 recipe['dependency_sets']['parent'].append(item['path'])
-            yield recipe
-            if _snapshot(handle, stream, path) != before:
-                raise TrialStopped()
+            if recipe['plan'].get('version')==6:
+                self._recipe_envelope=(encoded(envelope),before)
+            try:
+                yield recipe
+                if _snapshot(handle, stream, path) != before:
+                    raise TrialStopped()
+            finally:
+                if recipe['plan'].get('version')==6:self._recipe_envelope=None
+
+    def _parent_runtime_items(self,recipe):
+        """Exclude only this live reader's two envelopes from the trust cycle.
+
+        Both stay in parent custody and parent-inputs.json. They are not runtime
+        dependencies and cannot contain their own enclosing record's digest.
+        """
+        current=getattr(self,'_recipe_envelope',None)
+        if current is None:raise TrialStopped()
+        envelope=json.loads(current[0])
+        directory=Path(recipe['launch_directory'])
+        expected={directory/'recipe.json',directory/'launch-created.json'}
+        if (len(envelope)!=2 or {Path(p['path']) for p in envelope}!=expected
+                or any(p['kind']!='raw' or p['role']!='dependency' for p in envelope)):
+            raise TrialStopped()
+        found=[p for p in recipe['parent_files'] if Path(p['path']) in expected]
+        if sorted(found,key=lambda p:p['path'])!=sorted(envelope,key=lambda p:p['path']):
+            raise TrialStopped()
+        return [p for p in recipe['parent_files'] if Path(p['path']) not in expected]
 
     @contextmanager
     def runtime_scope(self, recipe):
@@ -549,18 +574,39 @@ class NativeBindings:
         if not required <= {Path(p['path']) for p in parent}:
             raise TrialStopped()
         from app.smoke.tts_runtime_dependencies import validate_runtime_ledger
+        trusted=recipe['plan'].get('version')==6
+        runtime=self._parent_runtime_items(recipe) if trusted else parent
+        snapshots={}
+        qualified=[]
         def inspect(read_at):
-            validate_runtime_ledger(parent, Path(recipe['launch_directory'])/'parent-runtime.json',
-                                    read_at, scope='parent').require_closed()
+            if trusted:
+                from app.smoke.tts_runtime_trust import validate_trusted_runtime
+                if snapshots.get(Path(recipe['launch_directory'])/'recipe.json')!=self._recipe_envelope[1]:
+                    raise TrialStopped()
+                evidence=validate_trusted_runtime(runtime,recipe['plan']['runtime_contract']['record'],
+                    read_at,scope='parent',pin_bytes=encoded(recipe['plan']),held=snapshots)
+                if evidence.ledger.ledger_path != Path(recipe['launch_directory'])/'parent-runtime.json':
+                    raise TrialStopped()
+                evidence.check_execution((sys.executable,'-I','-S','-B',*sys.argv),Path.cwd(),dict(os.environ))
+                qualified.append(evidence)
+            else:
+                validate_runtime_ledger(parent, Path(recipe['launch_directory'])/'parent-runtime.json',
+                                        read_at, scope='parent').require_closed()
+        extra=dict(snapshots=lambda values:snapshots.update(values)) if trusted else {}
         with retain_items(parent, on_unknown=lambda reason: self.publish('parent_custody_' + reason),
-                          inspect=inspect):
+                          inspect=inspect,**extra) as recheck:
             self.host()
             site = recipe['parent_site']
             before = list(sys.path)
             try:
+                if trusted:
+                    if len(qualified)!=1:raise TrialStopped()
+                    # Qualification before T0 is not source/GUI/TTS authority.
+                    self._trusted_parent=(qualified[0],recheck)
                 sys.path.insert(0, site)
                 yield
             finally:
+                if trusted:self._trusted_parent=None
                 sys.path[:] = before
 
     @contextmanager
@@ -695,13 +741,34 @@ class NativeBindings:
                           on_unknown=lambda reason: self.publish('active_custody_' + reason)):
             yield
 
-    @staticmethod
-    def gui(plan):
+    def gui(self,plan):
         try:
             factory, launch = fresh_real_factory(encoded(plan))
+            if plan.get('version')==6:
+                self._admit_trusted_parent(plan,launch)
         except Exception:
-            return dict(physical=True, succeeded=False)  # before Qt allocation
-        return run_gui(plan, factory=factory, launch=launch)
+            result=dict(physical=True, succeeded=False)  # before Qt allocation
+        else:
+            result=run_gui(plan, factory=factory, launch=launch)
+        if plan.get('version')==6:
+            # A successful personal trial is not a dependency-closure proof.
+            result=dict(result,runtime_contract=plan['runtime_contract']['id'],
+                        dependency_closure='UNKNOWN',windows_loader_context='UNKNOWN')
+        return result
+
+    def _admit_trusted_parent(self,plan,launch):
+        """Same parent custody, fresh live source, before the first Qt import."""
+        from app.smoke.tts_runtime_trust import parent_plan_binding
+        current=getattr(self,'_trusted_parent',None)
+        if current is None or launch.plan_bytes!=encoded(plan) or not launch.admitted():
+            raise TrialStopped()
+        evidence,recheck=current
+        if (evidence.profile!='parent'
+                or parent_plan_binding(json.loads(evidence.plan_bytes))!=parent_plan_binding(plan)):
+            raise TrialStopped()
+        recheck()
+        evidence.check_execution((sys.executable,'-I','-S','-B',*sys.argv),Path.cwd(),dict(os.environ))
+        if not launch.admitted():raise TrialStopped()
 
 
 def coordinate(recipe, bindings):

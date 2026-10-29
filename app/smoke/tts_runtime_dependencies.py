@@ -157,6 +157,25 @@ def worker_ledger_path(plan):
 
 
 @dataclass(frozen=True)
+class RuntimeUnknown:
+    """Concrete unresolved subject derived beside the original UNKNOWN result."""
+    category: str
+    profile: str
+    source_path: Path | None = None
+    source_sha256: str | None = None
+    site: int | None = None
+    native_path: Path | None = None
+    os_name: str | None = None
+
+    def record(self):
+        return dict(category=self.category, profile=self.profile,
+                    source_path=str(self.source_path) if self.source_path is not None else None,
+                    source_sha256=self.source_sha256, site=self.site,
+                    native_path=str(self.native_path) if self.native_path is not None else None,
+                    os_name=self.os_name)
+
+
+@dataclass(frozen=True)
 class RuntimeLedger:
     native: frozenset
     searches: frozenset
@@ -167,6 +186,7 @@ class RuntimeLedger:
     pins: tuple  # Immutable (path, size, hash), from the independently held pins.
     ledger_path: Path
     os_names: tuple
+    unknown_details: tuple = ()
 
     def require_closed(self):
         _require(not self.unknown, 'runtime dependency evidence UNKNOWN')
@@ -261,7 +281,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         # Same-line same-name calls/imports MUST NOT collapse into one set row.
         expected_sites.update((path, index, s.line, s.kind, s.target, s.deferred)
                               for index, s in enumerate(facts.sites))
-    observed, unknown = set(), []
+    observed, unknown, unknown_details = set(), [], []
     for record in data['sites']:
         _require(type(record) is dict and set(record) == {'path', 'site', 'line', 'kind', 'target', 'deferred', 'phase',
                   'state', 'requires', 'reason'}, 'source site evidence malformed')
@@ -272,7 +292,9 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         key = (path, record['site'], record['line'], record['kind'], record['target'], record['deferred'])
         _require(key in expected_sites and key not in observed, 'unmatched/duplicate source site')
         _require(all(lexical_path(p) in paths for p in record['requires']), 'site dependency outside runtime pins')
-        if record['state'] == 'unknown': unknown.append('source-site')
+        if record['state'] == 'unknown':
+            unknown.append('source-site')
+            unknown_details.append(RuntimeUnknown('source-site', scope, path, pins[path]['sha256'], record['site']))
         observed.add(key)
     _require(observed == expected_sites, 'runtime source site coverage mismatch')
     dynamic = set()
@@ -283,7 +305,9 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         path = lexical_path(record['path'])
         _require(path in native and path not in dynamic, 'native dynamic review mismatch')
         dynamic.add(path)
-        if record['state'] == 'unknown': unknown.append('native-dynamic')
+        if record['state'] == 'unknown':
+            unknown.append('native-dynamic')
+            unknown_details.append(RuntimeUnknown('native-dynamic', scope, native_path=path))
     _require(dynamic == native, 'native dynamic review missing')
     bindings = {}
     for path in native:
@@ -299,6 +323,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         _require(name not in bindings and name not in os_names, 'ambiguous OS DLL')
         os_names.add(name)
         unknown.append('OS-loader')  # No synthetic/offline assertion can certify this host.
+        unknown_details.append(RuntimeUnknown('OS-loader', scope, os_name=name))
     pe = []
     remaining = [MAX_PE_TOTAL_READS, MAX_PE_TOTAL_BYTES]  # Aggregate, not per DLL.
     def read_pe(path, offset, count):
@@ -315,18 +340,27 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         # API sets, KnownDLLs, SxS and search order. There is currently NO verified
         # host-loader witness in this contract. JSON "reviewed" cannot supply it.
         unknown.append('windows-loader-context')
+        unknown_details.extend(RuntimeUnknown('windows-loader-context', scope, native_path=path)
+                               for path in sorted(native))
     return RuntimeLedger(frozenset(native), frozenset(searches), tuple(sorted(bindings.items())),
                          tuple(sorted(unknown)), tuple(pe), scope,
                          tuple(sorted((p, v['size'], v['sha256']) for p, v in pins.items())),
-                         ledger_path, tuple(sorted(os_names)))
+                         ledger_path, tuple(sorted(os_names)), tuple(unknown_details))
 
 
-def worker_runtime_inspector(plan, *, accept=lambda ledger: None):
+def worker_runtime_inspector(plan, *, accept=lambda ledger: None, held=lambda: None):
     """Use in BOTH creator preparation and child custody; no cross-process cache."""
     items = [p for p in plan['files'] if p['role'] in RUNTIME_ROLES]
     from app.smoke.tts_real_entry import canonical
     pin_bytes = canonical(plan)
     def inspect(read_at):
+        if plan.get('version') == 6:
+            from app.smoke.tts_runtime_trust import validate_runtime_contract, validate_trusted_runtime
+            record = validate_runtime_contract(plan)
+            evidence = validate_trusted_runtime(items, record, read_at, scope='worker',
+                                                pin_bytes=pin_bytes, held=held())
+            accept(evidence)
+            return
         ledger = validate_runtime_ledger(items, worker_ledger_path(plan), read_at,
                                         scope='worker', pin_bytes=pin_bytes).require_closed()
         accept(ledger)

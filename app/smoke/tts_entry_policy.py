@@ -69,6 +69,10 @@ class ProductReadPolicy:
     _dll_roots: frozenset = field(init=False,repr=False,compare=False)
     _runtime: object = field(default=None,init=False,repr=False,compare=False)
     _runtime_required: bool = field(default=False,init=False,repr=False,compare=False)
+    _trusted_runtime: object = field(default=None,init=False,repr=False,compare=False)
+    _loader_adapter: object = field(default=None,init=False,repr=False,compare=False)
+    _schema6: bool = field(default=False,init=False,repr=False,compare=False)
+    _launch: object = field(default=None,init=False,repr=False,compare=False)
 
     def __post_init__(self):
         if type(self.plan_bytes) is not bytes:
@@ -76,9 +80,18 @@ class ProductReadPolicy:
         plan = self.plan
         object.__setattr__(self, '_inputs', frozenset(Path(p['path']) for p in plan['files']))
         object.__setattr__(self, '_dll_roots', frozenset(Path(p['path']).parent for p in plan['files'] if p.get('role') == 'dll'))
+        if plan.get('version') == 6:
+            from app.smoke.tts_real_entry import RealTtsLaunch
+            object.__setattr__(self, '_schema6', True)
+            object.__setattr__(self, '_launch', RealTtsLaunch(self.plan_bytes))
+            object.__setattr__(self, '_runtime_required', True)
 
     def authorized(self):
         from app.smoke.tts_real_entry import RealTtsLaunch
+        # The launch caches only immutable plan facts; admitted() still checks
+        # the current source and clock on every call, including cached loaders.
+        if self._schema6:
+            return self._launch.admitted()
         return RealTtsLaunch(self.plan_bytes).admitted()
 
     @property
@@ -99,6 +112,9 @@ class ProductReadPolicy:
             if self._runtime_required and self._runtime is None:
                 return False
             path = lexical_path(value) if value is not None else None
+            if self._schema6:
+                return (self._trusted_runtime is not None and self.authorized()
+                        and self._trusted_runtime.allows_native(path))
             return path in (self._runtime.native if self._runtime is not None else self._inputs)
         except (TypeError, ValueError):
             return False
@@ -108,25 +124,57 @@ class ProductReadPolicy:
         try:
             if self._runtime_required and self._runtime is None:
                 return False
+            if self._schema6:
+                return (self._loader_adapter is not None
+                        and self._loader_adapter.allows_dll_directory(value))
             roots = ({p for k, p in self._runtime.searches if k == 'dll'}
                      if self._runtime is not None else self._dll_roots)
             return lexical_path(value) in roots
         except (TypeError, ValueError):
             return False
 
-    def bind_runtime(self, ledger):
+    @property
+    def trusted_runtime(self):
+        return self._trusted_runtime
+
+    def attach_loader_adapter(self, adapter):
+        from app.smoke.tts_trusted_loader import TrustedLoaderAdapter
+        if (not self._schema6 or type(adapter) is not TrustedLoaderAdapter
+                or self._loader_adapter is not None):
+            raise ValueError('trusted loader adapter binding refused')
+        object.__setattr__(self, '_loader_adapter', adapter)
+
+    def allows_ctypes_load(self, value):
+        if self._schema6:
+            return (self._loader_adapter is not None
+                    and self._loader_adapter.allows_audit_load(value))
+        return self.allows_native(value)
+
+    def bind_runtime(self, ledger, *, trusted_runtime=None):
         # Derived evidence, not a replacement authority or cached lease. This
         # object is used only while the child's independently held scope lives.
         from app.smoke.tts_runtime_dependencies import RuntimeLedger
         if type(ledger) is not RuntimeLedger or self._runtime is not None:
             raise ValueError('runtime evidence already bound/invalid')
-        ledger.require_closed()
+        if self._schema6:
+            from app.smoke.tts_runtime_trust import TrustedRuntimeEvidence
+            if type(trusted_runtime) is not TrustedRuntimeEvidence or trusted_runtime.profile != 'worker':
+                raise ValueError('independently retained trusted runtime required')
+            trusted_runtime.validate_binding(self.plan_bytes, ledger)
+            if not self.authorized():
+                raise ValueError('trusted runtime source not authorized')
+        else:
+            if trusted_runtime is not None:
+                raise ValueError('trusted runtime requires schema 6')
+            ledger.require_closed()
         if not ledger.native <= self._inputs:
             raise ValueError('runtime evidence outside pins')
         object.__setattr__(self, '_runtime', ledger)
+        object.__setattr__(self, '_trusted_runtime', trusted_runtime)
         object.__setattr__(self, '_runtime_required', True)
 
     def unbind_runtime(self):
+        object.__setattr__(self, '_trusted_runtime', None)
         object.__setattr__(self, '_runtime', None)
 
     def in_scratch(self,path):

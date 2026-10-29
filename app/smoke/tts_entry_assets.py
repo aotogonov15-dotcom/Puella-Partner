@@ -94,7 +94,7 @@ def check_item(path, item, pin_bytes, *, file=None, cancelled=lambda:False, requ
 
 
 @contextmanager
-def retain_inventory(plan, *, cancelled=lambda:False, require_active=False, inspect=None):
+def retain_inventory(plan, *, cancelled=lambda:False, require_active=False, inspect=None, snapshots=None):
     """Existing native pin primitives, held through worker/dependency teardown.
 
     Actual calls require the sealed production entry. Synthetic Windows tests
@@ -121,7 +121,7 @@ def retain_inventory(plan, *, cancelled=lambda:False, require_active=False, insp
     launch_dirs.extend(Path(p) for p in plan['environment']['PATH'].split(os.pathsep))
     os_dirs={Path(plan['environment'][k]) for k in ('SystemRoot','WINDIR')}
     with retain_items(items, pin_bytes, directories=launch_dirs, os_dirs=os_dirs,
-                      cancelled=cancelled, require_active=require_active, inspect=inspect) as recheck:
+                      cancelled=cancelled, require_active=require_active, inspect=inspect, snapshots=snapshots) as recheck:
         yield recheck
 
 
