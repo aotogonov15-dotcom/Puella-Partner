@@ -60,6 +60,82 @@ class BoundedFixture(SyntheticTrustedRuntime):
 class BoundedRuntimeTests(unittest.TestCase):
     sequence=0
 
+    def test_product_qualification_needs_retained_facts_not_preflight_receipts(self):
+        from app.smoke import tts_real_entry as entry
+        from app.smoke import tts_entry_assets as assets
+        f=BoundedFixture()
+        seen=[]
+        original=f.read_at
+        def read(path,offset,size):
+            seen.append(path)
+            self.assertIn(path,f.blobs)  # no external receipt/candidate reader
+            return original(path,offset,size)
+        f.read_at=read
+        for profile in ('parent','worker'):
+            evidence=f.validate(profile)
+            self.assertEqual(evidence.profile,profile)
+        self.assertTrue(seen)
+        self.assertFalse(any('preflight' in str(p) or p.name in {'candidate.json','completed.json','host.json'} for p in seen))
+        # Qualification never changes the CLOSED source or permits creator IO.
+        self.assertIsNone(entry._APPROVED_REAL_PIN)
+        launch=entry.RealTtsLaunch(f.plan_bytes)
+        self.assertFalse(launch.admitted())
+        with patch.object(assets,'retain_inventory') as retain:
+            with self.assertRaises(entry.RealTtsNotAuthorized):
+                with launch.verification_scope(lambda:False):
+                    self.fail('closed source entered runtime verification')
+            retain.assert_not_called()
+        # Fresh observation cannot silently replace the reviewed expectation.
+        old=f.held[f.dll]
+        f.held[f.dll]=(old[0],old[1],old[2],old[3]+1,old[4])
+        for profile in ('parent','worker'):
+            with self.assertRaisesRegex(ValueError,'identity mismatch'):
+                f.validate(profile)
+
+    def test_retained_inspection_cannot_bootstrap_an_unfilled_or_wrong_pin(self):
+        import io
+        from types import SimpleNamespace
+        from app.smoke import tts_entry_assets as assets
+        from app.smoke import stage_b_dependencies as deps
+        from app.smoke import paths
+        from app.services import fresh_private_directory as privacy
+        path=Path(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])/'synthetic-public-runtime.bin'
+        body=b'synthetic public bytes; never native-loaded'
+        closed=[]
+        class Reader(io.BytesIO):
+            def read_at(self,offset,size):return self.getvalue()[offset:offset+size]
+        @contextmanager
+        def retained(*args,**kwargs):
+            with Reader(body) as stream:
+                yield 900,stream
+        handles=iter(range(100,10000))
+        kernel=SimpleNamespace(CreateFileW=lambda *a:next(handles))
+        snapshot=(42,'a'*32,len(body),123,1)
+        for change in ('missing_hash','hash','size','valid'):
+            item=dict(path=str(path),role='dependency',kind='raw',size=len(body),sha256=hashlib.sha256(body).hexdigest())
+            if change=='missing_hash':item.pop('sha256')
+            if change=='hash':item['sha256']='0'*64
+            if change=='size':item['size']+=1
+            observed=[]
+            with patch.object(paths,'_kernel32',kernel),patch.object(deps,'_retained',retained), \
+                    patch.object(deps,'_snapshot',return_value=snapshot), \
+                    patch.object(privacy,'_facts',side_effect=lambda k,h,p:('synthetic-directory',str(p))), \
+                    patch.object(privacy,'_close',side_effect=lambda k,h:closed.append(h)):
+                def inspect(read):
+                    observed.append(('inspect',read(path,0,len(body))))
+                def snapshots(values):observed.append(('snapshots',values))
+                if change=='valid':
+                    with assets.retain_items([item],inspect=inspect,snapshots=snapshots) as recheck:
+                        recheck()
+                    self.assertEqual([row[0] for row in observed],['snapshots','inspect'])
+                    self.assertEqual(observed[-1][1],body)
+                else:
+                    with self.assertRaises((KeyError,ValueError)):
+                        with assets.retain_items([item],inspect=inspect,snapshots=snapshots):
+                            self.fail('unfilled/wrong pin yielded custody')
+                    self.assertEqual(observed,[])
+        self.assertTrue(closed)
+
     def test_new_contract_does_not_require_source_sites_but_keeps_unknown(self):
         f=BoundedFixture()
         evidence=f.validate()

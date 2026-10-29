@@ -109,7 +109,11 @@ bounded censusで直接native名が追加/欠落した場合もSTOPし、先に�
 
 ## 優先順位と残件
 
-1. 上記固定bundleへの本人承認後、公開source現物照合を一度実施し、missing/新native名/PEと計画を照合する。
+2026-10-30追記：01/02は消費済みで凍結。以下は[製品起動に必要な証拠](real-tts-preflight-independence.md)の
+充足順であり、独立preflightの成功・02のUNKNOWN原因解明を製品admissionへ追加するものではない。
+旧取得scopeの全件成功を唯一の必須gateとしない。未充填pinやidentity差の拒否は維持する。
+
+1. 親の最終runtime配置と必要なtargetを確定し、承認済みの方法で未充填のhash/size/identity・PE/native名を資料化して計画へ照合する。02再実行・03作成は行わない。
 2. 親専用配置を使う場合はcopy対象・新target/identity取得・保持・選択条件への別承認が必要。
 3. 最終runtime pin、参照権利/個人ローカル条件/透かし、activation/reseal、単回試験を適用前レビューする。
 4. ABI/GPU/Media/native実選択は承認済み初回機能試験の判定対象。UNKNOWNを合成PASSで消さない。
