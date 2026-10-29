@@ -43,7 +43,7 @@ def main():
                 console.close()
             except BaseException:
                 _hold_unknown()
-        return 0 if result['status'] in {'SUCCEEDED','RECIPE_SAVED'} else 1
+        return 0 if result['status'] in {'SUCCEEDED','RECIPE_SAVED','RUNTIME_INPUTS_CANDIDATE'} else 1
     except BaseException:
         print('{"status":"STOPPED"}')
         return 1

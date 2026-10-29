@@ -58,7 +58,11 @@ preflight成功要求の除去を理由に、未充填pin、identity差、UNKNOW
 `parent_scope`には既知pin/recordが必要で、`prepare`はprivate資産copyを含む。
 現行`prepare`を初回public hash取得のためだけに呼ぶことも、初回観測をcreator/Workerへ押し込むことも不可。
 
-## 最小の実行可能な変更案：製品準備に資料化を置く（未承認・未実装）
+## 最小の実行可能な変更案：製品準備に資料化を置く
+
+追記：以下は前Task時点の提案と保証差分。本人の追加承認により、候補だけを保存して終了する限定段階を
+Offline実装した。現行の入力/保持/終了契約と結果は[製品準備のruntime候補資料化](real-tts-runtime-input-preparation.md)を参照。
+実runtime取得・配置copy・実起動は未承認のまま。下記の差分をadmissionの緩和へ拡張しない。
 
 次の実装対象は、preflightを成功させる修正ではなく、**最終runtime targetと完成recipeを作る製品準備**とする。
 ただし下記は新しい認可前read段階を作るため、このTaskの局所改善として自動採用しない。
@@ -99,7 +103,8 @@ final target identity差拒否、DLL一意性、親/creator/Worker/source CLOSED
 4. 実ABI/GPU/Media/native内部選択は承認済み初回機能試験で評価する。bounded契約が保持する具体UNKNOWNをOffline PASSにしない。
 
 02原因解明、preflight03、全環境再取得、全AST、LocalWorker単体再生成、SQLite Host03を先行必須に追加しない。
-このTaskで変更するのは本説明と運用上の依存関係、合成回帰だけ。admissionや初回観測権限の実装は変更しない。
+前Taskで変更したのは本説明と運用上の依存関係、合成回帰だけ。後続の限定承認を受けた候補資料化でも、
+admission/独立保持の通常契約は変更しない。
 
 ## 今回のOffline確認
 

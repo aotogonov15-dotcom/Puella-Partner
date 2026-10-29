@@ -132,7 +132,10 @@ module map/metadata/plugin/DLL bindingと公開取得の固定censusをOffline�
 
 [preflight依存の限定整理](real-tts-preflight-independence.md)では、製品validatorが必要とする既知pin/
 record/独立保持と、独立取得作業の成功receiptを区別する。01/02は消費済み、02の原因UNKNOWNを保全し、
-その成功や原因解明を新たな製品gateにしない。未pin public入力の製品準備への資料化は別承認案で未実装。
+その成功や原因解明を新たな製品gateにしない。
+[製品準備のruntime候補資料化](real-tts-runtime-input-preparation.md)は、別途承認された限定段階を
+既存coordinatorへ接続する。固定planのfinal target subsetを未審査資料として保存して終了し、
+通常admissionへ自動採用しない。実取得・配置copy・source activation・実TTSは引き続き未承認。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

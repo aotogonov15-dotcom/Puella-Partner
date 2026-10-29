@@ -28,8 +28,13 @@ def _stopped(error, phase):
         if trace.tb_frame.f_code.co_filename == __file__:
             line = trace.tb_lineno
         trace = trace.tb_next
-    return dict(status='STOPPED', phase=phase,
-                error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
+    result = dict(status='STOPPED', phase=phase,
+                  error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
+    if phase == 'runtime_inputs':
+        from app.smoke.tts_runtime_inputs import CandidateFailure
+        if isinstance(error, CandidateFailure):
+            result['runtime_inputs'] = dict(error.facts)
+    return result
 
 
 def encoded(value):
@@ -76,6 +81,10 @@ def decode_private_recipe(directory, raw):
     if encoded(recipe) != raw:
         raise TrialStopped()
     directory = lexical_path(directory)
+    if 'stage' in recipe:
+        from app.smoke.tts_runtime_inputs import validate_spec
+        validate_spec(recipe, directory)
+        return recipe
     root, evidence = (lexical_path(recipe['plan'][k]) for k in ('root','evidence'))
     if (recipe['launch_directory'] != str(directory)
             or any(directory == p or directory.is_relative_to(p) or p.is_relative_to(directory)
@@ -450,11 +459,11 @@ class NativeBindings:
         directory = lexical_path(directory)
         repo = Path(__file__).resolve().parents[2]
         recipe = decode_private_recipe(directory,raw)
-        if (directory.parent != repo/'outputs' or Path(recipe['plan']['repo']) != repo
+        if 'stage' not in recipe and (directory.parent != repo/'outputs' or Path(recipe['plan']['repo']) != repo
                 or Path(recipe['plan']['interpreter']) != Path(sys.executable)
                 or any(Path(recipe['plan'][k]).exists() for k in ('root','evidence'))):
             raise TrialStopped()
-        check_dependency_sets(recipe)
+        if 'stage' not in recipe:check_dependency_sets(recipe)
         self.privacy = WindowsPrivacy(strict_release=True)
         with self.recipe_destination(directory):
             path = directory/'recipe.json'
@@ -481,6 +490,17 @@ class NativeBindings:
             recipe = decode_private_recipe(directory,raw)
             if _snapshot(handle, stream, path) != before:
                 raise TrialStopped()
+            if 'stage' in recipe:
+                import threading
+                state = dict(raw=raw, directory=directory, creator=threading.get_ident(), used=False)
+                if getattr(self, '_runtime_input_scope', None) is not None:raise TrialStopped()
+                self._runtime_input_scope = state
+                try:
+                    yield recipe
+                    if _snapshot(handle, stream, path) != before:raise TrialStopped()
+                finally:
+                    self._runtime_input_scope = None
+                return
             # Bind immutable input bytes through the generated parent notice,
             # not a self-containing hash inside the input recipe itself.
             envelope=(pin(path, raw, 'dependency'),
@@ -515,6 +535,135 @@ class NativeBindings:
         if sorted(found,key=lambda p:p['path'])!=sorted(envelope,key=lambda p:p['path']):
             raise TrialStopped()
         return [p for p in recipe['parent_files'] if Path(p['path']) not in expected]
+
+    @contextmanager
+    def _runtime_input_reader(self, path, *, cancelled):
+        import ctypes
+        import threading
+        from app.smoke.tts_entry_assets import retain_items
+        from app.smoke.stage_b_dependencies import _retained, _snapshot, READ_BUFFER_SIZE
+        from app.smoke.tts_source_pin import lexical_path
+        path = lexical_path(path)
+        unknown = lambda reason: self.publish('runtime_input_custody_'+reason)
+        # Keep every ancestor and the exact parent before the leaf is opened.
+        with retain_items([], directories=(path.parent,), cancelled=cancelled, on_unknown=unknown):
+            with _retained(path, ctypes.create_string_buffer(READ_BUFFER_SIZE), cancelled=cancelled,
+                           on_unknown=unknown) as (handle, reader):
+                before = _snapshot(handle, reader, path)
+                creator, active = threading.get_ident(), True
+                def recheck():
+                    if not active or threading.get_ident() != creator or cancelled():raise TrialStopped()
+                    if _snapshot(handle, reader, path) != before:raise TrialStopped()
+                def read_at(offset, size):
+                    recheck(); value=reader.read_at(offset,size); recheck()
+                    return value
+                primary = None
+                try:
+                    yield before, read_at, recheck
+                except Exception as error:
+                    primary = error
+                    raise
+                finally:
+                    try:
+                        try:recheck()
+                        except Exception:
+                            if primary is None:raise
+                    finally:active = False
+
+    def _runtime_input_names(self, directory, limit, *, cancelled):
+        import ctypes
+        from ctypes import wintypes as w
+        import threading
+        from app.smoke.tts_entry_assets import retain_items
+        from app.smoke.paths import _kernel32
+        from app.smoke.tts_source_pin import lexical_path
+        from app.services.fresh_private_directory import _hold_reported
+        # A CPython scandir close does not expose FindClose's BOOL. Keep the
+        # search HANDLE in this same frame and observe its one close directly.
+        class FindData(ctypes.Structure):
+            _fields_ = [('attributes',w.DWORD),('created',w.FILETIME),('accessed',w.FILETIME),
+                        ('written',w.FILETIME),('size_high',w.DWORD),('size_low',w.DWORD),
+                        ('reserved0',w.DWORD),('reserved1',w.DWORD),
+                        ('name',w.WCHAR*260),('alternate',w.WCHAR*14)]
+        first, next_file, close = _kernel32.FindFirstFileW, _kernel32.FindNextFileW, _kernel32.FindClose
+        first.argtypes, first.restype = [w.LPCWSTR,ctypes.POINTER(FindData)], w.HANDLE
+        next_file.argtypes, next_file.restype = [w.HANDLE,ctypes.POINTER(FindData)], w.BOOL
+        close.argtypes, close.restype = [w.HANDLE], w.BOOL
+        unknown = lambda reason: self.publish('runtime_input_custody_'+reason)
+        creator = threading.get_ident()
+        with retain_items([], directories=(directory,), cancelled=cancelled, on_unknown=unknown):
+            data = FindData()
+            try:handle = first(str(directory/'*'),ctypes.byref(data))
+            except BaseException:
+                _hold_reported(unknown,'census_open_unknown')
+                raise
+            if handle == ctypes.c_void_p(-1).value:
+                if ctypes.get_last_error() == 2:return  # no entries, no search HANDLE
+                raise TrialStopped()
+            if handle is None:_hold_reported(unknown,'census_open_unknown')
+            try:
+                count = 0
+                while True:
+                    if threading.get_ident() != creator or cancelled():raise TrialStopped()
+                    if data.name not in {'.','..'}:
+                        if count >= limit:raise TrialStopped()
+                        if not data.name or Path(data.name).name != data.name:raise TrialStopped()
+                        path = lexical_path(directory/data.name)
+                        if path.parent != directory or data.attributes & (0x400|0x40):raise TrialStopped()
+                        count += 1
+                        yield path
+                    if threading.get_ident() != creator or cancelled():raise TrialStopped()
+                    try:found = next_file(handle,ctypes.byref(data))
+                    except BaseException:
+                        _hold_reported(unknown,'census_read_unknown')
+                        raise
+                    if not found:
+                        if ctypes.get_last_error() != 18:raise TrialStopped()
+                        break
+            finally:
+                try:closed = close(handle)
+                except BaseException:
+                    _hold_reported(unknown,'census_close_unknown')
+                    raise
+                if not closed:_hold_reported(unknown,'census_close_unknown')
+
+    def prepare_runtime_inputs(self, recipe):
+        """Candidate-only preparation in this live private recipe/creator frame.
+        No source transition, target copy, asset operation or product admission.
+        """
+        import threading
+        import time
+        from app.smoke import tts_runtime_inputs as inputs
+        from app.smoke.tts_entry_assets import retain_items
+        from app.smoke.tts_source_pin import slot_span
+        from app.smoke import tts_real_entry
+        state = getattr(self,'_runtime_input_scope',None)
+        if (state is None or state['used'] or getattr(self,'_runtime_input_attempted',False)
+                or state['creator'] != threading.get_ident()
+                or state['raw'] != encoded(recipe) or not isinstance(self.launch_record,bytes)):
+            raise TrialStopped()
+        state['used'] = True  # failed attempts never reacquire within this scope
+        self._runtime_input_attempted = True  # no new recipe scope can retry this Launch
+        directory = state['directory']
+        paths, directories, native = inputs.validate_spec(recipe,directory)
+        if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+        start = time.monotonic()
+        cancelled = lambda: time.monotonic()-start >= inputs.SECONDS
+        self.host()  # existing product non-admin/AppContainer checks; not a fixed SID binding
+        def closed(read_at):
+            raw = read_at(Path(recipe['closed_source']['path']),0,recipe['closed_source']['size'])
+            if slot_span(raw)[2] is not None or tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+        expected = [recipe['closed_source'], pin(directory/'launch-created.json',self.launch_record,'dependency')]
+        with retain_items(expected, inspect=closed, cancelled=cancelled,
+                          on_unknown=lambda reason:self.publish('runtime_input_source_'+reason)) as recheck:
+            result = inputs.collect(recipe,paths,directories,native,
+                lambda path:self._runtime_input_reader(path,cancelled=cancelled),
+                lambda path,limit:self._runtime_input_names(path,limit,cancelled=cancelled), cancelled=cancelled)
+            recheck()
+            if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
+            self.writer(directory/'runtime-inputs.candidate.json',encoded(result))
+            recheck()
+        return result
 
     @contextmanager
     def runtime_scope(self, recipe):
@@ -803,6 +952,15 @@ def coordinate(recipe, bindings):
     enable a sealed launch; every real GUI still requires actual source admission.
     """
     recipe = json.loads(encoded(recipe))
+    if 'stage' in recipe:
+        try:
+            bindings.publish('runtime_inputs_started')
+            result = bindings.prepare_runtime_inputs(recipe)
+            bindings.publish('runtime_inputs_candidate_saved')
+            return dict(status='RUNTIME_INPUTS_CANDIDATE', admission=False, real_tts='NO_GO',
+                        preparation_id=result['preparation_id'], complete_profiles=False)
+        except Exception as error:
+            return _stopped(error,'runtime_inputs')
     phase = 'parent_custody'
     plan = recipe['plan']
     gui = dict(physical=True, succeeded=False)

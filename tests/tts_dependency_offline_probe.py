@@ -285,7 +285,7 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--runtime-preflight':
                 from test_trusted_runtime_preflight import PublicPreflightTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests)
-            elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02'}:
+            elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                 import test_tts_bounded_runtime
                 import test_tts_runtime_trust
                 import test_tts_trusted_loader
@@ -295,7 +295,7 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
                 from test_tts_runtime_dependencies import RuntimeDependencyTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RuntimeDependencyTests))
-                if sys.argv[2] in {'--final-scope-stdin','--final-scope','--restricted-preflight02'}:
+                if sys.argv[2] in {'--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                     from test_tts_final_scope import FinalScopeTests
                     from test_trusted_runtime_preflight import PublicPreflightTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FinalScopeTests))
@@ -303,6 +303,12 @@ def generate(x=prepare_default()):
                 if sys.argv[2] == '--restricted-preflight02':
                     from test_restricted_runtime_preflight import RestrictedPreflightTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RestrictedPreflightTests))
+                if sys.argv[2] == '--runtime-inputs-stdin':
+                    import test_tts_runtime_inputs
+                    data=sys.stdin.buffer.read(16*1024**2+1)
+                    if len(data)>16*1024**2:raise ValueError('saved runtime plan bound exceeded')
+                    test_tts_runtime_inputs.SAVED_PLAN=json.loads(data)
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(test_tts_runtime_inputs.InputTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.
