@@ -100,3 +100,38 @@ Native runner・実runtime測定を実施した結果ではない。正式手順
 初回fixtureのguard内部state不足、空file、再読予算、列挙上限、collector bootstrap source不足を
 修正して再検証した。失敗Evidenceは保全した。最終レビューは限定取得の承認提示準備GOであり、
 実測／実TTS GOではない。commit後の期待SHAと最終手順hashを機械的に固定してから本人へ提示する。
+
+## Preflight 01失敗経路の補強（2026-10-29）
+
+保存Evidence `outputs/trusted-runtime-preflight-01` はroot PID23912、exit1、status=exited、
+107.156秒、physical_return=true、Job active0／total2、guard違反0。TIMEOUT／terminate記録はない。
+旧failed.jsonは固定STOPだけ、candidate/completedは未作成で、内部例外と取得件数はUNKNOWN。
+line277は子exit1を受けた親の二次拒否である。旧scopeと旧宣言から過大file/source等を確認しても、
+今回最初の失敗を一意に特定できなかった。実runtime本文の再読はしていない。
+
+collector内だけで診断stateを引き回し、既存failed.jsonをexclusiveに1回保存する。
+`primary` は固定exception_type／source識別子／source_line、phase、target_kind、target_index、
+processed_files、bytes_hashed、bytes_read。path・例外message・source本文・localsは記録しない。
+target_indexはfileなら既存scopeの重複を除いたWindowsPath sort順、directoryなら既存directory集合のsort順で、いずれも1始まり。
+processed_filesは読取・解析・再照合・同じfile scope返却まで完了した件数。
+bytesは成功が確認できたhash/read分だけで、失敗したreadの実IO量を推測で足さない。
+
+file bodyだけでなくnative_readerのyield前とcensus内部でもcleanup前に最初の例外を捕捉する。
+同じcensus iteratorを同じ呼出し内でcloseしてから失敗を公開する。cleanup／guard-finishの後続例外は
+`secondary`へ最大8件を分離し、最初の例外を再送出する。診断構築が失敗した場合は
+`diagnostics_unavailable=true`とし、後続例外をprimaryへ昇格しない。
+
+正常にPython例外が失敗境界まで返り、記録I/Oが成立する範囲では、最初の例外を保存できる。
+記録自体のopen/write/flush/fsync失敗は元の例外を置き換えず、再試行・別fileへのfallback・既存Evidence置換をしない。
+その場合failed.jsonが欠落／不完全になり得る。native UNKNOWN保持、強制終了、媒体障害まで記録成功を保証しない。
+記録の欠落やdiagnostics_unavailableはUNKNOWNのまま扱う。
+
+Job／HANDLE owner、guard、source seal、単回root、900秒と各read上限、schema6拒否条件は変更しない。
+旧Evidenceと固定手順・scope・承認枠は保全する。修正後コードを旧手順で実行することはできず、
+本Taskでは新たな実機手順／Host／再試行枠を準備していない。
+
+自己検証 `outputs/runtime-failure-p03` は20 PASS、関連schema6回帰
+`outputs/runtime-failure-reg01` は63 PASS。最終Astra/high独立検証
+`outputs/runtime-failure-ar02` は20 PASS、すべてguard違反0。初回レビューで指摘された
+producerのyield前の例外と、census iteratorのcleanup前の捕捉不足を修正して再検証した。
+最終判定はOffline failure-path修正GOで、内部原因の確定や実機試行GOではない。

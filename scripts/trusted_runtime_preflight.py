@@ -46,6 +46,63 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode()
 
 
+def failure_state():
+    # Freeze the existing body-free type vocabulary before the guard/collection.
+    from app.smoke.stage_b_diagnostics import TYPES,GuardRefusal
+    return dict(phase='startup',target_kind='none',target_index=None,processed_files=0,
+                bytes_hashed=0,bytes_read=0,primary=None,secondary=[],_seen=set(),
+                _types={**TYPES,SyntaxError:'SyntaxError',RecursionError:'RecursionError',
+                        GuardRefusal:'GuardRefusal'},_primary_error=None,_recording_failed=False)
+
+
+def remember_failure(state,error):
+    """Keep the first exception before __exit__/finished/publication can fail.
+    Only fixed code identifiers, line numbers and counters are serialized.
+    The live exception remains local to this existing child call, never a pin
+    or a resource owner. No exception message, source text, path or locals.
+    """
+    if state['_primary_error'] is None:state['_primary_error']=error
+    try:_remember_failure(state,error)
+    except BaseException:
+        state['_recording_failed']=True  # Diagnostic failure cannot replace the original.
+
+
+def _remember_failure(state,error):
+    if id(error) in state['_seen'] or (error is not state['_primary_error'] and len(state['secondary'])>=8):return
+    state['_seen'].add(id(error))
+    sources={str(Path(__file__)):'collector',
+        str(REPO/'app/smoke/tts_runtime_dependencies.py'):'pe_parser',
+        str(REPO/'app/smoke/tts_dependency_audit.py'):'source_parser',
+        str(REPO/'app/smoke/stage_b_dependencies.py'):'file_reader',
+        str(REPO/'app/services/fresh_private_directory.py'):'file_cleanup'}
+    source,line='UNKNOWN',0
+    tb=BaseException.__traceback__.__get__(error)
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename in sources:
+            source,line=sources[tb.tb_frame.f_code.co_filename],tb.tb_lineno
+        tb=tb.tb_next
+    fact={key:state[key] for key in ('phase','target_kind','target_index','processed_files','bytes_hashed','bytes_read')}
+    cls=type(error)
+    kind=state['_types'].get(cls,'OTHER')
+    if kind=='OTHER':
+        kind={('app.smoke.paths','IsolationError'):'IsolationError',('struct','error'):'struct.error'}.get(
+            (type.__getattribute__(cls,'__module__'),type.__getattribute__(cls,'__name__')),'OTHER')
+    fact.update(exception_type=kind,source=source,source_line=line)
+    if error is state['_primary_error']:
+        state['primary']=fact
+    elif len(state['secondary'])<8:state['secondary'].append(fact)
+
+
+def write_failure(state):
+    raw=canonical(dict(status='STOP_NO_RETRY',diagnostics_version=1,
+                       primary=state['primary'],secondary=state['secondary'],
+                       diagnostics_unavailable=state['_recording_failed']))
+    # Exclusive, single attempt. A failed/partial diagnostic is not success and
+    # never justifies replacing Evidence or retrying the collector.
+    with (OUTPUT/'failed.json').open('xb') as stream:
+        require(stream.write(raw)==len(raw));stream.flush();os.fsync(stream.fileno())
+
+
 def public_path(raw):
     from app.smoke.tts_source_pin import lexical_path
     path=lexical_path(raw)
@@ -96,59 +153,94 @@ def directories(paths):
     return result
 
 
-def collect(scope,read_file,list_names,*,clock=time.monotonic):
+def collect(scope,read_file,list_names,*,clock=time.monotonic,diagnostics=None):
     """Injected readers enable pure tests. Each production reader borrows one
     existing retained HANDLE, hashes and parses it, and rechecks before return.
     Snapshots across different files are not claimed to be simultaneous leases.
     """
+    state=failure_state() if diagnostics is None else diagnostics
+    state['phase']='parser-import'
     from app.smoke.tts_runtime_dependencies import inspect_pe
     from app.smoke.tts_dependency_audit import inspect_python
     start=clock();total=0;read_bytes=0;sites=0;facts={};names=[];pe_reads=0;pe_bytes=0
     paths=sorted({public_path(row['path']) for rows in scope['profiles'].values() for row in rows})
     require(len(paths)<=MAX_FILES)
     def deadline():require(clock()-start<TIMEOUT)
-    for path in paths:
+    for target_index,path in enumerate(paths,1):
+        state.update(phase='file-open',target_kind='file',target_index=target_index)
         deadline()
-        with read_file(path) as (before,raw_read,recheck):
-            from app.smoke.tts_runtime_trust import _snapshot
-            before=_snapshot(before)
-            require(len(before)==5 and type(before[2]) is int and 0<=before[2]<=MAX_FILE_BYTES)
-            total+=before[2];require(total<=MAX_TOTAL_BYTES)
-            def read_at(offset,size):
-                nonlocal read_bytes
-                deadline();require(type(size) is int and size>=0 and read_bytes+size<=MAX_TOTAL_BYTES)
-                read_bytes+=size
-                block=raw_read(offset,size);require(type(block) is bytes and len(block)==size);return block
-            digest=hashlib.sha256()
-            for offset in range(0,before[2],1024**2):
-                deadline();size=min(1024**2,before[2]-offset)
-                block=read_at(offset,size);require(type(block) is bytes and len(block)==size);digest.update(block)
-            row=dict(path=str(path),size=before[2],sha256=digest.hexdigest(),identity=list(before),
-                     native_file_version='UNKNOWN_NOT_PARSED')
-            if path.suffix.lower() in {'.exe','.dll','.pyd'}:
-                def pe_read(offset,size):
-                    nonlocal pe_reads,pe_bytes
-                    deadline();pe_reads+=1;pe_bytes+=size
-                    require(pe_reads<=250000 and pe_bytes<=128*1024**2)
-                    return read_at(offset,size)
-                pe=inspect_pe(pe_read,before[2]);row['pe']=dict(edges=pe.edges,symbols=pe.symbols)
-            elif path.suffix.lower() in {'.py','.pyi'}:
-                require(before[2]<=4*1024**2)
-                source=inspect_python(read_at(0,before[2]))
-                sites+=len(source.sites);require(sites<=MAX_SITES)
-                row['source_sites']=[dict(site=i,line=s.line,kind=s.kind,target=s.target,deferred=s.deferred)
-                                     for i,s in enumerate(source.sites)]
-            elif path.name=='METADATA':
-                require(before[2]<=4*1024**2)
-                headers=read_at(0,before[2]).decode('utf-8').split('\n\n',1)[0].splitlines()
-                row['package']={key:[v[len(key)+2:] for v in headers if v.startswith(key+': ')]
-                                for key in ('Name','Version')}
-            recheck();facts[path]=row
-    for directory in sorted(directories(paths)):
+        try:
+            with read_file(path) as (before,raw_read,recheck):
+                try:
+                    state['phase']='file-identity'
+                    from app.smoke.tts_runtime_trust import _snapshot
+                    before=_snapshot(before)
+                    require(len(before)==5 and type(before[2]) is int and 0<=before[2]<=MAX_FILE_BYTES)
+                    total+=before[2];require(total<=MAX_TOTAL_BYTES)
+                    def read_at(offset,size):
+                        nonlocal read_bytes
+                        deadline();require(type(size) is int and size>=0 and read_bytes+size<=MAX_TOTAL_BYTES)
+                        read_bytes+=size
+                        block=raw_read(offset,size);require(type(block) is bytes and len(block)==size)
+                        state['bytes_read']+=size
+                        return block
+                    state['phase']='file-hash'
+                    digest=hashlib.sha256()
+                    for offset in range(0,before[2],1024**2):
+                        deadline();size=min(1024**2,before[2]-offset)
+                        block=read_at(offset,size);digest.update(block);state['bytes_hashed']+=size
+                    row=dict(path=str(path),size=before[2],sha256=digest.hexdigest(),identity=list(before),
+                             native_file_version='UNKNOWN_NOT_PARSED')
+                    if path.suffix.lower() in {'.exe','.dll','.pyd'}:
+                        state['phase']='pe-analysis'
+                        def pe_read(offset,size):
+                            nonlocal pe_reads,pe_bytes
+                            deadline();pe_reads+=1;pe_bytes+=size
+                            require(pe_reads<=250000 and pe_bytes<=128*1024**2)
+                            return read_at(offset,size)
+                        pe=inspect_pe(pe_read,before[2]);row['pe']=dict(edges=pe.edges,symbols=pe.symbols)
+                    elif path.suffix.lower() in {'.py','.pyi'}:
+                        state['phase']='source-analysis'
+                        require(before[2]<=4*1024**2)
+                        source=inspect_python(read_at(0,before[2]))
+                        sites+=len(source.sites);require(sites<=MAX_SITES)
+                        row['source_sites']=[dict(site=i,line=s.line,kind=s.kind,target=s.target,deferred=s.deferred)
+                                             for i,s in enumerate(source.sites)]
+                    elif path.name=='METADATA':
+                        state['phase']='metadata-analysis'
+                        require(before[2]<=4*1024**2)
+                        headers=read_at(0,before[2]).decode('utf-8').split('\n\n',1)[0].splitlines()
+                        row['package']={key:[v[len(key)+2:] for v in headers if v.startswith(key+': ')]
+                                        for key in ('Name','Version')}
+                    state['phase']='file-recheck';recheck()
+                except BaseException as error:
+                    remember_failure(state,error)
+                    raise
+                finally:state['phase']='file-close'
+        except BaseException as error:
+            remember_failure(state,error)
+            raise state['_primary_error']
+        facts[path]=row;state['processed_files']+=1
+    for target_index,directory in enumerate(sorted(directories(paths)),1):
+        state.update(phase='directory-census',target_kind='directory',target_index=target_index)
         deadline()
-        for name in list_names(directory,MAX_NAMES-len(names)):
-            deadline();require(len(names)<MAX_NAMES)
-            names.append(str(name))  # Names/metadata only. Never follow new directories.
+        iterator=iter(list_names(directory,MAX_NAMES-len(names)))
+        iteration_failed=False
+        try:
+            for name in iterator:
+                deadline();require(len(names)<MAX_NAMES)
+                names.append(str(name))  # Names/metadata only. Never follow new directories.
+        except BaseException as error:
+            iteration_failed=True;remember_failure(state,error)
+            raise state['_primary_error']
+        finally:
+            close=getattr(iterator,'close',None)
+            if close is not None:
+                try:close()  # Finish the SAME census frame before publishing failure.
+                except BaseException as error:
+                    remember_failure(state,error)
+                    if not iteration_failed:raise state['_primary_error']
+    state.update(phase='profile-assembly',target_kind='none',target_index=None)
     profiles={}
     for profile,rows in scope['profiles'].items():
         selected=[facts[Path(row['path'])] for row in rows]
@@ -167,32 +259,58 @@ def collect(scope,read_file,list_names,*,clock=time.monotonic):
 
 
 @contextmanager
-def native_reader(path):
+def native_reader(path,*,diagnostics=None):
     import ctypes
     from app.smoke.stage_b_dependencies import _retained,_snapshot,dependency_path
     path=dependency_path(public_path(str(path)))
     buffer=ctypes.create_string_buffer(1024**2)
-    with _retained(path,buffer) as (handle,reader):
-        before=_snapshot(handle,reader,path)
-        def recheck():require(_snapshot(handle,reader,path)==before)
-        def read_at(offset,size):
-            recheck();data=reader.read_at(offset,size);require(len(data)==size);recheck();return data
-        yield before,read_at,recheck
-        recheck()
+    try:
+        with _retained(path,buffer) as (handle,reader):
+            try:
+                before=_snapshot(handle,reader,path)
+                def recheck():require(_snapshot(handle,reader,path)==before)
+                def read_at(offset,size):
+                    recheck();data=reader.read_at(offset,size);require(len(data)==size);recheck();return data
+                yield before,read_at,recheck
+                recheck()
+            except BaseException as error:
+                if diagnostics is not None:remember_failure(diagnostics,error)
+                raise
+            finally:
+                if diagnostics is not None:diagnostics['phase']='file-close'
+    except BaseException as error:
+        if diagnostics is not None:
+            remember_failure(diagnostics,error)
+            raise diagnostics['_primary_error']
+        raise
 
 
-def names(directory,limit):
+def names(directory,limit,*,diagnostics=None):
     import stat
     from app.smoke.paths import check_path
     check_path(directory)
-    with os.scandir(directory) as entries:
-        count=0
-        for entry in entries:
-            require(count<limit);count+=1
-            info=entry.stat(follow_symlinks=False)
-            require(not stat.S_ISLNK(info.st_mode) and not getattr(info,'st_file_attributes',0)&0x400)
-            require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
-            yield Path(entry.path)
+    try:
+        with os.scandir(directory) as entries:
+            try:
+                count=0
+                for entry in entries:
+                    require(count<limit);count+=1
+                    info=entry.stat(follow_symlinks=False)
+                    require(not stat.S_ISLNK(info.st_mode) and not getattr(info,'st_file_attributes',0)&0x400)
+                    require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+                    yield Path(entry.path)
+            except GeneratorExit:raise  # Iterator close is not a first processing failure.
+            except BaseException as error:
+                if diagnostics is not None:remember_failure(diagnostics,error)
+                raise
+            finally:
+                if diagnostics is not None:diagnostics['phase']='directory-close'
+    except GeneratorExit:raise
+    except BaseException as error:
+        if diagnostics is not None:
+            remember_failure(diagnostics,error)
+            raise diagnostics['_primary_error']
+        raise
 
 
 def public_guard_type(scope):
@@ -214,21 +332,58 @@ def public_guard_type(scope):
     return PublicGuard
 
 
-def observe(scope,sha256):
+def observe(scope,sha256,*,diagnostics=None):
+    state=failure_state() if diagnostics is None else diagnostics
+    state['phase']='guard-install'
     guard=public_guard_type(scope)(OUTPUT);guard.install()
+    primary_failed=False
     try:
-        result=collect(scope,native_reader,names)
+        result=collect(scope,lambda path:native_reader(path,diagnostics=state),
+                       lambda path,limit:names(path,limit,diagnostics=state),diagnostics=state)
+        state.update(phase='result-metadata',target_kind='none',target_index=None)
         result.update(python_version=sys.version,os_build=list(sys.getwindowsversion()[:5]),scope_sha256=sha256)
         require(not guard.violations)
+        state['phase']='result-encoding'
         raw=canonical(result)
         require(len(raw)<=MAX_RESULT)
+        state['phase']='candidate-write'
         with (OUTPUT/'candidate.json').open('xb') as stream:
-            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            try:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            except BaseException as error:
+                remember_failure(state,error)
+                raise
+        state['phase']='completed-write'
         with (OUTPUT/'completed.json').open('xb') as stream:
-            stream.write(canonical(dict(status='ACQUIRED_CANDIDATE_ONLY',scope_sha256=sha256,
-                candidate_sha256=hashlib.sha256(raw).hexdigest())))
+            try:
+                stream.write(canonical(dict(status='ACQUIRED_CANDIDATE_ONLY',scope_sha256=sha256,
+                    candidate_sha256=hashlib.sha256(raw).hexdigest())))
+            except BaseException as error:
+                remember_failure(state,error)
+                raise
         return 0
-    finally:guard.record('finished',violations=len(guard.violations))
+    except BaseException as error:
+        primary_failed=True;remember_failure(state,error)
+        raise state['_primary_error']
+    finally:
+        state.update(phase='guard-finish',target_kind='none',target_index=None)
+        try:guard.record('finished',violations=len(guard.violations))
+        except BaseException as error:
+            remember_failure(state,error)
+            if not primary_failed:raise
+
+
+def run_observation(scope,sha256):
+    """Existing internal-read failure boundary, no new execution entry/owner."""
+    state=failure_state()
+    try:return observe(scope,sha256,diagnostics=state)
+    except BaseException as error:
+        remember_failure(state,error)
+        try:
+            state.update(phase='diagnostic-save',target_kind='none',target_index=None)
+            write_failure(state)
+        except BaseException as diagnostic_error:
+            remember_failure(state,diagnostic_error)  # no retry/replace/fallback file
+        raise state['_primary_error']
 
 
 def main(argv=None):
@@ -253,10 +408,7 @@ def main(argv=None):
         require(invocation['nonce']==args.internal_read and invocation['parent']==os.getppid()
                 and invocation['scope_sha256']==args.scope_sha256)
         with (OUTPUT/'claimed.json').open('xb') as stream:stream.write(canonical(dict(pid=os.getpid())))
-        try:return observe(scope,args.scope_sha256)
-        except BaseException:
-            with (OUTPUT/'failed.json').open('xb') as stream:stream.write(b'{"status":"STOP_NO_RETRY"}')
-            raise
+        return run_observation(scope,args.scope_sha256)
     require(not OUTPUT.exists())
     OUTPUT.mkdir()
     fixture=OUTPUT/'fixtures';fixture.mkdir()
