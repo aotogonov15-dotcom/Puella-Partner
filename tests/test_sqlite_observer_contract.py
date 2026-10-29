@@ -32,6 +32,13 @@ def synthetic_manifest():
 
 
 class SQLiteContractTests(unittest.TestCase):
+    def test_consumed_host01_namespaces_are_not_future_execution_candidates(self):
+        self.assertEqual(contract.EVIDENCE_ROOT,'C:/onseiAi/Puella-Partner/outputs/wlb-host-02')
+        self.assertEqual(contract.FIXTURE_ROOT,'C:/onseiAi/PP-WlbHost-02')
+        for field,value in (('evidence_root','C:/onseiAi/Puella-Partner/outputs/wlb-host-01'),
+                            ('fixture_root','C:/onseiAi/PP-WlbHost-01')):
+            self.refuse(lambda m:m.__setitem__(field,value))
+
     def setUp(self):
         self.manifest = synthetic_manifest()
 

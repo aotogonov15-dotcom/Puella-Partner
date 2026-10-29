@@ -26,6 +26,124 @@ class FakeRelease:
 
 
 class SQLiteObserverTests(unittest.TestCase):
+    def memory_root(self, *, fail=()):
+        writes={}; order=[]
+        class Root:
+            def __init__(self,name=None): self.name=name
+            def __truediv__(self,name): return Root(name)
+            def write_bytes(self,data):
+                order.append(self.name)
+                if self.name in fail: raise OSError('publication unavailable')
+                if self.name in writes: raise AssertionError('evidence overwrite')
+                writes[self.name]=json.loads(data)
+            @contextmanager
+            def open(self,mode):
+                self_mode=mode
+                if self_mode!='xb': raise AssertionError('exclusive evidence required')
+                stream=BytesIO()
+                yield stream
+                self.write_bytes(stream.getvalue())
+        return Root(),writes,order
+
+    def test_failure_summary_excludes_exception_body_args_and_locals(self):
+        from sqlite_observer_native import _failure_summary
+        secret='private synthetic payload must never be published'
+        try:
+            exec(compile('raise ValueError(secret)',str(Path(__file__).parents[1]/'scripts/synthetic_failure.py'),'exec'),dict(secret=secret))
+        except ValueError as failure:
+            summary=_failure_summary(failure)
+        self.assertEqual(summary['type'],'builtins.ValueError')
+        self.assertEqual(summary['frames'][-1]['source'],'scripts/synthetic_failure.py')
+        self.assertNotIn(secret,json.dumps(summary))
+        self.assertEqual(set(summary),{'type','frames'})
+
+    def test_cached_owner_state_does_not_poll_or_invent_return(self):
+        from sqlite_observer_native import _known_owner_state
+        job,process=self.exact_job(total=2)
+        job.return_snapshot=None; job.last_accounting=(2,0,0)
+        job.kernel=object()  # any new native query would fail
+        state=_known_owner_state(NS(process=process),job)
+        self.assertEqual(state['last_accounting'],(2,0,0))
+        self.assertEqual(state['record_count'],1)
+        self.assertIsNone(state['exact_return'])
+
+    def test_accounting_cache_uses_exactly_the_existing_query(self):
+        from app.smoke.stage_b_process import DiagnosticJob
+        job,process=self.exact_job(); job.handle=99
+        calls=[]
+        def query(handle,kind,output,*args):
+            calls.append((handle,kind)); output._obj.total=2; output._obj.active=0; output._obj.terminated=0
+            return True
+        job.kernel.QueryInformationJobObject=query
+        result=DiagnosticJob.accounting(job)
+        self.assertEqual(calls,[(99,1)])
+        self.assertEqual(job.last_accounting,(2,0,0))
+        self.assertEqual(result.total,2)
+
+    def test_primary_and_cleanup_failure_evidence_survives_before_hold(self):
+        from sqlite_observer_native import _cleanup_and_record
+        from app.services import fresh_private_directory as fresh
+        root,writes,order=self.memory_root()
+        class Held(BaseException): pass
+        def cleanup(): order.append('cleanup'); raise ValueError('cleanup failed')
+        owner=NS(cleanup=cleanup,process=None)
+        images=NS(events=[dict(kind='map',path='synthetic-public.exe')])
+        with patch.object(fresh,'_hold_unknown',side_effect=Held):
+            with self.assertRaises(Held):
+                _cleanup_and_record(owner,None,NS(accepted=None),root,images=images,
+                                    error=RuntimeError('do not publish this body'),stage='helper-create')
+        self.assertEqual(order,['observer-failure.json','cleanup','observer-cleanup-failure.json','observer-pending.json'])
+        self.assertEqual(writes['observer-failure.json']['stage'],'helper-create')
+        self.assertEqual(writes['observer-cleanup-failure.json']['error']['type'],'builtins.ValueError')
+        self.assertEqual(writes['observer-cleanup-failure.json']['image_prefix'],images.events)
+        self.assertNotIn('process-return.json',writes)
+        self.assertIsNone(writes['observer-failure.json']['known']['exact_return'])
+
+    def test_failed_primary_publication_cannot_skip_cleanup_or_become_success(self):
+        from sqlite_observer_native import _cleanup_and_record
+        root,writes,order=self.memory_root(fail=('observer-failure.json',))
+        owner=NS(cleanup=lambda:order.append('cleanup'),process=None)
+        _cleanup_and_record(owner,None,NS(accepted=None),root,images=NS(events=[]),
+                            error=ValueError('failed'),stage='job-initialize')
+        self.assertEqual(order,['observer-failure.json','cleanup','process-return.json'])
+        self.assertIsNone(writes['process-return.json']['exact'])
+        self.assertNotIn('observer-result.json',writes)
+
+    def test_failed_cleanup_publication_still_writes_pending_and_holds(self):
+        from sqlite_observer_native import _cleanup_and_record
+        from app.services import fresh_private_directory as fresh
+        root,writes,order=self.memory_root(fail=('observer-cleanup-failure.json',))
+        class Held(BaseException): pass
+        def cleanup(): raise ValueError('failed')
+        with patch.object(fresh,'_hold_unknown',side_effect=Held) as hold:
+            with self.assertRaises(Held):
+                _cleanup_and_record(NS(cleanup=cleanup,process=None),None,NS(accepted=None),root,images=NS(events=[]))
+        hold.assert_called_once_with()
+        self.assertEqual(writes['observer-pending.json']['status'],'UNKNOWN')
+        self.assertNotIn('process-return.json',writes)
+
+    def test_create_image_failure_keeps_event_until_existing_stop_and_drain(self):
+        from app.smoke.stage_b_process import _CreateInfo
+        calls=[]
+        def refused(event): calls.append('inspect'); raise ValueError('identity unknown')
+        job=self.job(refused)
+        job.records={}; job.assigned=False
+        create=_CreateInfo(); create.file=77; create.process=88
+        job._event=NS(code=3,pid=1,tid=2,data=NS(create=create))
+        def duplicate(*args): args[3]._obj.value=99; return True
+        job.kernel.GetCurrentProcess=lambda:100
+        job.kernel.DuplicateHandle=duplicate
+        job.kernel.GetProcessTimes=lambda *a:True
+        with self.assertRaises(ValueError): job.pump()
+        self.assertEqual(job.records,{})
+        self.assertEqual(self.continued,[])
+        calls.append('existing-stop')
+        job.pump()
+        self.assertEqual(calls,['inspect','existing-stop'])
+        self.assertEqual(self.closed,[77])
+        self.assertEqual(len(self.continued),1)
+        self.assertIn(1,job.records)
+
     def startup(self):
         return (dict(kind='startup',pid=1,thread=2,session='nonce',at_ns=5),
                 dict(pid=1,tid=2,creation=9,job_total=1,job_active=1,member=True,

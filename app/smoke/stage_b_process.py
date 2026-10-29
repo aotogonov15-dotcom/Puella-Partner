@@ -207,6 +207,7 @@ class DiagnosticJob:
         self._checkpoint_attempted = False
         self._checkpoint_accepted = False
         self.return_snapshot = None
+        self.last_accounting = None  # cached observation, never a return receipt
         self._continue_status = 0x00010002
         self._thread = threading.get_ident()
         self.verified = False
@@ -262,6 +263,7 @@ class DiagnosticJob:
         value = _Accounting()
         if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(value), ctypes.sizeof(value), None):
             raise IsolationError("diagnostic process return unknown")
+        self.last_accounting = (value.total, value.active, value.terminated)
         return value
 
     def active(self):

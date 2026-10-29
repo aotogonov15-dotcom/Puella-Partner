@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import time
 from contextlib import ExitStack
+from itertools import islice
 
 from sqlite_observer_contract import (PYTHON_PATH, SQLITE_PATH, CANONICAL_PYTHON_ROOT,
     EVIDENCE_ROOT, FIXTURE_ROOT, FilePin, require_pin_matches)
@@ -114,10 +115,55 @@ def _inspect_handle(handle, *, targeted, buffer):
     return ImageFact(str(path),before,digest)
 
 
-def _preserve_cleanup_unknown(root):
+def _failure_summary(error):
+    """Only trusted repository code locations/types; no message/args/locals."""
+    repo=Path(__file__).resolve().parents[1]
+    frames=[]
+    trace=error.__traceback__
+    visited=0
+    while trace is not None and len(frames)<16 and visited<32:
+        visited+=1
+        path=Path(trace.tb_frame.f_code.co_filename)
+        if path.is_relative_to(repo/'app') or path.is_relative_to(repo/'scripts'):
+            frames.append(dict(source=path.relative_to(repo).as_posix(),
+                function=trace.tb_frame.f_code.co_name,line=trace.tb_lineno))
+        trace=trace.tb_next
+    return dict(type=type(error).__module__+'.'+type(error).__qualname__,frames=frames)
+
+
+def _known_owner_state(owner, job):
+    """Copy cached Python facts only. Never query/poll/reopen an OS object."""
+    mapping={} if job is None else getattr(job,'records',{})
+    records=list(islice(mapping.values(),16))
+    event=None if job is None else getattr(job,'_event',None)
+    return dict(scope='cached-state-not-new-native-observation',
+        record_count=len(mapping),records=[dict(pid=r.pid,identity_known=r.identity_known,
+            creation=((r.created.dwHighDateTime<<32)|r.created.dwLowDateTime) if r.identity_known else None,
+            initial_breakpoint=r.initial_breakpoint,exit_seen=r.exit_seen,exit_code=r.exit_code) for r in records],
+        records_truncated=len(mapping)>16,
+        event=None if event is None else dict(code=event.code,pid=event.pid,tid=event.tid,
+            processed=getattr(job,'_event_processed',False),image_observed=getattr(job,'_image_observed',False)),
+        last_accounting=None if job is None else getattr(job,'last_accounting',None),
+        assigned=False if job is None else getattr(job,'assigned',False),
+        exact_return=None if job is None else getattr(job,'return_snapshot',None),
+        process_pid=None if owner.process is None else owner.process.pid)
+
+
+def _publish_failure(root, name, *, error, stage, owner, job, images):
+    data=dict(status='UNKNOWN',stage=stage,error=_failure_summary(error),
+        known=_known_owner_state(owner,job),image_prefix=list(images.events),
+        real_tts='NO_GO',windows_loader_context='UNKNOWN')
+    with (root/name).open('xb') as output: output.write(canonical(data))
+
+
+def _preserve_cleanup_unknown(root, publish=None):
     from app.services.fresh_private_directory import _hold_reported
-    _hold_reported(lambda reason:(root/'observer-pending.json').write_bytes(
-        canonical(dict(status='UNKNOWN',cleanup_pending=True))), 'observer_cleanup_pending')
+    def notify(reason):
+        try:
+            if publish is not None: publish()
+        finally:
+            (root/'observer-pending.json').write_bytes(canonical(dict(status='UNKNOWN',cleanup_pending=True)))
+    _hold_reported(notify, 'observer_cleanup_pending')
 
 
 def _helper_reports(root):
@@ -127,11 +173,18 @@ def _helper_reports(root):
     return [json.loads(line) for line in data.decode('ascii').splitlines()]
 
 
-def _cleanup_and_record(owner, job, checkpoint, root):
+def _cleanup_and_record(owner, job, checkpoint, root, *, images=None, error=None, stage=None):
+    if error is not None:
+        try:
+            _publish_failure(root,'observer-failure.json',error=error,stage=stage,
+                             owner=owner,job=job,images=images)
+        except BaseException:
+            pass  # Diagnostic IO cannot prevent the existing owner cleanup.
     try:
         owner.cleanup()
-    except BaseException:
-        _preserve_cleanup_unknown(root)
+    except BaseException as cleanup_error:
+        _preserve_cleanup_unknown(root, None if images is None else lambda:_publish_failure(root,
+            'observer-cleanup-failure.json',error=cleanup_error,stage='cleanup',owner=owner,job=job,images=images))
     # FakeLoadRun clears its slots on success. Keep the existing Job object only
     # as a data reference, not a second close owner or PID-based reopen.
     (root/'process-return.json').write_bytes(canonical(dict(
@@ -190,6 +243,7 @@ def observer(contract, raw, nonce):
         start=time.monotonic_ns()
         error=None
         job=None
+        stage='job-initialize'
         try:
             job=owner.job=DiagnosticJob.__new__(DiagnosticJob)
             owner.job.__init__(image_observer=observe,checkpoint_observer=checkpoint_stop)
@@ -197,19 +251,23 @@ def observer(contract, raw, nonce):
             entry=Path(__file__).with_name('run_windows_loader_bridge.py')
             command=[PYTHON_PATH,'-I','-S','-B',str(entry),'--internal-helper',nonce]
             env=dict(os.environ)
+            stage='helper-create'
             owner.process.start(command,root,env,before_create=lambda:source_check() is None and copy_check() is None)
+            stage='helper-assign-resume'
             owner.job.assign_and_resume(owner.process)
             deadline=time.monotonic()+180
+            stage='debug-events-and-exact-return'
             while not owner.job.physical_return(owner.process):
                 require(time.monotonic()<deadline,'observer timeout')
                 owner.job.pump(20)
+            stage='helper-exit'
             require(owner.process.wait()==0,'helper failed')
             owner.returned_processes=tuple((r.pid,(r.created.dwHighDateTime<<32)|r.created.dwLowDateTime)
                                           for r in owner.job.records.values())
         except BaseException as failure:
             error=failure
         finally:
-            _cleanup_and_record(owner,job,checkpoint,root)
+            _cleanup_and_record(owner,job,checkpoint,root,images=images,error=error,stage=stage)
         end=time.monotonic_ns()
         (root/'images.json').write_bytes(canonical(images.events))
         if error is not None:

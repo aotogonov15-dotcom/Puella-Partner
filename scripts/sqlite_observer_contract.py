@@ -23,8 +23,9 @@ CANONICAL_PYTHON_ROOT = PureWindowsPath(
 ).as_posix()
 PYTHON_PATH = CANONICAL_PYTHON_ROOT + '/python.exe'
 SQLITE_PATH = CANONICAL_PYTHON_ROOT + '/DLLs/sqlite3.dll'
-EVIDENCE_ROOT = 'C:/onseiAi/Puella-Partner/outputs/wlb-host-01'
-FIXTURE_ROOT = 'C:/onseiAi/PP-WlbHost-01'
+# Host 01 is consumed and immutable. These are unexecuted future candidates.
+EVIDENCE_ROOT = 'C:/onseiAi/Puella-Partner/outputs/wlb-host-02'
+FIXTURE_ROOT = 'C:/onseiAi/PP-WlbHost-02'
 
 
 def _require(condition, message):
