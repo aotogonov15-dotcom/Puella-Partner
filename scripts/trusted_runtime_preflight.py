@@ -1,0 +1,295 @@
+"""Explicit future public FILE observation. Importing this module does no I/O.
+
+Candidate facts are not a schema6 record or launch authority. No ML import,
+candidate DLL load, version/export call, environment discovery or asset copy.
+"""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+REPO=Path('C:/onseiAi/Puella-Partner')
+PYTHON=Path('C:/Users/aotog/AppData/Roaming/uv/python/cpython-3.10.20-windows-x86_64-none/python.exe')
+SITE=Path('C:/onseiAi/Irodori-TTS-cuda-demo/Lib/site-packages')
+UPSTREAM=Path('C:/onseiAi/Irodori-TTS/irodori_tts')
+FFMPEG=Path('C:/onseiAi/Puella-Smoke/dependencies/ffmpeg/btbn-n8.1.3-18-20261015-lgpl-shared/extracted/ffmpeg-n8.1.3-18-g46d899d7a0-win64-lgpl-shared-8.1/bin')
+ROOTS=(PYTHON.parent,SITE,UPSTREAM,FFMPEG,REPO/'app',REPO/'scripts')
+OS_FILES=tuple(Path('C:/Windows/System32')/name for name in
+               ('kernel32.dll','kernelbase.dll','ntdll.dll','ucrtbase.dll','nvcuda.dll'))
+PUBLIC_CA=(SITE/'certifi/cacert.pem',SITE/'grpc/_cython/_credentials/roots.pem')
+BOOTSTRAP=tuple(REPO/name for name in (
+    'scripts/trusted_runtime_preflight.py','scripts/native_test_guard.py','scripts/observe_worker_verification.py',
+    'app/__init__.py','app/smoke/__init__.py','app/services/__init__.py',
+    'app/smoke/stage_b_process.py','app/smoke/stage_b_dependencies.py','app/smoke/paths.py',
+    'app/smoke/stage_b.py','app/smoke/stage_b_assets.py','app/smoke/stage_b_diagnostics.py','app/smoke/stage_b_pins.json',
+    'app/smoke/tts_source_pin.py','app/smoke/tts_runtime_dependencies.py','app/smoke/tts_runtime_trust.py',
+    'app/smoke/tts_dependency_audit.py','app/smoke/native_release.py','app/services/fresh_private_directory.py'))
+OUTPUT=REPO/'outputs/trusted-runtime-preflight-01'
+PLAN=REPO/'outputs/trusted-runtime-preflight-plan01/scope.json'
+MAX_FILES=30000
+MAX_FILE_BYTES=2*1024**3
+MAX_TOTAL_BYTES=32*1024**3
+MAX_NAMES=150000
+MAX_SITES=2000000
+MAX_RESULT=512*1024**2
+TIMEOUT=900
+
+
+def require(value):
+    if not value:raise ValueError('public preflight refused')
+
+
+def canonical(value):
+    return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode()
+
+
+def public_path(raw):
+    from app.smoke.tts_source_pin import lexical_path
+    path=lexical_path(raw)
+    require(path in OS_FILES or any(path.is_relative_to(root) for root in ROOTS))
+    require(not any(part.lower() in {'.git'} or part.lower().startswith('.env') for part in path.parts))
+    # transformers/models and Partner app/models contain public SOURCE, not
+    # model assets. Upstream's private asset roots are outside iro­dori_tts.
+    if path.is_relative_to(UPSTREAM):
+        require(path.relative_to(UPSTREAM).parts[0].lower() not in
+                {'models','reference','references','assets','outputs'})
+    require(path in PUBLIC_CA or path.suffix.lower() not in
+            {'.pt','.pth','.ckpt','.safetensors','.wav','.mp3','.flac','.pem','.key'})
+    return path
+
+
+def validate_scope(raw,sha256):
+    require(type(raw) is bytes and len(raw)<=16*1024**2 and hashlib.sha256(raw).hexdigest()==sha256)
+    scope=json.loads(raw)
+    require(canonical(scope)==raw and set(scope)=={'version','provenance','profiles'})
+    require(scope['version']=='public-runtime-preflight-v1' and set(scope['profiles'])=={'parent','worker'})
+    union=set()
+    for profile,rows in scope['profiles'].items():
+        require(type(rows) is list and rows and len(rows)<=MAX_FILES)
+        paths=[]
+        for row in rows:
+            require(type(row) is dict and set(row)=={'path','reason'})
+            require(type(row['reason']) is str and row['reason'].strip())
+            paths.append(public_path(row['path']))
+        require(len(paths)==len(set(paths)))
+        union.update(paths)
+    require(len(union)<=MAX_FILES and PYTHON in union)
+    require(set(BOOTSTRAP)<=union)
+    require(not any(Path(row['path']).is_relative_to(SITE/'PySide6') or
+                    Path(row['path']).is_relative_to(SITE/'shiboken6') for row in scope['profiles']['worker']))
+    return scope
+
+
+def directories(paths):
+    result=set()
+    for path in paths:
+        if path in OS_FILES:continue  # Never enumerate System32 or DriverStore.
+        root=next(root for root in ROOTS if path.is_relative_to(root))
+        current=path.parent
+        while current==root or current.is_relative_to(root):
+            result.add(current)
+            if current==root:break
+            current=current.parent
+    return result
+
+
+def collect(scope,read_file,list_names,*,clock=time.monotonic):
+    """Injected readers enable pure tests. Each production reader borrows one
+    existing retained HANDLE, hashes and parses it, and rechecks before return.
+    Snapshots across different files are not claimed to be simultaneous leases.
+    """
+    from app.smoke.tts_runtime_dependencies import inspect_pe
+    from app.smoke.tts_dependency_audit import inspect_python
+    start=clock();total=0;read_bytes=0;sites=0;facts={};names=[];pe_reads=0;pe_bytes=0
+    paths=sorted({public_path(row['path']) for rows in scope['profiles'].values() for row in rows})
+    require(len(paths)<=MAX_FILES)
+    def deadline():require(clock()-start<TIMEOUT)
+    for path in paths:
+        deadline()
+        with read_file(path) as (before,raw_read,recheck):
+            from app.smoke.tts_runtime_trust import _snapshot
+            before=_snapshot(before)
+            require(len(before)==5 and type(before[2]) is int and 0<=before[2]<=MAX_FILE_BYTES)
+            total+=before[2];require(total<=MAX_TOTAL_BYTES)
+            def read_at(offset,size):
+                nonlocal read_bytes
+                deadline();require(type(size) is int and size>=0 and read_bytes+size<=MAX_TOTAL_BYTES)
+                read_bytes+=size
+                block=raw_read(offset,size);require(type(block) is bytes and len(block)==size);return block
+            digest=hashlib.sha256()
+            for offset in range(0,before[2],1024**2):
+                deadline();size=min(1024**2,before[2]-offset)
+                block=read_at(offset,size);require(type(block) is bytes and len(block)==size);digest.update(block)
+            row=dict(path=str(path),size=before[2],sha256=digest.hexdigest(),identity=list(before),
+                     native_file_version='UNKNOWN_NOT_PARSED')
+            if path.suffix.lower() in {'.exe','.dll','.pyd'}:
+                def pe_read(offset,size):
+                    nonlocal pe_reads,pe_bytes
+                    deadline();pe_reads+=1;pe_bytes+=size
+                    require(pe_reads<=250000 and pe_bytes<=128*1024**2)
+                    return read_at(offset,size)
+                pe=inspect_pe(pe_read,before[2]);row['pe']=dict(edges=pe.edges,symbols=pe.symbols)
+            elif path.suffix.lower() in {'.py','.pyi'}:
+                require(before[2]<=4*1024**2)
+                source=inspect_python(read_at(0,before[2]))
+                sites+=len(source.sites);require(sites<=MAX_SITES)
+                row['source_sites']=[dict(site=i,line=s.line,kind=s.kind,target=s.target,deferred=s.deferred)
+                                     for i,s in enumerate(source.sites)]
+            elif path.name=='METADATA':
+                require(before[2]<=4*1024**2)
+                headers=read_at(0,before[2]).decode('utf-8').split('\n\n',1)[0].splitlines()
+                row['package']={key:[v[len(key)+2:] for v in headers if v.startswith(key+': ')]
+                                for key in ('Name','Version')}
+            recheck();facts[path]=row
+    for directory in sorted(directories(paths)):
+        deadline()
+        for name in list_names(directory,MAX_NAMES-len(names)):
+            deadline();require(len(names)<MAX_NAMES)
+            names.append(str(name))  # Names/metadata only. Never follow new directories.
+    profiles={}
+    for profile,rows in scope['profiles'].items():
+        selected=[facts[Path(row['path'])] for row in rows]
+        bindings={}
+        for row in selected:
+            p=Path(row['path'])
+            if p.suffix.lower()=='.dll':bindings.setdefault(p.name.lower(),[]).append(str(p))
+        profiles[profile]=dict(files=selected,dll_candidates=bindings,
+            duplicate_basenames={name:values for name,values in bindings.items() if len(values)>1},
+            census_directories=sorted(str(p) for p in directories([Path(row['path']) for row in rows])))
+    return dict(kind='UNREVIEWED_PUBLIC_RUNTIME_CANDIDATE',profiles=profiles,census_names=names,
+        unlisted_names=sorted(set(names)-{str(v) for v in paths}-{str(v) for v in directories(paths)}),
+        bytes_hashed=total,bytes_read=read_bytes,admission='BLOCKED_PENDING_SCOPE_AND_TRUST_REVIEW',
+        candidate_dll_loads=0,ml_imports=0,real_tts='NO_GO',windows_loader_context='UNKNOWN',
+        gpu='UNKNOWN_NOT_QUERIED',driver='UNKNOWN_NOT_QUERIED',trust_record_created=False)
+
+
+@contextmanager
+def native_reader(path):
+    import ctypes
+    from app.smoke.stage_b_dependencies import _retained,_snapshot,dependency_path
+    path=dependency_path(public_path(str(path)))
+    buffer=ctypes.create_string_buffer(1024**2)
+    with _retained(path,buffer) as (handle,reader):
+        before=_snapshot(handle,reader,path)
+        def recheck():require(_snapshot(handle,reader,path)==before)
+        def read_at(offset,size):
+            recheck();data=reader.read_at(offset,size);require(len(data)==size);recheck();return data
+        yield before,read_at,recheck
+        recheck()
+
+
+def names(directory,limit):
+    import stat
+    from app.smoke.paths import check_path
+    check_path(directory)
+    with os.scandir(directory) as entries:
+        count=0
+        for entry in entries:
+            require(count<limit);count+=1
+            info=entry.stat(follow_symlinks=False)
+            require(not stat.S_ISLNK(info.st_mode) and not getattr(info,'st_file_attributes',0)&0x400)
+            require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+            yield Path(entry.path)
+
+
+def public_guard_type(scope):
+    """Existing guard plus exact public read set; constructing a type does no I/O."""
+    from scripts.native_test_guard import NativeTestGuard
+    allowed={public_path(row['path']) for rows in scope['profiles'].values() for row in rows}
+    class PublicGuard(NativeTestGuard):
+        def audit(self,event,args):
+            if event=='open' and isinstance(args[0],(str,bytes)) and os.fsdecode(args[0]).lower()!=os.devnull:
+                p=self.path(args[0])
+                if not (self.writable(p) or p in allowed):self.deny('public-read-outside-scope')
+            if event in {'subprocess.Popen','_winapi.CreateProcess','os.putenv','os.unsetenv','os.add_dll_directory'}:
+                self.deny('public-effect')
+            super().audit(event,args)
+        def install(self):
+            require('ctypes' not in sys.modules)
+            sys.addaudithook(self.audit)
+            self.record('ready',candidate_loads=0)
+    return PublicGuard
+
+
+def observe(scope,sha256):
+    guard=public_guard_type(scope)(OUTPUT);guard.install()
+    try:
+        result=collect(scope,native_reader,names)
+        result.update(python_version=sys.version,os_build=list(sys.getwindowsversion()[:5]),scope_sha256=sha256)
+        require(not guard.violations)
+        raw=canonical(result)
+        require(len(raw)<=MAX_RESULT)
+        with (OUTPUT/'candidate.json').open('xb') as stream:
+            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+        with (OUTPUT/'completed.json').open('xb') as stream:
+            stream.write(canonical(dict(status='ACQUIRED_CANDIDATE_ONLY',scope_sha256=sha256,
+                candidate_sha256=hashlib.sha256(raw).hexdigest())))
+        return 0
+    finally:guard.record('finished',violations=len(guard.violations))
+
+
+def main(argv=None):
+    """No default execution. The future wrapper supplies the reviewed digest.
+    No environment mutation: clean child environment is supplied by the parent.
+    """
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--execute-public-preflight',action='store_true')
+    parser.add_argument('--scope-sha256')
+    parser.add_argument('--internal-read')
+    args=parser.parse_args(argv)
+    require(__name__=='__main__' and (args.execute_public_preflight != bool(args.internal_read)))
+    require(os.name=='nt' and sys.version_info[:2]==(3,10) and Path(sys.executable)==PYTHON
+            and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+    require(Path.cwd()==REPO)
+    # The wrapper checks ancestry, source hashes, non-admin token, repository
+    # and fixed interpreter before this explicit entry. No API accepts new roots.
+    raw=PLAN.read_bytes();scope=validate_scope(raw,args.scope_sha256)
+    if args.internal_read:
+        invocation=json.loads((OUTPUT/'started.json').read_bytes())
+        require(invocation['nonce']==args.internal_read and invocation['parent']==os.getppid()
+                and invocation['scope_sha256']==args.scope_sha256)
+        with (OUTPUT/'claimed.json').open('xb') as stream:stream.write(canonical(dict(pid=os.getpid())))
+        try:return observe(scope,args.scope_sha256)
+        except BaseException:
+            with (OUTPUT/'failed.json').open('xb') as stream:stream.write(b'{"status":"STOP_NO_RETRY"}')
+            raise
+    require(not OUTPUT.exists())
+    OUTPUT.mkdir()
+    fixture=OUTPUT/'fixtures';fixture.mkdir()
+    for name in ('home','tmp'):(fixture/name).mkdir()
+    import uuid
+    nonce=uuid.uuid4().hex
+    (OUTPUT/'started.json').write_bytes(canonical(dict(scope_sha256=args.scope_sha256,status='INCOMPLETE',
+                                                     nonce=nonce,parent=os.getpid())))
+    env=dict(SystemRoot='C:\\Windows',WINDIR='C:\\Windows',PATH='C:\\Windows\\System32',
+        HOME=str(fixture/'home'),USERPROFILE=str(fixture/'home'),TEMP=str(fixture/'tmp'),TMP=str(fixture/'tmp'),
+        PUELLA_NATIVE_TEST_ROOT=str(OUTPUT),PUELLA_NATIVE_FIXTURE_ROOT=str(fixture))
+    from scripts.observe_worker_verification import VerificationHost
+    host=VerificationHost()
+    result=host.run([str(PYTHON),'-I','-S','-B',str(Path(__file__)),
+        '--scope-sha256',args.scope_sha256,'--internal-read',nonce],REPO,env,timeout=TIMEOUT)
+    with (OUTPUT/'host.json').open('xb') as stream:stream.write(canonical(result))
+    with (OUTPUT/'host-events.json').open('xb') as stream:stream.write(canonical(host.events))
+    require(result['status']=='exited' and result['exit_code']==0 and result['physical_return'] is True
+            and result['job_active']==0 and result['host_error'] is False and result['observation_errors']==0)
+    require((OUTPUT/'completed.json').is_file() and not (OUTPUT/'failed.json').exists())
+    return 0
+
+
+if __name__=='__main__':
+    from importlib.machinery import PathFinder,SourceFileLoader
+    class SourceOnly(SourceFileLoader):
+        def get_code(self,fullname):return self.source_to_code(self.get_data(self.path),self.path)
+    class Finder:
+        def find_spec(self,fullname,path=None,target=None):
+            spec=PathFinder.find_spec(fullname,path,target)
+            if spec is not None and isinstance(spec.loader,SourceFileLoader):
+                spec.loader=SourceOnly(fullname,spec.origin)
+            return spec
+    sys.meta_path.insert(0,Finder())
+    sys.path.insert(0,str(REPO))
+    raise SystemExit(main())

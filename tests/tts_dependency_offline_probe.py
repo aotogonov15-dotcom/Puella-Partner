@@ -282,6 +282,9 @@ def generate(x=prepare_default()):
                 from test_sqlite_loader_observer import SQLiteObserverTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(SQLiteContractTests)
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SQLiteObserverTests))
+            elif len(sys.argv) == 3 and sys.argv[2] == '--runtime-preflight':
+                from test_trusted_runtime_preflight import PublicPreflightTests
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests)
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.
