@@ -1,7 +1,8 @@
 """Unexecuted Windows adapter for one separately approved SQLite observation.
 
-All native imports/calls are inside explicit functions. Offline tests inject
-fake operations and do not call observer()/helper(). No GPU/SQLite exports.
+All native imports/calls are inside explicit functions. Offline tests replace
+native operations, including helper protocol probes. No native loader execution
+or GPU/SQLite exports in those tests.
 """
 import hashlib
 import json
@@ -13,7 +14,8 @@ from contextlib import ExitStack
 
 from sqlite_observer_contract import (PYTHON_PATH, SQLITE_PATH, CANONICAL_PYTHON_ROOT,
     EVIDENCE_ROOT, FIXTURE_ROOT, FilePin, require_pin_matches)
-from sqlite_loader_observer import Images, ImageFact, ModuleReferences, canonical, require, join
+from sqlite_loader_observer import (Images, ImageFact, ModuleReferences, StartupCheckpoint,
+    require_startup_ack, canonical, require, join)
 
 
 def measure(root):
@@ -56,13 +58,24 @@ def helper(contract, nonce=None):
     k.LoadLibraryExW.argtypes=[w.LPCWSTR,w.HANDLE,w.DWORD]; k.LoadLibraryExW.restype=w.HMODULE
     k.FreeLibrary.argtypes=[w.HMODULE]; k.FreeLibrary.restype=w.BOOL
     capture_release(k,'FreeLibrary')
+    k.IsDebuggerPresent.argtypes=[]; k.IsDebuggerPresent.restype=w.BOOL
+    k.DebugBreak.argtypes=[]; k.DebugBreak.restype=None
+    require(k.IsDebuggerPresent(), 'helper checkpoint requires existing debugger')
     with (Path(EVIDENCE_ROOT)/'helper.jsonl').open('x',encoding='ascii') as output:
         def record(kind,**fields):
-            output.write(json.dumps(dict(kind=kind,at_ns=time.monotonic_ns(),pid=os.getpid(),session=nonce,
-                thread=__import__('threading').get_native_id(),**fields))+'\n'); output.flush()
+            row=dict(kind=kind,at_ns=time.monotonic_ns(),pid=os.getpid(),session=nonce,
+                thread=__import__('threading').get_native_id(),**fields)
+            output.write(json.dumps(row)+'\n'); output.flush()
+            return row
         refs=ModuleReferences(k.LoadLibraryExW,k.FreeLibrary,Release,record,phase=lambda:record('ready'))
         error=None
         try:
+            startup=record('startup')  # flushed before stopping; no SQLite requests yet
+            k.DebugBreak()  # owner validates live membership before Continue
+            with (Path(EVIDENCE_ROOT)/'checkpoint.json').open('rb') as stream:
+                ack=stream.read(4097)
+            require(len(ack)<=4096,'checkpoint acknowledgement bound exceeded')
+            require_startup_ack(startup,json.loads(ack))
             for i in range(4): refs.acquire(i)
         except BaseException as failure:
             error=failure
@@ -107,6 +120,25 @@ def _preserve_cleanup_unknown(root):
         canonical(dict(status='UNKNOWN',cleanup_pending=True))), 'observer_cleanup_pending')
 
 
+def _helper_reports(root):
+    with (root/'helper.jsonl').open('rb') as stream:
+        data=stream.read(65537)
+    require(len(data)<=65536, 'helper report bound exceeded')
+    return [json.loads(line) for line in data.decode('ascii').splitlines()]
+
+
+def _cleanup_and_record(owner, job, checkpoint, root):
+    try:
+        owner.cleanup()
+    except BaseException:
+        _preserve_cleanup_unknown(root)
+    # FakeLoadRun clears its slots on success. Keep the existing Job object only
+    # as a data reference, not a second close owner or PID-based reopen.
+    (root/'process-return.json').write_bytes(canonical(dict(
+        exact=None if job is None else job.return_snapshot,
+        owner_cleanup_returned=True, checkpoint=checkpoint.accepted)))
+
+
 def observer(contract, raw, nonce):
     import ctypes as c
     from app.smoke.stage_b_process import DiagnosticJob, _DiagnosticProcess, FakeLoadRun
@@ -140,18 +172,27 @@ def observer(contract, raw, nonce):
                   for p in (Path(PYTHON_PATH),a,b)}
         buffer=c.create_string_buffer(1024*1024)
         images=Images(lambda handle:_inspect_handle(handle,targeted=expected,buffer=buffer),expected,clock=time.monotonic_ns)
+        checkpoint=StartupCheckpoint(nonce,time.monotonic_ns)
+        owner=FakeLoadRun()
         def observe(event):
             source_check(); copy_check()
             if event.code==3: base,handle=event.data.create.base,event.data.create.file
             elif event.code==6: base,handle=event.data.load.base,event.data.load.file
             else: base,handle=event.data.unload_base,None
             images.observe(code=event.code,pid=event.pid,base=base,handle=handle)
-        owner=FakeLoadRun()
+            if event.code==6 and Path(images.events[-1]['path']).name.lower()=='sqlite3.dll':
+                checkpoint.before_target(owner.job.single_process_snapshot(owner.process))
+        def checkpoint_stop(event):
+            source_check(); copy_check()
+            checkpoint.accept(_helper_reports(root),owner.job.single_process_snapshot(owner.process))
+            with (root/'checkpoint.json').open('xb') as output:
+                output.write(canonical(checkpoint.accepted))
         start=time.monotonic_ns()
         error=None
+        job=None
         try:
-            owner.job=DiagnosticJob.__new__(DiagnosticJob)
-            owner.job.__init__(image_observer=observe)
+            job=owner.job=DiagnosticJob.__new__(DiagnosticJob)
+            owner.job.__init__(image_observer=observe,checkpoint_observer=checkpoint_stop)
             owner.process=_DiagnosticProcess(owner.job.kernel)
             entry=Path(__file__).with_name('run_windows_loader_bridge.py')
             command=[PYTHON_PATH,'-I','-S','-B',str(entry),'--internal-helper',nonce]
@@ -168,19 +209,12 @@ def observer(contract, raw, nonce):
         except BaseException as failure:
             error=failure
         finally:
-            try: owner.cleanup()
-            except BaseException:
-                # Do not drop the creating frame/retry close. Outer existing
-                # VerificationHost still owns the 180s containment deadline.
-                _preserve_cleanup_unknown(root)
+            _cleanup_and_record(owner,job,checkpoint,root)
         end=time.monotonic_ns()
         (root/'images.json').write_bytes(canonical(images.events))
         if error is not None:
             raise error
-        with (root/'helper.jsonl').open('rb') as stream:
-            report_bytes=stream.read(65537)
-        require(len(report_bytes)<=65536,'helper report bound exceeded')
-        reports=[json.loads(line) for line in report_bytes.decode('ascii').splitlines()]
+        reports=checkpoint.finish(_helper_reports(root))
         require(reports[-1]['kind']=='finished' and reports[-1]['used']==4 and not reports[-1]['failed'] and
                 not reports[-1]['uncertain_acquire'] and reports[-1]['free_confirmed'],'helper return evidence incomplete')
         require(len(owner.returned_processes)==1,'unexpected process count')

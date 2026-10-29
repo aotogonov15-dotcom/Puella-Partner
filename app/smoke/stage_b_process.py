@@ -194,7 +194,7 @@ class _DiagnosticProcess:
 
 
 class DiagnosticJob:
-    def __init__(self, *, image_observer=None):
+    def __init__(self, *, image_observer=None, checkpoint_observer=None):
         if os.name != "nt":
             raise IsolationError("Windows diagnostic Job required")
         self.handle = None
@@ -203,6 +203,10 @@ class DiagnosticJob:
         self._event_processed = False
         self._image_observer = image_observer
         self._image_observed = False
+        self._checkpoint_observer = checkpoint_observer
+        self._checkpoint_attempted = False
+        self._checkpoint_accepted = False
+        self.return_snapshot = None
         self._continue_status = 0x00010002
         self._thread = threading.get_ident()
         self.verified = False
@@ -276,6 +280,8 @@ class DiagnosticJob:
             self._event = _DebugEvent()
             self._event_processed = False
             self._image_observed = False
+            self._checkpoint_attempted = False
+            self._checkpoint_accepted = False
             if not self.kernel.WaitForDebugEvent(ctypes.byref(self._event), timeout):
                 self._event = None
                 if ctypes.get_last_error() == 121:  # ERROR_SEM_TIMEOUT, no event.
@@ -325,6 +331,16 @@ class DiagnosticJob:
                     record.initial_breakpoint = True
                 else:
                     self._continue_status = 0x80010001  # DBG_EXCEPTION_NOT_HANDLED
+                    if (event.data.exception.first_chance and code == 0x80000003
+                            and self._checkpoint_observer is not None):
+                        # A deliberate helper checkpoint, AFTER the OS initial
+                        # breakpoint. Failure stays pending until owner cleanup.
+                        if not self._checkpoint_attempted:
+                            self._checkpoint_attempted = True
+                            self._checkpoint_observer(event)
+                            self._checkpoint_accepted = True
+                        if self._checkpoint_accepted:
+                            self._continue_status = 0x00010002
             self._event_processed = True
         if not self.kernel.ContinueDebugEvent(event.pid, event.tid, self._continue_status):
             raise IsolationError("diagnostic event continuation pending")
@@ -332,8 +348,35 @@ class DiagnosticJob:
         self._releases.pop("image", None)  # Continue成功後だけ次のdebug eventへ。
         return True
 
+    def single_process_snapshot(self, process):
+        """Live facts at a creator-thread debug stop, not a future invariant."""
+        if (threading.get_ident() != self._thread or self._event is None
+                or self._event.pid != process.pid or self._event.tid != process.info.tid
+                or not self.assigned or set(self.records) != {process.pid}):
+            raise IsolationError('single diagnostic process identity unknown')
+        record = self.records[process.pid]
+        count = self.accounting()
+        member = w.BOOL()
+        if (count.total != 1 or count.active != 1 or not record.identity_known
+                or record.exit_seen or not self.kernel.IsProcessInJob(
+                    record.handle, self.handle, ctypes.byref(member)) or not member
+                or self.kernel.WaitForSingleObject(process._handle, 0) != 258
+                or self.kernel.WaitForSingleObject(record.handle, 0) != 258):
+            raise IsolationError('single diagnostic process membership unknown')
+        times = [w.FILETIME() for _ in range(4)]
+        if not self.kernel.GetProcessTimes(process._handle, *(ctypes.byref(t) for t in times)):
+            raise IsolationError('direct diagnostic identity unknown')
+        created = (record.created.dwHighDateTime << 32) | record.created.dwLowDateTime
+        if created <= 0 or created != (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime:
+            raise IsolationError('direct diagnostic identity conflict')
+        return dict(pid=process.pid, creation=created, tid=process.info.tid,
+                    job_total=count.total, job_active=count.active, member=True,
+                    direct_wait=258, duplicate_wait=258)
+
     def physical_return(self, process):
         """Job membership covers the tree; exact handles prove kernel return."""
+        if threading.get_ident() != self._thread:
+            raise IsolationError('diagnostic return requires creating thread')
         if self._event is not None:
             return False
         accounting = self.accounting()
@@ -348,6 +391,7 @@ class DiagnosticJob:
                 raise IsolationError("diagnostic direct handle wait unknown")
             if process.pid not in self.records:
                 return False
+        members = []
         for record in self.records.values():
             if not record.identity_known or not record.exit_seen:
                 return False
@@ -356,7 +400,12 @@ class DiagnosticJob:
                 return False
             if result != 0:
                 raise IsolationError("diagnostic descendant handle wait unknown")
+            members.append(dict(pid=record.pid, creation=(record.created.dwHighDateTime << 32) |
+                                record.created.dwLowDateTime, exit_event=record.exit_code, wait=result))
         # No active members can create new children; no external Job assignment is exposed.
+        self.return_snapshot = dict(scope='debug-tree-exact-handles', job_total=accounting.total,
+            job_active=accounting.active, direct_pid=process.pid if getattr(process, '_child_created', False) else None,
+            direct_wait=0 if getattr(process, '_child_created', False) else None, members=members)
         self.verified = True
         return True
 

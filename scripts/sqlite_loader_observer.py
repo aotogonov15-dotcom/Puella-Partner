@@ -24,6 +24,57 @@ def require(value, message):
         raise ObservationRefused(message)
 
 
+class StartupCheckpoint:
+    """One debug-stopped helper, before its first explicit SQLite request.
+
+    Consumes no module/HANDLE ownership. Facts come from the existing owner;
+    self-reported startup alone never authorizes continuation.
+    """
+    def __init__(self, nonce, clock):
+        self.nonce, self.clock = nonce, clock
+        self.attempted = False
+        self.accepted = None
+
+    def accept(self, reports, snapshot):
+        require(not self.attempted, 'startup checkpoint already consumed')
+        self.attempted = True
+        require(len(reports) == 1, 'only one startup record permitted at checkpoint')
+        row = reports[0]
+        require(type(row) is dict and set(row) == {'kind','pid','thread','session','at_ns'} and
+                row['kind'] == 'startup' and row['session'] == self.nonce and
+                type(row['at_ns']) is int and 0 < row['at_ns'] <= self.clock(), 'startup record refused')
+        require(type(row['pid']) is int and type(row['thread']) is int and
+                row['pid'] == snapshot['pid'] and row['thread'] == snapshot['tid'] and
+                snapshot['creation'] > 0 and snapshot['member'] is True and
+                snapshot['job_total'] == snapshot['job_active'] == 1 and
+                snapshot['direct_wait'] == snapshot['duplicate_wait'] == 258, 'startup owner mismatch')
+        self.accepted = dict(startup=dict(row), snapshot=dict(snapshot), accepted_ns=self.clock())
+
+    def before_target(self, snapshot):
+        require(self.accepted is not None and snapshot == self.accepted['snapshot'],
+                'SQLite image before checkpoint or changed membership')
+
+    def finish(self, reports):
+        require(self.accepted is not None and reports and reports[0] == self.accepted['startup'],
+                'startup prefix missing/changed')
+        require(all(r.get('kind') != 'startup' for r in reports[1:]), 'duplicate startup record')
+        require(len(reports) > 1 and reports[1].get('kind') == 'request' and
+                reports[1].get('at_ns', 0) >= self.accepted['accepted_ns'], 'request before checkpoint')
+        return reports[1:]
+
+
+def require_startup_ack(startup, ack):
+    """Helper must receive the owner's checkpoint before dispatching load 0.
+
+    Covers a missing/misidentified OS initial breakpoint: returning from
+    DebugBreak by itself is not permission to issue the first request.
+    """
+    require(type(ack) is dict and set(ack) == {'startup','snapshot','accepted_ns'} and
+            ack['startup'] == startup, 'startup acknowledgement missing/mismatched')
+    gate=StartupCheckpoint(startup['session'],lambda:ack['accepted_ns'])
+    gate.accept([startup],ack['snapshot'])
+
+
 class ModuleReferences:
     """Own only successful LoadLibraryExW reference acquisitions, never borrows.
 

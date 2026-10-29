@@ -2,6 +2,7 @@
 from copy import deepcopy
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace as NS
 import sys
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from contextlib import ExitStack,contextmanager
 
-from sqlite_loader_observer import Images, ImageFact, ModuleReferences, ObservationRefused, canonical, join
+from sqlite_loader_observer import Images, ImageFact, ModuleReferences, StartupCheckpoint, ObservationRefused, canonical, join
 from sqlite_observer_contract import PYTHON_PATH, FIXTURE_ROOT, EVIDENCE_ROOT
 from test_sqlite_observer_contract import synthetic_manifest
 
@@ -25,6 +26,182 @@ class FakeRelease:
 
 
 class SQLiteObserverTests(unittest.TestCase):
+    def startup(self):
+        return (dict(kind='startup',pid=1,thread=2,session='nonce',at_ns=5),
+                dict(pid=1,tid=2,creation=9,job_total=1,job_active=1,member=True,
+                     direct_wait=258,duplicate_wait=258))
+
+    def test_checkpoint_binds_one_startup_to_owner_before_requests(self):
+        row,facts=self.startup(); gate=StartupCheckpoint('nonce',lambda:10)
+        gate.accept([row],facts); gate.before_target(facts)
+        request=dict(kind='request',at_ns=11)
+        self.assertEqual(gate.finish([row,request]),[request])
+        row['pid']=99; facts['creation']=99
+        self.assertEqual(gate.accepted['startup']['pid'],1)
+        self.assertEqual(gate.accepted['snapshot']['creation'],9)
+
+    def test_checkpoint_refuses_missing_extra_and_mismatched_startup_without_retry(self):
+        row,facts=self.startup()
+        bad=[[],[row,row],[dict(row,kind='request')],[dict(row,pid=2)],
+             [dict(row,thread=3)],[dict(row,session='foreign')],[dict(row,at_ns=11)]]
+        for reports in bad:
+            gate=StartupCheckpoint('nonce',lambda:10)
+            with self.assertRaises(ValueError): gate.accept(reports,facts)
+            with self.assertRaises(ValueError): gate.accept([row],facts)
+            self.assertIsNone(gate.accepted)
+
+    def test_checkpoint_refuses_multiple_members_unknown_wait_and_changed_membership(self):
+        row,facts=self.startup()
+        for field,value in [('job_total',2),('job_active',2),('member',False),
+                            ('direct_wait',0xffffffff),('duplicate_wait',0),('creation',0)]:
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    StartupCheckpoint('nonce',lambda:10).accept([row],dict(facts,**{field:value}))
+        gate=StartupCheckpoint('nonce',lambda:10)
+        with self.assertRaises(ValueError): gate.before_target(facts)
+        gate.accept([row],facts)
+        with self.assertRaises(ValueError): gate.before_target(dict(facts,job_total=2))
+
+    def test_checkpoint_final_prefix_must_match_and_precede_requests(self):
+        row,facts=self.startup(); gate=StartupCheckpoint('nonce',lambda:10); gate.accept([row],facts)
+        for reports in ([],[row],[row,row],[dict(row,pid=2),dict(kind='request',at_ns=11)],
+                        [row,dict(kind='request',at_ns=9)]):
+            with self.assertRaises(ValueError): gate.finish(reports)
+
+    def test_return_from_debugbreak_without_exact_ack_cannot_dispatch_load(self):
+        from sqlite_loader_observer import require_startup_ack
+        row,facts=self.startup(); gate=StartupCheckpoint('nonce',lambda:10); gate.accept([row],facts)
+        require_startup_ack(row,gate.accepted)
+        for ack in (None,{},dict(gate.accepted,startup=dict(row,session='other')),
+                    dict(gate.accepted,snapshot=dict(facts,job_total=2))):
+            with self.assertRaises(ValueError): require_startup_ack(row,ack)
+
+    def test_helper_dispatches_no_load_without_owner_ack_even_if_debugbreak_returns(self):
+        from sqlite_observer_native import helper
+        from app.smoke import native_release
+        from time import monotonic_ns
+        for acknowledge in (False,True):
+            root=Path(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])/('ack' if acknowledge else 'no-ack')
+            root.mkdir(); loads=[]
+            class Fn:
+                def __init__(self,fn): self.fn=fn
+                def __call__(self,*a): return self.fn(*a)
+            def stopped():
+                if acknowledge:
+                    startup=json.loads((root/'helper.jsonl').read_text())
+                    _,facts=self.startup(); facts.update(pid=startup['pid'],tid=startup['thread'])
+                    gate=StartupCheckpoint('nonce',monotonic_ns); gate.accept([startup],facts)
+                    (root/'checkpoint.json').write_bytes(canonical(gate.accepted))
+            kernel=NS(GetModuleHandleW=Fn(lambda *a:0),IsDebuggerPresent=Fn(lambda:1),
+                DebugBreak=Fn(stopped),LoadLibraryExW=Fn(lambda *a:loads.append(a) or 100),
+                FreeLibrary=Fn(lambda *a:True))
+            with patch('ctypes.WinDLL',return_value=kernel),patch('sqlite_observer_native.EVIDENCE_ROOT',str(root)), \
+                    patch.object(native_release,'capture_release'),patch.object(native_release,'Release',FakeRelease):
+                self.assertEqual(helper(None,'nonce'),0 if acknowledge else 1)
+            self.assertEqual(len(loads),4 if acknowledge else 0)
+            reports=[json.loads(line) for line in (root/'helper.jsonl').read_text().splitlines()]
+            self.assertEqual(reports[-1]['used'],4 if acknowledge else 0)
+            self.assertEqual(reports[-1]['failed'],not acknowledge)
+
+    def checkpoint_job(self, callback, *, first=False, second_chance=False, code=0x80000003):
+        from app.smoke.stage_b_process import _ProcessRecord
+        job=self.job(None)
+        job._checkpoint_observer=callback; job._checkpoint_attempted=False; job._checkpoint_accepted=False
+        record=_ProcessRecord(1); record.initial_breakpoint=not first
+        job.records={1:record}
+        job._event=NS(code=1,pid=1,tid=2,data=NS(exception=NS(
+            first_chance=not second_chance,record=NS(code=code))))
+        return job
+
+    def test_checkpoint_preserves_initial_breakpoint_and_other_exception_rules(self):
+        calls=[]
+        for first,second,code,expected in [(True,False,0x80000003,0x10002),
+                (False,True,0x80000003,0x80010001),(False,False,0xc0000005,0x80010001)]:
+            job=self.checkpoint_job(lambda e:calls.append(e),first=first,second_chance=second,code=code)
+            job.pump(); self.assertEqual(self.continued[-1][2],expected)
+        self.assertEqual(calls,[])
+        job=self.checkpoint_job(None); job.pump()
+        self.assertEqual(self.continued[-1][2],0x80010001)
+
+    def test_checkpoint_callback_and_continue_failure_do_not_repeat_admission(self):
+        calls=[]
+        job=self.checkpoint_job(lambda e:calls.append(e))
+        job.kernel.ContinueDebugEvent=lambda *a:False
+        with self.assertRaises(ValueError): job.pump()
+        self.assertEqual(len(calls),1)
+        job.kernel.ContinueDebugEvent=lambda *a:True
+        job.pump(); self.assertEqual(len(calls),1)
+        def bad(e): calls.append('bad'); raise ValueError('refused')
+        job=self.checkpoint_job(bad)
+        with self.assertRaises(ValueError): job.pump()
+        self.assertEqual(self.continued,[])
+        # Existing owner terminates FIRST, then drains that same pending event.
+        order=['terminate']; job.kernel.ContinueDebugEvent=lambda *a:order.append(a[2]) or True
+        job.pump()
+        self.assertEqual(order,['terminate',0x80010001])
+        self.assertEqual(calls.count('bad'),1)
+
+    def exact_job(self, *, total=1, active=0, wait=0, exited=True):
+        from app.smoke.stage_b_process import DiagnosticJob,_ProcessRecord
+        job=DiagnosticJob.__new__(DiagnosticJob)
+        job._thread=threading.get_ident(); job._event=None; job.assigned=True; job.verified=False
+        record=_ProcessRecord(1); record.handle.value=77; record.identity_known=True
+        record.created.dwLowDateTime=9; record.exit_seen=exited; record.exit_code=0
+        job.records={1:record}; job.accounting=lambda:NS(total=total,active=active)
+        job.kernel=NS(WaitForSingleObject=lambda *a:wait)
+        process=NS(pid=1,_child_created=True,_handle=88,info=NS(tid=2))
+        return job,process
+
+    def test_exact_return_snapshot_is_actual_accounting_and_each_retained_wait(self):
+        job,process=self.exact_job()
+        self.assertTrue(job.physical_return(process))
+        self.assertEqual(job.return_snapshot,dict(scope='debug-tree-exact-handles',job_total=1,job_active=0,
+            direct_pid=1,direct_wait=0,members=[dict(pid=1,creation=9,exit_event=0,wait=0)]))
+        job.records.clear()
+        self.assertEqual(len(job.return_snapshot['members']),1)
+
+    def test_exact_return_never_converts_aggregate_zero_or_unknown_to_individual_proof(self):
+        for options in (dict(total=2),dict(active=1),dict(wait=258),dict(exited=False)):
+            job,process=self.exact_job(**options)
+            self.assertFalse(job.physical_return(process)); self.assertFalse(job.verified)
+            self.assertFalse(hasattr(job,'return_snapshot'))
+        job,process=self.exact_job(wait=0xffffffff)
+        with self.assertRaises(ValueError): job.physical_return(process)
+        job,process=self.exact_job(); job._thread=-1
+        with self.assertRaises(ValueError): job.physical_return(process)
+
+    def test_live_membership_uses_same_owned_handles_and_creation_time(self):
+        job,process=self.exact_job(active=1,wait=258,exited=False)
+        job._event=NS(pid=1,tid=2); job.handle=99
+        def member(handle,group,result): result._obj.value=1; return True
+        def times(handle,*values): values[0]._obj.dwLowDateTime=9; return True
+        job.kernel.IsProcessInJob=member; job.kernel.GetProcessTimes=times
+        self.assertEqual(job.single_process_snapshot(process),self.startup()[1])
+        job.kernel.GetProcessTimes=lambda h,*v:True
+        with self.assertRaisesRegex(ValueError,'identity conflict'): job.single_process_snapshot(process)
+        job._event.tid=3
+        with self.assertRaises(ValueError): job.single_process_snapshot(process)
+
+    def test_real_owner_slot_reset_still_publishes_captured_exact_return(self):
+        from app.smoke.stage_b_process import FakeLoadRun
+        from sqlite_observer_native import _cleanup_and_record
+        job,process=self.exact_job(); job.handle=99; job.verified=True
+        job.return_snapshot={'actual':'captured-before-close'}
+        order=[]
+        job.close=lambda:order.append('job-close')
+        process.poll=lambda:0; process.wait=lambda **kw:order.append('process-wait')
+        process.close=lambda:order.append('process-close')
+        owner=FakeLoadRun(); owner.job=job; owner.process=process
+        class Root:
+            def __truediv__(self,name): self.name=name; return self
+            def write_bytes(self,data): self.data=json.loads(data)
+        root=Root()
+        _cleanup_and_record(owner,job,NS(accepted={'actual':'checkpoint'}),root)
+        self.assertIsNone(owner.job); self.assertIsNone(owner.process)
+        self.assertEqual(order,['job-close','process-wait','process-close'])
+        self.assertEqual(root.data,dict(exact=job.return_snapshot,owner_cleanup_returned=True,
+                                       checkpoint={'actual':'checkpoint'}))
+
     def refs(self, *, load=None, free=None, record=None, factory=FakeRelease):
         self.loads,self.frees,self.records=[],[],[]
         values=iter([100,100,101,200])

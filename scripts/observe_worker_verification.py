@@ -192,6 +192,7 @@ class VerificationHost:
                     error = error or RuntimeError("verification handle cleanup unknown")
         ended = time.monotonic_ns()
         return dict(status=status, host_error=error is not None, observation_errors=self.observation_errors, exit_code=code,
+                    return_scope='root-handle-and-job-active-zero', member_identity_coverage='root-only',
                     physical_return=self.returned, job_active=None if count is None else count.active,
                     job_total=None if count is None else count.total, started_ns=started, ended_ns=ended,
                     threshold_seconds=timeout, seconds=(ended-started)/1_000_000_000,
