@@ -390,9 +390,17 @@ class _EntryBindings:
                         if self._loader is None or len(accepted)!=1:raise RealTtsNotAuthorized()
                         stack.enter_context(self._loader.installed())
                         stack.enter_context(self._loader.activate(accepted[0],recheck=recheck))
-                    for path in sorted({str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'}):
+                    bounded=plan.get('version')==6 and plan.get('runtime_contract',{}).get('id')=='personal-local-bounded-runtime-v2'
+                    dll_roots = ({str(p) for k,p in accepted[0].ledger.searches if k=='dll'} if bounded else
+                                 {str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'})
+                    for path in sorted(dll_roots):
                         stack.enter_context(os.add_dll_directory(path))
-                    sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
+                    if bounded:
+                        from app.smoke.tts_bounded_runtime import BoundedRuntimeView
+                        stack.enter_context(BoundedRuntimeView(accepted[0],recheck,
+                            authorized=self._policy.authorized).installed())
+                    else:
+                        sys.path[:]=[plan[k] for k in ('site_packages','repo','upstream')]+before
                     yield
                 finally:
                     self._policy.unbind_runtime()

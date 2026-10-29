@@ -39,8 +39,8 @@ class SyntheticTrustedRuntime:
     mutate record then refresh() to re-pin only its outer raw pin. Tests can
     independently change held or plan/items to exercise mismatches.
     """
-    def __init__(self, *, parent_entry=False):
-        self.base = Path('C:/schema6-offline-fixture')
+    def __init__(self, *, parent_entry=False, base=None):
+        self.base = Path('C:/schema6-offline-fixture') if base is None else Path(base)
         self.repo, self.root = self.base/'repo', self.base/'trial'
         self.record_path = self.base/'runtime-trust.json'
         self.ledger_paths = dict(parent=self.base/'parent-runtime.json', worker=self.base/'trial.worker-runtime.json')

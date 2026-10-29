@@ -1,5 +1,8 @@
 # 本人ローカル限定 runtime 契約（schema 6）
 
+本書はv1を記す。案Bで採用された別IDの[限定runtime契約v2](real-tts-bounded-runtime.md)は別経路であり、
+本書の全AST/PE検査と既存v1の意味を上書きしない。
+
 `personal-local-trusted-runtime-v1` は、固定した非悪意の runtime を本人が信頼する限定経路である。
 依存閉包の証明や Windows Loader の実測を代替しない。通常 schema 3／4／5 の
 `RuntimeLedger.require_closed()` は変更しない。実 source は CLOSED、実GPU／TTSは未認可である。

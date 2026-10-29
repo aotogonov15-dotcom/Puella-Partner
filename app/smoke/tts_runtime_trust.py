@@ -19,6 +19,7 @@ from app.smoke.tts_source_pin import lexical_path
 
 
 CONTRACT = 'personal-local-trusted-runtime-v1'
+BOUNDED_CONTRACT = 'personal-local-bounded-runtime-v2'
 LOAD_FLAGS = 0x1100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SEARCH_DEFAULT_DIRS
 CONDITIONS = dict(purpose='personal-local-only', publication='non-public',
                   route='prepared-lease-v1', runs=1, extra_operations=0)
@@ -74,7 +75,7 @@ def validate_runtime_contract(plan):
              'trusted runtime schema contract required')
     contract = plan.get('runtime_contract')
     _keys(contract, {'id', 'record'}, 'trusted runtime contract fields mismatch')
-    _require(contract['id'] == CONTRACT and type(contract['record']) is str,
+    _require(contract['id'] in {CONTRACT, BOUNDED_CONTRACT} and type(contract['record']) is str,
              'trusted runtime contract mismatch')
     record = lexical_path(contract['record'])
     _require(type(plan.get('files')) is list, 'trusted runtime pins required')
@@ -92,6 +93,10 @@ def validate_runtime_contract(plan):
         _require(item is not None and item['kind'] == 'raw'
                  and item['role'] in {'source', 'dependency'},
                  'trusted runtime safety source pin missing')
+    if contract['id'] == BOUNDED_CONTRACT:
+        item = pins.get(repo / 'app/smoke/tts_bounded_runtime.py')
+        _require(item is not None and item['kind'] == 'raw' and item['role'] in {'source', 'dependency'},
+                 'bounded runtime safety source pin missing')
     return record
 
 
@@ -266,6 +271,7 @@ class TrustedRuntimeEvidence:
     execution_argv: tuple
     execution_cwd: Path
     execution_environment: tuple
+    modules: tuple = ()
 
     def validate_binding(self, plan_bytes, ledger):
         _require(type(plan_bytes) is bytes and self.plan_bytes == plan_bytes and ledger is self.ledger
@@ -291,6 +297,9 @@ class TrustedRuntimeEvidence:
     def allows_native(self, path):
         try:
             path = lexical_path(path)
+            if json.loads(self.plan_bytes).get('runtime_contract',{}).get('id') == BOUNDED_CONTRACT:
+                selected = set(dict(self.ledger.bindings).values()) | {Path(p) for _,p,_ in self.modules if Path(p).suffix.lower()=='.pyd'}
+                return path in selected or path in dict(self.os_bindings).values()
             return path in self.ledger.native or path in dict(self.os_bindings).values()
         except (TypeError, ValueError):
             return False
@@ -331,7 +340,8 @@ def validate_trusted_runtime(items, record_path, read_at, *, scope, pin_bytes, h
     data = json.loads(raw)
     _require(_canonical(data) == raw, 'trusted runtime canonical record required')
     _keys(data, {'version', 'conditions', 'profiles'}, 'trusted runtime record fields mismatch')
-    _require(data['version'] == CONTRACT and _canonical(data['conditions']) == _canonical(CONDITIONS),
+    contract = plan['runtime_contract']['id']
+    _require(data['version'] == contract and _canonical(data['conditions']) == _canonical(CONDITIONS),
              'trusted runtime personal conditions mismatch')
     _keys(data['profiles'], {'parent', 'worker'}, 'trusted runtime profiles incomplete')
     profiles = {name: _profile(value, name, record_path) for name, value in data['profiles'].items()}
@@ -351,7 +361,14 @@ def validate_trusted_runtime(items, record_path, read_at, *, scope, pin_bytes, h
             _require(current == facts[4], 'trusted runtime retained identity mismatch')
     # The record's own metadata is current held evidence, never its own digest.
     _require(_snapshot(held[record_path])[2] == item['size'], 'trusted runtime retained record size mismatch')
-    ledger = validate_runtime_ledger(items, ledger_path, read_at, scope=scope, pin_bytes=pin_bytes)
+    ledger = validate_runtime_ledger(items, ledger_path, read_at, scope=scope, pin_bytes=pin_bytes,
+        contract=BOUNDED_CONTRACT if contract == BOUNDED_CONTRACT else None)
+    modules = ()
+    if contract == BOUNDED_CONTRACT:
+        # Read the module map through this independently retained reader too.
+        from app.smoke.tts_bounded_runtime import validate_modules
+        module_rows = json.loads(read_at(ledger_path, 0, pins[ledger_path]['size']))['modules']
+        modules = validate_modules(module_rows, pins, ledger.searches)
     _require(searches == ledger.searches and native == ledger.native
              and set(dict(os_bindings)) == set(ledger.os_names), 'trusted runtime ledger profile mismatch')
     expected_unknown = tuple(_canonical(detail.record()) for detail in ledger.unknown_details)
@@ -361,7 +378,7 @@ def validate_trusted_runtime(items, record_path, read_at, *, scope, pin_bytes, h
     for key, value in dict(ledger=ledger, profile=scope, record_bytes=raw, plan_bytes=pin_bytes,
                            os_bindings=os_bindings, load_flags=LOAD_FLAGS,
                            execution_argv=execution[0], execution_cwd=execution[1],
-                           execution_environment=execution[2]).items():
+                           execution_environment=execution[2], modules=modules).items():
         object.__setattr__(evidence, key, value)
     if scope == 'worker':
         evidence.check_execution((plan['interpreter'], *plan['argv']), plan['cwd'], plan['environment'])

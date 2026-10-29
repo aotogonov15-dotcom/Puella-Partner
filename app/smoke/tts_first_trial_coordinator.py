@@ -603,7 +603,8 @@ class NativeBindings:
                     if len(qualified)!=1:raise TrialStopped()
                     # Qualification before T0 is not source/GUI/TTS authority.
                     self._trusted_parent=(qualified[0],recheck)
-                sys.path.insert(0, site)
+                if recipe['plan'].get('runtime_contract',{}).get('id')!='personal-local-bounded-runtime-v2':
+                    sys.path.insert(0, site)
                 yield
             finally:
                 if trusted:self._trusted_parent=None
@@ -742,6 +743,28 @@ class NativeBindings:
             yield
 
     def gui(self,plan):
+        if plan.get('version')==6 and plan.get('runtime_contract',{}).get('id')=='personal-local-bounded-runtime-v2':
+            from app.smoke.tts_bounded_runtime import BoundedRuntimeView
+            # Parent qualification shares the original live retained scope.
+            # No site-wide search is exposed during preparation or Qt import.
+            entered=False
+            try:
+                current = getattr(self, '_trusted_parent', None)
+                if current is None:raise TrialStopped()
+                evidence, recheck = current
+                factory, launch = fresh_real_factory(encoded(plan))
+                self._admit_trusted_parent(plan, launch)
+                with BoundedRuntimeView(evidence,recheck,authorized=launch.admitted).installed():
+                    entered=True
+                    result=run_gui(plan,factory=factory,launch=launch)
+            except Exception:
+                if entered:raise  # Existing owner handles uncertainty after GUI entry.
+                result=dict(physical=True,succeeded=False)  # No Qt/product allocation.
+            return dict(result,runtime_contract=plan['runtime_contract']['id'],
+                        dependency_closure='UNKNOWN',windows_loader_context='UNKNOWN')
+        return self._gui(plan)
+
+    def _gui(self,plan):
         try:
             factory, launch = fresh_real_factory(encoded(plan))
             if plan.get('version')==6:

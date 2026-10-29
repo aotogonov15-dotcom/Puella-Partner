@@ -118,6 +118,10 @@ Windows loader contextはnativeを含む限りUNKNOWNとして起動を閉じる
 親／creator／Workerが既存保持scopeで独立照合し、具体的UNKNOWNを残して限定loaderを接続する。
 通常schema 3／4／5の完全閉包拒否は維持する。source CLOSED、実GPU／TTS未認可である。
 
+[限定runtime契約v2](real-tts-bounded-runtime.md)は案Bの明示採用に基づく別IDのschema 6経路である。
+第三者全AST site照合を外し、exact module/metadata viewとDLL探索文脈を保持pinへ対応させる。
+従来schema 6 v1と各owner/資産/lease契約を維持する。実scope/pin/互換性は未確認、実実行NO-GOである。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

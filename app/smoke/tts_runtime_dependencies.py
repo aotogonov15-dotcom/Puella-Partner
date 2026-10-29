@@ -213,7 +213,7 @@ class RuntimeLedger:
         return correlate(self, held, evidence, binding=binding)
 
 
-def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None):
+def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None, contract=None):
     """Validate against the SAME held/hash-checked inventory, independently.
 
     read_at(path, offset, count) must borrow this scope's retained handles.
@@ -233,10 +233,14 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     data = json.loads(raw)
     _require(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode() == raw,
              'canonical runtime ledger required')
-    _require(type(data) is dict and set(data) == {'version', 'scope', 'files', 'sites', 'searches', 'os', 'dynamic'}
-             and data['version'] == 'puella-runtime-ledger-v1' and data['scope'] == scope,
+    bounded = contract == 'personal-local-bounded-runtime-v2'
+    _require(contract is None or bounded, 'runtime ledger contract refused')
+    site_field = 'modules' if bounded else 'sites'
+    version = 'puella-bounded-runtime-ledger-v2' if bounded else 'puella-runtime-ledger-v1'
+    _require(type(data) is dict and set(data) == {'version', 'scope', 'files', site_field, 'searches', 'os', 'dynamic'} | ({'dll_bindings'} if bounded else set())
+             and data['version'] == version and data['scope'] == scope,
              'runtime ledger contract mismatch')
-    for field in ('files', 'sites', 'searches', 'os', 'dynamic'):
+    for field in ('files', site_field, 'searches', 'os', 'dynamic'):
         _require(type(data[field]) is list, 'runtime ledger list required')
     paths, native, python = set(), set(), set()
     for record in data['files']:
@@ -261,9 +265,10 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         key = (record['kind'], path)
         _require(key not in searches and any(path in p.parents for p in paths), 'search outside runtime pins/duplicate')
         searches.add(key)
-    _require({p.parent for p in native} <= {p for k, p in searches if k == 'dll'}, 'native search root missing')
+    if not bounded:
+        _require({p.parent for p in native} <= {p for k, p in searches if k == 'dll'}, 'native search root missing')
     expected_sites = set()
-    for path in sorted(python):
+    for path in (() if bounded else sorted(python)):
         _require(pins[path]['size'] <= MAX_SOURCE, 'source evidence size limit')
         size = pins[path]['size']
         if pins[path]['kind'] == 'seal':
@@ -282,7 +287,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         expected_sites.update((path, index, s.line, s.kind, s.target, s.deferred)
                               for index, s in enumerate(facts.sites))
     observed, unknown, unknown_details = set(), [], []
-    for record in data['sites']:
+    for record in (() if bounded else data['sites']):
         _require(type(record) is dict and set(record) == {'path', 'site', 'line', 'kind', 'target', 'deferred', 'phase',
                   'state', 'requires', 'reason'}, 'source site evidence malformed')
         path = lexical_path(record['path'])
@@ -297,6 +302,9 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
             unknown_details.append(RuntimeUnknown('source-site', scope, path, pins[path]['sha256'], record['site']))
         observed.add(key)
     _require(observed == expected_sites, 'runtime source site coverage mismatch')
+    if bounded:
+        from app.smoke.tts_bounded_runtime import validate_modules
+        validate_modules(data['modules'], pins, searches)
     dynamic = set()
     for record in data['dynamic']:
         _require(type(record) is dict and set(record) == {'path', 'state', 'reason'} and
@@ -310,11 +318,15 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
             unknown_details.append(RuntimeUnknown('native-dynamic', scope, native_path=path))
     _require(dynamic == native, 'native dynamic review missing')
     bindings = {}
-    for path in native:
-        if path.suffix.lower() == '.dll':
-            name = _name(path.name)
-            _require(name not in bindings, 'ambiguous DLL basename')
-            bindings[name] = path
+    if bounded:
+        from app.smoke.tts_bounded_runtime import validate_dll_bindings
+        bindings = validate_dll_bindings(data['dll_bindings'], pins, native, data['modules'], searches)
+    else:
+        for path in native:
+            if path.suffix.lower() == '.dll':
+                name = _name(path.name)
+                _require(name not in bindings, 'ambiguous DLL basename')
+                bindings[name] = path
     os_names = set()
     for record in data['os']:
         _require(type(record) is dict and set(record) == {'name', 'reason'} and
