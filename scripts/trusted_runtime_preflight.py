@@ -36,6 +36,8 @@ MAX_NAMES=150000
 MAX_SITES=2000000
 MAX_RESULT=512*1024**2
 TIMEOUT=900
+BOUNDED_PLAN=REPO/'outputs/final-runtime-preflight-plan01/scope.json'
+BOUNDED_OUTPUT=REPO/'outputs/public-runtime-bounded-01'
 
 
 def require(value):
@@ -121,8 +123,9 @@ def public_path(raw):
 def validate_scope(raw,sha256):
     require(type(raw) is bytes and len(raw)<=16*1024**2 and hashlib.sha256(raw).hexdigest()==sha256)
     scope=json.loads(raw)
-    require(canonical(scope)==raw and set(scope)=={'version','provenance','profiles'})
-    require(scope['version']=='public-runtime-preflight-v1' and set(scope['profiles'])=={'parent','worker'})
+    bounded=scope.get('version')=='bounded-public-runtime-preflight-v2'
+    require(canonical(scope)==raw and set(scope)=={'version','provenance','profiles'}|({'census_directories'} if bounded else set()))
+    require((bounded or scope['version']=='public-runtime-preflight-v1') and set(scope['profiles'])=={'parent','worker'})
     union=set()
     for profile,rows in scope['profiles'].items():
         require(type(rows) is list and rows and len(rows)<=MAX_FILES)
@@ -137,7 +140,21 @@ def validate_scope(raw,sha256):
     require(set(BOOTSTRAP)<=union)
     require(not any(Path(row['path']).is_relative_to(SITE/'PySide6') or
                     Path(row['path']).is_relative_to(SITE/'shiboken6') for row in scope['profiles']['worker']))
+    if bounded:
+        selected=[Path(r['path']) for rows in scope['profiles'].values() for r in rows]
+        expected={p.parent for p in selected if p not in OS_FILES and
+                  (p.suffix.lower() in {'.exe','.dll','.pyd'} or p.name=='METADATA')}
+        census=scope['census_directories']
+        require(type(census) is list and len(census)==len(set(census))
+                and {public_path(p) for p in census}==expected
+                and not any(Path(p).is_relative_to(Path('C:/Windows')) for p in census))
     return scope
+
+
+def scope_directories(scope,paths):
+    if scope.get('version')=='bounded-public-runtime-preflight-v2':
+        return {Path(p) for p in scope['census_directories'] if any(Path(p)==path.parent for path in paths)}
+    return directories(paths)
 
 
 def directories(paths):
@@ -199,7 +216,7 @@ def collect(scope,read_file,list_names,*,clock=time.monotonic,diagnostics=None):
                             require(pe_reads<=250000 and pe_bytes<=128*1024**2)
                             return read_at(offset,size)
                         pe=inspect_pe(pe_read,before[2]);row['pe']=dict(edges=pe.edges,symbols=pe.symbols)
-                    elif path.suffix.lower() in {'.py','.pyi'}:
+                    elif path.suffix.lower() in {'.py','.pyi'} and scope.get('version')!='bounded-public-runtime-preflight-v2':
                         state['phase']='source-analysis'
                         require(before[2]<=4*1024**2)
                         source=inspect_python(read_at(0,before[2]))
@@ -221,15 +238,22 @@ def collect(scope,read_file,list_names,*,clock=time.monotonic,diagnostics=None):
             remember_failure(state,error)
             raise state['_primary_error']
         facts[path]=row;state['processed_files']+=1
-    for target_index,directory in enumerate(sorted(directories(paths)),1):
+    for target_index,directory in enumerate(sorted(scope_directories(scope,paths)),1):
         state.update(phase='directory-census',target_kind='directory',target_index=target_index)
         deadline()
         iterator=iter(list_names(directory,MAX_NAMES-len(names)))
         iteration_failed=False
+        observed_native=set()
         try:
             for name in iterator:
                 deadline();require(len(names)<MAX_NAMES)
                 names.append(str(name))  # Names/metadata only. Never follow new directories.
+                if scope.get('version')=='bounded-public-runtime-preflight-v2' and Path(name).suffix.lower() in {'.dll','.pyd','.exe'}:
+                    observed_native.add(Path(name))
+                    require(Path(name) in facts)  # No automatic acquisition of a new native name.
+            if scope.get('version')=='bounded-public-runtime-preflight-v2':
+                expected_native={p for p in paths if p.parent==directory and p.suffix.lower() in {'.dll','.pyd','.exe'}}
+                require(observed_native==expected_native)
         except BaseException as error:
             iteration_failed=True;remember_failure(state,error)
             raise state['_primary_error']
@@ -250,9 +274,10 @@ def collect(scope,read_file,list_names,*,clock=time.monotonic,diagnostics=None):
             if p.suffix.lower()=='.dll':bindings.setdefault(p.name.lower(),[]).append(str(p))
         profiles[profile]=dict(files=selected,dll_candidates=bindings,
             duplicate_basenames={name:values for name,values in bindings.items() if len(values)>1},
-            census_directories=sorted(str(p) for p in directories([Path(row['path']) for row in rows])))
-    return dict(kind='UNREVIEWED_PUBLIC_RUNTIME_CANDIDATE',profiles=profiles,census_names=names,
-        unlisted_names=sorted(set(names)-{str(v) for v in paths}-{str(v) for v in directories(paths)}),
+            census_directories=sorted(str(p) for p in scope_directories(scope,[Path(row['path']) for row in rows])))
+    return dict(kind='UNREVIEWED_BOUNDED_RUNTIME_CANDIDATE' if scope.get('version')=='bounded-public-runtime-preflight-v2'
+                else 'UNREVIEWED_PUBLIC_RUNTIME_CANDIDATE',profiles=profiles,census_names=names,
+        unlisted_names=sorted(set(names)-{str(v) for v in paths}-{str(v) for v in scope_directories(scope,paths)}),
         bytes_hashed=total,bytes_read=read_bytes,admission='BLOCKED_PENDING_SCOPE_AND_TRUST_REVIEW',
         candidate_dll_loads=0,ml_imports=0,real_tts='NO_GO',windows_loader_context='UNKNOWN',
         gpu='UNKNOWN_NOT_QUERIED',driver='UNKNOWN_NOT_QUERIED',trust_record_created=False)
@@ -395,17 +420,27 @@ def main(argv=None):
     parser.add_argument('--execute-public-preflight',action='store_true')
     parser.add_argument('--scope-sha256')
     parser.add_argument('--internal-read')
+    parser.add_argument('--execute-bounded-preflight',action='store_true')
+    parser.add_argument('--internal-bounded-read')
     args=parser.parse_args(argv)
-    require(__name__=='__main__' and (args.execute_public_preflight != bool(args.internal_read)))
+    require(__name__=='__main__' and sum((args.execute_public_preflight,bool(args.internal_read),
+                args.execute_bounded_preflight,bool(args.internal_bounded_read)))==1)
+    bounded=args.execute_bounded_preflight or bool(args.internal_bounded_read)
+    if bounded:
+        global PLAN,OUTPUT,MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT
+        PLAN,OUTPUT=BOUNDED_PLAN,BOUNDED_OUTPUT
+        MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT=15000,16*1024**3,60000,128*1024**2
     require(os.name=='nt' and sys.version_info[:2]==(3,10) and Path(sys.executable)==PYTHON
             and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
     require(Path.cwd()==REPO)
     # The wrapper checks ancestry, source hashes, non-admin token, repository
     # and fixed interpreter before this explicit entry. No API accepts new roots.
     raw=PLAN.read_bytes();scope=validate_scope(raw,args.scope_sha256)
-    if args.internal_read:
+    require((scope['version']=='bounded-public-runtime-preflight-v2')==bool(bounded))
+    internal=args.internal_bounded_read if bounded else args.internal_read
+    if internal:
         invocation=json.loads((OUTPUT/'started.json').read_bytes())
-        require(invocation['nonce']==args.internal_read and invocation['parent']==os.getppid()
+        require(invocation['nonce']==internal and invocation['parent']==os.getppid()
                 and invocation['scope_sha256']==args.scope_sha256)
         with (OUTPUT/'claimed.json').open('xb') as stream:stream.write(canonical(dict(pid=os.getpid())))
         return run_observation(scope,args.scope_sha256)
@@ -423,7 +458,7 @@ def main(argv=None):
     from scripts.observe_worker_verification import VerificationHost
     host=VerificationHost()
     result=host.run([str(PYTHON),'-I','-S','-B',str(Path(__file__)),
-        '--scope-sha256',args.scope_sha256,'--internal-read',nonce],REPO,env,timeout=TIMEOUT)
+        '--scope-sha256',args.scope_sha256,'--internal-bounded-read' if bounded else '--internal-read',nonce],REPO,env,timeout=TIMEOUT)
     with (OUTPUT/'host.json').open('xb') as stream:stream.write(canonical(result))
     with (OUTPUT/'host-events.json').open('xb') as stream:stream.write(canonical(host.events))
     require(result['status']=='exited' and result['exit_code']==0 and result['physical_return'] is True

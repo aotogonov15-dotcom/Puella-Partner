@@ -236,7 +236,7 @@ def failure_close(graph):
 
 
 def run_gui(plan, *, factory=None, launch=None, paths=None, drive=None,
-            now=lambda: datetime.now(timezone.utc)):
+            now=lambda: datetime.now(timezone.utc), plugin_guard=None):
     """The same live product owner handles exceptions and unexpected loop exit."""
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
@@ -244,6 +244,7 @@ def run_gui(plan, *, factory=None, launch=None, paths=None, drive=None,
     graph = observer = None
     try:
         app = QApplication.instance() or QApplication([])
+        if plugin_guard is not None:plugin_guard()
         if paths is None:
             graph, observer = factory.compose_first_trial(app, launch, composition_observer=captured.append)
         else:
@@ -754,12 +755,13 @@ class NativeBindings:
                 evidence, recheck = current
                 factory, launch = fresh_real_factory(encoded(plan))
                 self._admit_trusted_parent(plan, launch)
-                with BoundedRuntimeView(evidence,recheck,authorized=launch.admitted).installed():
+                with BoundedRuntimeView(evidence,recheck,authorized=launch.admitted).installed() as view:
+                    view.configure_qt_plugins()
                     entered=True
-                    result=run_gui(plan,factory=factory,launch=launch)
+                    result=run_gui(plan,factory=factory,launch=launch,plugin_guard=view.configure_qt_plugins)
             except Exception:
                 if entered:raise  # Existing owner handles uncertainty after GUI entry.
-                result=dict(physical=True,succeeded=False)  # No Qt/product allocation.
+                result=dict(physical=True,succeeded=False)  # No QApplication/product owner allocation.
             return dict(result,runtime_contract=plan['runtime_contract']['id'],
                         dependency_closure='UNKNOWN',windows_loader_context='UNKNOWN')
         return self._gui(plan)

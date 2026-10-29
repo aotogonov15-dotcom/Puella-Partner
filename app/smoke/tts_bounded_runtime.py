@@ -4,7 +4,7 @@ No runtime discovery or authority is issued here. Native-internal access remains
 UNKNOWN; this controls Python's observable selection in a trusted runtime.
 """
 from contextlib import contextmanager
-from importlib.machinery import BuiltinImporter, FrozenImporter, SourceFileLoader, ExtensionFileLoader
+from importlib.machinery import BuiltinImporter, FrozenImporter, SourceFileLoader, ExtensionFileLoader, ModuleSpec
 from importlib.util import spec_from_file_location
 import json
 import os
@@ -27,7 +27,8 @@ def validate_modules(rows, pins, searches):
     """Pure exact map; no all-source AST or directory discovery."""
     result = {}
     for row in rows:
-        _require(type(row) is dict and set(row) == {'name', 'path', 'package', 'reason'},
+        namespace=type(row) is dict and row.get('namespace') is True
+        _require(type(row) is dict and set(row) == {'name', 'path', 'package', 'reason'}|({'namespace'} if namespace else set()),
                  'bounded module fields mismatch')
         name = row['name']
         _require(type(name) is str and re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', name)
@@ -35,16 +36,23 @@ def validate_modules(rows, pins, searches):
                  and type(row['reason']) is str and row['reason'].strip(), 'bounded module declaration refused')
         _require(name.split('.')[0] != 'openai', 'bounded runtime excludes SDK')
         path = lexical_path(row['path'])
-        _require(path in pins and path.suffix.lower() in {'.py', '.pyd'}
-                 and ('module', path.parent) in searches, 'bounded module outside held search')
-        _require(not row['package'] or path.name == '__init__.py'
-                 or path.name.startswith('__init__.'), 'bounded package origin mismatch')
+        if namespace:
+            _require(name=='scipy.sparse.linalg._propack' and row['package'] is True
+                     and path not in pins and ('module',path) in searches
+                     and any(path in p.parents for p in pins), 'bounded namespace outside held search')
+        else:
+            _require(path in pins and path.suffix.lower() in {'.py', '.pyd'}
+                     and ('module', path.parent) in searches, 'bounded module outside held search')
+            _require(not row['package'] or path.name == '__init__.py'
+                     or path.name.startswith('__init__.'), 'bounded package origin mismatch')
         result[name] = (path, row['package'])
     _require(bool(result), 'bounded module map required')
     for name in result:
         if '.' in name:
             parent = name.rsplit('.', 1)[0]
             _require(parent in result and result[parent][1], 'bounded module parent missing')
+            if name=='scipy.sparse.linalg._propack' and result[name][0] not in pins:
+                _require(result[name][0]==result[parent][0].parent/'_propack', 'bounded namespace parent mismatch')
     for kind, path in searches:
         if kind == 'metadata':
             _require(path.name.endswith('.dist-info') and any(path in p.parents for p in pins),
@@ -222,6 +230,19 @@ class BoundedRuntimeView:
                 and path not in self.immutable
                 and not any(path == root or path.is_relative_to(root) or root.is_relative_to(path) for root in self.asset_roots))
 
+    def configure_qt_plugins(self, core=None):
+        """Replace Qt's defaults before QApplication and reassert afterward."""
+        self.check()
+        _require(self.evidence.profile=='parent', 'Qt plugin selection is parent only')
+        if core is None:
+            from importlib import import_module
+            core=import_module('PySide6.QtCore').QCoreApplication
+        roots=sorted(str(p) for k,p in self.evidence.ledger.searches if k=='plugin')
+        _require(bool(roots), 'bounded Qt plugin roots missing')
+        core.setLibraryPaths(roots)
+        _require([str(lexical_path(p)) for p in core.libraryPaths()]==roots, 'bounded Qt plugin path mismatch')
+        self.check()
+
     def find_spec(self, fullname, path=None, target=None):
         self.check()
         for finder in (BuiltinImporter, FrozenImporter):
@@ -232,6 +253,11 @@ class BoundedRuntimeView:
             _require(fullname.split('.')[0]!='openai', 'bounded runtime excludes SDK')
             return None  # Singleton meta_path: absence cannot fall back to PathFinder.
         origin, package = self.modules[fullname]
+        if origin not in self.pins:
+            _require(fullname=='scipy.sparse.linalg._propack' and package, 'undeclared bounded namespace')
+            spec=ModuleSpec(fullname,loader=None,is_package=True)
+            spec.submodule_search_locations=[str(origin)]
+            return spec
         if origin.suffix.lower()=='.pyd':self.check_native_directories()
         loader = (_Source if origin.suffix.lower() == '.py' else _Extension)(fullname, str(origin), self)
         return spec_from_file_location(fullname, str(origin), loader=loader,
@@ -320,6 +346,11 @@ class BoundedRuntimeView:
                 continue
             spec = getattr(module, '__spec__', None)
             origin = getattr(spec, 'origin', None) or getattr(module, '__file__', None)
+            if name=='scipy.sparse.linalg._propack' and origin is None and name in self.modules:
+                path,package=self.modules[name]
+                _require(package and path not in self.pins and list(getattr(module,'__path__',()))==[str(path)],
+                         'bounded preloaded namespace mismatch')
+                continue
             # CPython's fixed stdlib aliases are not namespace packages. They
             # must be the exact original object backed by its held base module.
             base_name = 'ntpath' if name=='os.path' else 'typing' if name in {'typing.io','typing.re'} else None

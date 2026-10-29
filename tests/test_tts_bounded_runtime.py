@@ -269,10 +269,11 @@ class BoundedRuntimeTests(unittest.TestCase):
         bindings._trusted_parent=(object(),lambda:None)
         class View:
             def __init__(self,*args,**kwargs):pass
+            def configure_qt_plugins(self):pass
             @contextmanager
             def installed(self):
                 events.append('view')
-                try:yield
+                try:yield self
                 finally:events.append('restore')
         with patch.object(coordinator,'fresh_real_factory',return_value=(object(),launch)),\
                 patch.object(bindings,'_admit_trusted_parent',lambda *a:events.append('admit')),\

@@ -122,6 +122,10 @@ Windows loader contextはnativeを含む限りUNKNOWNとして起動を閉じる
 第三者全AST site照合を外し、exact module/metadata viewとDLL探索文脈を保持pinへ対応させる。
 従来schema 6 v1と各owner/資産/lease契約を維持する。実scope/pin/互換性は未確認、実実行NO-GOである。
 
+[初回runtime最終scope](real-tts-final-runtime-scope.md)は、取得sourceと将来の親分離targetを別集合として固定する。
+module map/metadata/plugin/DLL bindingと公開取得の固定censusをOfflineで検査する。
+配置変更は未承認・未実行、fresh pin/実ABIは未確認。新しい単回公開取得手順だけを準備する。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

@@ -285,7 +285,7 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--runtime-preflight':
                 from test_trusted_runtime_preflight import PublicPreflightTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests)
-            elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin'}:
+            elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope'}:
                 import test_tts_bounded_runtime
                 import test_tts_runtime_trust
                 import test_tts_trusted_loader
@@ -295,6 +295,11 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
                 from test_tts_runtime_dependencies import RuntimeDependencyTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RuntimeDependencyTests))
+                if sys.argv[2] in {'--final-scope-stdin','--final-scope'}:
+                    from test_tts_final_scope import FinalScopeTests
+                    from test_trusted_runtime_preflight import PublicPreflightTests
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FinalScopeTests))
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.
@@ -312,11 +317,14 @@ def generate(x=prepare_default()):
                 from test_tts_runtime_dependencies import RuntimeDependencyTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RuntimeDependencyTests))
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-            if len(sys.argv)==3 and sys.argv[2]=='--bounded-plan-stdin':
+            if len(sys.argv)==3 and sys.argv[2] in {'--bounded-plan-stdin','--final-scope-stdin'}:
                 from app.smoke.tts_bounded_scope import select_saved_scope
                 data=sys.stdin.buffer.read(8*1024*1024+1)
                 if len(data)>8*1024*1024:raise ValueError('saved scope bound exceeded')
-                candidate=select_saved_scope(json.loads(data))
+                if sys.argv[2]=='--final-scope-stdin':
+                    from app.smoke.tts_final_scope import compile_scope
+                    candidate=compile_scope(json.loads(data))
+                else:candidate=select_saved_scope(json.loads(data))
                 (root/'scope-candidate.json').write_text(json.dumps(candidate,sort_keys=True),encoding='utf-8')
     finally:
         guard.record('finished', violations=len(guard.violations))

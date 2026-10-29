@@ -33,8 +33,9 @@ record hashの自己参照はなく、親recipe/launch-createdは既存別保持
 | dll_bindings | `name,path,reason`。このプロセスでロード可能なDLLの唯一の絶対path |
 
 modulesの各originは保持pinに含め、そのparentをmodule searchへ宣言する。
-metadata searchはsite全体でなく個別 `.dist-info`。namespace package、zip/pyc-only、未知custom finderは
-本版では対応外として拒否する。必要性が判明した場合は別の具体的対応をレビューする。
+metadata searchはsite全体でなく個別 `.dist-info`。一般namespace package、zip/pyc-only、未知custom finderは
+対応外として拒否する。後続の最終scopeでは、SciPy `_propack`だけを固定parent/保持directoryへ結合した
+明示namespaceとして独立レビューし、限定対応を加えた。一般的なnamespace探索は追加しない。
 CPython builtin/frozenは既存interpreter信頼の範囲。`os.path=ntpath`、`typing.io/re`は固定stdlib objectと
 保持されたbase moduleへ一致する場合だけ既ロードaliasとして扱い、一般namespace例外を作らない。
 
@@ -71,6 +72,9 @@ ctypes bare名を固定絶対pathへ変換する。登録順、hash一致、OS�
 namespaceの追加競合とnative内部loadを完全に防ぐOS隔離ではなく、これらは具体UNKNOWNとして残す。
 
 ## 次回取得の候補scope
+
+後続の[最終scopeと取得手順](real-tts-final-runtime-scope.md)で、以下の初期候補から取得source/
+将来target/module map/DLL選択を具体化した。本節の1,459/10,702件は初期候補の履歴である。
 
 `tts_bounded_scope.select_saved_scope` は保存済First-05由来public scopeの**名前だけ**から候補を選ぶ純粋処理。
 現物を読まず、旧hash/identityを転用せず、pinやadmissionを発行しない。
