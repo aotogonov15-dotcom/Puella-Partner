@@ -285,6 +285,9 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--runtime-preflight':
                 from test_trusted_runtime_preflight import PublicPreflightTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests)
+            elif len(sys.argv) == 3 and sys.argv[2] == '--pe-only':
+                from test_tts_pe_efficiency import PeEfficiencyTests
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests)
             elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                 import test_tts_bounded_runtime
                 import test_tts_runtime_trust
@@ -311,6 +314,8 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(test_tts_runtime_inputs.InputTests))
                     from test_tts_runtime_layout import LayoutTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LayoutTests))
+                    from test_tts_pe_efficiency import PeEfficiencyTests
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.

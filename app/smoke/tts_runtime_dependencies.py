@@ -91,12 +91,24 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
         _require(len(spans) == 1, 'PE string RVA refused')
         count = min(4096, spans[0], 4096 if end is None else end - rva)
         _require(count > 0, 'PE string outside directory')
-        data = mapped(rva, count)
-        end_string = data.find(b'\0')
-        _require(end_string > 0, 'PE string unterminated/empty')
-        result = data[:end_string]
-        _require(all(32 < c < 127 for c in result), 'PE string refused')
-        return result.decode('ascii')
+        # Most import names are short. Do not reread a 4 KiB tail for every
+        # adjacent symbol. Each non-overlapping chunk still uses the same
+        # bounded reader/budgets; long names may require more read calls.
+        result = bytearray()
+        offset, chunk = 0, 128
+        while offset < count:
+            length = min(chunk, count-offset)
+            data = mapped(rva+offset, length)
+            end_string = data.find(b'\0')
+            if end_string >= 0:
+                result.extend(data[:end_string])
+                _require(bool(result), 'PE string unterminated/empty')
+                _require(all(32 < c < 127 for c in result), 'PE string refused')
+                return result.decode('ascii')
+            result.extend(data)
+            offset += length
+            chunk *= 2
+        raise ValueError('PE string unterminated/empty')
 
     edges, symbols = set(), set()
 

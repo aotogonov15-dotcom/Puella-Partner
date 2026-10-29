@@ -4,6 +4,12 @@
 今回はOffline補助と操作計画だけ。実runtime読取/copy、実DLL/GPU/TTS、資産操作、source activationは未実施・未承認。
 01/02は消費済み・凍結し、02の原因UNKNOWNを維持する。
 
+実施後の追記：本人の別途承認によりAは56件の配置・readbackと正常帰還を確認した。
+BはPE解析中にSTOPし、完成candidateは保存されなかった。全4 entry枠は消費済み。
+配置/receipt/plan01/Evidenceを保全し、再copy・再実行・修復・削除を行わない。
+後続の[PE読取効率のOffline改善](real-tts-runtime-dependencies.md)でも実runtimeを読み直さず、
+旧plan01/command/承認を更新・流用しない。以下の操作計画は実施時の凍結契約として残す。
+
 ## 確定した対象
 
 正本は保存済みfinal plan、SHA-256

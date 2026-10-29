@@ -139,6 +139,9 @@ record/独立保持と、独立取得作業の成功receiptを区別する。01/
 [最終runtime準備計画](real-tts-final-runtime-preparation.md)は、親の56ファイルだけをfresh配置する
 別stageを既存coordinatorへ追加し、既存候補v1で最終10,346 targetを資料化する操作案を固定する。
 Offline補助だけを実装し、実操作・観測値の信頼固定・実TTSは別承認を維持する。
+その後の本人承認でA配置は完了、B候補化はPE解析中にSTOPし、全4枠は消費済み。
+[PE読取効率の改善](real-tts-runtime-dependencies.md)は合成PEだけで検証し、
+128MiB/250,000回、拒否条件、保持/owner契約を維持する。現物の完走や実TTS GOは未証明。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

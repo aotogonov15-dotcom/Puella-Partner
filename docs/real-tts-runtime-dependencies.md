@@ -314,3 +314,55 @@ First-04／05と旧error 5のUNKNOWNも保持する。
 次は実Windows Loaderの証拠設計へ進める。既ロードmodule／API-set／KnownDLL／SxS／探索順、
 推移DLLの実選択identity、動的load／metadata／pluginとABIの証明方法を設計する段階であり、
 この結果は実DLL loadや実TTS試験の許可にはならない。
+
+## PE読取効率の限定改善（2026-10-30）
+
+基準commit `5805c27dd526c5905973c5c959ee6ed1b2d44ab0`。
+本人承認済みAは公開56件の配置/readbackと正常帰還を確認した。
+Bは `candidate_pe` / ValueErrorでSTOPし、完成candidateはない。全4 entry枠は消費済み。
+PE合計カウンターが128MiB上限直前だったため予算消耗が最有力だが、個別例外条件は未保存である。
+以下の合成検証を実Bの原因確定や現物の完走証拠へ置き換えない。
+
+変更は `tts_runtime_dependencies.inspect_pe.string` の読取りだけ。
+従来は各DLL名/import symbol/forwarderについて最大4096 bytesを一括要求していた。
+隣接する短い名前でも不要な後続bytesを繰り返し読み、合計PE予算を消費する。
+128→256→512→1024→2048→残量の非重複chunkで読み、最初のNULで止める方式にした。
+cache・実file先行読取・新Host・collector・import/loader・探索範囲の変更はない。
+
+維持する条件:
+
+- PE合計 **250,000 reads / 128MiB**（candidateとruntime ledger双方）。
+- 各image **100,000 reads / 64MiB**、1回1MiB以下、実file/range/short-read検査。
+- 文字列最大4096 bytes、空/unterminated/space/control/非ASCII拒否。最初のNUL後は従来どおり無視。
+- section raw終端とforwarder directory endを越えない。全chunkが既存mapped/readと同じ借用readerを通る。
+- import/delay/forwarder/ordinal証拠、source/pin/同HANDLE/失効/owner/cleanup、通常schemaとbounded-v2契約。
+
+長い名前ではread回数が増える。bytes削減を理由に回数上限を外さず、超過要求はreaderへ渡す前に拒否する。
+読取予算を物理/論理の別定義へ付け替えず、各callback要求を従来どおり加算する。
+
+### 合成コスト比較
+
+既存parserの対象構造を満たす合成AMD64 PEに短いimport symbolを5,000個詰め、同じimageを7つ処理した。
+比較baselineは現parserのstring関数だけを固定した旧10行へ戻した合成版で、第三者runtimeのASTを読まない。
+correctnessは比較だけでなく、期待edge/symbolと境界拒否でも確認する。
+
+| 同じ解析証拠を返す1画像 | 旧string方式 | 新方式 |
+|---|---:|---:|
+| PE bytes | 20,524,454 | 680,486 |
+| PE reads | 10,010 | 10,010 |
+
+旧方式は7画像目で合計128MiB上限により拒否された。
+新方式は7画像を **4,763,402 bytes / 70,070 reads** で完了した（このケースのbytes削減約96.7%）。
+長い名前でcallsが増えるケース、NUL 0/127/128/383/384/895/896/4095、4096超過、section/forwarder境界、
+ASCII、short read/例外、image/globalそれぞれのbytes/reads拒否を含めて検証した。
+合成比較の `real_stop_reproduced` と `runtime_compatibility_proved` はともにfalse。
+
+自己検証 `outputs/pe-efficiency-p02`、独立Astra/high `outputs/pe-efficiency-ar01` は
+各 **150 PASS / failure・error・guard違反0**（従来142件＋新規8件、反復runを合算しない）。
+独立コード確認はGO。実runtime、A配置file、GPU/TTS/DLLを新規読取/試行していない。
+NativeTestGuardの保護例外も追加していない。
+
+A配置/receipt、旧Evidence、SQLite145行差分、untracked5、remote、source CLOSEDを維持する。
+旧plan01のbootstrap pinはこのcode変更へ更新せず、旧command/枠/承認を再使用しない。
+今回の承認はOffline変更とlocal commitまで。新しい実機実行手順・再承認案・実測は作成/実施しない。
+実TTS NO_GO、Loader/ABIと実Bの個別停止理由の未証明は残る。
