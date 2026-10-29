@@ -126,6 +126,10 @@ Windows loader contextはnativeを含む限りUNKNOWNとして起動を閉じる
 module map/metadata/plugin/DLL bindingと公開取得の固定censusをOfflineで検査する。
 配置変更は未承認・未実行、fresh pin/実ABIは未確認。新しい単回公開取得手順だけを準備する。
 
+[Restricted対応の公開取得02](restricted-runtime-preflight02.md)は、消費済み01を凍結し、
+既存collector/VerificationHostへ固定Python entryの前後検査を接続する。ExecutionPolicyを変更せず、
+本人SID固定は追加保証として未設定拒否を実装する。実SID取得・実認可・実機起動は未承認でNO_GO。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。

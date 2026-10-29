@@ -38,6 +38,8 @@ MAX_RESULT=512*1024**2
 TIMEOUT=900
 BOUNDED_PLAN=REPO/'outputs/final-runtime-preflight-plan01/scope.json'
 BOUNDED_OUTPUT=REPO/'outputs/public-runtime-bounded-01'
+RESTRICTED_PLAN=REPO/'outputs/restricted-runtime-preflight-plan02/scope.json'
+RESTRICTED_OUTPUT=REPO/'outputs/public-runtime-bounded-02'
 
 
 def require(value):
@@ -422,14 +424,17 @@ def main(argv=None):
     parser.add_argument('--internal-read')
     parser.add_argument('--execute-bounded-preflight',action='store_true')
     parser.add_argument('--internal-bounded-read')
+    parser.add_argument('--internal-bounded02-read')
     args=parser.parse_args(argv)
     require(__name__=='__main__' and sum((args.execute_public_preflight,bool(args.internal_read),
-                args.execute_bounded_preflight,bool(args.internal_bounded_read)))==1)
-    bounded=args.execute_bounded_preflight or bool(args.internal_bounded_read)
+                args.execute_bounded_preflight,bool(args.internal_bounded_read),bool(args.internal_bounded02_read)))==1)
+    bounded=args.execute_bounded_preflight or bool(args.internal_bounded_read) or bool(args.internal_bounded02_read)
     if bounded:
         global PLAN,OUTPUT,MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT
         PLAN,OUTPUT=BOUNDED_PLAN,BOUNDED_OUTPUT
         MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT=15000,16*1024**3,60000,128*1024**2
+        if args.internal_bounded02_read:
+            PLAN,OUTPUT=RESTRICTED_PLAN,RESTRICTED_OUTPUT
     require(os.name=='nt' and sys.version_info[:2]==(3,10) and Path(sys.executable)==PYTHON
             and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
     require(Path.cwd()==REPO)
@@ -437,28 +442,48 @@ def main(argv=None):
     # and fixed interpreter before this explicit entry. No API accepts new roots.
     raw=PLAN.read_bytes();scope=validate_scope(raw,args.scope_sha256)
     require((scope['version']=='bounded-public-runtime-preflight-v2')==bool(bounded))
-    internal=args.internal_bounded_read if bounded else args.internal_read
+    internal=(args.internal_bounded02_read or args.internal_bounded_read) if bounded else args.internal_read
     if internal:
         invocation=json.loads((OUTPUT/'started.json').read_bytes())
         require(invocation['nonce']==internal and invocation['parent']==os.getppid()
                 and invocation['scope_sha256']==args.scope_sha256)
         with (OUTPUT/'claimed.json').open('xb') as stream:stream.write(canonical(dict(pid=os.getpid())))
         return run_observation(scope,args.scope_sha256)
-    require(not OUTPUT.exists())
-    OUTPUT.mkdir()
+    return run_host(scope,args.scope_sha256)
+
+
+def run_bounded02(scope_sha256):
+    """Called only by the pinned 02 launcher after its independent PRE checks.
+    No new public CLI/owner; the existing host launches one existing reader.
+    """
+    global PLAN,OUTPUT,MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT
+    PLAN,OUTPUT=RESTRICTED_PLAN,RESTRICTED_OUTPUT
+    MAX_FILES,MAX_TOTAL_BYTES,MAX_NAMES,MAX_RESULT=15000,16*1024**3,60000,128*1024**2
+    require(os.name=='nt' and sys.version_info[:2]==(3,10) and Path(sys.executable)==PYTHON
+            and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and Path.cwd()==REPO)
+    scope=validate_scope(PLAN.read_bytes(),scope_sha256)
+    require(scope['version']=='bounded-public-runtime-preflight-v2' and OUTPUT.is_dir())
+    return run_host(scope,scope_sha256,claimed=True,restricted=True)
+
+
+def run_host(scope,scope_sha256,*,claimed=False,restricted=False):
+    if not claimed:
+        require(not OUTPUT.exists())
+        OUTPUT.mkdir()
     fixture=OUTPUT/'fixtures';fixture.mkdir()
     for name in ('home','tmp'):(fixture/name).mkdir()
     import uuid
     nonce=uuid.uuid4().hex
-    (OUTPUT/'started.json').write_bytes(canonical(dict(scope_sha256=args.scope_sha256,status='INCOMPLETE',
-                                                     nonce=nonce,parent=os.getpid())))
+    with (OUTPUT/'started.json').open('xb') as stream:
+        stream.write(canonical(dict(scope_sha256=scope_sha256,status='INCOMPLETE',nonce=nonce,parent=os.getpid())))
     env=dict(SystemRoot='C:\\Windows',WINDIR='C:\\Windows',PATH='C:\\Windows\\System32',
         HOME=str(fixture/'home'),USERPROFILE=str(fixture/'home'),TEMP=str(fixture/'tmp'),TMP=str(fixture/'tmp'),
         PUELLA_NATIVE_TEST_ROOT=str(OUTPUT),PUELLA_NATIVE_FIXTURE_ROOT=str(fixture))
     from scripts.observe_worker_verification import VerificationHost
     host=VerificationHost()
     result=host.run([str(PYTHON),'-I','-S','-B',str(Path(__file__)),
-        '--scope-sha256',args.scope_sha256,'--internal-bounded-read' if bounded else '--internal-read',nonce],REPO,env,timeout=TIMEOUT)
+        '--scope-sha256',scope_sha256,'--internal-bounded02-read' if restricted else
+        ('--internal-bounded-read' if scope['version']=='bounded-public-runtime-preflight-v2' else '--internal-read'),nonce],REPO,env,timeout=TIMEOUT)
     with (OUTPUT/'host.json').open('xb') as stream:stream.write(canonical(result))
     with (OUTPUT/'host-events.json').open('xb') as stream:stream.write(canonical(host.events))
     require(result['status']=='exited' and result['exit_code']==0 and result['physical_return'] is True
