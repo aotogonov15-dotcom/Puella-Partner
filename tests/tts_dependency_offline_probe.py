@@ -290,6 +290,8 @@ def generate(x=prepare_default()):
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests)
                 from test_tts_eat_io import EatIoTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
+                from test_tts_success_metrics import SuccessMetricsTests
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SuccessMetricsTests))
                 from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests
                 for case in (ExportSpanParserTests,ExportSpanContractTests):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
@@ -327,6 +329,9 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(StopDiagnosticTests))
                     from test_tts_eat_io import EatIoTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
+                    from test_tts_success_metrics import SuccessMetricsTests, SuccessMetricsOwnerTests
+                    for case in (SuccessMetricsTests,SuccessMetricsOwnerTests):
+                        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
                     from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests, ExportSpanCandidateTests
                     for case in (ExportSpanParserTests,ExportSpanContractTests,ExportSpanCandidateTests):
                         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))

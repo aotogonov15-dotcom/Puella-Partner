@@ -44,7 +44,8 @@ class EatIoTests(unittest.TestCase):
         self.directory=Path(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])/'eat-io'/self._testMethodName
         self.directory.mkdir(parents=True)
 
-    def collect(self, bodies, *, cached=True, trigger=None, clock=None, kernel_mode=None, retained=False, **limits):
+    def collect(self, bodies, *, cached=True, trigger=None, clock=None, kernel_mode=None, retained=False,
+                with_metrics=False, **limits):
         paths=tuple(r.PYTHON/('synthetic-%d.dll'%i) for i in range(len(bodies)))
         recipe=dict(preparation_id='a'*32,runtime_plan={},profiles=['worker'],targets=[str(p) for p in paths])
         state=NS(logical=[],fetches=[],reads=[],seeks=[],checks=0,closed=[],cancelled=False,time=0,
@@ -108,7 +109,9 @@ class EatIoTests(unittest.TestCase):
             try:
                 state.result=r.collect(recipe,paths,(),set(paths),
                     lambda p:owner._runtime_input_reader(p,cancelled=lambda:state.cancelled),lambda *a:(),
-                    cancelled=lambda:state.cancelled,clock=(lambda:state.time) if clock is None else clock)
+                    cancelled=lambda:state.cancelled,clock=(lambda:state.time) if clock is None else clock,
+                    with_metrics=with_metrics)
+                if with_metrics:state.result,state.metrics=state.result
             except r.CandidateFailure as error:state.failure=error.facts
         return state
 

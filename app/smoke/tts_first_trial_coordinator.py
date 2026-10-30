@@ -61,6 +61,28 @@ def record_input_stop(stream, result):
         return dict(result,diagnostic_storage='UNKNOWN')
 
 
+def record_input_success(stream, result):
+    """Use the same owned log, before return; failed measurement stays STOP."""
+    if result.get('status') != 'RUNTIME_INPUTS_CANDIDATE':
+        return result
+    from app.smoke.tts_runtime_inputs import safe_success_metrics
+    metrics = safe_success_metrics(result.get('runtime_input_metrics'))
+    public = dict(result, runtime_input_metrics=metrics)
+    if metrics['status'] != 'RECORDED':
+        public.update(status='STOPPED', phase='runtime_input_metrics')
+    try:
+        raw = encoded(dict(version='runtime-input-success-record-v1', status=public['status'],
+                           runtime_input_metrics=metrics, outer_returned=False))
+        if type(raw) is not bytes or len(raw)+2 > 8192:raise ValueError('fixed success record refused')
+        data = b'\n'+raw+b'\n'
+        if stream.write(data) != len(data):raise OSError('success record short write')
+        stream.flush()
+        os.fsync(stream.fileno())
+        return dict(public, metrics_storage='SAVED')
+    except Exception:
+        return dict(public, status='STOPPED', phase='runtime_input_metrics', metrics_storage='UNKNOWN')
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
 
@@ -683,15 +705,15 @@ class NativeBindings:
         expected = [recipe['closed_source'], pin(directory/'launch-created.json',self.launch_record,'dependency')]
         with retain_items(expected, inspect=closed, cancelled=cancelled,
                           on_unknown=lambda reason:self.publish('runtime_input_source_'+reason)) as recheck:
-            result = inputs.collect(recipe,paths,directories,native,
+            result, metrics = inputs.collect(recipe,paths,directories,native,
                 lambda path:self._runtime_input_reader(path,cancelled=cancelled),
                 lambda path,limit:self._runtime_input_names(path,limit,cancelled=cancelled), cancelled=cancelled,
-                cancel_reason='PARENT_DEADLINE')
+                cancel_reason='PARENT_DEADLINE', with_metrics=True)
             recheck()
             if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
             self.writer(directory/'runtime-inputs.candidate.json',encoded(result))
             recheck()
-        return result
+        return dict(result, success_metrics=metrics)
 
     @contextmanager
     def _runtime_layout_writer(self, path, *, cancelled):
@@ -1043,8 +1065,10 @@ def coordinate(recipe, bindings):
             bindings.publish('runtime_inputs_started')
             result = bindings.prepare_runtime_inputs(recipe)
             bindings.publish('runtime_inputs_candidate_saved')
+            from app.smoke.tts_runtime_inputs import safe_success_metrics
             return dict(status='RUNTIME_INPUTS_CANDIDATE', admission=False, real_tts='NO_GO',
-                        preparation_id=result['preparation_id'], complete_profiles=False)
+                        preparation_id=result['preparation_id'], complete_profiles=False,
+                        runtime_input_metrics=safe_success_metrics(result.get('success_metrics')))
         except Exception as error:
             return _stopped(error,phase)
     phase = 'parent_custody'
@@ -1171,6 +1195,7 @@ def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permane
                                     phase = 'coordinate'
                                     result = coordinate(recipe, bindings)
                                     result = record_input_stop(stream,result)
+                                    result = record_input_success(stream,result)
             except Exception as error:
                 result = dict(_stopped(error, phase), outer_returned=False)
                 publish('stopped_' + phase)

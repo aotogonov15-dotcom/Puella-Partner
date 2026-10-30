@@ -173,7 +173,7 @@ class InputTests(unittest.TestCase):
         class HoldFrame(BaseException):pass
         fake=dict(preparation_id=value['preparation_id'],admission=False)
         with patch.object(assets,'retain_items',self.source_scope(unknown=HoldFrame())), \
-                patch.object(owner,'host'),patch.object(r,'collect',return_value=fake):
+                patch.object(owner,'host'),patch.object(r,'collect',return_value=(fake,{})):
             with self.assertRaises(HoldFrame):c.coordinate(value,owner)
 
     def test_private_recipe_retains_exact_generation_then_invalidates_it(self):
@@ -355,7 +355,7 @@ class InputTests(unittest.TestCase):
         value=recipe();owner=self.owner(value)
         owner.writer=lambda *a:(_ for _ in ()).throw(OSError('SYNTHETIC_PRIVATE_NEVER_PUBLISH'))
         fake=dict(preparation_id=value['preparation_id'],admission=False)
-        with patch.object(assets,'retain_items',self.source_scope()),patch.object(owner,'host'),patch.object(r,'collect',return_value=fake):
+        with patch.object(assets,'retain_items',self.source_scope()),patch.object(owner,'host'),patch.object(r,'collect',return_value=(fake,{})):
             result=c.coordinate(value,owner)
         self.assertEqual(result['status'],'STOPPED');self.assertNotIn('SYNTHETIC_PRIVATE',str(result))
         owner=self.owner(value)
@@ -412,10 +412,14 @@ class InputTests(unittest.TestCase):
                     if mode=='recipe_return_failed':raise OSError('synthetic')
                     if mode=='recipe_return_unknown':raise HoldFrame()
                 def prepare_runtime_inputs(self,*a):
-                    events.append('candidate_prepared');return dict(preparation_id=value['preparation_id'])
+                    events.append('candidate_prepared')
+                    return dict(preparation_id=value['preparation_id'], success_metrics=dict(
+                        version=r.SUCCESS_METRICS, **{key:0 for key in r.SUCCESS_NUMBERS}))
+            class Log(io.BytesIO):
+                def fileno(self):return 42
             @contextmanager
-            def noop(*a,**kw):yield io.BytesIO()
-            with patch.object(c,'exclusive_stream',noop),patch.object(c,'protected_stdio',noop):
+            def noop(*a,**kw):yield Log()
+            with patch.object(c,'exclusive_stream',noop),patch.object(c,'protected_stdio',noop),patch.object(c.os,'fsync'):
                 call=lambda:c.launch(directory,lambda *a:True,lambda *a:None,
                     bindings_type=lambda *a:Binding(*a,writer=lambda *a:None))
                 if mode=='recipe_return_unknown':

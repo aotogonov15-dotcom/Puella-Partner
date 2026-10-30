@@ -253,9 +253,10 @@ class StopDiagnosticTests(unittest.TestCase):
     def test_parent_deadline_context_and_normal_or_layout_results_are_not_logged(self):
         case=old.InputTests();value=old.recipe();owner=case.owner(value)
         with patch('app.smoke.tts_entry_assets.retain_items',case.source_scope()),patch.object(owner,'host'), \
-                patch.object(r,'collect',return_value=dict(preparation_id=value['preparation_id'])) as collect:
+                patch.object(r,'collect',return_value=(dict(preparation_id=value['preparation_id']),{})) as collect:
             owner.prepare_runtime_inputs(value)
         self.assertEqual(collect.call_args.kwargs['cancel_reason'],'PARENT_DEADLINE')
+        self.assertTrue(collect.call_args.kwargs['with_metrics'])
         for result in (dict(status='SUCCEEDED'),dict(status='STOPPED',phase='runtime_parent_layout',runtime_inputs={})):
             sink=self.sink('normal');self.assertIs(c.record_input_stop(sink,result),result)
             self.assertEqual(sink.getvalue(),b'prior capture')

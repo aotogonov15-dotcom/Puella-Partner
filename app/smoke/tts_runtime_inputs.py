@@ -176,6 +176,43 @@ def safe_failure_facts(value):
     return result
 
 
+SUCCESS_METRICS = 'runtime-input-success-metrics-v1'
+SUCCESS_NUMBERS = dict(files=MAX_FILES, pe_images=MAX_FILES, names=MAX_NAMES,
+    read_bytes=MAX_READ, fetch_bytes=MAX_READ, pe_reads=MAX_PE_READS, pe_bytes=MAX_PE_BYTES,
+    pe_fetch_reads=MAX_PE_READS, pe_fetch_bytes=MAX_PE_BYTES, elapsed_ms=2**64-1)
+
+
+def safe_success_metrics(value):
+    """Diagnostic numbers only; never a candidate, pin or return witness."""
+    result = dict(version=SUCCESS_METRICS, scope='collector-total', status='UNKNOWN')
+    if type(value) is not dict or type(value.get('version')) is not str or value['version'] != SUCCESS_METRICS:
+        return result
+    for key, maximum in SUCCESS_NUMBERS.items():
+        number = _number(value.get(key))
+        result[key] = number if number is not None and number <= maximum else None
+    result['limits'] = dict(image_reads=100000, image_bytes=64*1024**2,
+        total_pe_reads=MAX_PE_READS, total_pe_bytes=MAX_PE_BYTES,
+        total_read_bytes=MAX_READ, total_fetch_bytes=MAX_READ,
+        request_bytes=1024**2, deadline_ms=SECONDS*1000)
+    known = [result[key] is not None for key in SUCCESS_NUMBERS]
+    result['status'] = 'RECORDED' if all(known) else 'PARTIAL' if any(known) else 'UNKNOWN'
+    return result
+
+
+def _success_metrics(state, pe_images, start, clock):
+    try:
+        value = dict(version=SUCCESS_METRICS, pe_images=pe_images,
+                     **{key:state[key] for key in SUCCESS_NUMBERS if key in state})
+        try:
+            elapsed = clock()-start
+            value['elapsed_ms'] = int(elapsed*1000) if type(elapsed) in (int,float) and math.isfinite(elapsed) and 0 <= elapsed < 2**53 else None
+        except Exception:
+            value['elapsed_ms'] = None
+        return safe_success_metrics(value)
+    except Exception:
+        return dict(version=SUCCESS_METRICS, scope='collector-total', status='UNKNOWN')
+
+
 class InputRefusal(ValueError):
     def __init__(self, reason, **numbers):
         super().__init__('runtime input refused')
@@ -209,12 +246,14 @@ class CandidateFailure(ValueError):
 
 
 def collect(recipe, paths, directories, native, read_file, list_names, *, cancelled=lambda: False, clock=time.monotonic,
-            cancel_reason='CANCELLED'):
+            cancel_reason='CANCELLED', with_metrics=False):
     """One sequential same-HANDLE reader at a time; all readers returned first.
     Cooperative budget only. No Job/timeout termination or admission receipt.
+    Internal with_metrics returns a value-only pair; candidate bytes stay unchanged.
     """
     from app.smoke.tts_runtime_dependencies import inspect_pe
     from app.smoke.tts_runtime_trust import _snapshot
+    require(type(with_metrics) is bool)
     start = clock()
     state = dict(phase='candidate_start', target_index=0, files=0, read_bytes=0, names=0, pe_reads=0, pe_bytes=0,
                  fetch_bytes=0, pe_fetch_reads=0, pe_fetch_bytes=0)
@@ -386,6 +425,8 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                       complete_profiles=False, dependency_closure='UNKNOWN', windows_loader_context='UNKNOWN',
                       timeout_model='cooperative-only-no-job', owner_identity='product-private-launch-no-fixed-SID-binding')
         require(len(canonical(result)) <= MAX_RESULT)
+        if with_metrics:
+            return result, _success_metrics(state, sum('pe' in row for row in files), start, clock)
         return result
     except CandidateFailure:
         raise

@@ -155,6 +155,8 @@ Offline補助だけを実装し、実操作・観測値の信頼固定・実TTS�
 受入れ条件・owner・予算は維持し、保存recordと最終帰還witnessを区別する。
 [EATの限定I/O改善](real-tts-eat-io.md)はcollector内だけで物理取得をまとめ、旧論理要求・検査と物理取得の両方へ上限を適用する。
 回数予算のSTOP救済や現物完走の証明ではなく、通常product validatorの経路は維持する。
+[成功時の固定集計](real-tts-success-metrics.md)は既存private logに論理/fetchカウンターとcollector elapsedを保存する。
+候補JSON・上限・全entry検査・ownerは維持し、保存/計測UNKNOWNはSTOP。過去の成功Evidenceを埋め戻さない。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
