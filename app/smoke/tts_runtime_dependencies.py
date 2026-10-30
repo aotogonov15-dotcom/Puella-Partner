@@ -69,7 +69,8 @@ class PeEvidence:
     magic: int = 0x20b
 
 
-def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False, diagnostics=False):
+def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False, diagnostics=False,
+               eat_read=None):
     """Bounded parser; default remains PE32+ AMD64 for execution/load.
 
     retained=True observes I386/PE32 or ARM64/PE32+ as well, with the same full
@@ -78,6 +79,9 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
 
     read_at borrows the caller's reader; it owns no file/HANDLE. No LoadLibrary,
     subprocess, package import, recursive filesystem discovery or DLL execution.
+    eat_read, if supplied, serves the SAME four-byte logical requests, with an
+    exclusive end inside the EAT and current raw section. It must budget any
+    physical prefetch separately and preserve every borrowed-reader check.
     """
     if type(diagnostics) is not bool:raise ValueError('PE diagnostic mode refused')
     def _require(condition, message, **numbers):
@@ -92,7 +96,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     _require(type(max_reads) is int and 0 < max_reads <= 100000 and
              type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
     remaining = [max_reads, max_bytes]
-    def read(offset, count):
+    def read(offset, count, eat_end=None):
         _require(type(offset) is int and type(count) is int and
                  0 <= offset <= size and 0 <= count <= 1024 * 1024 and offset + count <= size,
                  'PE range refused')
@@ -103,7 +107,8 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
             _require(remaining[1] >= 0, 'PE image byte budget', observed=max_bytes-remaining[1], limit_max=max_bytes)
         else:
             _require(remaining[0] >= 0 and remaining[1] >= 0, 'PE total work budget exceeded')
-        data = read_at(offset, count)
+        data = read_at(offset, count) if eat_end is None else eat_read(offset, count,
+            min(eat_end,offset+remaining[1]+count))
         _require(type(data) is bytes and len(data) == count, 'PE short read')
         return data
 
@@ -142,9 +147,12 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                                   for _, _, c, d in sections), 'PE raw overlap')
         sections.append((rva, extent, offset, length))
 
-    def mapped(rva, count):
+    def mapped(rva, count, eat_remaining=None):
         matches = [(c + rva - a) for a, _, c, d in sections if a <= rva and rva + count <= a + d]
         _require(len(matches) == 1, 'PE unmapped/ambiguous RVA')
+        if eat_read is not None and eat_remaining is not None:
+            raw_end = next(c+d for a, _, c, d in sections if a <= rva and rva+count <= a+d)
+            return read(matches[0], count, min(raw_end, matches[0]+eat_remaining))
         return read(matches[0], count)
 
     def string(rva, end=None):
@@ -214,7 +222,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
         functions, address = struct.unpack_from('<I', row, 20)[0], struct.unpack_from('<I', row, 28)[0]
         _require(functions <= 65536, 'PE export limit', observed=functions, limit_max=65536)
         for index in range(functions):
-            target = struct.unpack('<I', mapped(address + index * 4, 4))[0]
+            target = struct.unpack('<I', mapped(address + index * 4, 4, (functions-index)*4))[0]
             if rva <= target < rva + length:
                 forwarder = string(target, rva + length)
                 _require('.' in forwarder, 'PE forwarder malformed')

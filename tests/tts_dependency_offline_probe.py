@@ -288,6 +288,8 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--pe-only':
                 from test_tts_pe_efficiency import PeEfficiencyTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests)
+                from test_tts_eat_io import EatIoTests
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
             elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                 import test_tts_bounded_runtime
                 import test_tts_runtime_trust
@@ -320,6 +322,8 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PeUseTests))
                     from test_tts_stop_diagnostics import StopDiagnosticTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(StopDiagnosticTests))
+                    from test_tts_eat_io import EatIoTests
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.

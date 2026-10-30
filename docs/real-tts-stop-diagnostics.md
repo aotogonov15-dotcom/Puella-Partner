@@ -55,7 +55,7 @@ SAVEDも正常終了・全HANDLE監査・admission・実TTS GOを意味しない
 結果を安全にserializeできない外側障害は、従来CLIの固定STOPに残る。
 旧Bの空logやEvidenceへ追記せず、過去の具体的な拒否理由を後付けで確定しない。
 
-## EATと予算の評価（batch未実装）
+## fb586a3時点のEATと予算の評価（当時batch未実装）
 
 現EATは4bytes/entry、保存済み合成5000entryでは5007要求/20350 bytes。
 各借用readには前後snapshot、cursor退避/seek/復元が伴うため物理I/Oを束ねる改善余地はある。
@@ -64,6 +64,8 @@ SAVEDも正常終了・全HANDLE監査・admission・実TTS GOを意味しない
 readを物理要求として再整理する案は、batch後のCPU/取消上界を示す別の限定設計判断が必要。
 実施するならraw section境界の分割、全EAT/forwarder検査、同一HANDLE、実read前の課金を維持する。
 本改修ではbatch・cache・上限・検査内容を変更しない。
+後続の[EAT限定I/O改善](real-tts-eat-io.md)は、旧論理カウンターと検査を残したまま、
+別計上のfetchを同じ上限で制限する。取得済みで未解析のbytesもSTOPに記録し、物理要求と論理作業量を混同しない。
 
 旧STOPは223742回/11881516 bytes、残り26258回。保存scope上、torch_cpu.dllの後に72 PEがある。
 既存合成200-import-thunkモデル（410回/PE）を当てるだけでも223742+72*410=253262回となる。

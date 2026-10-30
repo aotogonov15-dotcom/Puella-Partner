@@ -148,7 +148,9 @@ Offline補助だけを実装し、実操作・観測値の信頼固定・実TTS�
 旧契約/candidate v1は変更せず、新candidate v2も未審査・admission不可。新たな実機承認は発行しない。
 
 [固定STOP診断](real-tts-stop-diagnostics.md)は既存candidate結果/private logへ許可reasonと数値だけを記録する。
-受入れ条件・owner・予算は維持し、保存recordと最終帰還witnessを区別する。EAT batch化は実装しない。
+受入れ条件・owner・予算は維持し、保存recordと最終帰還witnessを区別する。
+[EATの限定I/O改善](real-tts-eat-io.md)はcollector内だけで物理取得をまとめ、旧論理要求・検査と物理取得の両方へ上限を適用する。
+回数予算のSTOP救済や現物完走の証明ではなく、通常product validatorの経路は維持する。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

@@ -21,6 +21,7 @@ FFMPEG = Path('C:/onseiAi/Puella-Smoke/dependencies/ffmpeg/btbn-n8.1.3-18-202610
 MAX_FILES, MAX_FILE, MAX_READ = 15000, 2*1024**3, 16*1024**3
 MAX_NAMES, MAX_RESULT, SECONDS = 60000, 128*1024**2, 900
 MAX_PE_READS, MAX_PE_BYTES = 250000, 128*1024**2
+EAT_WINDOW = 1024  # Physical cache only; each logical four-byte read still counts.
 NATIVE = {'.exe', '.dll', '.pyd'}
 
 
@@ -117,7 +118,9 @@ def candidate_pe_uses(recipe):
 
 STOP_DIAGNOSTIC = 'runtime-input-stop-diagnostic-v1'
 INPUT_REASONS = frozenset({'CANCELLED', 'DEADLINE', 'PARENT_DEADLINE', 'CLOCK_UNKNOWN', 'INPUT_READ_RANGE',
-    'INPUT_READ_BUDGET', 'INPUT_SHORT_READ', 'PE_TOTAL_READ_BUDGET', 'PE_TOTAL_BYTE_BUDGET'})
+    'INPUT_READ_BUDGET', 'INPUT_SHORT_READ', 'PE_TOTAL_READ_BUDGET', 'PE_TOTAL_BYTE_BUDGET',
+    'INPUT_FETCH_BUDGET', 'PE_FETCH_READ_BUDGET', 'PE_FETCH_BYTE_BUDGET',
+    'PE_IMAGE_FETCH_READ_BUDGET', 'PE_IMAGE_FETCH_BYTE_BUDGET'})
 NATIVE_REASONS = {
     'verification cancelled': 'NATIVE_CANCELLED', 'native dependency read failed': 'WIN32_READ',
     'native dependency cursor unknown': 'WIN32_CURSOR', 'native dependency seek failed': 'WIN32_SEEK',
@@ -128,9 +131,12 @@ NATIVE_REASONS = {
 FACT_PHASES = frozenset({'unknown','candidate_start','candidate_open','candidate_identity','candidate_hash',
     'candidate_pe','candidate_metadata','candidate_recheck','candidate_census','candidate_result',
     'layout_start','layout_source','layout_write','layout_readback','layout_result'})
-FACT_NUMBERS = frozenset({'target_index','files','read_bytes','names','pe_reads','pe_bytes','write_bytes'})
+FACT_NUMBERS = frozenset({'target_index','files','read_bytes','names','pe_reads','pe_bytes','write_bytes',
+                         'fetch_bytes','pe_fetch_reads','pe_fetch_bytes'})
 DIAGNOSTIC_NUMBERS = frozenset({'elapsed_ms','pe_start_reads','pe_start_bytes','pe_stop_reads','pe_stop_bytes',
-    'image_reads','image_bytes','observed','limit_min','limit_max'})
+    'image_reads','image_bytes','observed','limit_min','limit_max',
+    'pe_start_fetch_reads','pe_start_fetch_bytes','pe_stop_fetch_reads','pe_stop_fetch_bytes',
+    'image_fetch_reads','image_fetch_bytes'})
 LIMIT_NAMES = frozenset({'image_reads','image_bytes','total_pe_reads','total_pe_bytes','total_read_bytes',
                         'request_bytes','deadline_ms'})
 
@@ -208,7 +214,8 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
     from app.smoke.tts_runtime_dependencies import inspect_pe
     from app.smoke.tts_runtime_trust import _snapshot
     start = clock()
-    state = dict(phase='candidate_start', target_index=0, files=0, read_bytes=0, names=0, pe_reads=0, pe_bytes=0)
+    state = dict(phase='candidate_start', target_index=0, files=0, read_bytes=0, names=0, pe_reads=0, pe_bytes=0,
+                 fetch_bytes=0, pe_fetch_reads=0, pe_fetch_bytes=0)
     files, census = [], []
     pe_start = None
     cancel_reason = 'PARENT_DEADLINE' if cancel_reason == 'PARENT_DEADLINE' else 'CANCELLED'
@@ -235,7 +242,11 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             if pe_start is not None:
                 diagnostic.update(pe_start_reads=pe_start[0],pe_start_bytes=pe_start[1],
                     pe_stop_reads=state['pe_reads'],pe_stop_bytes=state['pe_bytes'],
-                    image_reads=state['pe_reads']-pe_start[0],image_bytes=state['pe_bytes']-pe_start[1])
+                    image_reads=state['pe_reads']-pe_start[0],image_bytes=state['pe_bytes']-pe_start[1],
+                    pe_start_fetch_reads=pe_start[2],pe_start_fetch_bytes=pe_start[3],
+                    pe_stop_fetch_reads=state['pe_fetch_reads'],pe_stop_fetch_bytes=state['pe_fetch_bytes'],
+                    image_fetch_reads=state['pe_fetch_reads']-pe_start[2],
+                    image_fetch_bytes=state['pe_fetch_bytes']-pe_start[3])
             return CandidateFailure(state,error,diagnostic)
         except Exception:
             return CandidateFailure(state,error,dict(reason='UNKNOWN'))
@@ -257,14 +268,21 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         state['phase'] = 'candidate_identity'
                         before = _snapshot(before)
                         require(0 <= before[2] <= MAX_FILE and len(files) < MAX_FILES)
-                        def read_at(offset, size):
+                        def fetch(offset, size):
+                            refuse(state['fetch_bytes']+size <= MAX_READ, 'INPUT_FETCH_BUDGET',
+                                   observed=state['fetch_bytes']+size,limit_max=MAX_READ)
+                            state['fetch_bytes'] += size
+                            block = raw_read(offset, size)
+                            refuse(type(block) is bytes and len(block) == size, 'INPUT_SHORT_READ')
+                            return block
+                        def read_at(offset, size, reader=fetch):
                             check()
                             refuse(type(offset) is int and type(size) is int and 0 <= size <= 1024**2
                                    and 0 <= offset <= before[2] and offset+size <= before[2], 'INPUT_READ_RANGE')
                             refuse(state['read_bytes']+size <= MAX_READ, 'INPUT_READ_BUDGET',
                                    observed=state['read_bytes']+size,limit_max=MAX_READ)
                             state['read_bytes'] += size
-                            block = raw_read(offset, size)
+                            block = reader(offset, size)
                             refuse(type(block) is bytes and len(block) == size, 'INPUT_SHORT_READ')
                             return block
                         state['phase'] = 'candidate_hash'
@@ -274,16 +292,46 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         row = dict(path=str(path), size=before[2], sha256=value.hexdigest(), identity=list(before))
                         if path.suffix.lower() in NATIVE:
                             state['phase'] = 'candidate_pe'
-                            pe_start = (state['pe_reads'],state['pe_bytes'])
-                            def pe_read(offset, size):
+                            pe_start = (state['pe_reads'],state['pe_bytes'],state['pe_fetch_reads'],state['pe_fetch_bytes'])
+                            cache = []
+                            cache_active = [True]  # A fresh token for this image, never revived.
+                            def pe_fetch(offset, size):
+                                image_reads = state['pe_fetch_reads']-pe_start[2]
+                                image_bytes = state['pe_fetch_bytes']-pe_start[3]
+                                refuse(image_reads < 100000, 'PE_IMAGE_FETCH_READ_BUDGET', observed=image_reads+1,limit_max=100000)
+                                refuse(image_bytes+size <= 64*1024**2, 'PE_IMAGE_FETCH_BYTE_BUDGET', observed=image_bytes+size,limit_max=64*1024**2)
+                                refuse(state['pe_fetch_reads'] < MAX_PE_READS, 'PE_FETCH_READ_BUDGET', observed=state['pe_fetch_reads']+1,limit_max=MAX_PE_READS)
+                                refuse(state['pe_fetch_bytes']+size <= MAX_PE_BYTES, 'PE_FETCH_BYTE_BUDGET', observed=state['pe_fetch_bytes']+size,limit_max=MAX_PE_BYTES)
+                                state['pe_fetch_reads'] += 1; state['pe_fetch_bytes'] += size
+                                return fetch(offset, size)
+                            def eat_fetch(offset, size, end, _active=cache_active):
+                                require(_active[0])
+                                refuse(size == 4 and type(end) is int and offset+size <= end <= before[2], 'INPUT_READ_RANGE')
+                                if cache and cache[0] <= offset and offset+size <= cache[0]+len(cache[1]):
+                                    # A hit has NO cursor operation, but keeps both exact
+                                    # scope/creator/cancel/identity checks of the old read.
+                                    recheck(); block=cache[1][offset-cache[0]:offset-cache[0]+size]; recheck()
+                                    return block
+                                available = min(EAT_WINDOW,end-offset,MAX_READ-state['fetch_bytes'],
+                                    MAX_PE_BYTES-state['pe_fetch_bytes'],64*1024**2-(state['pe_fetch_bytes']-pe_start[3]))
+                                count = max(size, available//4*4)
+                                block = pe_fetch(offset,count)  # charge ALL prefetch bytes before I/O
+                                cache[:] = [offset,block]
+                                return block[:size]
+                            def pe_read(offset, size, eat_end=None, _active=cache_active):
+                                require(_active[0])
                                 refuse(state['pe_reads'] < MAX_PE_READS, 'PE_TOTAL_READ_BUDGET',
                                        observed=state['pe_reads']+1,limit_max=MAX_PE_READS)
                                 refuse(state['pe_bytes']+size <= MAX_PE_BYTES, 'PE_TOTAL_BYTE_BUDGET',
                                        observed=state['pe_bytes']+size,limit_max=MAX_PE_BYTES)
                                 state['pe_reads'] += 1; state['pe_bytes'] += size
-                                return read_at(offset, size)
+                                return read_at(offset, size, pe_fetch if eat_end is None else lambda o,n:eat_fetch(o,n,eat_end))
                             options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
-                            pe = inspect_pe(pe_read, before[2], diagnostics=True, **options)
+                            try:
+                                pe = inspect_pe(pe_read, before[2], diagnostics=True, eat_read=pe_read, **options)
+                            finally:
+                                cache_active[0] = False
+                                cache.clear()
                             row['pe'] = dict(edges=pe.edges, symbols=pe.symbols)
                             if uses is not None:
                                 row['pe'].update(machine=pe.machine, magic=pe.magic, **uses[path])
