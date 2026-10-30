@@ -13,7 +13,7 @@ import re
 
 from app.smoke.tts_runtime_dependencies import (
     MAX_LEDGER, RUNTIME_ROLES, SEARCH_KINDS, RuntimeLedger, _name, _require,
-    validate_runtime_ledger, worker_ledger_path,
+    validate_runtime_ledger, worker_ledger_path, dependency_name,
 )
 from app.smoke.tts_source_pin import lexical_path
 
@@ -22,7 +22,8 @@ CONTRACT = 'personal-local-trusted-runtime-v1'
 BOUNDED_CONTRACT = 'personal-local-bounded-runtime-v2'
 BOUNDED_PE_CONTRACT = 'personal-local-bounded-runtime-v3'
 BOUNDED_EXPORT_CONTRACT = 'personal-local-bounded-runtime-v4'
-BOUNDED_PE_CONTRACTS = frozenset({BOUNDED_PE_CONTRACT, BOUNDED_EXPORT_CONTRACT})
+BOUNDED_NAME_CONTRACT = 'personal-local-bounded-runtime-v5'
+BOUNDED_PE_CONTRACTS = frozenset({BOUNDED_PE_CONTRACT, BOUNDED_EXPORT_CONTRACT, BOUNDED_NAME_CONTRACT})
 BOUNDED_CONTRACTS = frozenset({BOUNDED_CONTRACT, *BOUNDED_PE_CONTRACTS})
 LOAD_FLAGS = 0x1100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SEARCH_DEFAULT_DIRS
 CONDITIONS = dict(purpose='personal-local-only', publication='non-public',
@@ -292,7 +293,7 @@ class TrustedRuntimeEvidence:
         return self
 
     def resolve_dll(self, name):
-        key = _name(name)
+        key = dependency_name(name, self.ledger.name_policy)
         bindings = dict(self.ledger.bindings)
         bindings.update(self.os_bindings)
         _require(key in bindings, 'undeclared trusted DLL resolution')

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from app.smoke.tts_runtime_dependencies import _name, _require
+from app.smoke.tts_runtime_dependencies import _name, _require, dependency_name
 from app.smoke.tts_source_pin import lexical_path
 
 MAX_RECORD = 8 * 1024 * 1024
@@ -153,7 +153,7 @@ def correlate(ledger, held, raw, *, binding):
                 _require(selected in ledger.native, 'undeclared absolute image request')
                 name = selected.name.lower()
             else:
-                name = _name(target)
+                name = dependency_name(target, ledger.name_policy)
                 selected = bindings.get(name)
                 _require(selected is not None or name in ledger.os_names, 'undeclared DLL request')
             source_path = live[source][0]

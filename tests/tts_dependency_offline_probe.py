@@ -285,6 +285,15 @@ def generate(x=prepare_default()):
             elif len(sys.argv) == 3 and sys.argv[2] == '--runtime-preflight':
                 from test_trusted_runtime_preflight import PublicPreflightTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicPreflightTests)
+            elif len(sys.argv) == 3 and sys.argv[2] == '--pyd-stdin':
+                import test_tts_runtime_inputs
+                data=sys.stdin.buffer.read(16*1024**2+1)
+                if len(data)>16*1024**2:raise ValueError('saved runtime plan bound exceeded')
+                test_tts_runtime_inputs.SAVED_PLAN=json.loads(data)
+                from test_tts_pyd_dependencies import PydParserTests, PydContractTests, PydCandidateTests
+                suite=unittest.TestSuite()
+                for case in (PydParserTests,PydContractTests,PydCandidateTests):
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
             elif len(sys.argv) == 3 and sys.argv[2] == '--pe-only':
                 from test_tts_pe_efficiency import PeEfficiencyTests
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests)
@@ -294,6 +303,9 @@ def generate(x=prepare_default()):
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SuccessMetricsTests))
                 from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests
                 for case in (ExportSpanParserTests,ExportSpanContractTests):
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+                from test_tts_pyd_dependencies import PydParserTests, PydContractTests
+                for case in (PydParserTests,PydContractTests):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
             elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                 import test_tts_bounded_runtime
@@ -334,6 +346,9 @@ def generate(x=prepare_default()):
                         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
                     from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests, ExportSpanCandidateTests
                     for case in (ExportSpanParserTests,ExportSpanContractTests,ExportSpanCandidateTests):
+                        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+                    from test_tts_pyd_dependencies import PydParserTests, PydContractTests, PydCandidateTests
+                    for case in (PydParserTests,PydContractTests,PydCandidateTests):
                         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare

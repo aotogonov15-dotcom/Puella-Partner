@@ -853,7 +853,7 @@ class NativeBindings:
                     # Qualification before T0 is not source/GUI/TTS authority.
                     self._trusted_parent=(qualified[0],recheck)
                 if recipe['plan'].get('runtime_contract',{}).get('id') not in {
-                        'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4'}:
+                        'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4', 'personal-local-bounded-runtime-v5'}:
                     sys.path.insert(0, site)
                 yield
             finally:
@@ -994,7 +994,7 @@ class NativeBindings:
 
     def gui(self,plan):
         if plan.get('version')==6 and plan.get('runtime_contract',{}).get('id') in {
-                'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4'}:
+                'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4', 'personal-local-bounded-runtime-v5'}:
             from app.smoke.tts_bounded_runtime import BoundedRuntimeView
             # Parent qualification shares the original live retained scope.
             # No site-wide search is exposed during preparation or Qt import.

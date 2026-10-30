@@ -157,6 +157,8 @@ Offline補助だけを実装し、実操作・観測値の信頼固定・実TTS�
 回数予算のSTOP救済や現物完走の証明ではなく、通常product validatorの経路は維持する。
 [成功時の固定集計](real-tts-success-metrics.md)は既存private logに論理/fetchカウンターとcollector elapsedを保存する。
 候補JSON・上限・全entry検査・ownerは維持し、保存/計測UNKNOWNはSTOP。過去の成功Evidenceを埋め戻さない。
+[明示PYD依存v5](real-tts-pyd-dependencies-v5.md)は別IDで明示bindingした`.pyd`依存だけを扱う。
+旧名検査・旧契約を維持し、module mapだけの自動認可はしない。観測候補と正式pin/独立保持を区別する。
 
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや

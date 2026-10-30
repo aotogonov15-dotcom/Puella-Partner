@@ -391,7 +391,7 @@ class _EntryBindings:
                         stack.enter_context(self._loader.installed())
                         stack.enter_context(self._loader.activate(accepted[0],recheck=recheck))
                     bounded=plan.get('version')==6 and plan.get('runtime_contract',{}).get('id') in {
-                        'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4'}
+                        'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3', 'personal-local-bounded-runtime-v4', 'personal-local-bounded-runtime-v5'}
                     dll_roots = ({str(p) for k,p in accepted[0].ledger.searches if k=='dll'} if bounded else
                                  {str(Path(p['path']).parent) for p in plan['files'] if p['role']=='dll'})
                     for path in sorted(dll_roots):

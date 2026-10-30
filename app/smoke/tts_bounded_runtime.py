@@ -19,7 +19,8 @@ from app.smoke.tts_runtime_dependencies import _require
 CONTRACT = 'personal-local-bounded-runtime-v2'
 PE_CONTRACT = 'personal-local-bounded-runtime-v3'
 EXPORT_CONTRACT = 'personal-local-bounded-runtime-v4'
-PE_CONTRACTS = frozenset({PE_CONTRACT, EXPORT_CONTRACT})
+NAME_CONTRACT = 'personal-local-bounded-runtime-v5'
+PE_CONTRACTS = frozenset({PE_CONTRACT, EXPORT_CONTRACT, NAME_CONTRACT})
 CONTRACTS = frozenset({CONTRACT, *PE_CONTRACTS})
 
 
@@ -87,17 +88,18 @@ def validate_modules(rows, pins, searches):
     return tuple(sorted((name, str(path), package) for name, (path, package) in result.items()))
 
 
-def validate_dll_bindings(rows, pins, native, modules, searches):
+def validate_dll_bindings(rows, pins, native, modules, searches, *, pyd=False):
     """Held candidates are distinct from loadable DLLs in this process context."""
-    from app.smoke.tts_runtime_dependencies import _name
+    from app.smoke.tts_runtime_dependencies import _name, dependency_name, PYD_NAMES
+    _require(type(pyd) is bool, 'bounded binding policy refused')
     _require(type(rows) is list, 'bounded DLL bindings required')
     bindings={}
     for row in rows:
         _require(type(row) is dict and set(row)=={'name','path','reason'}
                  and type(row['reason']) is str and row['reason'].strip(), 'bounded DLL binding malformed')
-        path=lexical_path(row['path']);name=_name(row['name'])
+        path=lexical_path(row['path']);name=dependency_name(row['name'], PYD_NAMES) if pyd else _name(row['name'])
         _require(name==path.name.lower() and name not in bindings and path in native
-                 and path.suffix.lower()=='.dll', 'bounded DLL binding outside native pins')
+                  and path.suffix.lower() in ({'.dll','.pyd'} if pyd else {'.dll'}), 'bounded DLL binding outside native pins')
         bindings[name]=path
     directories={p for k,p in searches if k=='dll'}
     effective={p.parent for p in bindings.values()}
@@ -107,6 +109,11 @@ def validate_dll_bindings(rows, pins, native, modules, searches):
     for path in native:
         if path.suffix.lower()=='.dll' and path.parent in directories:
             _require(bindings.get(_name(path.name))==path, 'ambiguous DLL in bounded search context')
+    if pyd:
+        for name, path in bindings.items():
+            if path.suffix.lower() == '.pyd':
+                matches = {p for p in native if p.parent in directories and p.name.lower() == name}
+                _require(matches == {path}, 'ambiguous PYD in bounded search context')
     return bindings
 
 
@@ -414,7 +421,9 @@ class BoundedRuntimeView:
                 _require(not args and 'handle' not in kwargs and type(name) is str,
                          'bounded borrowed/ambiguous DLL refused')
                 if re.fullmatch(r'[A-Za-z0-9_+.-]+', name):
-                    name = name if name.lower().endswith('.dll') else name + '.dll'
+                    from app.smoke.tts_runtime_dependencies import PYD_NAMES
+                    suffixes = ('.dll','.pyd') if self.evidence.ledger.name_policy == PYD_NAMES else ('.dll',)
+                    name = name if name.lower().endswith(suffixes) else name + '.dll'
                     name = str(self.evidence.resolve_dll(name))
                 _require(self.evidence.allows_native(name), 'bounded DLL outside pins')
                 # Existing OS custody uses SYSTEM32 for ntdll. App loads use

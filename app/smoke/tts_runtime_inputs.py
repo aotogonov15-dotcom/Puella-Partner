@@ -12,7 +12,8 @@ import time
 STAGE = 'runtime-inputs-candidate-v1'
 PE_STAGE = 'runtime-inputs-candidate-v2'
 EXPORT_STAGE = 'runtime-inputs-candidate-v3'
-PE_STAGES = frozenset({PE_STAGE, EXPORT_STAGE})
+NAME_STAGE = 'runtime-inputs-candidate-v4'
+PE_STAGES = frozenset({PE_STAGE, EXPORT_STAGE, NAME_STAGE})
 PLAN_SHA256 = '306f4b75a440aea2a32e1ebf9cfa6123e9ad5f936943f67878f6e9dc3b810cd6'
 REPO = Path('C:/onseiAi/Puella-Partner')
 PARENT = REPO/'outputs/real-tts-parent-runtime-v2'
@@ -60,7 +61,8 @@ def validate_spec(recipe, directory):
     new_pe = recipe.get('stage') in PE_STAGES
     require(set(recipe) == {'stage', 'launch_directory', 'preparation_id',
                            'closed_source', 'runtime_plan', 'profiles', 'targets'} |
-                          ({'execution_targets'} if new_pe else set()))
+                          ({'execution_targets'} if new_pe else set()) |
+                          ({'pyd_bindings'} if recipe.get('stage') == NAME_STAGE else set()))
     require(recipe['stage'] in {STAGE, *PE_STAGES} and lexical_path(recipe['launch_directory']) == directory)
     require(directory.parent == REPO/'outputs' and directory != PARENT)
     identity = recipe['preparation_id']
@@ -93,6 +95,7 @@ def validate_spec(recipe, directory):
     require(len(set(paths)) == len(paths) and targets == sorted(targets))
     require(all(path in declared and raw == declared[path] for path, raw in zip(paths, targets)))
     require(not any(path == directory or directory in path.parents or path in directory.parents for path in paths))
+    if recipe['stage'] == NAME_STAGE:candidate_pyd_contexts(recipe, paths)
     # Partial candidates are permitted; they never claim complete profiles.
     census = {p.parent for p in paths if p.suffix.lower() in NATIVE or p.name == 'METADATA'}
     native = {p for p in declared if p.suffix.lower() in NATIVE}
@@ -118,8 +121,40 @@ def candidate_pe_uses(recipe):
     return result
 
 
+def candidate_pyd_contexts(recipe, paths):
+    """Explicit observation bindings, not expected pins or admission.
+
+    Every destination must be selected for hash/identity collection. A module
+    map can establish use but NEVER supplies the missing explicit binding.
+    Actual product admission repeats validation against independent held pins.
+    """
+    from app.smoke.tts_bounded_runtime import validate_dll_bindings, pe_uses
+    rows = recipe['pyd_bindings']
+    require(type(rows) is dict and set(rows) == set(recipe['profiles']))
+    result = {}
+    selected = set(paths)
+    for profile in recipe['profiles']:
+        data = recipe['runtime_plan']['profiles'][profile]
+        native = {public_target(row['target']) for row in data['inputs'] if Path(row['target']).suffix.lower() in NATIVE}
+        searches = {(kind, Path(path)) for kind, roots in data['searches'].items() for path in roots}
+        pins = {p:dict(role='interpreter' if str(p) in recipe['execution_targets'][profile] else 'dependency') for p in native}
+        require(type(rows[profile]) is list)
+        for row in rows[profile]:
+            require(type(row) is dict and set(row) == {'name','path','reason'} and
+                    public_target(row['path']).suffix.lower() == '.pyd' and Path(row['path']) in selected
+                    and row['path'] in recipe['targets'])
+        base = {row['name']:Path(row['path']) for row in data['dll_bindings']}
+        uses = pe_uses(native, data['modules'], base, searches, recipe['execution_targets'][profile])
+        require(all(uses[Path(row['path'])]['use'] == 'load' for row in rows[profile]))
+        bindings = validate_dll_bindings(data['dll_bindings'] + rows[profile], pins, native,
+                                         data['modules'], searches, pyd=True)
+        result[profile] = (native, bindings)
+    return result
+
+
 STOP_DIAGNOSTIC = 'runtime-input-stop-diagnostic-v1'
 INPUT_REASONS = frozenset({'CANCELLED', 'DEADLINE', 'PARENT_DEADLINE', 'CLOCK_UNKNOWN', 'INPUT_READ_RANGE',
+    'PYD_DEPENDENCY_BINDING',
     'INPUT_READ_BUDGET', 'INPUT_SHORT_READ', 'PE_TOTAL_READ_BUDGET', 'PE_TOTAL_BYTE_BUDGET',
     'INPUT_FETCH_BUDGET', 'PE_FETCH_READ_BUDGET', 'PE_FETCH_BYTE_BUDGET',
     'PE_IMAGE_FETCH_READ_BUDGET', 'PE_IMAGE_FETCH_BYTE_BUDGET'})
@@ -259,6 +294,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                  fetch_bytes=0, pe_fetch_reads=0, pe_fetch_bytes=0)
     files, census = [], []
     pe_start = None
+    pyd_contexts = candidate_pyd_contexts(recipe, paths) if recipe.get('stage') == NAME_STAGE else None
     cancel_reason = 'PARENT_DEADLINE' if cancel_reason == 'PARENT_DEADLINE' else 'CANCELLED'
     def refuse(condition, reason, **numbers):
         if not condition:raise InputRefusal(reason, **numbers)
@@ -368,13 +404,22 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                                 state['pe_reads'] += 1; state['pe_bytes'] += size
                                 return read_at(offset, size, pe_fetch if eat_end is None else lambda o,n:eat_fetch(o,n,eat_end))
                             options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
-                            if recipe.get('stage') == EXPORT_STAGE:options['export_policy'] = 'raw-mapped-v1'
+                            if recipe.get('stage') in {EXPORT_STAGE, NAME_STAGE}:options['export_policy'] = 'raw-mapped-v1'
+                            if pyd_contexts is not None:
+                                from app.smoke.tts_runtime_dependencies import PYD_NAMES
+                                options['name_policy'] = PYD_NAMES
                             try:
                                 pe = inspect_pe(pe_read, before[2], diagnostics=True, eat_read=pe_read, **options)
                             finally:
                                 cache_active[0] = False
                                 cache.clear()
                             row['pe'] = dict(edges=pe.edges, symbols=pe.symbols)
+                            if pyd_contexts is not None:
+                                contexts = [bindings for native,bindings in pyd_contexts.values() if path in native]
+                                for _, name in pe.edges:
+                                    if name.endswith('.pyd'):
+                                        refuse(bool(contexts) and all(name in bindings and bindings[name] in paths
+                                               for bindings in contexts), 'PYD_DEPENDENCY_BINDING')
                             if uses is not None:
                                 row['pe'].update(machine=pe.machine, magic=pe.magic, **uses[path])
                         elif path.name == 'METADATA':
@@ -417,13 +462,17 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             census.append(dict(directory=str(directory), native=sorted(str(p) for p in found)))
         state['phase'] = 'candidate_result'
         check()
-        result = dict(version=('puella-runtime-inputs-candidate-v3' if recipe.get('stage') == EXPORT_STAGE else
+        result = dict(version=('puella-runtime-inputs-candidate-v4' if recipe.get('stage') == NAME_STAGE else
+                              'puella-runtime-inputs-candidate-v3' if recipe.get('stage') == EXPORT_STAGE else
                               'puella-runtime-inputs-candidate-v2' if uses is not None else 'puella-runtime-inputs-candidate-v1'), preparation_id=recipe['preparation_id'],
                       runtime_plan_sha256=hashlib.sha256(canonical(recipe['runtime_plan'])).hexdigest(),
                       profiles=recipe['profiles'], selected_targets=recipe['targets'], files=files, census=census,
                       status='UNREVIEWED', admission=False, real_tts='NO_GO', source_activation=False,
                       complete_profiles=False, dependency_closure='UNKNOWN', windows_loader_context='UNKNOWN',
                       timeout_model='cooperative-only-no-job', owner_identity='product-private-launch-no-fixed-SID-binding')
+        if pyd_contexts is not None:
+            result['pyd_bindings'] = {profile:[dict(name=name,path=str(path)) for name,path in sorted(bindings.items())
+                if path.suffix.lower() == '.pyd'] for profile,(_,bindings) in pyd_contexts.items()}
         require(len(canonical(result)) <= MAX_RESULT)
         if with_metrics:
             return result, _success_metrics(state, sum('pe' in row for row in files), start, clock)

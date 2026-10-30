@@ -30,8 +30,22 @@ def _name(value):
     return value.lower()
 
 
+DLL_NAMES = 'dll-only-v1'
+PYD_NAMES = 'explicit-pyd-v1'
+
+
+def dependency_name(value, policy=DLL_NAMES):
+    """Syntax only; a name never supplies a binding or load authority."""
+    _require(type(policy) is str and policy in {DLL_NAMES, PYD_NAMES}, 'PE dependency name policy refused')
+    if policy == DLL_NAMES:return _name(value)
+    _require(type(value) is str and re.fullmatch(r'[A-Za-z0-9_+.-]+\.(?:dll|pyd)', value, re.I)
+             and '..' not in value, 'plain DLL basename required')
+    return value.lower()
+
+
 # Public diagnostics are identifiers from this table, never exception text.
 PE_REASONS = {
+    'PE dependency name policy refused': 'PE_NAME_POLICY',
     'PE use required': 'PE_USE_ARGUMENT', 'PE budget refused': 'PE_BUDGET_ARGUMENT',
     'PE range refused': 'PE_RANGE', 'PE short read': 'PE_SHORT_READ',
     'PE image read budget': 'PE_IMAGE_READ_BUDGET', 'PE image byte budget': 'PE_IMAGE_BYTE_BUDGET',
@@ -72,7 +86,7 @@ class PeEvidence:
 
 
 def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False, diagnostics=False,
-               eat_read=None, export_policy='size-limited-v1'):
+                eat_read=None, export_policy='size-limited-v1', name_policy=DLL_NAMES):
     """Bounded parser; default remains PE32+ AMD64 for execution/load.
 
     retained=True observes I386/PE32 or ARM64/PE32+ as well, with the same full
@@ -94,10 +108,11 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
             if diagnostics:raise PeRefusal(message, **numbers)
             raise ValueError(message)
     def dll_name(value):
-        try:return _name(value)
+        try:return dependency_name(value, name_policy)
         except ValueError:
             _require(False, 'plain DLL basename required')
     _require(type(export_policy) is str and export_policy in {'size-limited-v1','raw-mapped-v1'}, 'PE export policy refused')
+    _require(type(name_policy) is str and name_policy in {DLL_NAMES, PYD_NAMES}, 'PE dependency name policy refused')
     _require(type(retained) is bool, 'PE use required')
     _require(type(max_reads) is int and 0 < max_reads <= 100000 and
              type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
@@ -249,7 +264,13 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                 _require('.' in forwarder, 'PE forwarder malformed')
                 module, symbol = forwarder.rsplit('.', 1)
                 _require(bool(symbol), 'PE forwarder symbol missing')
-                edges.add(('forwarder', dll_name(module if module.lower().endswith('.dll') else module + '.dll')))
+                if name_policy == PYD_NAMES:
+                    # Only extensionless stems get the DLL default. An explicit
+                    # .pyd stays .pyd; never invent foo.pyd.dll.
+                    if '.' not in module:module += '.dll'
+                    edges.add(('forwarder', dll_name(module)))
+                else:
+                    edges.add(('forwarder', dll_name(module if module.lower().endswith('.dll') else module + '.dll')))
     return PeEvidence(tuple(sorted(edges)), tuple(sorted(symbols)), machine, magic)
 
 
@@ -289,6 +310,7 @@ class RuntimeLedger:
     ledger_path: Path
     os_names: tuple
     unknown_details: tuple = ()
+    name_policy: str = DLL_NAMES
 
     def require_closed(self):
         _require(not self.unknown, 'runtime dependency evidence UNKNOWN')
@@ -300,7 +322,7 @@ class RuntimeLedger:
         This does not itself load anything or override Windows transitive search.
         Duplicate basenames are rejected during validation, not selected by order.
         """
-        key = _name(name)
+        key = dependency_name(name, self.name_policy)
         matches = [path for dll, path in self.bindings if dll == key]
         _require(len(matches) == 1, 'undeclared DLL resolution')
         return matches[0]
@@ -335,12 +357,13 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     data = json.loads(raw)
     _require(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode() == raw,
              'canonical runtime ledger required')
-    mapped_exports = contract == 'personal-local-bounded-runtime-v4'
-    retained_pe = contract in {'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4'}
-    bounded = contract in {'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4'}
+    pyd_names = contract == 'personal-local-bounded-runtime-v5'
+    mapped_exports = contract in {'personal-local-bounded-runtime-v4','personal-local-bounded-runtime-v5'}
+    retained_pe = contract in {'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4','personal-local-bounded-runtime-v5'}
+    bounded = contract in {'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4','personal-local-bounded-runtime-v5'}
     _require(contract is None or bounded, 'runtime ledger contract refused')
     site_field = 'modules' if bounded else 'sites'
-    version = ('puella-bounded-runtime-ledger-v4' if mapped_exports else
+    version = ('puella-bounded-runtime-ledger-v5' if pyd_names else 'puella-bounded-runtime-ledger-v4' if mapped_exports else
                'puella-bounded-runtime-ledger-v3' if retained_pe else
                'puella-bounded-runtime-ledger-v2' if bounded else 'puella-runtime-ledger-v1')
     _require(type(data) is dict and set(data) == {'version', 'scope', 'files', site_field, 'searches', 'os', 'dynamic'} | ({'dll_bindings'} if bounded else set())
@@ -426,7 +449,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     bindings = {}
     if bounded:
         from app.smoke.tts_bounded_runtime import validate_dll_bindings
-        bindings = validate_dll_bindings(data['dll_bindings'], pins, native, data['modules'], searches)
+        bindings = validate_dll_bindings(data['dll_bindings'], pins, native, data['modules'], searches, pyd=pyd_names)
     else:
         for path in native:
             if path.suffix.lower() == '.dll':
@@ -459,6 +482,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     for path in sorted(native):
         options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
         if mapped_exports:options['export_policy'] = 'raw-mapped-v1'
+        if pyd_names:options['name_policy'] = PYD_NAMES
         facts = inspect_pe(lambda offset, count: read_pe(path, offset, count), pins[path]['size'], **options)
         _require(all(name in bindings or name in os_names for _, name in facts.edges), 'unresolved PE dependency')
         pe.append((path, facts))
@@ -472,7 +496,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     return RuntimeLedger(frozenset(native), frozenset(searches), tuple(sorted(bindings.items())),
                          tuple(sorted(unknown)), tuple(pe), scope,
                          tuple(sorted((p, v['size'], v['sha256']) for p, v in pins.items())),
-                         ledger_path, tuple(sorted(os_names)), tuple(unknown_details))
+                          ledger_path, tuple(sorted(os_names)), tuple(unknown_details), PYD_NAMES if pyd_names else DLL_NAMES)
 
 
 def worker_runtime_inspector(plan, *, accept=lambda ledger: None, held=lambda: None):

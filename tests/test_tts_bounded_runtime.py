@@ -14,7 +14,7 @@ from unittest.mock import patch
 from test_tts_runtime_trust import SyntheticTrustedRuntime, encoded
 from app.smoke.tts_runtime_dependencies import validate_runtime_ledger
 from app.smoke.tts_runtime_trust import validate_runtime_contract
-from app.smoke.tts_bounded_runtime import CONTRACT, PE_CONTRACT, EXPORT_CONTRACT, PE_CONTRACTS, BoundedRuntimeView, validate_modules
+from app.smoke.tts_bounded_runtime import CONTRACT, PE_CONTRACT, EXPORT_CONTRACT, NAME_CONTRACT, PE_CONTRACTS, BoundedRuntimeView, validate_modules
 
 
 class BoundedFixture(SyntheticTrustedRuntime):
@@ -30,7 +30,8 @@ class BoundedFixture(SyntheticTrustedRuntime):
         for scope in ('parent','worker'):
             self.items[scope].append(self._pin(safety,body))
             ledger = self.ledgers[scope]
-            ledger['version'] = ('puella-bounded-runtime-ledger-v4' if contract == EXPORT_CONTRACT else
+            ledger['version'] = ('puella-bounded-runtime-ledger-v5' if contract == NAME_CONTRACT else
+                                 'puella-bounded-runtime-ledger-v4' if contract == EXPORT_CONTRACT else
                                  'puella-bounded-runtime-ledger-v3' if contract == PE_CONTRACT else 'puella-bounded-runtime-ledger-v2')
             ledger.pop('sites')
             ledger['files'].append(dict(path=str(safety),kind='python',reason='synthetic safety source'))
