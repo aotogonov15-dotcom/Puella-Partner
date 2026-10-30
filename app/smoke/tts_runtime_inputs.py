@@ -11,6 +11,8 @@ import time
 
 STAGE = 'runtime-inputs-candidate-v1'
 PE_STAGE = 'runtime-inputs-candidate-v2'
+EXPORT_STAGE = 'runtime-inputs-candidate-v3'
+PE_STAGES = frozenset({PE_STAGE, EXPORT_STAGE})
 PLAN_SHA256 = '306f4b75a440aea2a32e1ebf9cfa6123e9ad5f936943f67878f6e9dc3b810cd6'
 REPO = Path('C:/onseiAi/Puella-Partner')
 PARENT = REPO/'outputs/real-tts-parent-runtime-v2'
@@ -55,11 +57,11 @@ def validate_spec(recipe, directory):
     """A fixed reviewed plan, never a recipe-supplied trust expectation."""
     from app.smoke.tts_source_pin import lexical_path
     require(type(recipe) is dict)
-    new_pe = recipe.get('stage') == PE_STAGE
+    new_pe = recipe.get('stage') in PE_STAGES
     require(set(recipe) == {'stage', 'launch_directory', 'preparation_id',
                            'closed_source', 'runtime_plan', 'profiles', 'targets'} |
                           ({'execution_targets'} if new_pe else set()))
-    require(recipe['stage'] in {STAGE, PE_STAGE} and lexical_path(recipe['launch_directory']) == directory)
+    require(recipe['stage'] in {STAGE, *PE_STAGES} and lexical_path(recipe['launch_directory']) == directory)
     require(directory.parent == REPO/'outputs' and directory != PARENT)
     identity = recipe['preparation_id']
     require(type(identity) is str and len(identity) == 32 and all(c in '0123456789abcdef' for c in identity))
@@ -252,7 +254,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             return CandidateFailure(state,error,dict(reason='UNKNOWN'))
     try:
         uses = None
-        if recipe.get('stage') == PE_STAGE:
+        if recipe.get('stage') in PE_STAGES:
             # Recheck the whole finite spec, not just a requested use per file.
             expected_paths, expected_dirs, expected_native = validate_spec(recipe, Path(recipe['launch_directory']))
             require(tuple(paths) == expected_paths and tuple(directories) == expected_dirs and set(native) == expected_native)
@@ -327,6 +329,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                                 state['pe_reads'] += 1; state['pe_bytes'] += size
                                 return read_at(offset, size, pe_fetch if eat_end is None else lambda o,n:eat_fetch(o,n,eat_end))
                             options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
+                            if recipe.get('stage') == EXPORT_STAGE:options['export_policy'] = 'raw-mapped-v1'
                             try:
                                 pe = inspect_pe(pe_read, before[2], diagnostics=True, eat_read=pe_read, **options)
                             finally:
@@ -375,7 +378,8 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             census.append(dict(directory=str(directory), native=sorted(str(p) for p in found)))
         state['phase'] = 'candidate_result'
         check()
-        result = dict(version='puella-runtime-inputs-candidate-v2' if uses is not None else 'puella-runtime-inputs-candidate-v1', preparation_id=recipe['preparation_id'],
+        result = dict(version=('puella-runtime-inputs-candidate-v3' if recipe.get('stage') == EXPORT_STAGE else
+                              'puella-runtime-inputs-candidate-v2' if uses is not None else 'puella-runtime-inputs-candidate-v1'), preparation_id=recipe['preparation_id'],
                       runtime_plan_sha256=hashlib.sha256(canonical(recipe['runtime_plan'])).hexdigest(),
                       profiles=recipe['profiles'], selected_targets=recipe['targets'], files=files, census=census,
                       status='UNREVIEWED', admission=False, real_tts='NO_GO', source_activation=False,

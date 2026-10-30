@@ -290,6 +290,9 @@ def generate(x=prepare_default()):
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests)
                 from test_tts_eat_io import EatIoTests
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
+                from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests
+                for case in (ExportSpanParserTests,ExportSpanContractTests):
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
             elif len(sys.argv) == 3 and sys.argv[2] in {'--bounded-runtime','--bounded-plan-stdin','--final-scope-stdin','--final-scope','--restricted-preflight02','--runtime-inputs-stdin'}:
                 import test_tts_bounded_runtime
                 import test_tts_runtime_trust
@@ -324,6 +327,9 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(StopDiagnosticTests))
                     from test_tts_eat_io import EatIoTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EatIoTests))
+                    from test_tts_export_span import ExportSpanParserTests, ExportSpanContractTests, ExportSpanCandidateTests
+                    for case in (ExportSpanParserTests,ExportSpanContractTests,ExportSpanCandidateTests):
+                        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.

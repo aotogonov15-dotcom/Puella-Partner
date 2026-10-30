@@ -147,6 +147,10 @@ Offline補助だけを実装し、実操作・観測値の信頼固定・実TTS�
 実行/load対象は既存のexact権限から導出してAMD64制約を維持し、全保持PEの依存edge解決を残す。
 旧契約/candidate v1は変更せず、新candidate v2も未審査・admission不可。新たな実機承認は発行しない。
 
+[Export Directory v4](real-tts-export-span-v4.md)は別IDで宣言1MiB制限をRVA/raw連続coverageへ置き換える。
+旧版の拒否を維持し、v3の用途分類と全entry/予算/ownerを継承する。candidate v3と製品validatorで同じ版を選び、
+宣言全体の本文読取や新Hostは追加しない。実runtimeの通過・B完走・実TTS GOは未証明。
+
 [固定STOP診断](real-tts-stop-diagnostics.md)は既存candidate結果/private logへ許可reasonと数値だけを記録する。
 受入れ条件・owner・予算は維持し、保存recordと最終帰還witnessを区別する。
 [EATの限定I/O改善](real-tts-eat-io.md)はcollector内だけで物理取得をまとめ、旧論理要求・検査と物理取得の両方へ上限を適用する。

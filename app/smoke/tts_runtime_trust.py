@@ -21,7 +21,9 @@ from app.smoke.tts_source_pin import lexical_path
 CONTRACT = 'personal-local-trusted-runtime-v1'
 BOUNDED_CONTRACT = 'personal-local-bounded-runtime-v2'
 BOUNDED_PE_CONTRACT = 'personal-local-bounded-runtime-v3'
-BOUNDED_CONTRACTS = frozenset({BOUNDED_CONTRACT, BOUNDED_PE_CONTRACT})
+BOUNDED_EXPORT_CONTRACT = 'personal-local-bounded-runtime-v4'
+BOUNDED_PE_CONTRACTS = frozenset({BOUNDED_PE_CONTRACT, BOUNDED_EXPORT_CONTRACT})
+BOUNDED_CONTRACTS = frozenset({BOUNDED_CONTRACT, *BOUNDED_PE_CONTRACTS})
 LOAD_FLAGS = 0x1100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SEARCH_DEFAULT_DIRS
 CONDITIONS = dict(purpose='personal-local-only', publication='non-public',
                   route='prepared-lease-v1', runs=1, extra_operations=0)
@@ -365,7 +367,7 @@ def validate_trusted_runtime(items, record_path, read_at, *, scope, pin_bytes, h
     _require(_snapshot(held[record_path])[2] == item['size'], 'trusted runtime retained record size mismatch')
     ledger = validate_runtime_ledger(items, ledger_path, read_at, scope=scope, pin_bytes=pin_bytes,
         contract=contract if contract in BOUNDED_CONTRACTS else None,
-        **(dict(execution=execution[0]) if contract == BOUNDED_PE_CONTRACT else {}))
+        **(dict(execution=execution[0]) if contract in BOUNDED_PE_CONTRACTS else {}))
     modules = ()
     if contract in BOUNDED_CONTRACTS:
         # Read the module map through this independently retained reader too.

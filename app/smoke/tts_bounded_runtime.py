@@ -18,7 +18,9 @@ from app.smoke.tts_runtime_dependencies import _require
 
 CONTRACT = 'personal-local-bounded-runtime-v2'
 PE_CONTRACT = 'personal-local-bounded-runtime-v3'
-CONTRACTS = frozenset({CONTRACT, PE_CONTRACT})
+EXPORT_CONTRACT = 'personal-local-bounded-runtime-v4'
+PE_CONTRACTS = frozenset({PE_CONTRACT, EXPORT_CONTRACT})
+CONTRACTS = frozenset({CONTRACT, *PE_CONTRACTS})
 
 
 def is_bounded(plan):

@@ -50,6 +50,8 @@ PE_REASONS = {
     'PE export directory incomplete': 'PE_EXPORT_DIRECTORY', 'PE export directory limit': 'PE_EXPORT_DIRECTORY_LIMIT',
     'PE export limit': 'PE_EXPORT_FUNCTION_LIMIT', 'PE forwarder malformed': 'PE_FORWARDER',
     'PE forwarder symbol missing': 'PE_FORWARDER_SYMBOL', 'plain DLL basename required': 'PE_DLL_BASENAME',
+    'PE export policy refused': 'PE_EXPORT_POLICY', 'PE export directory minimum': 'PE_EXPORT_DIRECTORY_MINIMUM',
+    'PE export RVA range refused': 'PE_EXPORT_RVA_RANGE', 'PE export raw span refused': 'PE_EXPORT_RAW_SPAN',
 }
 
 
@@ -70,7 +72,7 @@ class PeEvidence:
 
 
 def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False, diagnostics=False,
-               eat_read=None):
+               eat_read=None, export_policy='size-limited-v1'):
     """Bounded parser; default remains PE32+ AMD64 for execution/load.
 
     retained=True observes I386/PE32 or ARM64/PE32+ as well, with the same full
@@ -82,6 +84,9 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     eat_read, if supplied, serves the SAME four-byte logical requests, with an
     exclusive end inside the EAT and current raw section. It must budget any
     physical prefetch separately and preserve every borrowed-reader check.
+    raw-mapped-v1 is selected only by the separate v4 contract/candidate stage.
+    It checks the declared export span using existing section metadata, without
+    reading/allocating that span. This pure option grants no admission authority.
     """
     if type(diagnostics) is not bool:raise ValueError('PE diagnostic mode refused')
     def _require(condition, message, **numbers):
@@ -92,6 +97,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
         try:return _name(value)
         except ValueError:
             _require(False, 'plain DLL basename required')
+    _require(type(export_policy) is str and export_policy in {'size-limited-v1','raw-mapped-v1'}, 'PE export policy refused')
     _require(type(retained) is bool, 'PE use required')
     _require(type(max_reads) is int and 0 < max_reads <= 100000 and
              type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
@@ -217,7 +223,22 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     rva, length = struct.unpack_from('<II', header, directory_base)
     _require(bool(rva) == bool(length), 'PE export directory incomplete')
     if rva:
-        _require(40 <= length <= 1024 * 1024, 'PE export directory limit', observed=length, limit_min=40, limit_max=1024*1024)
+        if export_policy == 'raw-mapped-v1':
+            _require(length >= 40, 'PE export directory minimum', observed=length, limit_min=40)
+            end = rva+length  # Half-open RVA interval; Python addition never wraps.
+            _require(end <= 2**32, 'PE export RVA range refused', observed=end, limit_max=2**32)
+            cursor = rva
+            # At most 96 metadata intervals. RVA adjacency, not file-offset
+            # adjacency, is required. Virtual zero-fill does not supply raw data.
+            for start, _, _, raw_length in sorted(sections):
+                stop = start+raw_length
+                if stop <= cursor:continue
+                if start > cursor:break
+                cursor = min(end,stop)
+                if cursor == end:break
+            _require(cursor == end, 'PE export raw span refused', observed=length)
+        else:
+            _require(40 <= length <= 1024 * 1024, 'PE export directory limit', observed=length, limit_min=40, limit_max=1024*1024)
         row = mapped(rva, 40)
         functions, address = struct.unpack_from('<I', row, 20)[0], struct.unpack_from('<I', row, 28)[0]
         _require(functions <= 65536, 'PE export limit', observed=functions, limit_max=65536)
@@ -314,11 +335,13 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     data = json.loads(raw)
     _require(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode() == raw,
              'canonical runtime ledger required')
-    retained_pe = contract == 'personal-local-bounded-runtime-v3'
-    bounded = contract in {'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3'}
+    mapped_exports = contract == 'personal-local-bounded-runtime-v4'
+    retained_pe = contract in {'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4'}
+    bounded = contract in {'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3','personal-local-bounded-runtime-v4'}
     _require(contract is None or bounded, 'runtime ledger contract refused')
     site_field = 'modules' if bounded else 'sites'
-    version = ('puella-bounded-runtime-ledger-v3' if retained_pe else
+    version = ('puella-bounded-runtime-ledger-v4' if mapped_exports else
+               'puella-bounded-runtime-ledger-v3' if retained_pe else
                'puella-bounded-runtime-ledger-v2' if bounded else 'puella-runtime-ledger-v1')
     _require(type(data) is dict and set(data) == {'version', 'scope', 'files', site_field, 'searches', 'os', 'dynamic'} | ({'dll_bindings'} if bounded else set())
              and data['version'] == version and data['scope'] == scope,
@@ -435,6 +458,7 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         return read_at(path, offset, count)
     for path in sorted(native):
         options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
+        if mapped_exports:options['export_policy'] = 'raw-mapped-v1'
         facts = inspect_pe(lambda offset, count: read_pe(path, offset, count), pins[path]['size'], **options)
         _require(all(name in bindings or name in os_names for _, name in facts.edges), 'unresolved PE dependency')
         pe.append((path, facts))

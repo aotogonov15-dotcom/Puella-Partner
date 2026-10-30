@@ -14,7 +14,7 @@ from unittest.mock import patch
 from test_tts_runtime_trust import SyntheticTrustedRuntime, encoded
 from app.smoke.tts_runtime_dependencies import validate_runtime_ledger
 from app.smoke.tts_runtime_trust import validate_runtime_contract
-from app.smoke.tts_bounded_runtime import CONTRACT, PE_CONTRACT, BoundedRuntimeView, validate_modules
+from app.smoke.tts_bounded_runtime import CONTRACT, PE_CONTRACT, EXPORT_CONTRACT, PE_CONTRACTS, BoundedRuntimeView, validate_modules
 
 
 class BoundedFixture(SyntheticTrustedRuntime):
@@ -30,7 +30,8 @@ class BoundedFixture(SyntheticTrustedRuntime):
         for scope in ('parent','worker'):
             self.items[scope].append(self._pin(safety,body))
             ledger = self.ledgers[scope]
-            ledger['version'] = 'puella-bounded-runtime-ledger-v3' if contract == PE_CONTRACT else 'puella-bounded-runtime-ledger-v2'
+            ledger['version'] = ('puella-bounded-runtime-ledger-v4' if contract == EXPORT_CONTRACT else
+                                 'puella-bounded-runtime-ledger-v3' if contract == PE_CONTRACT else 'puella-bounded-runtime-ledger-v2')
             ledger.pop('sites')
             ledger['files'].append(dict(path=str(safety),kind='python',reason='synthetic safety source'))
             ledger['searches']=[r for r in ledger['searches'] if r['kind']!='metadata']
@@ -46,7 +47,7 @@ class BoundedFixture(SyntheticTrustedRuntime):
             self.items[scope] = [self._pin(path,self.blobs[path]) if Path(p['path'])==path else p
                                  for p in self.items[scope]]
             contract=self.plan['runtime_contract']['id']
-            extra=dict(execution=tuple(self.record['profiles'][scope]['execution']['argv'])) if contract == PE_CONTRACT else {}
+            extra=dict(execution=tuple(self.record['profiles'][scope]['execution']['argv'])) if contract in PE_CONTRACTS else {}
             ledger=validate_runtime_ledger(self.items[scope],path,self.read_at,scope=scope,
                 pin_bytes=b'fixture',contract=contract,**extra)
             profile=self.record['profiles'][scope]
