@@ -17,10 +17,35 @@ from app.smoke.tts_source_pin import lexical_path
 from app.smoke.tts_runtime_dependencies import _require
 
 CONTRACT = 'personal-local-bounded-runtime-v2'
+PE_CONTRACT = 'personal-local-bounded-runtime-v3'
+CONTRACTS = frozenset({CONTRACT, PE_CONTRACT})
 
 
 def is_bounded(plan):
-    return plan.get('version') == 6 and plan.get('runtime_contract', {}).get('id') == CONTRACT
+    return plan.get('version') == 6 and plan.get('runtime_contract', {}).get('id') in CONTRACTS
+
+
+def pe_uses(native, modules, bindings, searches, executables):
+    """Derive use from exact permissions, never a caller-supplied skip list.
+
+    This is a Python-visible permission distinction, not an OS sandbox or proof
+    of native-internal behaviour. Every retained PE still requires full parsing.
+    """
+    native = set(native)
+    executables = {lexical_path(str(p)) for p in executables}
+    dlls = set(bindings.values())
+    extensions = {lexical_path(row['path']) for row in modules if Path(row['path']).suffix.lower() == '.pyd'}
+    _require(executables and executables <= native and dlls <= native and extensions <= native,
+             'PE use outside held native inputs')
+    plugins = {p for p in native for kind, root in searches if kind == 'plugin' and p.is_relative_to(root)}
+    result = {}
+    for path in native:
+        basis = tuple(name for name, selected in (
+            ('exact-execution', executables), ('dll-binding', dlls),
+            ('module-map', extensions), ('plugin-search', plugins)) if path in selected)
+        result[path] = dict(use='execute' if path in executables else 'load' if basis else 'retained',
+                            basis=basis or ('not-selected-by-exact-permissions',))
+    return result
 
 
 def validate_modules(rows, pins, searches):
@@ -187,7 +212,7 @@ class BoundedRuntimeView:
         from app.smoke.tts_runtime_trust import TrustedRuntimeEvidence
         _require(type(evidence) is TrustedRuntimeEvidence and callable(recheck) and callable(authorized),
                  'bounded retained evidence required')
-        _require(json.loads(evidence.plan_bytes)['runtime_contract']['id'] == CONTRACT,
+        _require(json.loads(evidence.plan_bytes)['runtime_contract']['id'] in CONTRACTS,
                  'bounded runtime evidence required')
         self.evidence, self.recheck, self.authorized = evidence, recheck, authorized
         self.modules = {n: (Path(p), package) for n, p, package in evidence.modules}

@@ -1,5 +1,8 @@
 # 個人ローカル初回TTSの限定runtime契約 v2
 
+本書のv2は維持する。保持専用PEの形式を限定追加する別IDの
+[v3契約](real-tts-retained-pe-v3.md)は、実行/loadのAMD64制約と既存の全edge解決を維持する。
+
 2026-10-29。案Bの限定改訂をユーザーが採用。**Offline実装。実source CLOSED、実TTS NO-GO。**
 schema 6の `runtime_contract.id=personal-local-bounded-runtime-v2` とrecord.versionで明示選択する。
 schema 3/4/5と `personal-local-trusted-runtime-v1` の意味は変更しない。

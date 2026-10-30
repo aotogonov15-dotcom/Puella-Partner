@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 
 STAGE = 'runtime-inputs-candidate-v1'
+PE_STAGE = 'runtime-inputs-candidate-v2'
 PLAN_SHA256 = '306f4b75a440aea2a32e1ebf9cfa6123e9ad5f936943f67878f6e9dc3b810cd6'
 REPO = Path('C:/onseiAi/Puella-Partner')
 PARENT = REPO/'outputs/real-tts-parent-runtime-v2'
@@ -51,9 +52,12 @@ def public_target(raw):
 def validate_spec(recipe, directory):
     """A fixed reviewed plan, never a recipe-supplied trust expectation."""
     from app.smoke.tts_source_pin import lexical_path
-    require(type(recipe) is dict and set(recipe) == {'stage', 'launch_directory', 'preparation_id',
-                                                    'closed_source', 'runtime_plan', 'profiles', 'targets'})
-    require(recipe['stage'] == STAGE and lexical_path(recipe['launch_directory']) == directory)
+    require(type(recipe) is dict)
+    new_pe = recipe.get('stage') == PE_STAGE
+    require(set(recipe) == {'stage', 'launch_directory', 'preparation_id',
+                           'closed_source', 'runtime_plan', 'profiles', 'targets'} |
+                          ({'execution_targets'} if new_pe else set()))
+    require(recipe['stage'] in {STAGE, PE_STAGE} and lexical_path(recipe['launch_directory']) == directory)
     require(directory.parent == REPO/'outputs' and directory != PARENT)
     identity = recipe['preparation_id']
     require(type(identity) is str and len(identity) == 32 and all(c in '0123456789abcdef' for c in identity))
@@ -68,6 +72,10 @@ def validate_spec(recipe, directory):
     require(plan['version'] == 'puella-final-runtime-plan-v2' and plan['contract'] == 'personal-local-bounded-runtime-v2')
     profiles = recipe['profiles']
     require(type(profiles) is list and profiles and profiles == sorted(set(profiles)) and set(profiles) <= {'parent', 'worker'})
+    if new_pe:
+        # Candidate-only planned executable, not actual runtime admission.
+        # The product validator re-derives use from its exact pinned execution.
+        require(recipe['execution_targets'] == {profile: [str(PYTHON/'python.exe')] for profile in profiles})
     declared = {}
     for profile in profiles:
         for row in plan['profiles'][profile]['inputs']:
@@ -85,6 +93,25 @@ def validate_spec(recipe, directory):
     census = {p.parent for p in paths if p.suffix.lower() in NATIVE or p.name == 'METADATA'}
     native = {p for p in declared if p.suffix.lower() in NATIVE}
     return tuple(paths), tuple(sorted(census)), frozenset(native)
+
+
+def candidate_pe_uses(recipe):
+    """The saved scope is observation input, never a source of load authority."""
+    from app.smoke.tts_bounded_runtime import pe_uses
+    result = {}
+    for profile in recipe['profiles']:
+        data = recipe['runtime_plan']['profiles'][profile]
+        native = {public_target(row['target']) for row in data['inputs']
+                  if Path(row['target']).suffix.lower() in NATIVE}
+        searches = {(kind, Path(path)) for kind, paths in data['searches'].items() for path in paths}
+        bindings = {row['name']: Path(row['path']) for row in data['dll_bindings']}
+        uses = pe_uses(native, data['modules'], bindings, searches, recipe['execution_targets'][profile])
+        for path, use in uses.items():
+            previous = result.get(path)
+            if previous is None or {'retained': 0, 'load': 1, 'execute': 2}[use['use']] > {
+                    'retained': 0, 'load': 1, 'execute': 2}[previous['use']]:
+                result[path] = use
+    return result
 
 
 class CandidateFailure(ValueError):
@@ -106,6 +133,12 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
     def check():
         require(not cancelled() and clock()-start < SECONDS)
     try:
+        uses = None
+        if recipe.get('stage') == PE_STAGE:
+            # Recheck the whole finite spec, not just a requested use per file.
+            expected_paths, expected_dirs, expected_native = validate_spec(recipe, Path(recipe['launch_directory']))
+            require(tuple(paths) == expected_paths and tuple(directories) == expected_dirs and set(native) == expected_native)
+            uses = candidate_pe_uses(recipe)
         for index, path in enumerate(paths, 1):
             state.update(phase='candidate_open', target_index=index)
             check()
@@ -136,8 +169,11 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                                 require(state['pe_reads'] < MAX_PE_READS and state['pe_bytes']+size <= MAX_PE_BYTES)
                                 state['pe_reads'] += 1; state['pe_bytes'] += size
                                 return read_at(offset, size)
-                            pe = inspect_pe(pe_read, before[2])
+                            options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
+                            pe = inspect_pe(pe_read, before[2], **options)
                             row['pe'] = dict(edges=pe.edges, symbols=pe.symbols)
+                            if uses is not None:
+                                row['pe'].update(machine=pe.machine, magic=pe.magic, **uses[path])
                         elif path.name == 'METADATA':
                             state['phase'] = 'candidate_metadata'
                             require(before[2] <= 1024**2)
@@ -177,7 +213,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             census.append(dict(directory=str(directory), native=sorted(str(p) for p in found)))
         state['phase'] = 'candidate_result'
         check()
-        result = dict(version='puella-runtime-inputs-candidate-v1', preparation_id=recipe['preparation_id'],
+        result = dict(version='puella-runtime-inputs-candidate-v2' if uses is not None else 'puella-runtime-inputs-candidate-v1', preparation_id=recipe['preparation_id'],
                       runtime_plan_sha256=hashlib.sha256(canonical(recipe['runtime_plan'])).hexdigest(),
                       profiles=recipe['profiles'], selected_targets=recipe['targets'], files=files, census=census,
                       status='UNREVIEWED', admission=False, real_tts='NO_GO', source_activation=False,

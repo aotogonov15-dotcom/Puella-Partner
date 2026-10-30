@@ -316,6 +316,8 @@ def generate(x=prepare_default()):
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LayoutTests))
                     from test_tts_pe_efficiency import PeEfficiencyTests
                     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PeEfficiencyTests))
+                    from test_tts_pe_uses import PeUseTests
+                    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PeUseTests))
             elif len(sys.argv) == 3 and sys.argv[2] == '--trusted-runtime':
                 # Pure synthetic contract and fake kernel/owners. Never prepare
                 # the Native runner or import the real ML/Qt runtime here.

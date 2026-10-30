@@ -74,6 +74,10 @@ active seal sourceは既存`normalized_source`で正規化した本文を解析�
 
 ## PEとDLL解決
 
+以下は従来契約（通常ledger／trusted-v1／bounded-v2）の条件であり変更しない。
+別IDの[保持専用PE v3](real-tts-retained-pe-v3.md)だけが、用途を導出して保持専用の
+I386/PE32・ARM64/PE32+を追加解析する。実行/load対象と全PEの依存edge解決は従来条件を維持する。
+
 PE解析はコードをloadせず、借用readerから必要な範囲だけ読む。
 AMD64／PE32+のimport、RVA形式delay-import、ordinal、全export forwarderを保守的に取り込む。
 machine／magic、header／section／RVAとrawの一意性、終端、文字列、読取範囲を検査する。

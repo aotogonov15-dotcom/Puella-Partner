@@ -34,14 +34,21 @@ def _name(value):
 class PeEvidence:
     edges: tuple  # (import / delay / forwarder, lowercase DLL basename)
     symbols: tuple  # imported names/ordinals; not a dynamic-call proof
+    machine: int = 0x8664
+    magic: int = 0x20b
 
 
-def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
-    """Bounded PE32+ AMD64 parser. Unsupported/ambiguous images fail closed.
+def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False):
+    """Bounded parser; default remains PE32+ AMD64 for execution/load.
+
+    retained=True observes I386/PE32 or ARM64/PE32+ as well, with the same full
+    structural/edge checks. It grants no load authority. Only the explicit v3
+    contract may select it after deriving a file's retained-only use.
 
     read_at borrows the caller's reader; it owns no file/HANDLE. No LoadLibrary,
     subprocess, package import, recursive filesystem discovery or DLL execution.
     """
+    _require(type(retained) is bool, 'PE use required')
     _require(type(max_reads) is int and 0 < max_reads <= 100000 and
              type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
     remaining = [max_reads, max_bytes]
@@ -60,12 +67,16 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
     pe = struct.unpack('<I', read(60, 4))[0]
     _require(64 <= pe <= 1024 * 1024 and read(pe, 4) == b'PE\0\0', 'PE signature refused')
     machine, count, _, _, _, optional, _ = struct.unpack('<HHIIIHH', read(pe + 4, 20))
-    _require(machine == 0x8664 and 0 < count <= 96 and 240 <= optional <= 4096,
+    _require((machine in {0x14c, 0x8664, 0xaa64} if retained else machine == 0x8664)
+             and 0 < count <= 96 and (224 if retained and machine == 0x14c else 240) <= optional <= 4096,
              'PE AMD64 optional header required')
     header = read(pe + 24, optional)
-    _require(struct.unpack_from('<H', header)[0] == 0x20b, 'PE32+ required')
-    directories = struct.unpack_from('<I', header, 108)[0]
-    _require(14 <= directories <= 16 and 112 + directories * 8 <= len(header), 'PE directories refused')
+    magic = struct.unpack_from('<H', header)[0]
+    _require(magic == (0x10b if machine == 0x14c else 0x20b),
+             'PE machine/magic mismatch' if retained else 'PE32+ required')
+    directory_base, thunk_width = (96, 4) if machine == 0x14c else (112, 8)
+    directories = struct.unpack_from('<I', header, directory_base - 4)[0]
+    _require(14 <= directories <= 16 and directory_base + directories * 8 <= len(header), 'PE directories refused')
     header_size = struct.unpack_from('<I', header, 60)[0]
     _require(pe + 24 + optional + count * 40 <= header_size <= size, 'PE headers refused')
     sections = []
@@ -115,15 +126,15 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
     def thunks(rva, dll):
         _require(rva != 0, 'PE thunk missing')
         for index in range(65536):
-            value = struct.unpack('<Q', mapped(rva + index * 8, 8))[0]
+            value = struct.unpack('<I' if thunk_width == 4 else '<Q', mapped(rva + index * thunk_width, thunk_width))[0]
             if not value:
                 return
-            name = '#' + str(value & 0xffff) if value & (1 << 63) else string(value + 2)
+            name = '#' + str(value & 0xffff) if value & (1 << (thunk_width * 8 - 1)) else string(value + 2)
             symbols.add(dll + '!' + name)
         raise ValueError('PE thunk limit')
 
     for slot, width, kind in ((1, 20, 'import'), (13, 32, 'delay')):
-        rva, length = struct.unpack_from('<II', header, 112 + slot * 8)
+        rva, length = struct.unpack_from('<II', header, directory_base + slot * 8)
         _require(bool(rva) == bool(length), 'PE directory incomplete')
         if not rva:
             continue
@@ -145,7 +156,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
             thunks(thunk, dll)
         _require(terminated, 'PE import terminator missing')
 
-    rva, length = struct.unpack_from('<II', header, 112)
+    rva, length = struct.unpack_from('<II', header, directory_base)
     _require(bool(rva) == bool(length), 'PE export directory incomplete')
     if rva:
         _require(40 <= length <= 1024 * 1024, 'PE export directory limit')
@@ -160,7 +171,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024):
                 module, symbol = forwarder.rsplit('.', 1)
                 _require(bool(symbol), 'PE forwarder symbol missing')
                 edges.add(('forwarder', _name(module if module.lower().endswith('.dll') else module + '.dll')))
-    return PeEvidence(tuple(sorted(edges)), tuple(sorted(symbols)))
+    return PeEvidence(tuple(sorted(edges)), tuple(sorted(symbols)), machine, magic)
 
 
 def worker_ledger_path(plan):
@@ -225,7 +236,7 @@ class RuntimeLedger:
         return correlate(self, held, evidence, binding=binding)
 
 
-def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None, contract=None):
+def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=None, contract=None, execution=None):
     """Validate against the SAME held/hash-checked inventory, independently.
 
     read_at(path, offset, count) must borrow this scope's retained handles.
@@ -245,10 +256,12 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
     data = json.loads(raw)
     _require(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode() == raw,
              'canonical runtime ledger required')
-    bounded = contract == 'personal-local-bounded-runtime-v2'
+    retained_pe = contract == 'personal-local-bounded-runtime-v3'
+    bounded = contract in {'personal-local-bounded-runtime-v2', 'personal-local-bounded-runtime-v3'}
     _require(contract is None or bounded, 'runtime ledger contract refused')
     site_field = 'modules' if bounded else 'sites'
-    version = 'puella-bounded-runtime-ledger-v2' if bounded else 'puella-runtime-ledger-v1'
+    version = ('puella-bounded-runtime-ledger-v3' if retained_pe else
+               'puella-bounded-runtime-ledger-v2' if bounded else 'puella-runtime-ledger-v1')
     _require(type(data) is dict and set(data) == {'version', 'scope', 'files', site_field, 'searches', 'os', 'dynamic'} | ({'dll_bindings'} if bounded else set())
              and data['version'] == version and data['scope'] == scope,
              'runtime ledger contract mismatch')
@@ -349,6 +362,13 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         unknown.append('OS-loader')  # No synthetic/offline assertion can certify this host.
         unknown_details.append(RuntimeUnknown('OS-loader', scope, os_name=name))
     pe = []
+    uses = None
+    if retained_pe:
+        from app.smoke.tts_bounded_runtime import pe_uses
+        _require(type(execution) is tuple and execution and type(execution[0]) is str,
+                 'retained PE requires exact execution context')
+        executables = {lexical_path(execution[0])} | {p for p in native if pins[p]['role'] == 'interpreter'}
+        uses = pe_uses(native, data['modules'], bindings, searches, executables)
     remaining = [MAX_PE_TOTAL_READS, MAX_PE_TOTAL_BYTES]  # Aggregate, not per DLL.
     def read_pe(path, offset, count):
         remaining[0] -= 1
@@ -356,7 +376,8 @@ def validate_runtime_ledger(items, ledger_path, read_at, *, scope, pin_bytes=Non
         _require(remaining[0] >= 0 and remaining[1] >= 0, 'runtime PE total work budget exceeded')
         return read_at(path, offset, count)
     for path in sorted(native):
-        facts = inspect_pe(lambda offset, count: read_pe(path, offset, count), pins[path]['size'])
+        options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
+        facts = inspect_pe(lambda offset, count: read_pe(path, offset, count), pins[path]['size'], **options)
         _require(all(name in bindings or name in os_names for _, name in facts.edges), 'unresolved PE dependency')
         pe.append((path, facts))
     if native:

@@ -20,6 +20,8 @@ from app.smoke.tts_source_pin import lexical_path
 
 CONTRACT = 'personal-local-trusted-runtime-v1'
 BOUNDED_CONTRACT = 'personal-local-bounded-runtime-v2'
+BOUNDED_PE_CONTRACT = 'personal-local-bounded-runtime-v3'
+BOUNDED_CONTRACTS = frozenset({BOUNDED_CONTRACT, BOUNDED_PE_CONTRACT})
 LOAD_FLAGS = 0x1100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SEARCH_DEFAULT_DIRS
 CONDITIONS = dict(purpose='personal-local-only', publication='non-public',
                   route='prepared-lease-v1', runs=1, extra_operations=0)
@@ -75,7 +77,7 @@ def validate_runtime_contract(plan):
              'trusted runtime schema contract required')
     contract = plan.get('runtime_contract')
     _keys(contract, {'id', 'record'}, 'trusted runtime contract fields mismatch')
-    _require(contract['id'] in {CONTRACT, BOUNDED_CONTRACT} and type(contract['record']) is str,
+    _require(contract['id'] in {CONTRACT, *BOUNDED_CONTRACTS} and type(contract['record']) is str,
              'trusted runtime contract mismatch')
     record = lexical_path(contract['record'])
     _require(type(plan.get('files')) is list, 'trusted runtime pins required')
@@ -93,7 +95,7 @@ def validate_runtime_contract(plan):
         _require(item is not None and item['kind'] == 'raw'
                  and item['role'] in {'source', 'dependency'},
                  'trusted runtime safety source pin missing')
-    if contract['id'] == BOUNDED_CONTRACT:
+    if contract['id'] in BOUNDED_CONTRACTS:
         item = pins.get(repo / 'app/smoke/tts_bounded_runtime.py')
         _require(item is not None and item['kind'] == 'raw' and item['role'] in {'source', 'dependency'},
                  'bounded runtime safety source pin missing')
@@ -297,7 +299,7 @@ class TrustedRuntimeEvidence:
     def allows_native(self, path):
         try:
             path = lexical_path(path)
-            if json.loads(self.plan_bytes).get('runtime_contract',{}).get('id') == BOUNDED_CONTRACT:
+            if json.loads(self.plan_bytes).get('runtime_contract',{}).get('id') in BOUNDED_CONTRACTS:
                 selected = set(dict(self.ledger.bindings).values()) | {Path(p) for _,p,_ in self.modules if Path(p).suffix.lower()=='.pyd'}
                 return path in selected or path in dict(self.os_bindings).values()
             return path in self.ledger.native or path in dict(self.os_bindings).values()
@@ -362,9 +364,10 @@ def validate_trusted_runtime(items, record_path, read_at, *, scope, pin_bytes, h
     # The record's own metadata is current held evidence, never its own digest.
     _require(_snapshot(held[record_path])[2] == item['size'], 'trusted runtime retained record size mismatch')
     ledger = validate_runtime_ledger(items, ledger_path, read_at, scope=scope, pin_bytes=pin_bytes,
-        contract=BOUNDED_CONTRACT if contract == BOUNDED_CONTRACT else None)
+        contract=contract if contract in BOUNDED_CONTRACTS else None,
+        **(dict(execution=execution[0]) if contract == BOUNDED_PE_CONTRACT else {}))
     modules = ()
-    if contract == BOUNDED_CONTRACT:
+    if contract in BOUNDED_CONTRACTS:
         # Read the module map through this independently retained reader too.
         from app.smoke.tts_bounded_runtime import validate_modules
         module_rows = json.loads(read_at(ledger_path, 0, pins[ledger_path]['size']))['modules']
