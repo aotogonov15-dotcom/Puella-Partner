@@ -3,6 +3,9 @@
 本書のcandidate v1は維持する。[保持専用PE v3](real-tts-retained-pe-v3.md)の別stage
 `runtime-inputs-candidate-v2`は固定execution_targetsから用途を導出し、保持専用PEも既存範囲の構造・edge解析を省略しない。
 
+[固定STOP診断](real-tts-stop-diagnostics.md)は既存のprivate logを再利用し、拒否reason・単体counter・elapsedを保存する。
+旧Evidenceは更新せず、診断結果をadmissionや実TTS GOに昇格しない。
+
 2026-10-30、実装基準 `84f3fd87713e19bd0ebfdd5408e2bf1c547a837b`。
 本人が[preflight依存の限定整理](real-tts-preflight-independence.md)の保証差分を前提に、
 既存coordinatorへの候補資料化段階、Offline実装・独立レビュー・local commitを承認した。

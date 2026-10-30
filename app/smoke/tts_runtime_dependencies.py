@@ -30,6 +30,37 @@ def _name(value):
     return value.lower()
 
 
+# Public diagnostics are identifiers from this table, never exception text.
+PE_REASONS = {
+    'PE use required': 'PE_USE_ARGUMENT', 'PE budget refused': 'PE_BUDGET_ARGUMENT',
+    'PE range refused': 'PE_RANGE', 'PE short read': 'PE_SHORT_READ',
+    'PE image read budget': 'PE_IMAGE_READ_BUDGET', 'PE image byte budget': 'PE_IMAGE_BYTE_BUDGET',
+    'PE DOS header missing': 'PE_DOS_SIGNATURE', 'PE signature refused': 'PE_SIGNATURE',
+    'PE AMD64 optional header required': 'PE_MACHINE_HEADER', 'PE machine refused': 'PE_MACHINE',
+    'PE section count refused': 'PE_SECTION_COUNT', 'PE optional header refused': 'PE_OPTIONAL_HEADER',
+    'PE machine/magic mismatch': 'PE_MAGIC', 'PE32+ required': 'PE_MAGIC',
+    'PE directories refused': 'PE_DIRECTORIES', 'PE headers refused': 'PE_HEADERS',
+    'PE section range refused': 'PE_SECTION_RANGE', 'PE RVA overlap': 'PE_RVA_OVERLAP',
+    'PE raw overlap': 'PE_RAW_OVERLAP', 'PE unmapped/ambiguous RVA': 'PE_RVA_MAPPING',
+    'PE string RVA refused': 'PE_STRING_RVA', 'PE string outside directory': 'PE_STRING_RANGE',
+    'PE string unterminated/empty': 'PE_STRING_TERMINATOR', 'PE string refused': 'PE_STRING_ASCII',
+    'PE thunk missing': 'PE_THUNK_MISSING', 'PE thunk limit': 'PE_THUNK_LIMIT',
+    'PE directory incomplete': 'PE_IMPORT_DIRECTORY', 'PE import directory limit': 'PE_IMPORT_DIRECTORY_LIMIT',
+    'PE delay VA/unknown flags refused': 'PE_DELAY_FLAGS', 'PE import terminator missing': 'PE_IMPORT_TERMINATOR',
+    'PE export directory incomplete': 'PE_EXPORT_DIRECTORY', 'PE export directory limit': 'PE_EXPORT_DIRECTORY_LIMIT',
+    'PE export limit': 'PE_EXPORT_FUNCTION_LIMIT', 'PE forwarder malformed': 'PE_FORWARDER',
+    'PE forwarder symbol missing': 'PE_FORWARDER_SYMBOL', 'plain DLL basename required': 'PE_DLL_BASENAME',
+}
+
+
+class PeRefusal(ValueError):
+    """Candidate-only facts. The default parser still raises plain ValueError."""
+    def __init__(self, message, **numbers):
+        super().__init__('PE refused')
+        self.reason = PE_REASONS.get(message, 'UNKNOWN')
+        self.numbers = numbers
+
+
 @dataclass(frozen=True)
 class PeEvidence:
     edges: tuple  # (import / delay / forwarder, lowercase DLL basename)
@@ -38,7 +69,7 @@ class PeEvidence:
     magic: int = 0x20b
 
 
-def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False):
+def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, retained=False, diagnostics=False):
     """Bounded parser; default remains PE32+ AMD64 for execution/load.
 
     retained=True observes I386/PE32 or ARM64/PE32+ as well, with the same full
@@ -48,6 +79,15 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     read_at borrows the caller's reader; it owns no file/HANDLE. No LoadLibrary,
     subprocess, package import, recursive filesystem discovery or DLL execution.
     """
+    if type(diagnostics) is not bool:raise ValueError('PE diagnostic mode refused')
+    def _require(condition, message, **numbers):
+        if not condition:
+            if diagnostics:raise PeRefusal(message, **numbers)
+            raise ValueError(message)
+    def dll_name(value):
+        try:return _name(value)
+        except ValueError:
+            _require(False, 'plain DLL basename required')
     _require(type(retained) is bool, 'PE use required')
     _require(type(max_reads) is int and 0 < max_reads <= 100000 and
              type(max_bytes) is int and 0 < max_bytes <= 64 * 1024 * 1024, 'PE budget refused')
@@ -58,7 +98,11 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                  'PE range refused')
         remaining[0] -= 1
         remaining[1] -= count
-        _require(remaining[0] >= 0 and remaining[1] >= 0, 'PE total work budget exceeded')
+        if diagnostics:
+            _require(remaining[0] >= 0, 'PE image read budget', observed=max_reads-remaining[0], limit_max=max_reads)
+            _require(remaining[1] >= 0, 'PE image byte budget', observed=max_bytes-remaining[1], limit_max=max_bytes)
+        else:
+            _require(remaining[0] >= 0 and remaining[1] >= 0, 'PE total work budget exceeded')
         data = read_at(offset, count)
         _require(type(data) is bytes and len(data) == count, 'PE short read')
         return data
@@ -67,13 +111,19 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     pe = struct.unpack('<I', read(60, 4))[0]
     _require(64 <= pe <= 1024 * 1024 and read(pe, 4) == b'PE\0\0', 'PE signature refused')
     machine, count, _, _, _, optional, _ = struct.unpack('<HHIIIHH', read(pe + 4, 20))
-    _require((machine in {0x14c, 0x8664, 0xaa64} if retained else machine == 0x8664)
-             and 0 < count <= 96 and (224 if retained and machine == 0x14c else 240) <= optional <= 4096,
-             'PE AMD64 optional header required')
+    allowed_machine = machine in {0x14c, 0x8664, 0xaa64} if retained else machine == 0x8664
+    minimum = 224 if retained and machine == 0x14c else 240
+    if diagnostics:
+        _require(allowed_machine, 'PE machine refused', observed=machine)
+        _require(0 < count <= 96, 'PE section count refused', observed=count, limit_min=1, limit_max=96)
+        _require(minimum <= optional <= 4096, 'PE optional header refused', observed=optional, limit_min=minimum, limit_max=4096)
+    else:
+        _require(allowed_machine and 0 < count <= 96 and minimum <= optional <= 4096,
+                 'PE AMD64 optional header required')
     header = read(pe + 24, optional)
     magic = struct.unpack_from('<H', header)[0]
     _require(magic == (0x10b if machine == 0x14c else 0x20b),
-             'PE machine/magic mismatch' if retained else 'PE32+ required')
+             'PE machine/magic mismatch' if retained else 'PE32+ required', observed=magic)
     directory_base, thunk_width = (96, 4) if machine == 0x14c else (112, 8)
     directories = struct.unpack_from('<I', header, directory_base - 4)[0]
     _require(14 <= directories <= 16 and directory_base + directories * 8 <= len(header), 'PE directories refused')
@@ -119,7 +169,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
             result.extend(data)
             offset += length
             chunk *= 2
-        raise ValueError('PE string unterminated/empty')
+        _require(False, 'PE string unterminated/empty', limit_max=4096)
 
     edges, symbols = set(), set()
 
@@ -131,14 +181,14 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                 return
             name = '#' + str(value & 0xffff) if value & (1 << (thunk_width * 8 - 1)) else string(value + 2)
             symbols.add(dll + '!' + name)
-        raise ValueError('PE thunk limit')
+        _require(False, 'PE thunk limit', observed=65536, limit_max=65536)
 
     for slot, width, kind in ((1, 20, 'import'), (13, 32, 'delay')):
         rva, length = struct.unpack_from('<II', header, directory_base + slot * 8)
         _require(bool(rva) == bool(length), 'PE directory incomplete')
         if not rva:
             continue
-        _require(width <= length <= 1024 * 1024, 'PE import directory limit')
+        _require(width <= length <= 1024 * 1024, 'PE import directory limit', observed=length, limit_min=width, limit_max=1024*1024)
         terminated = False
         for offset in range(0, length - width + 1, width):
             row = mapped(rva + offset, width)
@@ -151,7 +201,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                 name_rva, thunk = values[1], values[4]
             else:
                 name_rva, thunk = values[3], values[0] or values[4]
-            dll = _name(string(name_rva))
+            dll = dll_name(string(name_rva))
             edges.add((kind, dll))
             thunks(thunk, dll)
         _require(terminated, 'PE import terminator missing')
@@ -159,10 +209,10 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
     rva, length = struct.unpack_from('<II', header, directory_base)
     _require(bool(rva) == bool(length), 'PE export directory incomplete')
     if rva:
-        _require(40 <= length <= 1024 * 1024, 'PE export directory limit')
+        _require(40 <= length <= 1024 * 1024, 'PE export directory limit', observed=length, limit_min=40, limit_max=1024*1024)
         row = mapped(rva, 40)
         functions, address = struct.unpack_from('<I', row, 20)[0], struct.unpack_from('<I', row, 28)[0]
-        _require(functions <= 65536, 'PE export limit')
+        _require(functions <= 65536, 'PE export limit', observed=functions, limit_max=65536)
         for index in range(functions):
             target = struct.unpack('<I', mapped(address + index * 4, 4))[0]
             if rva <= target < rva + length:
@@ -170,7 +220,7 @@ def inspect_pe(read_at, size, *, max_reads=100000, max_bytes=64 * 1024 * 1024, r
                 _require('.' in forwarder, 'PE forwarder malformed')
                 module, symbol = forwarder.rsplit('.', 1)
                 _require(bool(symbol), 'PE forwarder symbol missing')
-                edges.add(('forwarder', _name(module if module.lower().endswith('.dll') else module + '.dll')))
+                edges.add(('forwarder', dll_name(module if module.lower().endswith('.dll') else module + '.dll')))
     return PeEvidence(tuple(sorted(edges)), tuple(sorted(symbols)), machine, magic)
 
 

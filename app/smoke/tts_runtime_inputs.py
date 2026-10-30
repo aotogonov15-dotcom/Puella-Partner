@@ -5,6 +5,7 @@ to the existing coordinator frame; importing this module has no runtime I/O.
 """
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 
@@ -114,14 +115,93 @@ def candidate_pe_uses(recipe):
     return result
 
 
+STOP_DIAGNOSTIC = 'runtime-input-stop-diagnostic-v1'
+INPUT_REASONS = frozenset({'CANCELLED', 'DEADLINE', 'PARENT_DEADLINE', 'CLOCK_UNKNOWN', 'INPUT_READ_RANGE',
+    'INPUT_READ_BUDGET', 'INPUT_SHORT_READ', 'PE_TOTAL_READ_BUDGET', 'PE_TOTAL_BYTE_BUDGET'})
+NATIVE_REASONS = {
+    'verification cancelled': 'NATIVE_CANCELLED', 'native dependency read failed': 'WIN32_READ',
+    'native dependency cursor unknown': 'WIN32_CURSOR', 'native dependency seek failed': 'WIN32_SEEK',
+    'dependency identity unknown': 'WIN32_IDENTITY', 'dependency metadata unknown': 'WIN32_METADATA',
+    'dependency real path unknown': 'WIN32_PATH', 'dependency real path or 8.3 alias refused': 'NATIVE_PATH',
+    'dependency reparse or directory refused': 'NATIVE_FILE_TYPE', 'dependency metadata refused': 'NATIVE_METADATA',
+}
+FACT_PHASES = frozenset({'unknown','candidate_start','candidate_open','candidate_identity','candidate_hash',
+    'candidate_pe','candidate_metadata','candidate_recheck','candidate_census','candidate_result',
+    'layout_start','layout_source','layout_write','layout_readback','layout_result'})
+FACT_NUMBERS = frozenset({'target_index','files','read_bytes','names','pe_reads','pe_bytes','write_bytes'})
+DIAGNOSTIC_NUMBERS = frozenset({'elapsed_ms','pe_start_reads','pe_start_bytes','pe_stop_reads','pe_stop_bytes',
+    'image_reads','image_bytes','observed','limit_min','limit_max'})
+LIMIT_NAMES = frozenset({'image_reads','image_bytes','total_pe_reads','total_pe_bytes','total_read_bytes',
+                        'request_bytes','deadline_ms'})
+
+
+def _number(value):
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+
+def safe_diagnostic(value):
+    from app.smoke.tts_runtime_dependencies import PE_REASONS
+    allowed = INPUT_REASONS | frozenset(NATIVE_REASONS.values()) | frozenset(PE_REASONS.values()) | {'UNKNOWN'}
+    if type(value) is not dict:value = {}
+    reason = value.get('reason')
+    reason = reason if type(reason) is str and reason in allowed else 'UNKNOWN'
+    result = dict(version=STOP_DIAGNOSTIC, reason=reason)
+    for key in DIAGNOSTIC_NUMBERS:
+        if key in value:result[key] = _number(value[key])
+    limits = value.get('limits')
+    if type(limits) is dict:
+        result['limits'] = {key:_number(limits[key]) for key in LIMIT_NAMES if key in limits}
+    result['status'] = 'UNKNOWN' if reason == 'UNKNOWN' else 'PARTIAL' if result.get('elapsed_ms') is None else 'RECORDED'
+    return result
+
+
+def safe_failure_facts(value):
+    """Bounded public fields only, including after a caller mutates an error."""
+    if type(value) is not dict:value = {}
+    phase = value.get('phase')
+    result = dict(phase=phase if type(phase) is str and phase in FACT_PHASES else 'unknown')
+    for key in FACT_NUMBERS:
+        if key in value and _number(value[key]) is not None:result[key] = value[key]
+    error_type = value.get('error_type')
+    result['error_type'] = error_type if type(error_type) is str and error_type in {'ValueError','OSError','OTHER'} else 'OTHER'
+    if 'diagnostic' in value:result['diagnostic'] = safe_diagnostic(value['diagnostic'])
+    return result
+
+
+class InputRefusal(ValueError):
+    def __init__(self, reason, **numbers):
+        super().__init__('runtime input refused')
+        self.reason, self.numbers = reason, numbers
+
+
+def _reason(error, cancel_reason):
+    from app.smoke.tts_runtime_dependencies import PeRefusal
+    from app.smoke.paths import IsolationError
+    if type(error) in {PeRefusal, InputRefusal}:
+        return error.reason, error.numbers
+    if type(error) is IsolationError and len(error.args) == 1 and type(error.args[0]) is str:
+        reason = NATIVE_REASONS.get(error.args[0], 'UNKNOWN')
+        if reason == 'NATIVE_CANCELLED' and cancel_reason == 'PARENT_DEADLINE':reason = cancel_reason
+        return reason, {}
+    return 'UNKNOWN', {}
+
+
 class CandidateFailure(ValueError):
-    def __init__(self, facts, error):
+    def __init__(self, facts, error, diagnostic=None):
         super().__init__('runtime input candidate stopped')
-        self.facts = dict(facts)
-        self.facts['error_type'] = 'OSError' if isinstance(error, OSError) else 'ValueError' if isinstance(error, ValueError) else 'OTHER'
+        error_type = 'OSError' if isinstance(error, OSError) else 'ValueError' if isinstance(error, ValueError) else 'OTHER'
+        try:
+            self.facts = dict(facts) if type(facts) is dict else {}
+            self.facts['error_type'] = error_type
+            if diagnostic is not None:self.facts['diagnostic'] = safe_diagnostic(diagnostic)
+            self.facts = safe_failure_facts(self.facts)
+        except Exception:
+            self.facts = dict(phase='unknown',error_type=error_type,
+                             diagnostic=dict(version=STOP_DIAGNOSTIC,reason='UNKNOWN',status='UNKNOWN'))
 
 
-def collect(recipe, paths, directories, native, read_file, list_names, *, cancelled=lambda: False, clock=time.monotonic):
+def collect(recipe, paths, directories, native, read_file, list_names, *, cancelled=lambda: False, clock=time.monotonic,
+            cancel_reason='CANCELLED'):
     """One sequential same-HANDLE reader at a time; all readers returned first.
     Cooperative budget only. No Job/timeout termination or admission receipt.
     """
@@ -130,8 +210,35 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
     start = clock()
     state = dict(phase='candidate_start', target_index=0, files=0, read_bytes=0, names=0, pe_reads=0, pe_bytes=0)
     files, census = [], []
+    pe_start = None
+    cancel_reason = 'PARENT_DEADLINE' if cancel_reason == 'PARENT_DEADLINE' else 'CANCELLED'
+    def refuse(condition, reason, **numbers):
+        if not condition:raise InputRefusal(reason, **numbers)
     def check():
-        require(not cancelled() and clock()-start < SECONDS)
+        refuse(not cancelled(), cancel_reason, limit_max=SECONDS*1000 if cancel_reason == 'PARENT_DEADLINE' else None)
+        elapsed = clock()-start
+        if not elapsed < SECONDS:
+            known = type(elapsed) in (int,float) and math.isfinite(elapsed)
+            raise InputRefusal('DEADLINE' if known else 'CLOCK_UNKNOWN',limit_max=SECONDS*1000)
+    def failure(error):
+        # Diagnostic-only clock/format failures must not replace the first stop.
+        try:
+            reason, numbers = _reason(error, cancel_reason)
+            try:
+                elapsed = clock()-start
+                elapsed_ms = int(elapsed*1000) if type(elapsed) in (int,float) and math.isfinite(elapsed) and 0 <= elapsed < 2**53 else None
+            except Exception:elapsed_ms = None
+            diagnostic = dict(reason=reason, elapsed_ms=elapsed_ms, limits=dict(image_reads=100000,image_bytes=64*1024**2,
+                total_pe_reads=MAX_PE_READS,total_pe_bytes=MAX_PE_BYTES,total_read_bytes=MAX_READ,
+                request_bytes=1024**2,deadline_ms=SECONDS*1000))
+            diagnostic.update({key:numbers[key] for key in ('observed','limit_min','limit_max') if type(numbers) is dict and key in numbers})
+            if pe_start is not None:
+                diagnostic.update(pe_start_reads=pe_start[0],pe_start_bytes=pe_start[1],
+                    pe_stop_reads=state['pe_reads'],pe_stop_bytes=state['pe_bytes'],
+                    image_reads=state['pe_reads']-pe_start[0],image_bytes=state['pe_bytes']-pe_start[1])
+            return CandidateFailure(state,error,diagnostic)
+        except Exception:
+            return CandidateFailure(state,error,dict(reason='UNKNOWN'))
     try:
         uses = None
         if recipe.get('stage') == PE_STAGE:
@@ -140,6 +247,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
             require(tuple(paths) == expected_paths and tuple(directories) == expected_dirs and set(native) == expected_native)
             uses = candidate_pe_uses(recipe)
         for index, path in enumerate(paths, 1):
+            pe_start = None
             state.update(phase='candidate_open', target_index=index)
             check()
             primary = None
@@ -151,12 +259,13 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         require(0 <= before[2] <= MAX_FILE and len(files) < MAX_FILES)
                         def read_at(offset, size):
                             check()
-                            require(type(offset) is int and type(size) is int and 0 <= size <= 1024**2
-                                    and 0 <= offset <= before[2] and offset+size <= before[2]
-                                    and state['read_bytes']+size <= MAX_READ)
+                            refuse(type(offset) is int and type(size) is int and 0 <= size <= 1024**2
+                                   and 0 <= offset <= before[2] and offset+size <= before[2], 'INPUT_READ_RANGE')
+                            refuse(state['read_bytes']+size <= MAX_READ, 'INPUT_READ_BUDGET',
+                                   observed=state['read_bytes']+size,limit_max=MAX_READ)
                             state['read_bytes'] += size
                             block = raw_read(offset, size)
-                            require(type(block) is bytes and len(block) == size)
+                            refuse(type(block) is bytes and len(block) == size, 'INPUT_SHORT_READ')
                             return block
                         state['phase'] = 'candidate_hash'
                         value = hashlib.sha256()
@@ -165,12 +274,16 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         row = dict(path=str(path), size=before[2], sha256=value.hexdigest(), identity=list(before))
                         if path.suffix.lower() in NATIVE:
                             state['phase'] = 'candidate_pe'
+                            pe_start = (state['pe_reads'],state['pe_bytes'])
                             def pe_read(offset, size):
-                                require(state['pe_reads'] < MAX_PE_READS and state['pe_bytes']+size <= MAX_PE_BYTES)
+                                refuse(state['pe_reads'] < MAX_PE_READS, 'PE_TOTAL_READ_BUDGET',
+                                       observed=state['pe_reads']+1,limit_max=MAX_PE_READS)
+                                refuse(state['pe_bytes']+size <= MAX_PE_BYTES, 'PE_TOTAL_BYTE_BUDGET',
+                                       observed=state['pe_bytes']+size,limit_max=MAX_PE_BYTES)
                                 state['pe_reads'] += 1; state['pe_bytes'] += size
                                 return read_at(offset, size)
                             options = dict(retained=uses[path]['use'] == 'retained') if uses is not None else {}
-                            pe = inspect_pe(pe_read, before[2], **options)
+                            pe = inspect_pe(pe_read, before[2], diagnostics=True, **options)
                             row['pe'] = dict(edges=pe.edges, symbols=pe.symbols)
                             if uses is not None:
                                 row['pe'].update(machine=pe.machine, magic=pe.magic, **uses[path])
@@ -183,9 +296,10 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         state['phase'] = 'candidate_recheck'
                         check(); recheck()
                     except Exception as error:
-                        primary = CandidateFailure(state, error)
+                        primary = failure(error)
                         raise primary from error
                 files.append(row); state['files'] += 1
+                pe_start = None
             except Exception as error:
                 raise primary if primary is not None else error
         for index, directory in enumerate(directories, 1):
@@ -202,7 +316,7 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
                         require(path in native); found.add(path)
                 require(found == {p for p in native if p.parent == directory})
             except Exception as error:
-                primary = CandidateFailure(state, error)
+                primary = failure(error)
                 raise primary from error
             finally:
                 close = getattr(iterator, 'close', None)
@@ -224,4 +338,4 @@ def collect(recipe, paths, directories, native, read_file, list_names, *, cancel
     except CandidateFailure:
         raise
     except Exception as error:
-        raise CandidateFailure(state, error) from error
+        raise failure(error) from error

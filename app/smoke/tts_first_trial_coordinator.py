@@ -31,10 +31,34 @@ def _stopped(error, phase):
     result = dict(status='STOPPED', phase=phase,
                   error_type=TYPES.get(type(error), 'OTHER'), source_line=line)
     if phase in {'runtime_inputs','runtime_parent_layout'}:
-        from app.smoke.tts_runtime_inputs import CandidateFailure
+        from app.smoke.tts_runtime_inputs import CandidateFailure, safe_failure_facts
         if isinstance(error, CandidateFailure):
-            result['runtime_inputs'] = dict(error.facts)
+            try:result['runtime_inputs'] = safe_failure_facts(error.facts)
+            except Exception:result['runtime_inputs'] = dict(phase='unknown',error_type='OTHER',
+                diagnostic=dict(version='runtime-input-stop-diagnostic-v1',reason='UNKNOWN',status='UNKNOWN'))
     return result
+
+
+def record_input_stop(stream, result):
+    """One bounded record in the already-owned private log; never a receipt.
+
+    This executes before recipe/log/Launch return. Release UNKNOWN still stays
+    in the existing owner, regardless of whether this best-effort record worked.
+    """
+    if result.get('status') != 'STOPPED' or result.get('phase') != 'runtime_inputs' or 'runtime_inputs' not in result:
+        return result
+    try:
+        from app.smoke.tts_runtime_inputs import safe_failure_facts
+        raw = encoded(dict(version='runtime-input-stop-record-v1',status='STOPPED',phase='runtime_inputs',
+                           runtime_inputs=safe_failure_facts(result['runtime_inputs']),outer_returned=False))
+        if type(raw) is not bytes or len(raw)+2 > 8192:raise ValueError('fixed stop record refused')
+        data = b'\n'+raw+b'\n'  # delimit from any earlier captured stdio
+        if stream.write(data) != len(data):raise OSError('stop record short write')
+        stream.flush()
+        os.fsync(stream.fileno())
+        return dict(result,diagnostic_storage='SAVED')
+    except Exception:
+        return dict(result,diagnostic_storage='UNKNOWN')
 
 
 def encoded(value):
@@ -661,7 +685,8 @@ class NativeBindings:
                           on_unknown=lambda reason:self.publish('runtime_input_source_'+reason)) as recheck:
             result = inputs.collect(recipe,paths,directories,native,
                 lambda path:self._runtime_input_reader(path,cancelled=cancelled),
-                lambda path,limit:self._runtime_input_names(path,limit,cancelled=cancelled), cancelled=cancelled)
+                lambda path,limit:self._runtime_input_names(path,limit,cancelled=cancelled), cancelled=cancelled,
+                cancel_reason='PARENT_DEADLINE')
             recheck()
             if tts_real_entry._APPROVED_REAL_PIN is not None:raise TrialStopped()
             self.writer(directory/'runtime-inputs.candidate.json',encoded(result))
@@ -1145,6 +1170,7 @@ def launch(directory, confirm, publish, *, bindings_type=NativeBindings, permane
                                 with bindings.private_recipe(directory) as recipe:
                                     phase = 'coordinate'
                                     result = coordinate(recipe, bindings)
+                                    result = record_input_stop(stream,result)
             except Exception as error:
                 result = dict(_stopped(error, phase), outer_returned=False)
                 publish('stopped_' + phase)

@@ -147,6 +147,9 @@ Offline補助だけを実装し、実操作・観測値の信頼固定・実TTS�
 実行/load対象は既存のexact権限から導出してAMD64制約を維持し、全保持PEの依存edge解決を残す。
 旧契約/candidate v1は変更せず、新candidate v2も未審査・admission不可。新たな実機承認は発行しない。
 
+[固定STOP診断](real-tts-stop-diagnostics.md)は既存candidate結果/private logへ許可reasonと数値だけを記録する。
+受入れ条件・owner・予算は維持し、保存recordと最終帰還witnessを区別する。EAT batch化は実装しない。
+
 [隔離Smoke基盤](isolated-smoke.md)は専用rootとfake transport/runtimeを明示persistent
 compositionへ注入する。送信枠は本文を持たない独立Smoke制御であり、既存保存ownerや
 Startup/AppClose authorityを変更しない。通常起動/default persistenceは変更しない。
