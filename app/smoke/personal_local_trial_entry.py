@@ -101,8 +101,20 @@ def synthetic_scope(root):
         raise ValueError('synthetic entry refused')
     items = [dict(role=a.role,path=a.path,size=a.size,sha256=a.sha256,kind='raw') for a in config.assets]
     items.append(dict(role='plan',path=str(root/ENVELOPE),size=len(envelope),sha256=hashlib.sha256(envelope).hexdigest(),kind='raw'))
-    with retain_items(items) as recheck:
-        policy = PersonalLocalTrialPolicy(config, value['expires'])
+    inspect = None
+    if config.layout == 'hf-v1':
+        from app.services.personal_local_connection import inspect_layout, ConnectionRuntime
+        inspect = lambda read_at: inspect_layout(config, read_at)
+        runtime = ConnectionRuntime('synthetic', config.root)
+        items += runtime.inputs()
+    with retain_items(items, inspect=inspect,
+            directories=(() if config.layout != 'hf-v1' else runtime.directories()),
+            os_dirs=(() if config.layout != 'hf-v1' else runtime.os_directories())) as recheck:
+        if config.layout == 'hf-v1':
+            from app.services.personal_local_connection import ConnectionRuntime
+            from app.smoke.personal_local_connection_entry import PersonalLocalConnectionPolicy
+            policy = PersonalLocalConnectionPolicy.synthetic(config, ConnectionRuntime('synthetic', config.root), value['expires'])
+        else:policy = PersonalLocalTrialPolicy(config, value['expires'])
         from app.smoke.stage_b_child import install_guard
         # NativeTestGuard intentionally preloads SDKs to seal constructors.
         # Synthetic child has no such dependency: remove warm module aliases
@@ -111,7 +123,8 @@ def synthetic_scope(root):
         for name in tuple(sys.modules):
             if not policy.allows_module(name):sys.modules.pop(name, None)
         install_guard(root, [root, REPO, Path(sys.base_prefix)], real=True,
-            model_files=[Path(a.path) for a in config.assets], local_trial_policy=policy)
+            model_files=[Path(a.path) for a in config.assets],
+            **({'connection_policy':policy} if config.layout == 'hf-v1' else {'local_trial_policy':policy}))
         try:
             recheck()
             from types import SimpleNamespace

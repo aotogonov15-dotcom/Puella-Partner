@@ -190,6 +190,7 @@ class OwnedWavRegistry:
         self._session_identity = (stat.st_dev, stat.st_ino)
         self._closed = False
         self._records: dict[str, OwnedWavRecord] = {}
+        self._inspection_unknown: dict[str, int] = {}  # Same registry retains uncertain HANDLEs; never re-close.
         self._cleanup_retry_scheduler = cleanup_retry_scheduler
         self._cleanup_retry_attempts: dict[str, int] = {}
         self._cleanup_retry_scheduled: dict[str, object] = {}
@@ -333,6 +334,8 @@ class OwnedWavRegistry:
         self,
         reservation_key: str,
         response_path: Path | str,
+        *,
+        inspect=None,
     ) -> OwnedWavHandoffAck:
         self._ensure_open()
         record = self._required_reservation(reservation_key)
@@ -344,9 +347,12 @@ class OwnedWavRegistry:
             raise ValueError("worker response path does not match the owned expected path")
         if record.delete_confirmed:
             raise ValueError("a deleted WAV cannot become ready")
-        identity_handle, observed_identity = self._open_owned_wav_identity_handle(
-            record.path
-        )
+        if inspect is not None and (not record.writer_started or record.writer_finished
+                or record.cleanup_requested or record.referenced
+                or reservation_key in self._inspection_unknown):
+            raise OwnershipBoundaryError('WAV inspection writer boundary refused')
+        identity_handle, observed_identity = (self._open_owned_wav_identity_handle(record.path)
+            if inspect is None else self._open_owned_wav_identity_handle(record.path, read_data=True))
         try:
             if (
                 record.original_file_identity is not None
@@ -375,8 +381,16 @@ class OwnedWavRegistry:
                 self._persist()
             except (OSError, OwnershipBoundaryError):
                 self._schedule_cleanup_retry(reservation_key)
+            if inspect is not None and not self._required_reservation(reservation_key).manifest_dirty:
+                try:self._inspect_owned_handle(identity_handle, observed_identity, inspect)
+                except OSError:
+                    raise OwnershipBoundaryError('WAV inspection I/O unavailable') from None
         finally:
-            self._close_owned_wav_identity_handle(identity_handle)
+            try:self._close_owned_wav_identity_handle(identity_handle)
+            except BaseException:
+                if inspect is None:raise
+                self._inspection_unknown[reservation_key] = identity_handle
+                raise OwnershipBoundaryError('WAV inspection release UNKNOWN')
         return self._ack_for_reservation(reservation_key, fallback=updated)
 
     def mark_referenced(self, request_id: str) -> None:
@@ -610,6 +624,7 @@ class OwnedWavRegistry:
             or (record.writer_started and not record.writer_finished)
             or (record.referenced and not record.released)
             or (record.cleanup_requested and not record.delete_confirmed)
+            or record.reservation_key in self._inspection_unknown
         )
 
     @property
@@ -645,6 +660,7 @@ class OwnedWavRegistry:
         return not self.pending_responsibility_keys
 
     def close(self) -> bool:
+        if self._inspection_unknown:return False
         handle = getattr(self, "_lock_handle", None)
         if handle is None or handle.closed:
             return True
@@ -1183,6 +1199,8 @@ class OwnedWavRegistry:
     def _open_owned_wav_identity_handle(
         self,
         wav_path: Path,
+        *,
+        read_data: bool = False,
     ) -> tuple[int, tuple[int, int]]:
         """Open the generated object and keep it fixed through manifest commit."""
 
@@ -1192,7 +1210,7 @@ class OwnedWavRegistry:
                 handle = self._open_windows_handle(
                     wav_path,
                     desired_access=(
-                        _WINDOWS_DELETE_ACCESS | _WINDOWS_FILE_READ_ATTRIBUTES
+                        _WINDOWS_DELETE_ACCESS | _WINDOWS_FILE_READ_ATTRIBUTES | (0x80000000 if read_data else 0)
                     ),
                     # Attribute-only handles do not make pathname rename/delete
                     # operations conflict with this open, even when share mode
@@ -1236,6 +1254,47 @@ class OwnedWavRegistry:
             os.close(handle)
             raise
         return handle, (opened.st_dev, opened.st_ino)
+
+    def _inspect_owned_handle(self, handle, expected_identity, inspect):
+        """Bounded synchronous borrow of the Registry's exact exclusive handle."""
+        import threading
+        creator, active, budget = threading.get_ident(), True, 65536
+        if os.name == 'nt':
+            k = ctypes.WinDLL('kernel32', use_last_error=True)
+            k.GetFileSizeEx.argtypes, k.GetFileSizeEx.restype = (wintypes.HANDLE, ctypes.POINTER(ctypes.c_longlong)), wintypes.BOOL
+            k.SetFilePointerEx.argtypes, k.SetFilePointerEx.restype = (wintypes.HANDLE, ctypes.c_longlong, ctypes.c_void_p, wintypes.DWORD), wintypes.BOOL
+            k.ReadFile.argtypes, k.ReadFile.restype = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID), wintypes.BOOL
+            size = ctypes.c_longlong()
+            if not k.GetFileSizeEx(handle, ctypes.byref(size)):self._raise_windows_error()
+            size = size.value
+        else:size = os.fstat(handle).st_size
+        def read_at(offset, count):
+            nonlocal budget
+            if (not active or threading.get_ident() != creator or type(offset) is not int or type(count) is not int
+                    or offset < 0 or not 0 < count <= budget or offset+count > size):
+                raise OwnershipBoundaryError('WAV bounded read refused')
+            budget -= count
+            if os.name == 'nt':
+                if not k.SetFilePointerEx(handle, offset, None, 0):self._raise_windows_error()
+                buffer, read = ctypes.create_string_buffer(count), wintypes.DWORD()
+                if not k.ReadFile(handle, buffer, count, ctypes.byref(read), None):self._raise_windows_error()
+                data = buffer.raw[:read.value]
+            else:
+                os.lseek(handle, offset, os.SEEK_SET)
+                data = os.read(handle, count)
+            if len(data) != count:raise OwnershipBoundaryError('short WAV header')
+            return data
+        try:
+            inspect(read_at, size)
+            if os.name == 'nt':
+                identity, attributes, links = self._windows_handle_information(handle)
+                self._validate_windows_old_wav_information(attributes, links)
+            else:
+                opened = os.fstat(handle)
+                identity = (opened.st_dev, opened.st_ino)
+            self._validate_session_identity()
+            if identity != expected_identity:raise OwnershipBoundaryError('WAV identity changed')
+        finally:active = False
 
     @staticmethod
     def _close_owned_wav_identity_handle(handle: int) -> None:
@@ -1620,6 +1679,7 @@ class OwnedWavRegistry:
             return self._make_ack(current)
         if (
             not current.cleanup_requested
+            or reservation_key in self._inspection_unknown
             or not current.writer_finished
             or (current.referenced and not current.released)
         ):

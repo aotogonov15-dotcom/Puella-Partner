@@ -2,6 +2,8 @@
 
 基準e496738。別型Launchとentryの合成検証であり、実認可・実TTSはNO-GO。
 旧RealTtsLaunch/source seal/schema 3–6と、通常Personal Localの複数生成は変更しない。
+後続の[実接続seam改訂](personal-local-connection-offline.md)は別layoutのhf-v1を追加する。
+以下のlegacy-v1/Fake契約と旧Evidenceは維持し、実issuer/entryのCLOSEDも継続する。
 
 ## 境界と責任
 

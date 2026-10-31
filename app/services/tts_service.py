@@ -5740,9 +5740,16 @@ class TtsService(QObject):
         obligation.writer_active = False
         obligation.observed_facts.add(OwnedWavFact.WRITER_FINISHED)
         try:
+            inspection = {}
+            from app.services.personal_local_trial import is_trial
+            inspect = None
+            if is_trial(self._local_worker_launch) and self._local_worker_launch.config.layout == 'hf-v1':
+                from app.services.trial_wav import inspect_wave
+                inspect = lambda read_at, size: inspection.update(inspect_wave(read_at, size))
             ready_ack = self.owned_wavs.acknowledge_ready(
                 obligation.reservation_key,
                 output_path,
+                **({} if inspect is None else dict(inspect=inspect)),
             )
         except (RuntimeError, ValueError):
             self._protocol_failure("TTS workerの出力音声の所有権を確認できませんでした。")
@@ -5754,6 +5761,11 @@ class TtsService(QObject):
                 "音声出力の所有情報を保存できませんでした。",
             )
             return True
+
+        if inspect is not None:
+            if not self._local_worker_launch.accept_wav_inspection(request, inspection):
+                self._protocol_failure('初回WAV検証の認可が失効しました。')
+                return False
 
         runtime_correlation_is_current = (
             not self._closing

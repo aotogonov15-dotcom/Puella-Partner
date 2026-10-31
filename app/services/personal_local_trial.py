@@ -81,6 +81,7 @@ class PersonalLocalRealTrialConfig:
     operation_timeout_ms: int = 180000
     fault: str = 'none'  # Synthetic fault injection only; no real admission.
     runtime: TrialRuntimeTarget | None = None
+    layout: str = 'legacy-v1'
 
     @property
     def root_path(self):
@@ -99,7 +100,9 @@ class PersonalLocalRealTrialConfig:
         root = lexical_path(self.root)
         if (self.mode not in {'synthetic', 'real-disabled'} or re.fullmatch(r'[a-z0-9-]{1,64}', self.trial_id) is None
                 or re.fullmatch(r'[0-9a-f]{64}', self.runtime_id) is None or self.text != TEXT
-                or self.fault not in {'none', 'stale', 'revision', 'runtime', 'timeout', 'watermark'}):
+                or self.fault not in {'none', 'stale', 'revision', 'runtime', 'timeout', 'watermark',
+                                      'wav_corrupt', 'wav_partial', 'wav_empty'}
+                or self.layout not in {'legacy-v1', 'hf-v1'}):
             raise ValueError('first trial configuration refused')
         if self.mode == 'synthetic' and self.runtime is not None:
             raise ValueError('synthetic issuer cannot select real runtime')
@@ -115,7 +118,8 @@ class PersonalLocalRealTrialConfig:
         for asset in self.assets:
             path = lexical_path(asset.path)
             if (not path.is_relative_to(root) or path == root or path.is_relative_to(root/'wav')
-                    or any(path.is_relative_to(root/p) for p in ('tmp', 'cache'))
+                    or path.is_relative_to(root/'tmp')
+                    or self.layout == 'legacy-v1' and path.is_relative_to(root/'cache')
                     or type(asset.size) is not int or not 0 < asset.size <= 8*1024**3
                     or re.fullmatch(r'[0-9a-f]{64}', asset.sha256) is None):
                 raise ValueError('trial asset refused')
@@ -123,6 +127,9 @@ class PersonalLocalRealTrialConfig:
         if (len(self.rights) != 5 or {k for k, _ in self.rights} != ROLES-{'notice'}
                 or any(v not in notices for _, v in self.rights)):
             raise ValueError('trial rights record mismatch')
+        if self.layout == 'hf-v1':
+            from app.services.personal_local_connection import validate_layout
+            validate_layout(self)
         settings = normalize_settings(self.settings)
         if settings.get('num_candidates', 1) != 1 or canonical(self.settings).decode() != self.settings_json:
             raise ValueError('fixed single-candidate settings required')
@@ -133,7 +140,9 @@ class PersonalLocalRealTrialConfig:
         return self
 
     def to_bytes(self):
-        return canonical(dict(version=1, purpose='personal-local-first-trial', **asdict(self)))
+        value = asdict(self)
+        if self.layout == 'legacy-v1':value.pop('layout')  # Preserve old v1 canonical bytes.
+        return canonical(dict(version=1, purpose='personal-local-first-trial', **value))
 
     @classmethod
     def from_bytes(cls, raw):
@@ -158,8 +167,8 @@ class PersonalLocalRealTrialLaunch:
 
     @classmethod
     def issue_real(cls, *args, **kwargs):
-        # Before parsing, path observation, Qt or any runtime/asset operation.
-        raise ValueError('real first trial authorization is not implemented')
+        from app.services.personal_local_connection import validate_real_issuance
+        return validate_real_issuance(*args, **kwargs)
 
     @classmethod
     def issue_synthetic(cls, config, *, valid_for=3600, clock=time.monotonic):
@@ -179,8 +188,9 @@ class PersonalLocalRealTrialLaunch:
             raise ValueError('finite trial clock required')
         result = object.__new__(cls)
         result._bytes, result._clock = config.to_bytes(), clock
+        result._parsed_config = PersonalLocalRealTrialConfig.from_bytes(result._bytes)
         result._lock = threading.RLock()
-        result._state = _TrialState(issued=now, expires=now+valid_for, revoked=False, requests={}, completed=set(),
+        result._state = _TrialState(config_bytes=result._bytes, issued=now, expires=now+valid_for, revoked=False, requests={}, completed=set(),
                              session_reserved=False, session_id=None, worker=False, lease=False, binding=None, sent=set())
         envelope = canonical(dict(purpose='synthetic-only', config=json.loads(result._bytes), expires=now+valid_for))
         # Exclusive issuance receipt is never restored/reissued, even after partial
@@ -197,6 +207,10 @@ class PersonalLocalRealTrialLaunch:
 
     @property
     def config(self):
+        # Memoize immutable canonical DATA only. Every admission still checks
+        # exact registered bytes, target, current clock/revocation/live lease.
+        # No positive authority, physical identity or file hash is cached here.
+        if self._bytes == self._state['config_bytes']:return self._parsed_config
         return PersonalLocalRealTrialConfig.from_bytes(self._bytes)
 
     @property
@@ -212,6 +226,9 @@ class PersonalLocalRealTrialLaunch:
                     return False
                 registered_state = self._state
             with self._lock:
+                if self._bytes != self._state['config_bytes']:
+                    self._state['revoked'] = True
+                    return False
                 from app.services.personal_local_tts import _runtime_id
                 from app.smoke.paths import normalized_absolute
                 config = self.config
@@ -380,6 +397,13 @@ class PersonalLocalRealTrialLaunch:
     def verification_scope(self, cancelled):
         return _CreatorLease(self, cancelled)
 
+    def accept_wav_inspection(self, request, facts):
+        with self._lock:
+            if (not self.lease_current() or not self.request(request) or self._state.get('wav_inspection') is not None
+                    or self.config.layout != 'hf-v1' or not facts or facts.get('frames',0) <= 0):return False
+            self._state['wav_inspection'] = dict(facts)
+            return True
+
     def tts_options(self):
         from app.services.personal_local_tts import _target
         if not self.admitted():raise ValueError('trial is not admitted')
@@ -410,6 +434,7 @@ class _CreatorLease:
 
     def __enter__(self):
         from app.smoke.tts_entry_assets import retain_items
+        if not self.launch.admitted():raise ValueError('current registered lease capability required')
         if self.creator is not None:raise ValueError('lease entry already consumed')
         self.creator = threading.get_ident()
         with self.launch._lock:
@@ -417,7 +442,19 @@ class _CreatorLease:
             self.launch._state['lease_attempted'] = True
             self.launch._state['lease_scope'] = self
         items = [dict(asdict(a), kind='raw') for a in (*self.launch.config.assets, self.launch._envelope)]
-        self.manager = retain_items(items, cancelled=lambda: self.cancelled() or not self.launch.admitted())
+        inspect = None
+        directories = ()
+        os_dirs = ()
+        if self.launch.config.layout == 'hf-v1':
+            from app.services.personal_local_connection import inspect_layout, ConnectionRuntime
+            inspect = lambda read_at: inspect_layout(self.launch.config, read_at)
+            runtime = (ConnectionRuntime('synthetic', self.launch.config.root)
+                       if self.launch.config.mode == 'synthetic' else ConnectionRuntime())
+            items += runtime.inputs()
+            directories = (*runtime.directories(),self.launch.config.root_path/'worker')
+            os_dirs = runtime.os_directories()
+        self.manager = retain_items(items, directories=directories, os_dirs=os_dirs,
+            cancelled=lambda: self.cancelled() or not self.launch.admitted(), inspect=inspect)
         check = self.manager.__enter__()
         with self.launch._lock:self.launch._state['lease'] = True
         return check

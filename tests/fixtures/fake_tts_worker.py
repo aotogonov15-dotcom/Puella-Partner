@@ -478,7 +478,15 @@ for raw_line in _worker_lines:
     if trial_policy is not None:trial_policy.encode_synthetic()
     output_path = Path(request["output_path"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(b"RIFF-fake-wave")
+    if trial_policy is not None and trial_policy.config.layout == 'hf-v1':
+        import struct
+        data = b'\x01\x00'*32
+        if trial_policy.config.fault == 'wav_empty':data = b''
+        wav = b'RIFF'+struct.pack('<I',36+len(data))+b'WAVEfmt '+struct.pack('<IHHIIHH',16,1,1,24000,48000,2,16)+b'data'+struct.pack('<I',len(data))+data
+        if trial_policy.config.fault == 'wav_corrupt':wav = b'bad!'+wav[4:]
+        if trial_policy.config.fault == 'wav_partial':wav = wav[:-1]
+        output_path.write_bytes(wav)
+    else:output_path.write_bytes(b"RIFF-fake-wave")
     response = {
         "id": request_id,
         "ok": True,
