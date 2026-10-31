@@ -179,7 +179,14 @@ class _NativeResources:
             source_current=(self._real_launch is None or self._real_launch.admitted()) and (
                 self._local_current(require_lease=True))
             return (not self._stop.is_set() and self._resumed
-                    and source_current and time.monotonic()<self._verification_deadline)
+                    and source_current and self._handoff_ready() and time.monotonic()<self._verification_deadline)
+
+    def _handoff_required(self):
+        from app.services.personal_local_trial import is_trial
+        return is_trial(self._local_launch) and self._local_launch.requires_handoff
+
+    def _handoff_ready(self):
+        return not self._handoff_required() or self._local_launch.handoff_ready(self)
 
     def accept_started_delivery(self):
         with self._lock:
@@ -228,7 +235,7 @@ class _NativeResources:
 
     def write(self, data):
         with self.start_domain_lock, self._lock:
-            if self._stop.is_set() or len(self._input) + len(data) > MAX_BYTES:
+            if self._stop.is_set() or not self._handoff_ready() or len(self._input) + len(data) > MAX_BYTES:
                 return -1
             if self._local_launch is not None and not self._local_launch.admitted():return -1
             from app.services.personal_local_trial import is_trial
@@ -248,11 +255,13 @@ class _NativeResources:
                     and owns_launch and self._verified_target==(self.generation,id(launch),launch.plan_bytes)
                     and not self._stop.is_set()
                     and time.monotonic()<self._deadline and (self._resumed or time.monotonic()<self._verification_deadline)
-                    and launch.admitted() and (not is_trial(launch) or launch.lease_current()))
+                    and launch.admitted() and (not is_trial(launch) or launch.lease_current())
+                    and (not self._handoff_required() or launch.native_current(self)))
 
     def _local_current(self, *, require_lease=False):
         if self._local_launch is None:return True
         from app.services.personal_local_trial import is_trial
+        if self._handoff_required() and not self._local_launch.native_current(self):return False
         if require_lease and is_trial(self._local_launch):return self._local_launch.lease_current()
         return self._local_launch.admitted()
 
@@ -490,10 +499,22 @@ class _NativeResources:
             if not self._local_current(require_lease=True):
                 self._fail('local_authorization_expired')
                 return
-            self._append("resumed")
+            if self._handoff_required():
+                self._input += self._local_launch.handoff_offer(self)
+                self._retry.set()
+            else:self._append("resumed")
 
     def _receive(self, name, data):
         if data:
+            if name=='stdout' and self._handoff_required() and not self._handoff_ready():
+                try:
+                    response=self._local_launch.handoff_receive(self,data)
+                    if response:
+                        with self._lock:self._input+=response
+                    elif response==b'':self._append('resumed')
+                except Exception:
+                    self._local_launch.revoke();self._fail('bootstrap_refused')
+                return
             self._append(name, data)
 
     def _completion(self, name, result):
@@ -673,6 +694,9 @@ class _NativeResources:
                 except Exception as error:self._fail('thread_witness',cleanup=True,error=error)
             if self._receiver_limit.is_set():
                 self._fail("receiver_limit")
+            if (self._handoff_required() and not self._handoff_ready() and not self._stop.is_set()
+                    and time.monotonic()>=self._verification_deadline):
+                self._fail('process_start_timeout')
             if time.monotonic() >= deadline and not self._stop.is_set():
                 self._fail("timeout")
             if not self._local_current(require_lease=self._assets_verified) and not self._stop.is_set():

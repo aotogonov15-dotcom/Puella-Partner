@@ -168,7 +168,39 @@ class PersonalLocalRealTrialLaunch:
     @classmethod
     def issue_real(cls, *args, **kwargs):
         from app.services.personal_local_connection import validate_real_issuance
-        return validate_real_issuance(*args, **kwargs)
+        return cls.from_approval(validate_real_issuance(*args, **kwargs))
+
+    @classmethod
+    def from_approval(cls,approval):
+        from app.services.personal_local_authority import TrialExecutionApproval
+        if type(approval) is not TrialExecutionApproval or not approval.current() or approval._state['role']!='parent':
+            raise ValueError('registered parent approval required')
+        state=approval._state
+        config=PersonalLocalRealTrialConfig.from_bytes(state['config'])
+        state['spec'].validate_for(config,approval._clock())
+        result=cls._allocate(config,approval._clock,state['issued'],state['expires'])
+        # Source revocation and Native effect_scope share one linearization
+        # point. No completed revoke may leave an older yielded True usable.
+        result._lock=approval._lock
+        approval.consume_for(result)  # Before registration; a lost result never refunds it.
+        result._state['approval']=approval
+        envelope=state['envelope']
+        result._envelope=TrialAsset('plan',str(config.root_path/ENVELOPE),len(envelope),hashlib.sha256(envelope).hexdigest())
+        try:
+            with _ISSUED_LOCK:_ISSUED[result]=weakref.ref(result._state)
+        except BaseException:
+            approval.revoke();raise
+        return result
+
+    @classmethod
+    def _allocate(cls,config,clock,issued,expires):
+        result=object.__new__(cls)
+        result._bytes,result._clock=config.to_bytes(),clock
+        result._parsed_config=PersonalLocalRealTrialConfig.from_bytes(result._bytes)
+        result._lock=threading.RLock()
+        result._state=_TrialState(config_bytes=result._bytes,issued=issued,expires=expires,revoked=False,
+            requests={},completed=set(),session_reserved=False,session_id=None,worker=False,lease=False,binding=None,sent=set())
+        return result
 
     @classmethod
     def issue_synthetic(cls, config, *, valid_for=3600, clock=time.monotonic):
@@ -186,12 +218,7 @@ class PersonalLocalRealTrialLaunch:
         now = clock()
         if type(now) not in (int, float) or not math.isfinite(now):
             raise ValueError('finite trial clock required')
-        result = object.__new__(cls)
-        result._bytes, result._clock = config.to_bytes(), clock
-        result._parsed_config = PersonalLocalRealTrialConfig.from_bytes(result._bytes)
-        result._lock = threading.RLock()
-        result._state = _TrialState(config_bytes=result._bytes, issued=now, expires=now+valid_for, revoked=False, requests={}, completed=set(),
-                             session_reserved=False, session_id=None, worker=False, lease=False, binding=None, sent=set())
+        result = cls._allocate(config,clock,now,now+valid_for)
         envelope = canonical(dict(purpose='synthetic-only', config=json.loads(result._bytes), expires=now+valid_for))
         # Exclusive issuance receipt is never restored/reissued, even after partial
         # write/UNKNOWN. It is synthetic evidence, not a real grant on disk.
@@ -232,10 +259,14 @@ class PersonalLocalRealTrialLaunch:
                 from app.services.personal_local_tts import _runtime_id
                 from app.smoke.paths import normalized_absolute
                 config = self.config
-                root = normalized_absolute(config.root)
-                fixture = normalized_absolute(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])
-                target_ok = (config.mode == 'synthetic' and config.runtime_id == _runtime_id()
-                             and root != fixture and root.is_relative_to(fixture))
+                approval=self._state.get('approval')
+                if approval is not None:
+                    target_ok=approval.current(self) and approval._state['config']==self._bytes
+                else:
+                    root = normalized_absolute(config.root)
+                    fixture = normalized_absolute(os.environ['PUELLA_NATIVE_FIXTURE_ROOT'])
+                    target_ok = (config.mode == 'synthetic' and config.runtime_id == _runtime_id()
+                                 and root != fixture and root.is_relative_to(fixture))
                 now = self._clock()  # Target/config validation cannot extend the deadline.
                 if not target_ok or type(now) not in (int, float) or not math.isfinite(now) or not self._state['issued'] <= now < self._state['expires']:
                     self._state['revoked'] = True
@@ -265,10 +296,91 @@ class PersonalLocalRealTrialLaunch:
                     and scope.launch is self and not scope.closed)
 
     def matches(self, command, cwd, environment):
-        from app.services.personal_local_tts import _target
         if not self.admitted():return False
-        python, args, expected_cwd, env = _target()
-        return tuple(command) == (str(python), *args) and Path(cwd) == expected_cwd and environment == env and self.admitted()
+        python,args,expected_cwd,env=self.connection_recipe()
+        return tuple(command) == (str(python), *args) and Path(cwd) == Path(expected_cwd) and environment == env and self.admitted()
+
+    def connection_recipe(self):
+        approval=self._state.get('approval')
+        if approval is not None:
+            from app.services.personal_local_authority import effective_recipe
+            return effective_recipe(self.config,approval._state['spec'])
+        from app.services.personal_local_tts import _target
+        return _target()
+
+    @property
+    def requires_handoff(self):return self._state.get('approval') is not None
+
+    def bind_native(self,process,owner):
+        with self._lock:
+            if not self.requires_handoff:return True
+            if (not self.admitted() or self._state['worker'] is not process or process.resources is not owner
+                    or not self._state.get('native_started') or self._state.get('native_owner') is not None):return False
+            self._state['native_owner']=owner
+            self._state['native_generation']=owner.generation
+            self._state['handoff_buffer']=b''
+            return True
+
+    def native_current(self,owner):
+        with self._lock:
+            if not self.requires_handoff:return self.admitted()
+            process=self._state['worker']
+            current=(owner is not None and self.admitted() and self._state.get('native_owner') is owner
+                    and self._state.get('native_generation')==owner.generation
+                    and process.resources is owner and self._state['session_id'] is not None)
+            if not current:self._state['revoked']=True
+            return current
+
+    def handoff_offer(self,owner):
+        from app.services.personal_local_authority import sign,spec_wire
+        with self._lock:
+            if not self.native_current(owner) or not self.lease_current() or self._state.get('offer') is not None:
+                raise ValueError('bootstrap offer refused')
+            approval=self._state['approval'];state=approval._state
+            body=dict(realm=state['realm'],config=json.loads(self._bytes),spec=spec_wire(state['spec']),
+                nonce=state['nonce'],generation=owner.generation,session_id=self._state['session_id'],
+                parent_pid=os.getpid(),root_pid=owner.process.pid,
+                envelope_size=self._envelope.size,envelope_sha256=self._envelope.sha256)
+            self._state['offer']=body
+            return canonical(dict(type='personal_local_offer',offer=sign(state['key'],'offer',body)))+b'\n'
+
+    def handoff_receive(self,owner,data):
+        """Native creator only: correlate a live Job member, then consume once."""
+        from app.services.personal_local_authority import sign,verify,MAX_BOOT
+        with self._lock:
+            if not self.native_current(owner) or not self.lease_current():raise ValueError('bootstrap no longer current')
+            buffered=self._state['handoff_buffer']+data
+            if len(buffered)>MAX_BOOT:raise ValueError('bootstrap output bounded')
+            if b'\n' not in buffered:
+                self._state['handoff_buffer']=buffered;return None
+            raw,tail=buffered.split(b'\n',1)
+            if tail:raise ValueError('unexpected bootstrap output')
+            self._state['handoff_buffer']=b''
+            frame=json.loads(raw)
+            key=self._state['approval']._state['key']
+            commit=self._state.get('commit')
+            if commit is None:
+                if set(frame)!={'type','pid','created','challenge'} or frame['type']!='personal_local_hello':
+                    raise ValueError('bootstrap hello refused')
+                pid,created=frame['pid'],frame['created']
+                if type(pid) is not int or type(created) is not int or type(frame['challenge']) is not str or re.fullmatch('[0-9a-f]{64}',frame['challenge']) is None:
+                    raise ValueError('bootstrap identity refused')
+                record=owner.job.records.get(pid)
+                if (record is None or not record.identity_known or record.exit_seen
+                        or ((record.created.dwHighDateTime<<32)|record.created.dwLowDateTime)!=created):
+                    raise ValueError('bootstrap Job member mismatch')
+                commit=dict(offer_sha256=hashlib.sha256(canonical(self._state['offer'])).hexdigest(),
+                    pid=pid,created=created,challenge=frame['challenge'])
+                self._state['commit']=commit  # No retry/refund even if the write result is lost.
+                return canonical(dict(type='personal_local_commit',commit=sign(key,'commit',commit)))+b'\n'
+            if (set(frame)!={'type','ack'} or frame['type']!='personal_local_ack'
+                    or verify(key,'ack',frame['ack'])!=commit or self._state.get('handoff_ready')):
+                raise ValueError('bootstrap acknowledgement refused')
+            self._state['handoff_ready']=True
+            return b''
+
+    def handoff_ready(self,owner):
+        return self.native_current(owner) and self._state.get('handoff_ready') is True
 
     def admits_reference(self, reference, *, no_ref=False):
         try:
@@ -341,6 +453,7 @@ class PersonalLocalRealTrialLaunch:
 
     def _accept_response(self, request, response):
         with self._lock:
+            if self.requires_handoff and not self.handoff_ready(self._state.get('native_owner')):return False
             if not self.lease_current() or not self.request(request) or response.get('ok') is not True:return False
             kind = request.kind
             if kind == 'preload' and (response.get('protocol_version') != 4
@@ -405,10 +518,9 @@ class PersonalLocalRealTrialLaunch:
             return True
 
     def tts_options(self):
-        from app.services.personal_local_tts import _target
         if not self.admitted():raise ValueError('trial is not admitted')
         config = self.config
-        python, args, cwd, env = _target()
+        python, args, cwd, env = self.connection_recipe()
         return dict(tts_root=cwd, python_executable=python, worker_arguments=list(args), worker_cwd=cwd,
             worker_environment=dict(env), native_transport=True, local_worker_launch=self,
             fake_worker_launch=None, real_worker_launch=None, output_dir=config.root_path/'wav',

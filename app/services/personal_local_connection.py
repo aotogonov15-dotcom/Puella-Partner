@@ -238,15 +238,17 @@ class TrialApprovalSpec:
 
 
 def require_real_authorization(authorization):
-    # Deliberately no mint/restore/flag/JSON/environment implementation. A future
-    # execution approval needs its own reviewed capability handoff, not a bool.
-    raise ValueError('real execution authorization is CLOSED')
+    from app.services.personal_local_authority import require_real
+    return require_real(authorization)
 
 
 def validate_real_issuance(config=None, spec=None, authorization=None, *, now=None):
-    require_real_authorization(authorization)  # Before touching caller data/I/O.
+    approval=require_real_authorization(authorization)  # Before touching caller data/I/O.
     from app.services.personal_local_trial import PersonalLocalRealTrialConfig
     if (type(config) is not PersonalLocalRealTrialConfig or config.mode != 'real-disabled'
             or type(spec) is not TrialApprovalSpec or type(spec.runtime) is not ConnectionRuntime
             or spec.runtime.scope != 'reviewed'):raise ValueError('exact reviewed approval required')
-    return spec.validate_for(config, now)
+    if approval._state['config'] != config.to_bytes() or approval._state['spec'] != spec:
+        raise ValueError('source approval mismatch')
+    spec.validate_for(config, approval._clock() if now is None else now)
+    return approval

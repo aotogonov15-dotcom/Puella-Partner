@@ -88,7 +88,8 @@ def test_connection_stop_races_keep_original_native_owner(qapp,service_factory,t
     assert service.owned_wavs.close()
 
 
-def test_gui_no_audio_device_save_validate_release_and_close(qapp,tmp_path):
+@pytest.mark.parametrize('registered', [False, True])
+def test_gui_no_audio_device_save_validate_release_and_close(qapp,tmp_path,registered):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from app.smoke.paths import SmokePaths
@@ -100,7 +101,11 @@ def test_gui_no_audio_device_save_validate_release_and_close(qapp,tmp_path):
     value = json.loads(voice.read_text());value['neutral']['reference_audio'] = 'reference.wav'
     voice.write_text(json.dumps(value))
     config = connection_config(paths.root,reference=(paths.assets/'reference.wav').read_bytes())
-    launch = PersonalLocalRealTrialLaunch.issue_synthetic(config)
+    if registered:
+        from app.services.personal_local_authority import TrialExecutionApproval
+        from test_personal_local_connection import approval
+        launch = PersonalLocalRealTrialLaunch.from_approval(TrialExecutionApproval.synthetic(config,approval(config)))
+    else:launch = PersonalLocalRealTrialLaunch.issue_synthetic(config)
     window, close, sessions, orchestrator = compose_offline_first_trial(qapp,paths,launch)
     product = window.product_composition
     runs, outputs, results = [], [], []

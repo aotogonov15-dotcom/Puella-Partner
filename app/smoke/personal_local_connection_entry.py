@@ -51,6 +51,8 @@ class PersonalLocalConnectionPolicy:
     @classmethod
     def reviewed(cls, config, spec, authorization):
         require_real_authorization(authorization)  # No real policy factory until C authority exists.
+        if (not authorization.matches(config,spec) or authorization._state['role']!='child'
+                or not authorization.lease_current()):raise ValueError('exact child policy target required')
         if type(spec) is not TrialApprovalSpec or spec.runtime.scope != 'reviewed':raise ValueError('reviewed spec required')
         spec.validate_for(config,time.monotonic())
         return cls._build(config,spec.runtime,spec.not_after)
@@ -140,8 +142,13 @@ def run_connection(config, spec, authority, bindings):
     if type(spec) is not TrialApprovalSpec:raise ValueError('exact approval spec required')
     if type(spec.runtime) is not ConnectionRuntime:raise ValueError('exact approval runtime required')
     if spec.runtime.scope == 'reviewed':require_real_authorization(authority)
-    if (type(authority) is not PersonalLocalRealTrialLaunch or not authority.lease_current()
+    from app.services.personal_local_authority import TrialExecutionApproval
+    accepted=(type(authority) is PersonalLocalRealTrialLaunch or
+              type(authority) is TrialExecutionApproval and authority._state['role']=='child')
+    if (not accepted or not authority.lease_current()
             or authority.config.to_bytes() != config.to_bytes()):raise ValueError('live fixture authority required')
+    if type(authority) is TrialExecutionApproval and not authority.matches(config,spec):
+        raise ValueError('entry approval target mismatch')
     with authority._lock:
         if authority._state.get('entry_attempted'):raise ValueError('entry attempt consumed')
         authority._state['entry_attempted'] = True
@@ -165,8 +172,7 @@ def _run_connection(config,spec,authority,bindings):
         try:
             with bindings.dll_scope(recipe):
                 _assemble(config,authority,bindings)
-        finally:
-            if spec.runtime.scope == 'synthetic':policy.active=False
+        finally:policy.active=False
 
 
 def _assemble(config,authority,bindings):
@@ -188,11 +194,16 @@ class ReviewedBindings:
     """No public real importer/loader can be obtained from config or a Fake."""
     def __init__(self, authorization, config=None, spec=None, streams=None, observe=None):
         require_real_authorization(authorization)
+        if (authorization._state['role']!='child' or not authorization.lease_current()
+                or not authorization.matches(config,spec)):raise ValueError('child lease authority required')
         self._authorization = authorization
         self.config, self.spec, self.streams, self.observe = config, spec, streams, observe
         spec.validate_for(config,time.monotonic())
 
-    def _current(self):require_real_authorization(self._authorization)
+    def _current(self):
+        require_real_authorization(self._authorization)
+        if (self._authorization._state['role']!='child' or not self._authorization.lease_current()
+                or not self._authorization.matches(self.config,self.spec)):raise ValueError('child lease is not current')
 
     def clock(self):
         self._current()
@@ -205,6 +216,9 @@ class ReviewedBindings:
 
     def install_policy(self,policy):
         self._current()
+        if (type(policy) is not PersonalLocalConnectionPolicy or policy.config!=self.config
+                or policy.runtime!=self.spec.runtime or policy.expires!=self.spec.not_after
+                or not policy.authorized()):raise ValueError('exact child policy required')
         from app.smoke.stage_b_child import install_guard
         recipe=policy.recipe
         install_guard(self.config.root_path,[self.config.root_path,REPO,*map(Path,

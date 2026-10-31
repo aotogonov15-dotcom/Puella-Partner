@@ -84,7 +84,7 @@ class PersonalLocalTrialPolicy:
 
 
 @contextmanager
-def synthetic_scope(root):
+def synthetic_scope(root, *, approval=None):
     """Only the existing guarded Fake calls this; not real execution authority."""
     from app.smoke.paths import normalized_absolute
     from app.smoke.tts_entry_assets import retain_items
@@ -96,9 +96,14 @@ def synthetic_scope(root):
     envelope = (root/ENVELOPE).read_bytes()
     value = json.loads(envelope)
     config = PersonalLocalRealTrialConfig.from_bytes(canonical(value['config']))
-    if (value['purpose'] != 'synthetic-only' or config.mode != 'synthetic' or config.root_path != root
+    if (value['purpose'] not in {'synthetic-only','issued-personal-local'} or config.mode != 'synthetic' or config.root_path != root
             or type(value['expires']) not in (int, float) or not time.monotonic() < value['expires']):
         raise ValueError('synthetic entry refused')
+    if value['purpose']=='issued-personal-local':
+        from app.services.personal_local_authority import TrialExecutionApproval
+        if (type(approval) is not TrialExecutionApproval or not approval.admitted()
+                or approval.config.to_bytes()!=config.to_bytes() or approval._state['nonce']!=value['nonce']):
+            raise ValueError('authenticated child approval required')
     items = [dict(role=a.role,path=a.path,size=a.size,sha256=a.sha256,kind='raw') for a in config.assets]
     items.append(dict(role='plan',path=str(root/ENVELOPE),size=len(envelope),sha256=hashlib.sha256(envelope).hexdigest(),kind='raw'))
     inspect = None
@@ -107,9 +112,11 @@ def synthetic_scope(root):
         inspect = lambda read_at: inspect_layout(config, read_at)
         runtime = ConnectionRuntime('synthetic', config.root)
         items += runtime.inputs()
-    with retain_items(items, inspect=inspect,
+    scope=(approval.verification_scope(lambda:False) if approval is not None else
+        retain_items(items, inspect=inspect,
             directories=(() if config.layout != 'hf-v1' else runtime.directories()),
-            os_dirs=(() if config.layout != 'hf-v1' else runtime.os_directories())) as recheck:
+            os_dirs=(() if config.layout != 'hf-v1' else runtime.os_directories())))
+    with scope as recheck:
         if config.layout == 'hf-v1':
             from app.services.personal_local_connection import ConnectionRuntime
             from app.smoke.personal_local_connection_entry import PersonalLocalConnectionPolicy
@@ -169,5 +176,22 @@ def configure_and_run_synthetic(config, bindings):
 
 
 def main(*arguments):
-    # No config/body/runtime/path read or import before independent real grant.
-    raise ValueError('Personal Local real first trial authorization is CLOSED')
+    from app.services.personal_local_authority import source_key,REAL,read_packet,child_accept
+    source_key(REAL)  # CLOSED before parsing caller paths, stdio or real inputs.
+    sys.stdin.reconfigure(encoding='utf-8',errors='strict')
+    sys.stdout.reconfigure(encoding='utf-8',errors='strict')
+    sys.stderr.reconfigure(encoding='utf-8',errors='replace')
+    offer=read_packet(sys.stdin)
+    def target(config,spec):
+        if arguments!=('--personal-local-first-trial',config.root,str(config.root_path/ENVELOPE)):
+            raise ValueError('fixed child arguments required')
+    approval,body=child_accept(offer,sys.stdin,sys.stdout,validate_target=target)
+    config,spec=approval.config,approval._state['spec']
+    from app.smoke.personal_local_connection_entry import run_connection,ReviewedBindings
+    from app.smoke.tts_diagnostics import WATERMARK_MARKER
+    def observe(event):
+        if event!='watermark_encoded':raise ValueError('unknown fixed diagnostic')
+        sys.stderr.write(WATERMARK_MARKER);sys.stderr.flush()
+    with approval.verification_scope(lambda:False):
+        run_connection(config,spec,approval,ReviewedBindings(approval,config,spec,
+            (sys.stdin,sys.stdout,sys.stderr),observe))

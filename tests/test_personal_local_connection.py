@@ -15,7 +15,7 @@ from app.services.personal_local_tts import _runtime_id
 from app.smoke.stage_b_assets import PUBLIC_ASSETS
 
 
-def connection_config(root, *, reference=b'a', fault='none'):
+def connection_config(root, *, reference=b'a', fault='none', trial_id='connection-first', operation_timeout_ms=180000):
     root.mkdir(parents=True,exist_ok=True)
     assets = []
     refs = {root/'cache/hf/hub'/a.relative.parts[0]/'refs/main':a.revision.encode() for a in PUBLIC_ASSETS}
@@ -25,8 +25,8 @@ def connection_config(root, *, reference=b'a', fault='none'):
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_bytes(data)
         assets.append(TrialAsset(role,str(path),len(data),hashlib.sha256(data).hexdigest()))
-    config = PersonalLocalRealTrialConfig(str(root),'connection-first',_runtime_id(),tuple(assets),(),
-        mode='synthetic',layout='hf-v1',fault=fault)
+    config = PersonalLocalRealTrialConfig(str(root),trial_id,_runtime_id(),tuple(assets),(),
+        mode='synthetic',layout='hf-v1',fault=fault,operation_timeout_ms=operation_timeout_ms)
     for name, data in expected_records(config).items():
         path = root/'licenses'/name
         path.write_bytes(data)

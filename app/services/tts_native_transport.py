@@ -117,6 +117,8 @@ class NativeTtsProcess(QObject):
         self.resources.start_domain_lock = self.start_domain_lock
         self.resources.startup_ready_deadline = self.startup_ready_deadline
         try:
+            if is_trial(self._local_launch) and not self._local_launch.bind_native(self,self.resources):
+                raise ValueError('exact native trial binding refused')
             remaining=3600 if self._real_launch is None else self._real_launch.remaining_seconds()
             if self._local_launch is not None:remaining=self._local_launch.config.worker_lifetime
             self.resources.start(command, Path(self._cwd), env, self._admitted,timeout=remaining)

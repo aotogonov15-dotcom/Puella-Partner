@@ -1,6 +1,8 @@
 # Personal Local First Trial — 実接続seam / Offline
 
 基準693b88b。承認Bの5領域を限定改訂する。実TTSはNO-GO、旧source CLOSED、実認可未発行を維持する。
+後続の[発行・Native・子entry接続](personal-local-authority-offline.md)が下記未接続seamをOfflineで改訂する。
+以下は6a34feb時点の契約・Evidenceを残す。実source authorityのCLOSEDは後続でも維持する。
 2026-10-17原方針の独立原文はrepository内で未確認。実在AGENTS/architecture/First Trial契約と本人のTaskを適用する。
 
 ## 認可・固定解決

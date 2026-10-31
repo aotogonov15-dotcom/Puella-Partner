@@ -27,6 +27,8 @@ Offline/Fake範囲に限定して追加する。新経路だけで複数生成�
 合成資産lease、handle-only生成、既存ownerの終了責任をOfflineで接続する。実issuer/entryは閉鎖する。
 [実接続seamのOffline改訂](personal-local-connection-offline.md)は固定resolver/承認spec、HF/Sony/権利record layout、
 別型policyと無再生WAV検証を追加する。実認可未発行、OS通信/Job資源制限/実ABIはC前の残件とする。
+[発行・Native・子entry接続](personal-local-authority-offline.md)は同じ登録・単回予算・creator ownerを使い、
+合成認可とprivate stdio認証を既存Nativeへ接続する。実source authorityはCLOSEDで、実認可の発行や実起動は行わない。
 
 [通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
 AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを

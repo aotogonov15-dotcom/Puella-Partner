@@ -39,6 +39,8 @@ settings_contract = None
 evict_after_generate = False
 strict_handle_sequence = 10
 trial_policy = None
+trial_approval = None
+trial_phases = set()
 
 
 def reference_revision(reference: object) -> str:
@@ -80,10 +82,26 @@ def worker_lines():
     # The existing fixed guarded child exercises the new entry's asset/policy
     # scope. No alternate command, interpreter or real issuer is introduced.
     from contextlib import ExitStack
-    global trial_policy, settings_contract
+    global trial_policy, settings_contract, trial_approval
     with ExitStack() as scopes:
         for raw in sys.stdin:
             frame = json.loads(raw) if raw.strip() else {}
+            if frame.get('type')=='personal_local_offer':
+                if trial_approval is not None:raise ValueError('bootstrap replay refused')
+                sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+                from app.services.personal_local_authority import child_accept
+                trial_approval,_=child_accept(frame,sys.stdin,sys.stdout,synthetic=True)
+                continue  # Never echo authentication frames/metadata to diagnostics.
+            if trial_approval is not None and frame.get('type')!='shutdown':
+                kind=frame.get('type')
+                if not trial_approval.admitted() or kind in trial_phases:
+                    raise ValueError('child trial attempt refused')
+                trial_phases.add(kind)
+                if kind=='preload':
+                    if frame.get('output_dir')!=str(trial_approval.config.root_path/'wav'):
+                        raise ValueError('child output target mismatch')
+                elif frame.get('character_session_id')!=trial_approval._state['session_id']:
+                    raise ValueError('child Session mismatch')
             if frame.get('type') == 'preload' and isinstance(frame.get('output_dir'), str) and trial_policy is None:
                 root = Path(frame['output_dir']).parent
                 if (root/'.personal-local-first-trial.json').is_file():
@@ -92,7 +110,7 @@ def worker_lines():
                     # Bootstrap already constrains source reads before this import.
                     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
                     from app.smoke.personal_local_trial_entry import synthetic_scope
-                    trial_policy = scopes.enter_context(synthetic_scope(root))
+                    trial_policy = scopes.enter_context(synthetic_scope(root,approval=trial_approval))
             yield raw
 
 
