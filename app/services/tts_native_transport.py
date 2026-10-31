@@ -48,7 +48,7 @@ class NativeTtsProcess(QObject):
     resumeRequested = Signal()
     preparedRequested = Signal()
 
-    def __init__(self, parent=None, *, real_launch=None, prepared_startup=False):
+    def __init__(self, parent=None, *, real_launch=None, local_launch=None, prepared_startup=False):
         super().__init__(parent)
         self._program = ""
         self._arguments = []
@@ -57,6 +57,7 @@ class NativeTtsProcess(QObject):
         self._state = QProcess.ProcessState.NotRunning
         self.resources = None
         self._real_launch = real_launch
+        self._local_launch = local_launch
         self.prepared_startup = bool(prepared_startup)
         self.startup_ready_deadline = float('inf')
         self._start_invocation_consumed = False
@@ -107,11 +108,13 @@ class NativeTtsProcess(QObject):
             self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
             return
         self._state = QProcess.ProcessState.Starting
-        self.resources = _NativeResources(real_launch=self._real_launch,prepared_startup=self.prepared_startup)
+        self.resources = _NativeResources(real_launch=self._real_launch, local_launch=self._local_launch,
+                                          prepared_startup=self.prepared_startup)
         self.resources.start_domain_lock = self.start_domain_lock
         self.resources.startup_ready_deadline = self.startup_ready_deadline
         try:
             remaining=3600 if self._real_launch is None else self._real_launch.remaining_seconds()
+            if self._local_launch is not None:remaining=self._local_launch.config.worker_lifetime
             self.resources.start(command, Path(self._cwd), env, self._admitted,timeout=remaining)
         except Exception:
             if self.resources.conclusively_unsubmitted():
@@ -125,6 +128,10 @@ class NativeTtsProcess(QObject):
         self._timer.start()
 
     def _admitted(self,command,cwd,environment):
+        if self._local_launch is not None:
+            from app.services.personal_local_tts import PersonalLocalTtsLaunch
+            return (self._real_launch is None and type(self._local_launch) is PersonalLocalTtsLaunch
+                    and self._local_launch.matches(command,cwd,environment))
         if self._real_launch is None:return _admitted(command,cwd,environment)
         from app.smoke.tts_real_entry import RealTtsLaunch
         return (type(self._real_launch) is RealTtsLaunch and self._real_launch.matches(command,cwd,environment)

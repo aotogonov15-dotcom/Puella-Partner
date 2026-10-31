@@ -18,6 +18,11 @@ phase別再開条件と正式保管`VERIFIED_RETAINED`／条件付きREADYはv2�
 
 ## 実装状況と依存境界
 
+[Personal Local TTS v1](personal-local-tts-offline.md)は、本人管理runtimeを信頼する別契約を
+Offline/Fake範囲に限定して追加する。新経路だけで複数生成・帰還後の世代更新・独立した期限を扱い、
+既存Session/保存/WAV/debug・Job・AppClose ownerを維持する。旧Real/source seal/bounded-v5は変更しない。
+全第三者pin/PE/限定import探索を省く保証差分を明示し、実runtime/実資産/実TTSはNO-GOを維持する。
+
 [通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
 AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを
 同じfactoryの終了責任成立後・送信開始前に結合する。旧OpenAI serviceの環境変数からのSDK生成を

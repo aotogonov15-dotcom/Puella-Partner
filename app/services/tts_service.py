@@ -1115,6 +1115,7 @@ class TtsService(QObject):
         process: QProcess | None = None,
         native_transport: bool = False,
         real_worker_launch: object | None = None,
+        local_worker_launch: object | None = None,
         timer: Callable[[], float] = perf_counter,
         parent: QObject | None = None,
     ) -> None:
@@ -1152,17 +1153,22 @@ class TtsService(QObject):
         self._native_transport = native_transport
         self._native_generation_sequence = None
         self._real_worker_launch = real_worker_launch
+        self._local_worker_launch = local_worker_launch
         self._prepared_startup = bool(type(fake_worker_launch) is TtsFakeWorkerLaunch
                                       and fake_worker_launch.kind=='prepared_native_contract_tests')
         if real_worker_launch is not None:
             from app.smoke.tts_real_entry import RealTtsLaunch
             self._prepared_startup = type(real_worker_launch) is RealTtsLaunch and real_worker_launch.prepared_startup
+        if local_worker_launch is not None:
+            from app.services.personal_local_tts import PersonalLocalTtsLaunch
+            self._prepared_startup = type(local_worker_launch) is PersonalLocalTtsLaunch
         self._real_phase_orders: dict[str, int] = {}
         if native_transport:
             from app.services.tts_native_transport import NativeTtsProcess
             if process is not None:
                 raise ValueError("native process injection is not supported")
-            self._process = NativeTtsProcess(self, real_launch=real_worker_launch,prepared_startup=self._prepared_startup)
+            self._process = NativeTtsProcess(self, real_launch=real_worker_launch,
+                local_launch=local_worker_launch, prepared_startup=self._prepared_startup)
         else:
             self._process = process or QProcess(self)
         self._external_process = process is not None or native_transport
@@ -1616,7 +1622,18 @@ class TtsService(QObject):
         """Fresh, fail-closed check; never cache a positive launch verdict."""
 
         try:
-            if self._real_worker_launch is not None:
+            if self._local_worker_launch is not None:
+                from app.services.personal_local_tts import PersonalLocalTtsLaunch
+                recipe = self._local_worker_launch
+                if (type(recipe) is not PersonalLocalTtsLaunch or self._real_worker_launch is not None
+                        or self._fake_worker_launch is not None or not recipe.admitted()
+                        or self._output_dir != recipe.config.root/'wav'):
+                    return False
+                if (self._start_timeout_ms, self._preload_timeout_ms, self._generation_timeout_ms,
+                        self._shutdown_timeout_ms) != (10000, recipe.config.operation_timeout_ms,
+                            recipe.config.operation_timeout_ms, 2000):
+                    return False
+            elif self._real_worker_launch is not None:
                 from app.smoke.tts_real_entry import RealTtsLaunch
                 recipe=self._real_worker_launch
                 if self._fake_worker_launch is not None or type(recipe) is not RealTtsLaunch or not recipe.admitted():return False
@@ -1632,7 +1649,8 @@ class TtsService(QObject):
             ):
                 return False
             expected = recipe.tts_options()
-            expected_prepared = (recipe.prepared_startup if self._real_worker_launch is not None
+            expected_prepared = (True if self._local_worker_launch is not None else
+                                 recipe.prepared_startup if self._real_worker_launch is not None
                                  else recipe.kind=='prepared_native_contract_tests')
             if self._prepared_startup != expected_prepared:return False
             if self._native_transport != bool(expected.get("native_transport", False)):
@@ -1670,7 +1688,11 @@ class TtsService(QObject):
                 self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
                                    stage="worker_admission", reason="bounded_real_request_denied")
                 return False
-        if self._native_transport and isinstance(request, _QueuedGenerationRequest):
+        if self._local_worker_launch is not None and not self._local_request_matches(request):
+            self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                               stage='worker_admission', reason='local_asset_or_authority_denied')
+            return False
+        if self._native_transport and self._local_worker_launch is None and isinstance(request, _QueuedGenerationRequest):
             if (self._native_generation_sequence is not None
                     and self._native_generation_sequence != request.request_sequence):
                 self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
@@ -1698,6 +1720,25 @@ class TtsService(QObject):
         self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
                            stage="worker_admission", reason="real_worker_disabled")
         return False
+
+    def _local_request_matches(self, request: _QueuedRequest) -> bool:
+        from app.services.personal_local_tts import PersonalLocalTtsLaunch
+        launch = self._local_worker_launch
+        if type(launch) is not PersonalLocalTtsLaunch or not self._worker_launch_admitted():
+            return False
+        if isinstance(request, _QueuedCharacterClaimRequest):
+            return request.character_voice.protocol_payload() == {'kind': 'base'}
+        if isinstance(request, _QueuedPreloadRequest):
+            if request.reference_audio is None:
+                # Explicit model preload does not consume a reference. Asset
+                # authority is checked independently at prepare/generate.
+                return (request.character_session_mode == 'explicit' and bool(request.lifecycle_owner_id)
+                        and request.activation_context is not None)
+            reference = request.reference_audio
+        else:
+            snapshot = request.reference if isinstance(request, _QueuedPrepareVoiceRequest) else request.reference_snapshot
+            reference = None if snapshot is None else snapshot.reference_audio
+        return launch.admits_reference(reference, no_ref=getattr(request, 'no_ref', False))
 
     def _real_request_matches(self, request: _QueuedRequest, *, consume_order=None) -> bool:
         from app.smoke.tts_real_entry import match_request
@@ -2502,6 +2543,8 @@ class TtsService(QObject):
             ):
                 return False
             if self._real_worker_launch is not None and not self._real_request_matches(request):
+                return False
+            if self._local_worker_launch is not None and not self._local_request_matches(request):
                 return False
             if boundary in {"process-start", "prepared-start", "native-resume", "wire-send"} and not self._worker_launch_admitted(
                 self._process if boundary != "wire-send" else None
@@ -3899,7 +3942,7 @@ class TtsService(QObject):
         )
 
     def _start_process(self) -> None:
-        if self._native_transport and self._worker_generation != 0:
+        if self._native_transport and self._local_worker_launch is None and self._worker_generation != 0:
             self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
             return
         if not self._admit_worker_dispatch():
@@ -3950,7 +3993,18 @@ class TtsService(QObject):
         if not self._try_commit_request_start(startup_request, "worker-allocation"):
             self._cancel_revoked_requests()
             return
-        if self._current_worker is not None and not self._external_process:
+        if self._current_worker is not None and self._local_worker_launch is not None:
+            old = self._current_worker
+            resources = old.process.resources
+            if (not old.authoritatively_finalized or old.start_handoff_in_flight
+                    or old.process.return_unknown or old.process.poll_error is not None
+                    or resources is not None and not resources.observe()[0].complete):
+                self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
+                return
+            from app.services.tts_native_transport import NativeTtsProcess
+            self._process = NativeTtsProcess(self, local_launch=self._local_worker_launch, prepared_startup=True)
+            old.process.deleteLater()
+        elif self._current_worker is not None and not self._external_process:
             retired_process = self._process
             self._process = QProcess(self)
             retired_process.deleteLater()
@@ -4153,11 +4207,15 @@ class TtsService(QObject):
 
     def initialization_deadline(self):
         now=time.monotonic()
+        if self._local_worker_launch is not None:
+            if not self._worker_launch_admitted():raise ValueError('local authorization expired')
+            return now+self._local_worker_launch.config.session_ready
         remaining=1200 if self._real_worker_launch is None else min(1200,self._real_worker_launch.remaining_seconds())
         if remaining <= 0:raise ValueError('initialization window expired')
         return now+remaining
 
     def initialization_source_current(self):
+        if self._local_worker_launch is not None:return self._worker_launch_admitted()
         if self._real_worker_launch is None:return True
         from app.smoke.tts_real_entry import RealTtsLaunch
         return type(self._real_worker_launch) is RealTtsLaunch and self._real_worker_launch.admitted()
@@ -5734,8 +5792,8 @@ class TtsService(QObject):
         return True
 
     def _register_request(self, request: _QueuedRequest) -> bool:
-        if self._real_worker_launch is not None and (
-                not self._worker_launch_admitted() or not self._real_request_matches(request,consume_order=self._acceptance_sequence+1)):
+        if (self._local_worker_launch is not None and not self._local_request_matches(request)) or (self._real_worker_launch is not None and (
+                not self._worker_launch_admitted() or not self._real_request_matches(request,consume_order=self._acceptance_sequence+1))):
             if isinstance(request,_QueuedGenerationRequest) and request.reservation_key is not None:
                 # Existing batch holds the unaccepted submission across cleanup
                 # and synchronous failure/close callbacks. Do not invent receipt
@@ -5743,13 +5801,15 @@ class TtsService(QObject):
                 batch=self._begin_terminal_batch('registration_denied',(request,))
                 try:
                     failure=self._prepare_failure(request,WORKER_ADMISSION_CODE,WORKER_ADMISSION_MESSAGE,
-                        stage='worker_admission',reason='bounded_real_phase_consumed')
+                        stage='worker_admission',reason=('local_asset_or_authority_denied'
+                            if self._local_worker_launch is not None else 'bounded_real_phase_consumed'))
                     request.cleanup_handed_off=self._cleanup_generation_after_terminal(request)
                     if failure is not None:self._emit_claimed_failure(request,failure)
                 finally:self._finish_terminal_batch(batch)
             else:
                 self._emit_failure(request,WORKER_ADMISSION_CODE,WORKER_ADMISSION_MESSAGE,
-                                   stage="worker_admission",reason="bounded_real_phase_consumed")
+                                   stage="worker_admission",reason=('local_asset_or_authority_denied'
+                                       if self._local_worker_launch is not None else 'bounded_real_phase_consumed'))
             return False
         self._acceptance_sequence += 1
         request.acceptance_order = self._acceptance_sequence

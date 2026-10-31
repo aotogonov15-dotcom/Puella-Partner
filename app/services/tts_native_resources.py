@@ -69,7 +69,7 @@ class Snapshot:
 
 class _NativeResources:
     """既存TtsServiceだけが駆動する単一generation・一回起動の内部資源slot。"""
-    def __init__(self, *, real_launch=None, prepared_startup=False):
+    def __init__(self, *, real_launch=None, local_launch=None, prepared_startup=False):
         if os.name != "nt":
             raise IsolationError("Windows Fake native owner required")
         self.generation = uuid4().hex
@@ -114,6 +114,7 @@ class _NativeResources:
         self._exits = ()
         self._created = False
         self._real_launch = real_launch
+        self._local_launch = local_launch
         self._assets_verified = False
         self._verification_stack = None
         self._verified_target = None
@@ -136,7 +137,14 @@ class _NativeResources:
             self._command, self._cwd, self._environment = tuple(command), cwd, dict(environment)
             self._validate = validate
             self._preparation_started_at = time.monotonic()
-            self._deadline = self._preparation_started_at+min(3600,max(0,timeout))
+            if self._local_launch is not None:
+                from app.services.personal_local_tts import PersonalLocalTtsLaunch
+                if (type(self._local_launch) is not PersonalLocalTtsLaunch or self._real_launch is not None
+                        or not self._local_launch.admitted() or timeout != self._local_launch.config.worker_lifetime):
+                    raise IsolationError('local native target refused')
+                self._deadline = self._preparation_started_at+timeout
+            else:
+                self._deadline = self._preparation_started_at+min(3600,max(0,timeout))
             self._verification_deadline = min(self._deadline,self.startup_ready_deadline,
                                               self._preparation_started_at+(300 if self.prepared_startup else 10))
             self._input = b""
@@ -168,7 +176,8 @@ class _NativeResources:
 
     def start_delivery_current(self):
         with self._lock:
-            source_current=self._real_launch is None or self._real_launch.admitted()
+            source_current=(self._real_launch is None or self._real_launch.admitted()) and (
+                self._local_launch is None or self._local_launch.admitted())
             return (not self._stop.is_set() and self._resumed
                     and source_current and time.monotonic()<self._verification_deadline)
 
@@ -221,6 +230,7 @@ class _NativeResources:
         with self.start_domain_lock, self._lock:
             if self._stop.is_set() or len(self._input) + len(data) > MAX_BYTES:
                 return -1
+            if self._local_launch is not None and not self._local_launch.admitted():return -1
             if self._real_launch is not None and not self.verification_current(self._real_launch):return -1
             self._input += bytes(data)
         self._retry.set()
@@ -236,7 +246,8 @@ class _NativeResources:
                     and launch.admitted())
 
     def _verification_cancelled(self):
-        source_current=self._real_launch is None or self._real_launch.admitted()
+        source_current=(self._real_launch is None or self._real_launch.admitted()) and (
+            self._local_launch is None or self._local_launch.admitted())
         stopped=self._stop.is_set()
         expired=time.monotonic()>=min(self._verification_deadline,getattr(self,'_deadline',float('inf')),self.startup_ready_deadline)
         if self.prepared_startup and source_current and not stopped and expired:
@@ -254,6 +265,11 @@ class _NativeResources:
 
     def _verification_scope(self):
         # Same creator thread and owner slot; no additional executor/observer.
+        if self._local_launch is not None:
+            from app.services.personal_local_tts import PersonalLocalTtsLaunch
+            if type(self._local_launch) is not PersonalLocalTtsLaunch or not self._local_launch.admitted():
+                raise IsolationError('local native authority refused')
+            return nullcontext()  # Fixed guarded Fake has no real assets to retain.
         if self._real_launch is None:return nullcontext()
         from app.smoke.tts_real_entry import RealTtsLaunch
         if type(self._real_launch) is not RealTtsLaunch:raise IsolationError('fixed real target required')
@@ -389,9 +405,16 @@ class _NativeResources:
         if not self._target_current():
             raise IsolationError("native launch no longer admitted")
         try:
-            self.process.start(self._command, self._cwd, self._environment,
-                               stdio_handles=tuple(self.pipes[n].child for n in ("stdin", "stdout", "stderr")),
-                               before_create=self._target_current)
+            def create():
+                self.process.start(self._command, self._cwd, self._environment,
+                    stdio_handles=tuple(self.pipes[n].child for n in ("stdin", "stdout", "stderr")),
+                    before_create=self._target_current)
+            if self._local_launch is None:
+                create()
+            else:
+                with self.start_domain_lock, self._lock, self._local_launch.effect_scope() as admitted:
+                    if not admitted:raise IsolationError('local creation no longer admitted')
+                    create()
         finally:
             self._created = self.process._child_created
         for pipe in self.pipes.values():
@@ -436,12 +459,23 @@ class _NativeResources:
             if not self._target_current():
                 self._fail(self._verification_timeout or 'resume_denied_after_authorize')
                 return
-            if self.job.kernel.ResumeThread(self.process.info.thread) != 1:
+            if self._local_launch is None:
+                resumed = self.job.kernel.ResumeThread(self.process.info.thread)
+            else:
+                with self._local_launch.effect_scope() as current:
+                    if not current or not self._target_current():
+                        self._fail('resume_denied')
+                        return
+                    resumed = self.job.kernel.ResumeThread(self.process.info.thread)
+            if resumed != 1:
                 raise IsolationError("native resume unknown")
             self._resumed = True
             self._resumed_at = time.monotonic()
             if self._resumed_at>=self._verification_deadline:
                 self._fail('process_start_timeout' if self.prepared_startup else 'start_timeout_after_resume')
+                return
+            if self._local_launch is not None and not self._local_launch.admitted():
+                self._fail('local_authorization_expired')
                 return
             self._append("resumed")
 
@@ -505,7 +539,15 @@ class _NativeResources:
         if name == "stdin":
             if not self._stop.is_set() and self._write_offset < len(self._input):
                 with self._lock:
-                    self._completion(name, pipe.issue(self._input[self._write_offset:self._write_offset + 1024]))
+                    if self._local_launch is None:
+                        self._completion(name, pipe.issue(self._input[self._write_offset:self._write_offset + 1024]))
+                    else:
+                        with self._local_launch.effect_scope() as current:
+                            if not current:
+                                self._fail('local_authorization_expired')
+                                return
+                            if not self._stop.is_set():
+                                self._completion(name, pipe.issue(self._input[self._write_offset:self._write_offset + 1024]))
             elif self._stop.is_set() and not pipe.pending:
                 pipe.close()
         elif not pipe.eof:
@@ -616,6 +658,8 @@ class _NativeResources:
                 self._fail("receiver_limit")
             if time.monotonic() >= deadline and not self._stop.is_set():
                 self._fail("timeout")
+            if self._local_launch is not None and not self._local_launch.admitted() and not self._stop.is_set():
+                self._fail('local_authorization_expired')
             if self._stop.is_set() and self._primary is None:
                 self._fail("cancelled")
             if self.job is not None and getattr(self.job, "handle", None) and not self._tree_returned:
