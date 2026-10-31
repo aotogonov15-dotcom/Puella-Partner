@@ -35,6 +35,9 @@ character_session_mode = "legacy"
 character_session_id: str | None = None
 character_voice_kind: str | None = None
 claim_failed = False
+settings_contract = None
+evict_after_generate = False
+strict_handle_sequence = 10
 
 
 def reference_revision(reference: object) -> str:
@@ -45,6 +48,8 @@ def reference_revision(reference: object) -> str:
         raise ValueError("invalid reference")
     path = Path(files[0])
     data = path.read_bytes()
+    if settings_contract is not None:
+        return settings_contract['revision'](data, reference)
     preprocessing = json.dumps(
         reference.get("preprocessing", {}),
         ensure_ascii=False,
@@ -55,11 +60,16 @@ def reference_revision(reference: object) -> str:
 
 
 def acquire_reference(reference: object) -> tuple[str, str, bool]:
+    global strict_handle_sequence
     revision = reference_revision(reference)
     existing = prepared_by_revision.get(revision)
     if existing is not None:
         return existing, revision, True
-    handle = f"{len(prepared_by_revision) + 10:032x}"
+    if settings_contract is None:
+        handle = f"{len(prepared_by_revision) + 10:032x}"
+    else:
+        handle = f"{strict_handle_sequence:032x}"
+        strict_handle_sequence += 1
     prepared_by_revision[revision] = handle
     revision_by_handle[handle] = revision
     return handle, revision, False
@@ -71,6 +81,23 @@ for raw_line in sys.stdin:
     print(f"REQUEST:{raw_line.rstrip()}", file=sys.stderr, flush=True)
     request = json.loads(raw_line)
     request_id = request.get("id")
+
+    # Explicit synthetic fixture only. Legacy Fake behavior remains the default;
+    # this marker is not any kind of real-worker execution grant.
+    if (request.get('type') == 'preload' and settings_contract is None
+            and isinstance(request.get('output_dir'), str)):
+        marker = Path(request['output_dir']).parent/'.irodori-settings-contract-v1.json'
+        if marker.is_file():
+            import runpy
+            settings_contract = runpy.run_path(str(Path(__file__).with_name('irodori_settings_contract.py')))
+            evict_after_generate = json.loads(marker.read_text(encoding='utf-8')).get('evict_after_generate') is True
+    if settings_contract is not None:
+        try:
+            settings_contract['validate'](request)
+        except settings_contract['Refused'] as error:
+            write_response(dict(id=request_id, ok=False,
+                error=dict(code=error.code, message='synthetic Worker field refusal')))
+            continue
 
     if request.get("type") == "shutdown":
         write_response({"id": request_id, "ok": True})
@@ -473,6 +500,9 @@ for raw_line in sys.stdin:
                 "cache_hit": cache_hit,
             }
         )
+        if evict_after_generate:
+            prepared_by_revision.clear()
+            revision_by_handle.clear()
         if text == "__success_runtime_generation_mismatch__":
             response["runtime_generation"] = "2" * 32
     malformed_generation_fields = {

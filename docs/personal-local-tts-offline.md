@@ -105,3 +105,55 @@ Main modelはセッション情報のgpt-6.1-sol、要求effortはVery High（�
 共有7-day Usageは開始53%、最終検証・レビュー後57%。Task単独消費とは断定しない。
 実runtime/source/資産本文、GPU、実Worker、実透かし、実Media device、API、通信は未検証・未実行。
 次段階は対象限定の実機読取/互換性確認と本人の別途承認であり、自動では進めない。
+
+## Worker設定の限定互換修正（2395fe9基準）
+
+対象LocalWorker v4の`_SETTINGS_TYPES`はgenerate.settingsの`max_ref_seconds:null`を拒否する。
+一方、prepare.reference.preprocessingではnullを受け付けるため、従来の緩いFakeでは
+READY後のgenerateだけが失敗する不一致を検出できなかった。
+
+限定したread-only照合では、`prepared_voice_cache.ReferencePreprocessing`がnull/0/負値を
+上限なしへcanonicalizeし、`inference_runtime._load_reference_latent`の切詰めも正値の場合だけ行う。
+したがってnullから0.0への変換はこのfieldに限り同義である。実sourceのimport/実行はしていない。
+
+Personal Localのprepare/generate送信直前に、`irodori_worker_settings.normalize_payload`を共通適用する。
+prepareのreference.preprocessingとgenerateのreference.preprocessing/settingsを揃えてnullを0.0にする。
+prepareへ未対応のsettings fieldは追加しない。VoiceProfile、immutable reference snapshot、Session spec、
+binding比較は元の設定を保持する。Workerが返すrevisionとopaque handleも書換えない。
+Workerのcanonical revisionにはnullと0.0が同じpreprocessingとして含まれる。
+
+受付時とwire直前に未知field、型違反、非有限値、既知mode違反、非正duration_scale/num_candidatesを拒否する。
+boolを数値として扱わず、負のmax_ref_seconds、nullのref_normalize_db、負seed、合法なguidance値は保持する。
+schedulerのモデル依存可否、joint CFGとspeakerの組合せなどは推測で制限しない。
+それらの完全な実行時妥当性をこの静的field検査が保証するとはしない。
+旧Realの固定・単回契約、local以外のNative単回制限、旧Fakeの送信形式、source seal、認可、所有権機構は変更しない。
+
+合成Workerのstrict modeは専用fixture markerでだけ選択し、既存の固定Fake entry/argv/guardを使う。
+本番normalizerをimportせず、観測したWorker field型とcanonical revisionを独立に模す。
+generate null拒否、cache再利用、合成eviction時の同一revision/新handleと新Sessionでの再準備を検証する。
+handle差替えは既存のsource世代を更新するため、受理済み旧sourceの後続Speechは拒否する。
+この既存保護を維持し、cache evictionを同一Sessionで透過的に継続できるとは主張しない。
+これは実モデル/参照音声/透かし/ABI/GPUの検証ではない。実TTS NO-GOを維持する。
+
+最終自己検証`outputs/local-settings-focus-p06`は31 PASS、
+関連回帰`outputs/local-settings-regression-p04`は75 PASS、旧Fake回帰`outputs/local-settings-legacy-p07`は7 PASS。
+各verificationはvalid/違反0、Hostはexit0/物理帰還/Job active 0。
+null/0.0/正値の設定は通常VoiceProfile・Sessionサービスで検証し、GUIの複数Turn・保存・終了は
+Smokeの空設定制約を維持してstrict peerへ接続した。cache強制evict後の新Session再準備も含む。
+起動基盤/ownerを改訂していないため、全repository suiteと大量保持scaleは実施していない。
+上記の過去16673-file TIMEOUT/scale除外を成功扱いにしない。
+
+今回の途中Evidenceも残す。focus-p01のSmoke設定注入は既存契約が拒否、self-p02は一括runの180秒TIMEOUT、
+cache-probe-p03はhandle差替え後の透過継続を期待した試験がFAIL、focus-p05はFakeの固定runtime IDを
+別値と期待した試験がFAILだった。後者はworker/runtimeの組で照合する正しい試験へ修正した。
+TIMEOUT時もHostの物理帰還/Job0を確認したが、完走の証明とは扱わない。
+
+独立Astra High（gpt-6-astra/high指定）は実diff/限定upstream sourceを照合し、blocking 0、Offline GOと判定。
+`outputs/local-settings-astra-p01`の独立fault injectionは11 PASS、verification valid/違反0、
+native帰還6件、Host exit0/物理帰還/Job0。受付後のbool/NaN/未知mode/数値overflow/前処理矛盾、
+nullと0.0の両方向、prepare不正値とWAV責任を確認した。追加修正要求なし。
+
+実Worker往復、実entry/import/ABI、GPU、実WAV/透かし、実資産認可は未検証である。
+実経路の接続自体も別承認を要する。次の実機試験には対象runtime・固定entry・モデル/参照1組・権利記録・
+透かしbackendを明示し、最初は1 Worker/1 Session、preload/claim/prepare各1回、generate最大1回、WAV最大1個、
+通信0の承認範囲と操作期限を先に固定する必要がある。timeout後も既存UNKNOWN/cleanup責任を保持する。

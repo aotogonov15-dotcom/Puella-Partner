@@ -1740,6 +1740,16 @@ class TtsService(QObject):
             reference = None if snapshot is None else snapshot.reference_audio
         return launch.admits_reference(reference, no_ref=getattr(request, 'no_ref', False))
 
+    def _local_settings_valid(self, settings) -> bool:
+        if self._local_worker_launch is None:
+            return True
+        from app.services.irodori_worker_settings import normalize_settings
+        try:
+            normalize_settings(settings)
+            return True
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     def _real_request_matches(self, request: _QueuedRequest, *, consume_order=None) -> bool:
         from app.smoke.tts_real_entry import match_request
         plan=json.loads(self._real_worker_launch.plan_bytes)
@@ -2820,7 +2830,8 @@ class TtsService(QObject):
         """
 
         request_id = request_id or uuid4().hex
-        reference = VoiceReferenceSnapshot.create(reference_audio, settings)
+        settings_valid = self._local_settings_valid(settings)
+        reference = VoiceReferenceSnapshot.create(reference_audio, settings if settings_valid else {})
         request = _QueuedPrepareVoiceRequest(
             request_id=request_id,
             reference=reference,
@@ -2837,6 +2848,9 @@ class TtsService(QObject):
             request,
             character_session_id=character_session_id,
         )
+        if not settings_valid:
+            self._emit_failure(request, 'invalid_settings', '音声生成settingsが不正です。', stage='settings_validation')
+            return request_id
         if self._closing or not self._accepts_new_requests:
             self._emit_failure(
                 request,
@@ -2988,8 +3002,9 @@ class TtsService(QObject):
             if reference_audio is not None
             else None
         )
+        settings_valid = self._local_settings_valid(settings)
         reference_snapshot = (
-            VoiceReferenceSnapshot.create(resolved_reference, settings)
+            VoiceReferenceSnapshot.create(resolved_reference, settings if settings_valid else {})
             if resolved_reference is not None
             else None
         )
@@ -3003,7 +3018,7 @@ class TtsService(QObject):
             no_ref=no_ref,
             output_path=output_path,
             reservation_key=None,
-            settings=dict(settings or {}),
+            settings=dict(settings or {}) if settings_valid else {},
             request_started_at=request_started_at,
             request_sequence=request_sequence,
             is_first_request=request_sequence == 1,
@@ -3018,6 +3033,10 @@ class TtsService(QObject):
             request,
             character_session_id=character_session_id,
         )
+
+        if not settings_valid:
+            self._emit_failure(request, 'invalid_settings', '音声生成settingsが不正です。', stage='settings_validation')
+            return request_id
 
         # Explicit activation origin + missing Product provenance = reject.
         # Context-free direct callers use the legacy generation contract.
@@ -5078,6 +5097,13 @@ class TtsService(QObject):
                 else:
                     payload["reference_audio"] = str(reference.reference_audio)
             timeout_ms = self._generation_timeout_ms
+        if self._local_worker_launch is not None and payload['type'] in {'prepare_voice', 'generate'}:
+            from app.services.irodori_worker_settings import normalize_payload
+            try:
+                payload = normalize_payload(payload)
+            except (TypeError, ValueError, OverflowError):
+                self._complete_active_failure('invalid_settings', '音声生成settingsが不正です。', stage='settings_validation')
+                return
         try:
             encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         except (TypeError, ValueError):
