@@ -38,3 +38,27 @@ def observe_completion(window, runs, outputs, generated):
         physical_return=physical, qt_disposed=product.qt_disposed,
         native_failures=any(run.observe()[0].primary_failure or run.observe()[0].cleanup_errors for run in runs),
         real_tts='NO_GO')  # No aggregate success: settlement is not a successful save.
+
+
+def compose_offline_first_trial(app, paths, launch, *, composition_observer=None):
+    """One synthetic Session/Turn, same persistent owners and FakeMedia."""
+    from app.services.personal_local_trial import is_trial, TEXT
+    if not is_trial(launch) or not launch.admitted() or launch.config.root_path != paths.root:
+        raise ValueError('synthetic first trial not admitted')
+    from app.services.offline_responses import FirstTtsTrialStream
+    if FirstTtsTrialStream.TEXT != TEXT:raise ValueError('fixed trial text mismatch')
+    from app.services.openai_chat_service import OpenAIChatService
+    # Same factory; the old Fake-only public composition remains exact-typed.
+    from app.main import compose_persistent_application
+    from app.services.conversation_store import ConversationStore
+    from app.smoke.paths import SmokePaths, load_catalogue
+    from app.smoke.fakes import FakeMediaPlayer
+    if type(paths) is not SmokePaths:raise ValueError('synthetic paths required')
+    paths.validate()
+    catalogue, voices = load_catalogue(paths)
+    if len(catalogue[0]) != 1:raise ValueError('single trial Character required')
+    return compose_persistent_application(app, catalogue[0][0],
+        persistence_store=ConversationStore(app_root=paths.app), settings_path=paths.settings,
+        character_catalogue=catalogue, voice_profile_loader=voices, legacy_project_root=paths.root,
+        composition_observer=composition_observer, chat_service=OpenAIChatService.offline_fake(first_tts_trial=True),
+        tts_options=launch.tts_options(), audio_options=dict(audio_output=object(), media_player_factory=FakeMediaPlayer))

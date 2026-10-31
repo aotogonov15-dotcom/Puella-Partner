@@ -38,6 +38,7 @@ claim_failed = False
 settings_contract = None
 evict_after_generate = False
 strict_handle_sequence = 10
+trial_policy = None
 
 
 def reference_revision(reference: object) -> str:
@@ -75,12 +76,43 @@ def acquire_reference(reference: object) -> tuple[str, str, bool]:
     return handle, revision, False
 
 
-for raw_line in sys.stdin:
+def worker_lines():
+    # The existing fixed guarded child exercises the new entry's asset/policy
+    # scope. No alternate command, interpreter or real issuer is introduced.
+    from contextlib import ExitStack
+    global trial_policy, settings_contract
+    with ExitStack() as scopes:
+        for raw in sys.stdin:
+            frame = json.loads(raw) if raw.strip() else {}
+            if frame.get('type') == 'preload' and isinstance(frame.get('output_dir'), str) and trial_policy is None:
+                root = Path(frame['output_dir']).parent
+                if (root/'.personal-local-first-trial.json').is_file():
+                    import runpy
+                    settings_contract = runpy.run_path(str(Path(__file__).with_name('irodori_settings_contract.py')))
+                    # Bootstrap already constrains source reads before this import.
+                    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+                    from app.smoke.personal_local_trial_entry import synthetic_scope
+                    trial_policy = scopes.enter_context(synthetic_scope(root))
+            yield raw
+
+
+_worker_lines = worker_lines()
+for raw_line in _worker_lines:
     if not raw_line.strip():
         continue
     print(f"REQUEST:{raw_line.rstrip()}", file=sys.stderr, flush=True)
     request = json.loads(raw_line)
     request_id = request.get("id")
+    if trial_policy is not None and request.get('type') == 'generate':
+        if ('reference' in request or 'reference_revision' in request or 'reference_audio' in request
+                or not isinstance(request.get('prepared_voice_id'), str)):
+            write_response(dict(id=request_id, ok=False, error=dict(code='invalid_request', message='handle-only required')))
+            continue
+        trial_policy.select_output(request['output_path'])
+        if trial_policy.config.fault == 'stale':
+            write_response(dict(id=request_id, ok=False, error=dict(code='stale_handle', message='synthetic stale')))
+            continue
+        if trial_policy.config.fault == 'timeout':time.sleep(12)
 
     # Explicit synthetic fixture only. Legacy Fake behavior remains the default;
     # this marker is not any kind of real-worker execution grant.
@@ -443,6 +475,7 @@ for raw_line in sys.stdin:
         hang_after_shutdown_ack = True
 
     runtime_loaded = True
+    if trial_policy is not None:trial_policy.encode_synthetic()
     output_path = Path(request["output_path"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(b"RIFF-fake-wave")
@@ -515,10 +548,16 @@ for raw_line in sys.stdin:
     malformed_generation = malformed_generation_fields.get(text)
     if malformed_generation is not None:
         response[malformed_generation[0]] = malformed_generation[1]
+    if trial_policy is not None:
+        if trial_policy.config.fault == 'revision':response['reference_revision'] = 'f'*64
+        if trial_policy.config.fault == 'runtime':response['runtime_generation'] = 'f'*32
     if text == "__descendant_after_success__":
         # Fixed stdlib child; the native test guard wraps it before execution.
         import subprocess
         subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"])
     write_response(response)
+
     if text in {"__success_then_exit__", "__descendant_after_success__"}:
         raise SystemExit(0)
+
+_worker_lines.close()

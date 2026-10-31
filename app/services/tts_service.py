@@ -1160,8 +1160,8 @@ class TtsService(QObject):
             from app.smoke.tts_real_entry import RealTtsLaunch
             self._prepared_startup = type(real_worker_launch) is RealTtsLaunch and real_worker_launch.prepared_startup
         if local_worker_launch is not None:
-            from app.services.personal_local_tts import PersonalLocalTtsLaunch
-            self._prepared_startup = type(local_worker_launch) is PersonalLocalTtsLaunch
+            from app.services.personal_local_trial import local_launch_types
+            self._prepared_startup = type(local_worker_launch) in local_launch_types()
         self._real_phase_orders: dict[str, int] = {}
         if native_transport:
             from app.services.tts_native_transport import NativeTtsProcess
@@ -1623,11 +1623,11 @@ class TtsService(QObject):
 
         try:
             if self._local_worker_launch is not None:
-                from app.services.personal_local_tts import PersonalLocalTtsLaunch
+                from app.services.personal_local_trial import local_launch_types
                 recipe = self._local_worker_launch
-                if (type(recipe) is not PersonalLocalTtsLaunch or self._real_worker_launch is not None
+                if (type(recipe) not in local_launch_types() or self._real_worker_launch is not None
                         or self._fake_worker_launch is not None or not recipe.admitted()
-                        or self._output_dir != recipe.config.root/'wav'):
+                        or self._output_dir != Path(recipe.config.root)/'wav'):
                     return False
                 if (self._start_timeout_ms, self._preload_timeout_ms, self._generation_timeout_ms,
                         self._shutdown_timeout_ms) != (10000, recipe.config.operation_timeout_ms,
@@ -1677,6 +1677,11 @@ class TtsService(QObject):
             return False
 
     def _admit_worker_request(self, request: _QueuedRequest) -> bool:
+        from app.services.personal_local_trial import is_trial
+        if is_trial(self._local_worker_launch) and not self._local_worker_launch.request(request, consume=True):
+            self._emit_failure(request, WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE,
+                               stage='worker_admission', reason='first_trial_attempt_denied')
+            return False
         if self._prepared_startup and isinstance(request,_QueuedPreloadRequest):
             context=request.activation_context
             if context is None or context.initialization_deadline is None or not context.initialization_current():
@@ -1722,10 +1727,11 @@ class TtsService(QObject):
         return False
 
     def _local_request_matches(self, request: _QueuedRequest) -> bool:
-        from app.services.personal_local_tts import PersonalLocalTtsLaunch
+        from app.services.personal_local_trial import local_launch_types, is_trial
         launch = self._local_worker_launch
-        if type(launch) is not PersonalLocalTtsLaunch or not self._worker_launch_admitted():
+        if type(launch) not in local_launch_types() or not self._worker_launch_admitted():
             return False
+        if is_trial(launch) and not launch.request(request):return False
         if isinstance(request, _QueuedCharacterClaimRequest):
             return request.character_voice.protocol_payload() == {'kind': 'base'}
         if isinstance(request, _QueuedPreloadRequest):
@@ -1889,14 +1895,18 @@ class TtsService(QObject):
         ):
             return self._preload_request_id or request_id
 
-        request = _QueuedPreloadRequest(
-            request_id=request_id,
-            reference_audio=resolved_reference,
-            character_session_mode=character_session_mode,
-            lifecycle_owner_id=lifecycle_owner_id,
-            work_admission=work_admission,
-            activation_context=activation_context,
-        )
+        from app.services.personal_local_trial import is_trial
+        if not is_trial(self._local_worker_launch):
+            request = _QueuedPreloadRequest(
+                request_id=request_id,
+                reference_audio=resolved_reference,
+                character_session_mode=character_session_mode,
+                lifecycle_owner_id=lifecycle_owner_id,
+                work_admission=work_admission,
+                activation_context=activation_context,
+            )
+        # First-trial consumption belongs to the original internal submission,
+        # not another object reconstructed with the same public request ID.
         self._preload_request_id = request_id
 
         if not self._request_admission_open(request):
@@ -3203,27 +3213,32 @@ class TtsService(QObject):
         record = self.owned_wavs.get(request_id)
         if record is None:
             raise RuntimeError("owned WAV reservation disappeared after reserve")
-        request = _QueuedGenerationRequest(
-            request_id=request.request_id,
-            text=request.text,
-            reference_audio=request.reference_audio,
-            reference_snapshot=request.reference_snapshot,
-            reference_epoch=request.reference_epoch,
-            source_generation=request.source_generation,
-            no_ref=request.no_ref,
-            output_path=output_path,
-            reservation_key=record.reservation_key,
-            settings=request.settings,
-            request_started_at=request.request_started_at,
-            request_sequence=request.request_sequence,
-            is_first_request=request.is_first_request,
-            worker_startup_required=request.worker_startup_required,
-            submission_token=request.submission_token,
-            activation_context=request.activation_context,
-            runtime_generation=request.runtime_generation,
-            character_session_id=request.character_session_id,
-            required_worker_generation=request.required_worker_generation,
-        )
+        from app.services.personal_local_trial import is_trial
+        if is_trial(self._local_worker_launch):
+            request.output_path = output_path
+            request.reservation_key = record.reservation_key
+        else:
+            request = _QueuedGenerationRequest(
+                request_id=request.request_id,
+                text=request.text,
+                reference_audio=request.reference_audio,
+                reference_snapshot=request.reference_snapshot,
+                reference_epoch=request.reference_epoch,
+                source_generation=request.source_generation,
+                no_ref=request.no_ref,
+                output_path=output_path,
+                reservation_key=record.reservation_key,
+                settings=request.settings,
+                request_started_at=request.request_started_at,
+                request_sequence=request.request_sequence,
+                is_first_request=request.is_first_request,
+                worker_startup_required=request.worker_startup_required,
+                submission_token=request.submission_token,
+                activation_context=request.activation_context,
+                runtime_generation=request.runtime_generation,
+                character_session_id=request.character_session_id,
+                required_worker_generation=request.required_worker_generation,
+            )
         self._output_obligations[record.reservation_key] = _OutputObligation(
             reservation_key=record.reservation_key,
             request_id=request.request_id,
@@ -3965,6 +3980,10 @@ class TtsService(QObject):
             self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
             return
         if not self._admit_worker_dispatch():
+            return
+        from app.services.personal_local_trial import is_trial
+        if is_trial(self._local_worker_launch) and not self._local_worker_launch.begin_worker(self._process):
+            self._fail_all(WORKER_ADMISSION_CODE, WORKER_ADMISSION_MESSAGE)
             return
         if not self._tts_root.is_dir():
             self._fail_all(
@@ -5083,6 +5102,10 @@ class TtsService(QObject):
                     )
                     return
                 binding = self._valid_prepared_voice_binding(reference)
+                from app.services.personal_local_trial import is_trial
+                if is_trial(self._local_worker_launch) and binding is None:
+                    self._complete_active_failure('stale_handle', '初回試験のprepared handleが失効しました。')
+                    return
                 if binding is not None:
                     payload.update(
                         {
@@ -5096,6 +5119,9 @@ class TtsService(QObject):
                     payload["reference"] = reference.protocol_payload()
                 else:
                     payload["reference_audio"] = str(reference.reference_audio)
+                if is_trial(self._local_worker_launch):
+                    payload.pop('reference', None)
+                    payload.pop('reference_revision', None)
             timeout_ms = self._generation_timeout_ms
         if self._local_worker_launch is not None and payload['type'] in {'prepare_voice', 'generate'}:
             from app.services.irodori_worker_settings import normalize_payload
@@ -5275,7 +5301,13 @@ class TtsService(QObject):
         if not isinstance(ok, bool):
             self._protocol_failure("TTS workerのresponseにokがありません。")
             return False
+        from app.services.personal_local_trial import is_trial
+        if ok and is_trial(self._local_worker_launch) and not self._local_worker_launch.accept_response(request, response):
+            self._protocol_failure('初回試験のresponse相関が一致しません。')
+            return False
         if not ok:
+            from app.services.personal_local_trial import is_trial
+            if is_trial(self._local_worker_launch):self._local_worker_launch.revoke()
             error = response.get("error")
             if not isinstance(error, dict):
                 self._protocol_failure("TTS workerのerror responseが正しくありません。")

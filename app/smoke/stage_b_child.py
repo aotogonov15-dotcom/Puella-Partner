@@ -33,14 +33,20 @@ def child_paths(root):
     return paths
 
 
-def install_guard(root, read_roots, *, real=False, model_files=(), product_policy=None):
+def install_guard(root, read_roots, *, real=False, model_files=(), product_policy=None, local_trial_policy=None):
     """Python auditの補助境界。native全syscall/TOCTOUの隔離ではない。"""
     from app.smoke.stage_b_diagnostics import GuardRefusal
+    if local_trial_policy is not None:
+        from app.smoke.personal_local_trial_entry import PersonalLocalTrialPolicy
+        if product_policy is not None or not real or type(local_trial_policy) is not PersonalLocalTrialPolicy or not local_trial_policy.authorized():
+            raise GuardRefusal('import', 'import', 'module', source='guard_installation')
     if product_policy is not None:
         from app.smoke.tts_entry_policy import ProductReadPolicy
         if (not real or type(product_policy) is not ProductReadPolicy
                 or not product_policy.authorized()):
             raise GuardRefusal('import', 'import', 'module', source='guard_installation')
+    if local_trial_policy is not None:
+        product_policy = local_trial_policy  # Separate exact-type admission; old source gate above is unchanged.
     if real:
         from app.smoke.stage_b_imports import mask_openai_availability
     windows = os.name == "nt"
@@ -68,11 +74,13 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
         forbidden.update({"torch", "torchaudio", "torchcodec", "transformers", "irodori_tts"})
 
     def denied(name):
-        return any(name == item or name.startswith(item + ".") for item in forbidden)
+        return (any(name == item or name.startswith(item + ".") for item in forbidden)
+                or local_trial_policy is not None and not local_trial_policy.allows_module(name))
 
     class ImportBoundary:
         stage_b_real = real
         def find_spec(self, fullname, path=None, target=None):
+            if local_trial_policy is not None and not local_trial_policy.active:return None
             if denied(fullname):
                 raise GuardRefusal("import", "import", "module", module=fullname, source="meta_path")
             if product_policy is not None and any(product_policy.in_scratch(p) for p in (sys.path if path is None else path) if p):
@@ -96,6 +104,9 @@ def install_guard(root, read_roots, *, real=False, model_files=(), product_polic
         (None, null_reads), (None, null_updates), (None, null_writes))}
 
     def audit(event, args):
+        # Only the synthetic scope is temporary. On return the outer
+        # NativeTestGuard still owns all test effects and final evidence writes.
+        if local_trial_policy is not None and not local_trial_policy.active:return
         if event == "import" and denied(str(args[0])):
             raise GuardRefusal("import", "import", "module", module=args[0], source="audit")
         if event == 'import' and product_policy is not None and args[1] is not None:

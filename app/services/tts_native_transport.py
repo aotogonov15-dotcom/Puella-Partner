@@ -107,6 +107,10 @@ class NativeTtsProcess(QObject):
         if self.resources is not None or not self._admitted(command, Path(self._cwd), env):
             self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
             return
+        from app.services.personal_local_trial import is_trial
+        if is_trial(self._local_launch) and not self._local_launch.claim_native_start(self):
+            self.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
+            return
         self._state = QProcess.ProcessState.Starting
         self.resources = _NativeResources(real_launch=self._real_launch, local_launch=self._local_launch,
                                           prepared_startup=self.prepared_startup)
@@ -129,9 +133,11 @@ class NativeTtsProcess(QObject):
 
     def _admitted(self,command,cwd,environment):
         if self._local_launch is not None:
-            from app.services.personal_local_tts import PersonalLocalTtsLaunch
-            return (self._real_launch is None and type(self._local_launch) is PersonalLocalTtsLaunch
-                    and self._local_launch.matches(command,cwd,environment))
+            from app.services.personal_local_trial import local_launch_types, is_trial
+            return (self._real_launch is None and type(self._local_launch) in local_launch_types()
+                    and self._local_launch.matches(command,cwd,environment)
+                    and (not is_trial(self._local_launch) or self.resources is None
+                         or self.resources.verification_current(self._local_launch)))
         if self._real_launch is None:return _admitted(command,cwd,environment)
         from app.smoke.tts_real_entry import RealTtsLaunch
         return (type(self._real_launch) is RealTtsLaunch and self._real_launch.matches(command,cwd,environment)

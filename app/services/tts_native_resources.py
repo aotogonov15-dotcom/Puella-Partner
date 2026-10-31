@@ -138,8 +138,8 @@ class _NativeResources:
             self._validate = validate
             self._preparation_started_at = time.monotonic()
             if self._local_launch is not None:
-                from app.services.personal_local_tts import PersonalLocalTtsLaunch
-                if (type(self._local_launch) is not PersonalLocalTtsLaunch or self._real_launch is not None
+                from app.services.personal_local_trial import local_launch_types
+                if (type(self._local_launch) not in local_launch_types() or self._real_launch is not None
                         or not self._local_launch.admitted() or timeout != self._local_launch.config.worker_lifetime):
                     raise IsolationError('local native target refused')
                 self._deadline = self._preparation_started_at+timeout
@@ -177,7 +177,7 @@ class _NativeResources:
     def start_delivery_current(self):
         with self._lock:
             source_current=(self._real_launch is None or self._real_launch.admitted()) and (
-                self._local_launch is None or self._local_launch.admitted())
+                self._local_current(require_lease=True))
             return (not self._stop.is_set() and self._resumed
                     and source_current and time.monotonic()<self._verification_deadline)
 
@@ -231,7 +231,10 @@ class _NativeResources:
             if self._stop.is_set() or len(self._input) + len(data) > MAX_BYTES:
                 return -1
             if self._local_launch is not None and not self._local_launch.admitted():return -1
+            from app.services.personal_local_trial import is_trial
+            if is_trial(self._local_launch) and not self.verification_current(self._local_launch):return -1
             if self._real_launch is not None and not self.verification_current(self._real_launch):return -1
+            if is_trial(self._local_launch) and not self._local_launch.accept_frame(data):return -1
             self._input += bytes(data)
         self._retry.set()
         return len(data)
@@ -239,15 +242,23 @@ class _NativeResources:
     def verification_current(self, launch):
         """Live custody witness, not a cached positive admission result."""
         with self._lock:
+            from app.services.personal_local_trial import is_trial
+            owns_launch = self._local_launch is launch if is_trial(launch) else self._real_launch is launch
             return (self._started and self._verification_stack is not None and self._assets_verified
-                    and self._real_launch is launch and self._verified_target==(self.generation,id(launch),launch.plan_bytes)
+                    and owns_launch and self._verified_target==(self.generation,id(launch),launch.plan_bytes)
                     and not self._stop.is_set()
                     and time.monotonic()<self._deadline and (self._resumed or time.monotonic()<self._verification_deadline)
-                    and launch.admitted())
+                    and launch.admitted() and (not is_trial(launch) or launch.lease_current()))
+
+    def _local_current(self, *, require_lease=False):
+        if self._local_launch is None:return True
+        from app.services.personal_local_trial import is_trial
+        if require_lease and is_trial(self._local_launch):return self._local_launch.lease_current()
+        return self._local_launch.admitted()
 
     def _verification_cancelled(self):
         source_current=(self._real_launch is None or self._real_launch.admitted()) and (
-            self._local_launch is None or self._local_launch.admitted())
+            self._local_current(require_lease=self._assets_verified))
         stopped=self._stop.is_set()
         expired=time.monotonic()>=min(self._verification_deadline,getattr(self,'_deadline',float('inf')),self.startup_ready_deadline)
         if self.prepared_startup and source_current and not stopped and expired:
@@ -266,9 +277,11 @@ class _NativeResources:
     def _verification_scope(self):
         # Same creator thread and owner slot; no additional executor/observer.
         if self._local_launch is not None:
-            from app.services.personal_local_tts import PersonalLocalTtsLaunch
-            if type(self._local_launch) is not PersonalLocalTtsLaunch or not self._local_launch.admitted():
+            from app.services.personal_local_trial import local_launch_types, is_trial
+            if type(self._local_launch) not in local_launch_types() or not self._local_launch.admitted():
                 raise IsolationError('local native authority refused')
+            if is_trial(self._local_launch):
+                return self._local_launch.verification_scope(self._verification_cancelled)
             return nullcontext()  # Fixed guarded Fake has no real assets to retain.
         if self._real_launch is None:return nullcontext()
         from app.smoke.tts_real_entry import RealTtsLaunch
@@ -474,7 +487,7 @@ class _NativeResources:
             if self._resumed_at>=self._verification_deadline:
                 self._fail('process_start_timeout' if self.prepared_startup else 'start_timeout_after_resume')
                 return
-            if self._local_launch is not None and not self._local_launch.admitted():
+            if not self._local_current(require_lease=True):
                 self._fail('local_authorization_expired')
                 return
             self._append("resumed")
@@ -543,7 +556,8 @@ class _NativeResources:
                         self._completion(name, pipe.issue(self._input[self._write_offset:self._write_offset + 1024]))
                     else:
                         with self._local_launch.effect_scope() as current:
-                            if not current:
+                            from app.services.personal_local_trial import is_trial
+                            if not current or is_trial(self._local_launch) and not self.verification_current(self._local_launch):
                                 self._fail('local_authorization_expired')
                                 return
                             if not self._stop.is_set():
@@ -644,6 +658,9 @@ class _NativeResources:
                 self._assets_verified=True
                 if self._real_launch is not None:
                     self._verified_target=(self.generation,id(self._real_launch),self._real_launch.plan_bytes)
+                from app.services.personal_local_trial import is_trial
+                if is_trial(self._local_launch):
+                    self._verified_target=(self.generation,id(self._local_launch),self._local_launch.plan_bytes)
             if self.prepared_startup:self._continue_prepared(recheck)
             self._start_native()
         except Exception as error:
@@ -658,7 +675,7 @@ class _NativeResources:
                 self._fail("receiver_limit")
             if time.monotonic() >= deadline and not self._stop.is_set():
                 self._fail("timeout")
-            if self._local_launch is not None and not self._local_launch.admitted() and not self._stop.is_set():
+            if not self._local_current(require_lease=self._assets_verified) and not self._stop.is_set():
                 self._fail('local_authorization_expired')
             if self._stop.is_set() and self._primary is None:
                 self._fail("cancelled")

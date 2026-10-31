@@ -233,6 +233,10 @@ class CharacterSessionManager(QObject):
             raise CharacterSessionInitializationError(
                 "text-only activation does not require a character session"
             )
+        from app.services.personal_local_trial import is_trial
+        trial = getattr(self._tts_service, '_local_worker_launch', None)
+        if is_trial(trial) and not trial.reserve_session(activation):
+            raise CharacterSessionInitializationError('first trial Session attempt already consumed or denied')
         spec = CharacterSessionSpec.create(
             character_id=activation.character_id,
             voice_profile_id=resolved_voice.voice_profile_id,
@@ -241,6 +245,7 @@ class CharacterSessionManager(QObject):
             character_lora=activation.character_lora,
         )
         session = CharacterSession(spec)
+        if is_trial(trial):trial.bind_session(session.character_session_id)
         self._sessions[session.character_session_id] = session
         gate = self._product_speech_start_gate
         if gate is not None:

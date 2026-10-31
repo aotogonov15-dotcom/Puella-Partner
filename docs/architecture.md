@@ -23,6 +23,9 @@ Offline/Fake範囲に限定して追加する。新経路だけで複数生成�
 既存Session/保存/WAV/debug・Job・AppClose ownerを維持する。旧Real/source seal/bounded-v5は変更しない。
 全第三者pin/PE/限定import探索を省く保証差分を明示し、実runtime/実資産/実TTSはNO-GOを維持する。
 
+[Personal Local初回試験・承認A](personal-local-first-trial-offline.md)は別exact型の単回予算、
+合成資産lease、handle-only生成、既存ownerの終了責任をOfflineで接続する。実issuer/entryは閉鎖する。
+
 [通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
 AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを
 同じfactoryの終了責任成立後・送信開始前に結合する。旧OpenAI serviceの環境変数からのSDK生成を

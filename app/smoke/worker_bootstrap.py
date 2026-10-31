@@ -9,6 +9,11 @@ import sys
 def main():
     mode, root = sys.argv[1:3]
     root = Path(root)
+    if mode == '--personal-local-first-trial':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from app.smoke.personal_local_trial_entry import main as trial_main
+        trial_main(*sys.argv[1:])
+        return
     if mode == "--reviewed-real":
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         from app.smoke.tts_real_entry import main as real_main
