@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
+from threading import get_ident
 from typing import Callable
 
 import pytest
@@ -14,6 +15,7 @@ from PySide6.QtCore import (
     QEventLoop,
     QObject,
     QProcess,
+    QThread,
     QTimer,
     QUrl,
     Signal,
@@ -21,6 +23,7 @@ from PySide6.QtCore import (
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from app.main_window import MainWindow
 from app.models.character_activation import CharacterActivationPlan
@@ -152,6 +155,94 @@ class RecordingApplication(QObject):
 
     def quit(self) -> None:
         self.quit_calls += 1
+
+
+class ActiveTtsCloseApplication(RecordingApplication):
+    """Only the active-TTS fixture's Qt roots; AppClose still owns shutdown.
+
+    A simulated quit leaves the real QApplication running. Its native parent
+    therefore pins this Python graph across body failures and cyclic GC until
+    the existing physical barrier permits GUI-thread disposal.
+    """
+    def __init__(self, gui):
+        if QThread.currentThread() != gui.thread():
+            raise RuntimeError('fixture construction requires GUI thread')
+        super().__init__()
+        self.setParent(gui)
+        self.gui, self.gui_ident = gui, get_ident()
+        self.roots = ()
+        self.window = self.player = self.tts = self.coordinator = None
+        self.qt_disposed = self.body_finished = self.disposal_queued = False
+        self.disposal_error = None
+        self._deletion_started = []
+
+    def quit(self):
+        self._require_gui()
+        super().quit()
+        self.schedule_disposal()
+
+    def finish_body(self):
+        self._require_gui()
+        if self.qt_disposed:
+            return
+        self.body_finished = True
+        self.coordinator.request_close()  # same owner, never bypass UNKNOWN
+        self.schedule_disposal()
+
+    def schedule_disposal(self, delay_ms=0):
+        self._require_gui()
+        if (self.qt_disposed or self.disposal_queued or not isValid(self.gui)
+                or QCoreApplication.closingDown()):
+            return
+        self.disposal_queued = True
+        def dispatch(owned=self):
+            owned.disposal_queued = False
+            try:
+                complete = owned.dispose_roots()
+            except Exception as error:
+                owned.disposal_error = type(error).__name__
+                complete = False
+            if not complete and owned.body_finished and owned.quit_calls == 1:
+                owned.schedule_disposal(50)  # exact Qt duty, never restart work
+        QTimer.singleShot(delay_ms, self.gui, dispatch)
+
+    def _require_gui(self):
+        if get_ident() != self.gui_ident:
+            raise RuntimeError('fixture Qt disposal requires GUI thread')
+
+    def dispose_roots(self):
+        self._require_gui()
+        if self.qt_disposed:
+            return True
+        if (not self.body_finished or not isValid(self.gui)
+                or QCoreApplication.closingDown()):
+            return False
+        close = self.coordinator
+        if not self._deletion_started:
+            if (self.quit_calls != 1 or close.state is not AppCloseState.QUIT_REQUESTED
+                    or close._progress_in_flight or not close._final_ready()):
+                return False
+        # Once deletion begins, shutdown admission is closed and physical
+        # return is settled. Preserve the exact targets through return loss.
+        from app.product_composition import ProductComposition
+        for root in self.roots:
+            started = any(owned is root for owned in self._deletion_started)
+            if not isValid(root) and not started:
+                self.disposal_error = 'unobserved_native_loss'
+                return False
+            if not started:
+                self._deletion_started.append(root)
+            try:
+                ProductComposition._delete(root)  # TTS also rechecks its barrier
+            except Exception as error:
+                self.disposal_error = type(error).__name__
+            if isValid(root):
+                return False  # delete requested is not physical disposal
+        self.qt_disposed = True
+        self.roots = ()
+        self._deletion_started.clear()
+        self.window = self.player = self.tts = self.coordinator = None
+        return True
 
 
 class DeferredDeleteMediaPlayer(QObject):
@@ -1419,10 +1510,8 @@ def test_real_player_release_and_qobject_destruction_delay_global_quit(
     assert not coordinator._progress_in_flight
 
 
-def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
+def make_active_tts_close_graph(qapp, tmp_path):
+    app = ActiveTtsCloseApplication(qapp)
     reference = tmp_path / "reference.wav"
     reference.write_bytes(b"fake reference")
     tts = TtsService(
@@ -1431,14 +1520,17 @@ def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
         generation_timeout_ms=5_000,
         start_timeout_ms=5_000,
         shutdown_timeout_ms=1_000,
+        parent=app,
     )
-    player = AudioPlayer(audio_output=QObject())  # type: ignore[arg-type]
-    window = MainWindow(tts_service=tts, audio_player=player)
+    output = QObject(app)
+    player = AudioPlayer(audio_output=output, parent=app)  # type: ignore[arg-type]
+    output.setParent(player)
+    window = MainWindow(tts_service=tts, audio_player=player,
+                        portrait_path=tmp_path/'synthetic-missing.png')
     queue = window.audio_playback_queue
     pipeline = window.speech_pipeline
     assert queue is not None
     assert pipeline is not None
-    app = RecordingApplication()
     coordinator = AppCloseCoordinator(
         app,  # type: ignore[arg-type]
         window,
@@ -1448,26 +1540,33 @@ def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
         tts_service=tts,
         parent=app,
     )
+    app.window, app.player, app.tts, app.coordinator = window, player, tts, coordinator
+    app.roots = (window, player, tts, app)
+    return app
+
+
+def test_real_qprocess_active_tts_shutdown_reaches_global_barrier(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    app = make_active_tts_close_graph(qapp, tmp_path)
+    tts, coordinator = app.tts, app.coordinator
     stderr: list[str] = []
     tts.stderr_received.connect(stderr.append)
-
-    tts.generate(
-        "__slow__",
-        reference,
-        request_id="active-close",
-    )
-    wait_until(lambda: '"id": "active-close"' in "".join(stderr))
-
-    coordinator.request_close()
-
-    assert app.quit_calls == 0
-    wait_until(lambda: app.quit_calls == 1)
-
-    assert coordinator.state is AppCloseState.QUIT_REQUESTED
-    assert tts.is_quiescent()
-    assert tts.owned_wav_registry_closed
-    coordinator.on_about_to_quit()
-    assert not coordinator.unexpected_about_to_quit
+    try:
+        tts.generate("__slow__", tmp_path/'reference.wav', request_id="active-close")
+        wait_until(lambda: '"id": "active-close"' in "".join(stderr))
+        coordinator.request_close()
+        assert app.quit_calls == 0
+        wait_until(lambda: app.quit_calls == 1)
+        assert coordinator.state is AppCloseState.QUIT_REQUESTED
+        assert tts.is_quiescent()
+        assert tts.owned_wav_registry_closed
+        coordinator.on_about_to_quit()
+        assert not coordinator.unexpected_about_to_quit
+    finally:
+        app.finish_body()
+        wait_until(lambda: app.qt_disposed)
 
 
 def test_draining_observes_character_session_admission_gate_closed(

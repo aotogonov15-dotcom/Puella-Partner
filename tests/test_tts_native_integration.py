@@ -7,6 +7,7 @@ import sys
 import threading
 from pathlib import Path
 import pytest
+from shiboken6 import isValid
 from app.services.tts_native_resources import _NativeResources
 from app.smoke.paths import IsolationError
 from app.smoke.stage_b_process import _DiagnosticProcess
@@ -177,7 +178,10 @@ def test_native_appclose_reuses_existing_global_barrier(qapp,tmp_path,monkeypatc
              None if run is None else (run._primary,run._resumed,run.observe()[0],type(service._process.poll_error).__name__))) from None
     finally:
         for service in services:
-            service.shutdown();wait_until(qapp,service.is_quiescent,timeout=12)
+            if isValid(service):
+                service.shutdown();wait_until(qapp,service.is_quiescent,timeout=12)
+            else:
+                assert service._process.resources.observe()[0].complete
 
 
 def test_native_generate_limit_is_not_refunded(qapp,service_factory,reference_audio):
