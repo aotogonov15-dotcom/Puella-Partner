@@ -1,5 +1,8 @@
 # Personal Local — 本人明示確認・固定namespace / Offline
 
+後続の[Windows OS読取境界](personal-local-windows-offline.md)は実backendの読取構造と合成検証を追加する。
+以下の初回実装記録・Evidenceは維持し、本番承認・鍵・provisionを開放しない。
+
 基準cceec2d。合成本人承認から既存永続予約・Fake Launchまでの接続だけを追加する。
 本番issuer、本人承認、鍵読取、namespace provisionはCLOSED。実認可未発行、旧source CLOSED、
 RealTTS NO-GOを維持する。将来の実行commitは今回の実装・レビュー後に別途固定し、基準SHAを流用しない。

@@ -34,6 +34,9 @@ root外予約へ再利用し、別process/rootからの二重発行を拒否す�
 [本人明示確認・固定namespace](personal-local-consent-offline.md)は同じ永続予約へ合成commit/SID・
 不変表示対象・一時challengeを結ぶ。合成known-folder/private directoryだけを使い、本番の本人承認・鍵・
 namespace provisionはCLOSED。実OSの本人在席、owner/DACL、実Worker成功の証明にはしない。
+[Windows OS読取境界](personal-local-windows-offline.md)はtoken SID/Known Folderとhandle-based owner/ACL/identityを
+観測する実backendを追加し、合成backendでconsentへ接続する。実backendの結果から合成発行へ入る経路は閉じ、
+本番issuer/鍵/provisionもCLOSED。実OSの効力確認、実TTS成功、連続GUIの安定性は未実証。
 
 [通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
 AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを

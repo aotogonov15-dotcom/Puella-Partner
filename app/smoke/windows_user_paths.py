@@ -36,3 +36,37 @@ def windows_user_directories():
     if home == local or home.is_relative_to(local):
         raise IsolationError("inconsistent Windows protected user directories")
     return Path(home), Path(local)
+
+
+def windows_local_appdata():
+    """Known Folder API, current OS account; no creation or env fallback.
+
+    Separate opt-in read boundary. Existing launcher CSIDL behavior is unchanged.
+    """
+    if os.name != 'nt':raise IsolationError('Windows known folder required')
+    import ctypes as c
+    from ctypes import wintypes as w
+    from uuid import UUID
+    from app.services.fresh_private_directory import _hold_unknown
+    class Guid(c.Structure):
+        _fields_=[('a',w.DWORD),('b',w.WORD),('d',w.WORD),('e',w.BYTE*8)]
+    folder=Guid.from_buffer_copy(UUID('f1b32785-6fba-4fcf-9d55-7b8e7f157091').bytes_le)
+    shell=c.WinDLL('shell32.dll',use_last_error=True,winmode=0x800)
+    ole=c.WinDLL('ole32.dll',use_last_error=True,winmode=0x800)
+    query=shell.SHGetKnownFolderPath
+    query.argtypes=[c.POINTER(Guid),w.DWORD,w.HANDLE,c.POINTER(w.LPWSTR)]
+    query.restype=c.c_long
+    ole.CoTaskMemFree.argtypes=[w.LPVOID];ole.CoTaskMemFree.restype=None
+    pointer=w.LPWSTR();returned=False
+    try:
+        try:
+            code=query(c.byref(folder),0x4000,None,c.byref(pointer))  # DONT_VERIFY, never CREATE.
+            returned=True
+        except BaseException:_hold_unknown()  # Keep exact output buffer/frame.
+        if code!=0 or not pointer:raise IsolationError('Windows known folder unavailable')
+        value=pointer.value
+    finally:
+        if returned and pointer:
+            try:ole.CoTaskMemFree(pointer)
+            except BaseException:_hold_unknown()  # No second release.
+    return normalized_absolute(value)

@@ -1,7 +1,7 @@
 """Personal Local consent/namespace rehearsal. All production entrances CLOSED.
 
-OS-account identification is not proof against hostile same-SID code. No keys,
-native identity observations, console input, real directories or real grants.
+OS-account identification is not proof against hostile same-SID code. Native
+read-only observations are separate from fixture consent. No keys or real grants.
 """
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -71,8 +71,18 @@ class SyntheticConsentEnvironment:
                 or privacy.sid!=sid):raise ValueError('guarded synthetic observations required')
         result=object.__new__(cls);result._lock=threading.RLock()
         result._state=_TrialState(local=local,privacy=privacy,sid=sid,commit=commit,clock=clock,
-            interactive=True,decision='approve',unknown=False,security={},displays=[],after_display=None)
+            interactive=True,decision='approve',unknown=False,security={},displays=[],after_display=None,
+            windows=None,windows_binding=None)
         return _register(result)
+
+    @classmethod
+    def from_windows_fixture(cls,observer,privacy,*,commit,clock=time.monotonic):
+        from app.services.personal_local_windows import require_fixture
+        observer=require_fixture(observer)  # Reject native before any OS read.
+        sid,local,binding=observer.snapshot()
+        result=cls.fixture(local,privacy,commit=commit,sid=sid,clock=clock)
+        result._state.update(windows=observer,windows_binding=binding)
+        return result
 
     def change(self,**values):
         if set(values)-{'sid','commit','interactive','decision','unknown','after_display'}:
@@ -86,9 +96,15 @@ class SyntheticConsentEnvironment:
     def observe(self):
         if not _registered(self,SyntheticConsentEnvironment) or self._state['unknown']:
             raise ValueError('synthetic observation UNKNOWN')
+        if self._state['windows'] is not None:
+            sid,local,binding=self._state['windows'].snapshot()
+            if (sid!=self._state['sid'] or local!=self._state['local']
+                    or binding!=self._state['windows_binding']):
+                self._state['unknown']=True
+                raise ValueError('OS observation does not match consent')
         return self._state['commit'],self._state['sid']
 
-    def security(self,path,*,directory):
+    def security(self,path,*,directory,allow_missing=False):
         """Model owner/DACL/ancestor-reparse; do not claim native ACL efficacy."""
         self.observe();path=Path(path)
         for ancestor in (*path.parents,path):
@@ -103,6 +119,8 @@ class SyntheticConsentEnvironment:
         dacl=fact.get('dacl',f'{prefix}(A;{flags};FA;;;{sid})(A;{flags};FA;;;SY)')
         from app.services.emergency_files import check_private_dacl
         check_private_dacl(sid,dacl,directory=directory)
+        if self._state['windows'] is not None:
+            self._state['windows'].check(path,directory=directory,allow_missing=allow_missing)
 
 
 class ConsentNamespace:
@@ -234,6 +252,7 @@ class ConsentSubject:
     namespace_path: str
     namespace_identity: tuple
     namespace_id: str
+    windows_binding: bytes|None=None
 
     @classmethod
     def capture_fixture(cls,config,spec,namespace,*,approved_commit,approval_id):
@@ -247,20 +266,23 @@ class ConsentSubject:
                 raise ValueError('reviewed commit mismatch')
             if type(approval_id) is not str or re.fullmatch('[0-9a-f]{32}',approval_id) is None:
                 raise ValueError('stable approval identity required')
+            _require_windows_disjoint(config,namespace)
             return cls(approved_commit,env.observe()[1],approval_id,config.to_bytes(),canonical(spec_wire(spec)),
-                str(namespace.path),tuple(identity(namespace.path)),namespace._state['namespace_id'])
+                str(namespace.path),tuple(identity(namespace.path)),namespace._state['namespace_id'],env._state['windows_binding'])
 
     def to_bytes(self):
-        return canonical(dict(kind=KIND,commit=self.approved_commit,sid=self.sid,approval_id=self.approval_id,
+        value=dict(kind=KIND,commit=self.approved_commit,sid=self.sid,approval_id=self.approval_id,
             config=json.loads(self.config_bytes),spec=json.loads(self.spec_bytes),namespace=self.namespace_path,
-            namespace_identity=self.namespace_identity,namespace_id=self.namespace_id))
+            namespace_identity=self.namespace_identity,namespace_id=self.namespace_id)
+        if self.windows_binding is not None:value['windows']=json.loads(self.windows_binding)
+        return canonical(value)
 
     @property
     def digest(self):return hashlib.sha256(self.to_bytes()).hexdigest()
 
     def fields(self):
         return (self.approved_commit,self.sid,self.approval_id,self.config_bytes,self.spec_bytes,
-                self.namespace_path,self.namespace_identity,self.namespace_id)
+                self.namespace_path,self.namespace_identity,self.namespace_id,self.windows_binding)
 
 
 class ConsentSession:
@@ -308,6 +330,12 @@ class ConsentSession:
             return _register(receipt)
 
 
+def _require_windows_disjoint(config,namespace):
+    if namespace._state['environment']._state['windows'] is not None and (config.root_path==namespace.path
+            or config.root_path.is_relative_to(namespace.path) or namespace.path.is_relative_to(config.root_path)):
+        raise ValueError('trial and Windows namespace must be separate')
+
+
 def _validate_subject(subject,raw,namespace):
     from app.services.personal_local_authority import parse_spec
     from app.services.personal_local_trial import PersonalLocalRealTrialConfig
@@ -318,11 +346,13 @@ def _validate_subject(subject,raw,namespace):
             or type(subject.config_bytes) is not bytes or type(subject.spec_bytes) is not bytes):
         raise ValueError('exact consent subject fields required')
     if (subject.to_bytes()!=raw or env.observe()!=(subject.approved_commit,subject.sid)
+            or subject.windows_binding!=env._state['windows_binding']
             or str(namespace.path)!=subject.namespace_path or tuple(identity(namespace.path))!=subject.namespace_identity
             or namespace._state['namespace_id']!=subject.namespace_id or not namespace.observation_current()):
         raise ValueError('consent subject changed or UNKNOWN')
     config=PersonalLocalRealTrialConfig.from_bytes(subject.config_bytes)
     parse_spec(json.loads(subject.spec_bytes)).validate_for(config,env._state['clock']())
+    _require_windows_disjoint(config,namespace)  # Public subject construction must use the same policy.
 
 
 class ConsentReceipt:
@@ -354,7 +384,7 @@ class ConsentReceipt:
                 state['revoked']=True
                 return False
 
-    def check_reservation_security(self):
+    def check_reservation_security(self,*,creating=False):
         if not _registered(self,ConsentReceipt):raise ValueError('registered fixture consent required')
         with self._lock:
             try:
@@ -363,8 +393,8 @@ class ConsentReceipt:
                 directory=ns.path/'consumption'/self._state['subject'].approval_id
                 # Future path facts are checked before creation too. Real
                 # native ACL observations remain behind the CLOSED provider.
-                env.security(directory,directory=True)
-                env.security(directory/'source-reservation.json',directory=False)
+                env.security(directory,directory=True,allow_missing=creating)
+                env.security(directory/'source-reservation.json',directory=False,allow_missing=creating)
             except Exception:
                 self._state['revoked']=True
                 raise

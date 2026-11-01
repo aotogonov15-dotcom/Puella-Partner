@@ -155,7 +155,7 @@ class SyntheticApprovalSource:
                 # Irreversible intent precedes fallible publication/COMMIT.
                 # Existing registry detects an orphan even after SQL rollback.
                 consent=state['consent']
-                if consent is not None:consent.check_reservation_security()
+                if consent is not None:consent.check_reservation_security(creating=True)
                 with authority._new_base(directory):
                     RequestBudget._publish(directory / 'source-reservation.json', state['binding'])
                     if consent is not None:consent.check_reservation_security()
