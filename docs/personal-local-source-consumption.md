@@ -1,5 +1,8 @@
 # Personal Local — 承認sourceの永続単回消費 / Offline
 
+後続の合成本人確認と固定namespaceの接続は[consent Offline契約](personal-local-consent-offline.md)を参照。
+本書の既存予約方式・過去Evidenceは維持する。本番source/鍵/provisionは引き続きCLOSED。
+
 基準963b84f。合成sourceだけを対象とする。実issuer CLOSED、実認可未発行、source CLOSED、
 RealTTS NO-GOを維持する。実承認sourceの提供・実資産・OS制御・承認Cは含まない。
 2026-10-17版の独立した開発方針原文は未確認。実在AGENTS、architectureと本人Taskを適用した。

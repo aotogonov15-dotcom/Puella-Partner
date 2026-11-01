@@ -33,11 +33,13 @@ def _bytes(value):
     return RequestBudget._bytes(value)
 
 
-def _binding(approval_id, config, spec):
+def _binding(approval_id, config, spec,authority=_SourceAuthority,consent_digest=None):
     from dataclasses import asdict
-    return dict(kind=_SourceAuthority.kind, approval_id=approval_id, trial_id=config.trial_id,
+    result=dict(kind=authority.kind, approval_id=approval_id, trial_id=config.trial_id,
                 config_sha256=hashlib.sha256(config.to_bytes()).hexdigest(),
                 spec_sha256=hashlib.sha256(_bytes(asdict(spec))).hexdigest())
+    if consent_digest is not None:result['consent_sha256']=consent_digest
+    return result
 
 
 def _registered(source):
@@ -65,7 +67,7 @@ def _anchor_current(root,expected):
             and marker.stat().st_size<=4096 and marker.read_bytes()==expected[0])
 
 
-def _records(connection):
+def _records(connection,authority=_SourceAuthority):
     """Same registry lock/schema/identity, plus exact source-specific artifacts.
 
     Directory without row (crash/UNKNOWN), row without directory/record, pending,
@@ -76,13 +78,15 @@ def _records(connection):
         raise ValueError('source reservation capacity exhausted')
     for approval_id, root, raw in rows:
         record = json.loads(raw)
-        if (set(record) != {'kind','approval_id','trial_id','config_sha256','spec_sha256'}
-                or record['kind'] != _SourceAuthority.kind or record['approval_id'] != approval_id
+        fields={'kind','approval_id','trial_id','config_sha256','spec_sha256'}
+        if authority is not _SourceAuthority:fields.add('consent_sha256')
+        if (set(record) != fields
+                or record['kind'] != authority.kind or record['approval_id'] != approval_id
                 or any(type(record[k]) is not str or re.fullmatch('[0-9a-f]{64}', record[k]) is None
-                       for k in ('config_sha256','spec_sha256'))
+                       for k in ('config_sha256','spec_sha256',*(['consent_sha256'] if 'consent_sha256' in fields else [])))
                 or _bytes(record).decode() != raw):
             raise ValueError('source reservation mismatch')
-        directory = _SourceAuthority._root() / approval_id
+        directory = authority._root() / approval_id
         check_path(directory)
         if {p.name for p in directory.iterdir()} != {'source-reservation.json'}:
             raise ValueError('source reservation UNKNOWN')
@@ -104,50 +108,63 @@ class SyntheticApprovalSource:
         _SourceAuthority.provision_new()
 
     @classmethod
-    def approve(cls, config, spec, *, approval_id):
+    def approve(cls, config, spec, *, approval_id,consent=None):
         # The existing exact fixed-Fake validation runs BEFORE any ledger I/O.
         from app.services.personal_local_authority import validate_synthetic
         validate_synthetic(config, spec)
         if type(approval_id) is not str or re.fullmatch('[0-9a-f]{32}', approval_id) is None:
             raise ValueError('stable source approval identity required')
-        _SourceAuthority._base()  # No implicit initialization after loss/damage.
-        result = object.__new__(cls)
-        result._lock = threading.RLock()
-        result._state = _TrialState(binding=_binding(approval_id,config,spec),
-            root=config.root, ledger=str(_SourceAuthority._root()), anchor=_anchor(_SourceAuthority._root()),
-            revoked=False, reserved=False)
-        with _ISSUED_LOCK:
-            _ISSUED[result] = weakref.ref(result._state)
-        return result
+        authority=_SourceAuthority;digest=None;lock=threading.RLock()
+        if consent is not None:
+            from app.services.personal_local_consent import ConsentReceipt,_registered as registered
+            if not registered(consent,ConsentReceipt):raise ValueError('registered fixture consent required')
+            lock=consent._lock
+        with lock:
+            if consent is not None:
+                consent._state['namespace'].validate()
+                authority=consent._state['namespace']._authority
+                digest=consent._state['digest']
+            authority._base()  # No implicit initialization after loss/damage.
+            result = object.__new__(cls)
+            result._lock = lock
+            result._state = _TrialState(binding=_binding(approval_id,config,spec,authority,digest),
+                root=config.root, ledger=str(authority._root()), anchor=_anchor(authority._root()),
+                authority=authority,consent=consent,revoked=False,reserved=False)
+            if consent is not None:consent.bind_source(result,config,spec,approval_id)
+            with _ISSUED_LOCK:_ISSUED[result] = weakref.ref(result._state)
+            return result
 
     def reserve(self, config, spec):
         if type(self) is not SyntheticApprovalSource or not _registered(self):
             raise ValueError('registered synthetic source required')
         with self._lock:
             state = self._state
-            if (state['revoked'] or state['reserved'] or state['binding'] != _binding(state['binding']['approval_id'],config,spec)
-                    or state['root'] != config.root or state['ledger'] != str(_SourceAuthority._root())):
+            authority=state['authority']
+            if (not self.valid_for(config,spec)):
                 state['revoked'] = True
                 raise ValueError('source approval already consumed or mismatched')
             # In-process UNKNOWN is terminal even if storage was inaccessible.
             state['revoked'] = True
-            with _SourceAuthority.registry() as connection:
-                rows = _records(connection)
+            with authority.registry() as connection:
+                rows = _records(connection,authority)
                 approval_id = state['binding']['approval_id']
                 if len(rows) >= 256 or any(row[0] == approval_id or row[1] == config.root
                         or json.loads(row[2])['trial_id'] == config.trial_id for row in rows):
                     raise ValueError('source approval already consumed')
-                directory = _SourceAuthority._root() / approval_id
+                directory = authority._root() / approval_id
                 # Irreversible intent precedes fallible publication/COMMIT.
                 # Existing registry detects an orphan even after SQL rollback.
-                directory.mkdir()
-                RequestBudget._publish(directory / 'source-reservation.json', state['binding'])
-                connection.execute('INSERT INTO trials VALUES (?,?,?)',
-                    (approval_id,config.root,_bytes(state['binding']).decode()))
-                connection.commit()
-                _SourceAuthority._base()
-                if (approval_id,config.root,_bytes(state['binding']).decode()) not in _records(connection):
-                    raise ValueError('source reservation commit UNKNOWN')
+                consent=state['consent']
+                if consent is not None:consent.check_reservation_security()
+                with authority._new_base(directory):
+                    RequestBudget._publish(directory / 'source-reservation.json', state['binding'])
+                    if consent is not None:consent.check_reservation_security()
+                    connection.execute('INSERT INTO trials VALUES (?,?,?)',
+                        (approval_id,config.root,_bytes(state['binding']).decode()))
+                    connection.commit()
+                    authority._base()
+                    if (approval_id,config.root,_bytes(state['binding']).decode()) not in _records(connection,authority):
+                        raise ValueError('source reservation commit UNKNOWN')
             state['reserved'], state['revoked'] = True, False
 
     def valid_for(self, config, spec):
@@ -155,9 +172,12 @@ class SyntheticApprovalSource:
             return False
         with self._lock:
             state = self._state
+            consent=state['consent'];authority=state['authority']
             return (not state['revoked'] and not state['reserved']
-                    and state['root'] == config.root and state['ledger'] == str(_SourceAuthority._root())
-                    and state['binding'] == _binding(state['binding']['approval_id'],config,spec))
+                    and (consent is None or consent.current(self))
+                    and state['root'] == config.root and state['ledger'] == str(authority._root())
+                    and state['binding'] == _binding(state['binding']['approval_id'],config,spec,authority,
+                        None if consent is None else consent._state['digest']))
 
     def current(self):
         if type(self) is not SyntheticApprovalSource or not _registered(self):
@@ -167,7 +187,9 @@ class SyntheticApprovalSource:
             if state['revoked'] or not state['reserved']:
                 return False
             try:
-                root=_SourceAuthority._root()
+                authority=state['authority'];consent=state['consent']
+                if consent is not None and not consent.current(self):raise ValueError('consent expired or UNKNOWN')
+                root=authority._root()
                 if state['ledger'] != str(root):
                     raise ValueError('source location changed')
                 if not _anchor_current(root,state['anchor']):
@@ -188,7 +210,7 @@ class SyntheticApprovalSource:
                 check_path(path)
                 if path.stat().st_size > 4096 or path.read_bytes() != _bytes(state['binding']):
                     raise ValueError('source reservation changed')
-                if _SourceAuthority._root()!=root:
+                if authority._root()!=root:
                     raise ValueError('source location changed')
                 return True
             except Exception:

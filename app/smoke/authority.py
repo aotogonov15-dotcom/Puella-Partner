@@ -37,6 +37,16 @@ class OfflineAuthority:
     def _root(cls):
         return AUTHORITY_ROOT
 
+    @classmethod
+    def _base_extra(cls):
+        return {}
+
+    @classmethod
+    @contextmanager
+    def _new_base(cls, base):
+        base.mkdir()
+        yield
+
     def _create_directory(self):
         self.directory.mkdir()
 
@@ -55,19 +65,19 @@ class OfflineAuthority:
         if _canonical_directory(base) != base or base.exists() or not base.parent.is_dir():
             raise IsolationError("new canonical offline authority directory required")
         parent = identity(base.parent)
-        base.mkdir()
-        if identity(base.parent) != parent:
-            raise IsolationError("authority parent changed")
-        database = base / "registry.sqlite3"
-        with database.open("xb"):
-            pass
-        with closing(sqlite3.connect(database)) as connection:
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("CREATE TABLE trials (trial_id TEXT PRIMARY KEY, root TEXT UNIQUE NOT NULL, preparation TEXT NOT NULL)")
-            connection.commit()
-        RequestBudget._publish(base / "authority.json", dict(kind=cls._base_kind, real_api_authorized=False,
-            path=str(base), parent_identity=parent, identity=identity(base), registry_identity=identity(database)))
-        cls._base()
+        with cls._new_base(base):
+            if identity(base.parent) != parent:
+                raise IsolationError("authority parent changed")
+            database = base / "registry.sqlite3"
+            with database.open("xb"):
+                pass
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("CREATE TABLE trials (trial_id TEXT PRIMARY KEY, root TEXT UNIQUE NOT NULL, preparation TEXT NOT NULL)")
+                connection.commit()
+            RequestBudget._publish(base / "authority.json", dict(kind=cls._base_kind, real_api_authorized=False,
+                path=str(base), parent_identity=parent, identity=identity(base), registry_identity=identity(database),**cls._base_extra()))
+            cls._base()
 
     @classmethod
     def _base(cls):
@@ -77,7 +87,7 @@ class OfflineAuthority:
         check_path(base / "authority.json")
         expected = dict(kind=cls._base_kind, real_api_authorized=False, path=str(base),
             parent_identity=identity(base.parent), identity=identity(base),
-            registry_identity=identity(base / "registry.sqlite3"))
+            registry_identity=identity(base / "registry.sqlite3"),**cls._base_extra())
         if (base / "authority.json").read_bytes() != RequestBudget._bytes(expected):
             raise IsolationError("offline authority identity unavailable")
 

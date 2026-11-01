@@ -103,8 +103,10 @@ class TrialExecutionApproval:
         token._lock=source._lock;token._clock=clock;token._parsed_config=config
         token._state=_TrialState(config=config.to_bytes(),spec=spec,realm=realm,key=key,revoked=False,
             issued=now,expires=spec.not_after,bound=None,nonce=secrets.token_hex(32),role='parent',source=source)
-        envelope=canonical(dict(purpose='issued-personal-local',realm=realm,config=json.loads(config.to_bytes()),
-            spec=spec_wire(spec),nonce=token._state['nonce'],expires=spec.not_after))
+        body=dict(purpose='issued-personal-local',realm=realm,config=json.loads(config.to_bytes()),
+            spec=spec_wire(spec),nonce=token._state['nonce'],expires=spec.not_after)
+        if 'consent_sha256' in source._state['binding']:body['consent_sha256']=source._state['binding']['consent_sha256']
+        envelope=canonical(body)
         from app.smoke.tts_first_trial_coordinator import exclusive_stream
         with exclusive_stream(config.root_path/ENVELOPE) as file:
             file.write(envelope);file.flush();os.fsync(file.fileno())
