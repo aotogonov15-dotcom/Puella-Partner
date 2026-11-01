@@ -413,14 +413,14 @@ class ConsentReceipt:
         if _registered(self,ConsentReceipt):
             with self._lock:self._state['revoked']=True
 
-    def issue_approval_fake(self,config,spec):
+    def issue_approval_fake(self,config,spec,*,network=None):
         from app.services.personal_local_source import SyntheticApprovalSource
         from app.services.personal_local_authority import TrialExecutionApproval
         if not _registered(self,ConsentReceipt):raise ValueError('registered fixture consent required')
         with self._lock:
             source=SyntheticApprovalSource.approve(config,spec,approval_id=self._state['subject'].approval_id,consent=self)
-            return TrialExecutionApproval.synthetic(config,spec,source=source,clock=self._state['namespace']._state['environment']._state['clock'])
+            return TrialExecutionApproval.synthetic(config,spec,source=source,clock=self._state['namespace']._state['environment']._state['clock'],network=network)
 
-    def issue_fake(self,config,spec):
+    def issue_fake(self,config,spec,*,network=None):
         from app.services.personal_local_trial import PersonalLocalRealTrialLaunch
-        return PersonalLocalRealTrialLaunch.from_approval(self.issue_approval_fake(config,spec))
+        return PersonalLocalRealTrialLaunch.from_approval(self.issue_approval_fake(config,spec,network=network))

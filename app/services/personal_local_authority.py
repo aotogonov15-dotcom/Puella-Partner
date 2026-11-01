@@ -79,12 +79,12 @@ class TrialExecutionApproval:
     def __init__(self,*args,**kwargs):raise ValueError('registered issuer required')
 
     @classmethod
-    def synthetic(cls,config,spec,*,source=None,clock=time.monotonic):
+    def synthetic(cls,config,spec,*,source=None,clock=time.monotonic,network=None):
         validate_synthetic(config,spec,clock())
-        return cls._issue(config,spec,SYNTHETIC,clock,source)
+        return cls._issue(config,spec,SYNTHETIC,clock,source,network)
 
     @classmethod
-    def _issue(cls,config,spec,realm,clock,source=None):
+    def _issue(cls,config,spec,realm,clock,source=None,network=None):
         key=source_key(realm)  # Real source is CLOSED, before any object or file.
         if realm==SYNTHETIC:
             validate_synthetic(config,spec,clock())
@@ -102,10 +102,15 @@ class TrialExecutionApproval:
         token=object.__new__(cls)
         token._lock=source._lock;token._clock=clock;token._parsed_config=config
         token._state=_TrialState(config=config.to_bytes(),spec=spec,realm=realm,key=key,revoked=False,
-            issued=now,expires=spec.not_after,bound=None,nonce=secrets.token_hex(32),role='parent',source=source)
+            issued=now,expires=spec.not_after,bound=None,nonce=secrets.token_hex(32),role='parent',source=source,network=network)
+        if network is not None:
+            from app.services.personal_local_network import TrialNetworkCondition
+            if type(network) is not TrialNetworkCondition:raise ValueError('exact trial network condition required')
+            network.bind(token,config,spec)  # Reservation is never refunded if observation fails.
         body=dict(purpose='issued-personal-local',realm=realm,config=json.loads(config.to_bytes()),
             spec=spec_wire(spec),nonce=token._state['nonce'],expires=spec.not_after)
         if 'consent_sha256' in source._state['binding']:body['consent_sha256']=source._state['binding']['consent_sha256']
+        if network is not None:body['network_sha256']=network._state['digest']
         envelope=canonical(body)
         from app.smoke.tts_first_trial_coordinator import exclusive_stream
         with exclusive_stream(config.root_path/ENVELOPE) as file:
@@ -123,6 +128,8 @@ class TrialExecutionApproval:
                 state=self._state
                 if not hmac.compare_digest(source_key(state['realm']),state['key']):state['revoked']=True
                 if state['role']=='parent' and not state['source'].current():state['revoked']=True
+                if state['role']=='parent' and state.get('network') is not None and not state['network'].current(self):
+                    state['revoked']=True
                 if state['realm']==SYNTHETIC:
                     from app.services.personal_local_tts import _runtime_id
                     if self.config.runtime_id!=_runtime_id():state['revoked']=True

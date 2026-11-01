@@ -37,6 +37,8 @@ namespace provisionはCLOSED。実OSの本人在席、owner/DACL、実Worker成�
 [Windows OS読取境界](personal-local-windows-offline.md)はtoken SID/Known Folderとhandle-based owner/ACL/identityを
 観測する実backendを追加し、合成backendでconsentへ接続する。実backendの結果から合成発行へ入る経路は閉じ、
 本番issuer/鍵/provisionもCLOSED。実OSの効力確認、実TTS成功、連続GUIの安定性は未実証。
+[初回TrialのPC全体切断条件](personal-local-network-offline.md)は合成の完全列挙・鮮度・不可逆失効を
+同じapproval/Native gateへ結ぶ。実観測のcoverageはUNKNOWNで許可不能、実adapter操作/通信probeは行わない。
 
 [通常Chat LLM統合](normal-chat-llm-integration.md)は既存GUI／永続Startup／Chat／Speech／
 AppCloseを再利用する。固定Fakeを通常起動で明示選択でき、sealed transportのexact製品observerを
