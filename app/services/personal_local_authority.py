@@ -63,41 +63,46 @@ def verify(key,purpose,packet):
     return packet['body']
 
 
+def validate_synthetic(config, spec, now=None):
+    if type(config) is not PersonalLocalRealTrialConfig or type(spec) is not TrialApprovalSpec:
+        raise ValueError('exact trial approval required')
+    if config.mode != 'synthetic' or spec.runtime.scope != 'synthetic':
+        raise ValueError('synthetic issuer cannot approve real execution')
+    from app.services.personal_local_tts import _runtime_id
+    spec.validate_for(config,time.monotonic() if now is None else now)
+    if config.runtime_id != _runtime_id() or spec.runtime.fixture != config.root:
+        raise ValueError('fixed fixture target required')
+    spec.runtime.validate()
+
+
 class TrialExecutionApproval:
     def __init__(self,*args,**kwargs):raise ValueError('registered issuer required')
 
     @classmethod
-    def synthetic(cls,config,spec,*,clock=time.monotonic):
-        if type(config) is not PersonalLocalRealTrialConfig or type(spec) is not TrialApprovalSpec:
-            raise ValueError('exact trial approval required')
-        if config.mode != 'synthetic' or spec.runtime.scope != 'synthetic':
-            raise ValueError('synthetic issuer cannot approve real execution')
-        from app.services.personal_local_tts import _runtime_id
-        spec.validate_for(config,clock())
-        if config.runtime_id != _runtime_id() or spec.runtime.fixture != config.root:
-            raise ValueError('fixed fixture target required')
-        # validate() also checks the existing NativeTestGuard fixture boundary.
-        spec.runtime.validate()
-        return cls._issue(config,spec,SYNTHETIC,clock)
+    def synthetic(cls,config,spec,*,source=None,clock=time.monotonic):
+        validate_synthetic(config,spec,clock())
+        return cls._issue(config,spec,SYNTHETIC,clock,source)
 
     @classmethod
-    def _issue(cls,config,spec,realm,clock):
+    def _issue(cls,config,spec,realm,clock,source=None):
         key=source_key(realm)  # Real source is CLOSED, before any object or file.
         if realm==SYNTHETIC:
-            from app.services.personal_local_tts import _runtime_id
-            if (config.mode!='synthetic' or spec.runtime.scope!='synthetic'
-                    or spec.runtime.fixture!=config.root or config.runtime_id!=_runtime_id()):
-                raise ValueError('fixture-only issuer required')
-            spec.runtime.validate()
+            validate_synthetic(config,spec,clock())
+            from app.services.personal_local_source import SyntheticApprovalSource
+            if type(source) is not SyntheticApprovalSource or not source.valid_for(config,spec):
+                raise ValueError('registered synthetic source required')
         now=clock();spec.validate_for(config,now)
         with _SPENT_LOCK:
             claim=(realm,config.trial_id)
             if claim in _SPENT or len(_SPENT)>=256:raise ValueError('trial issuance already consumed')
             _SPENT.add(claim)  # Never refund UNKNOWN, failed publication, GC or a different root.
+        source.reserve(config,spec)  # Durable external consumption BEFORE any approval/Launch.
+        spec.validate_for(config,clock())
+        if not source.current():raise ValueError('source reservation UNKNOWN')
         token=object.__new__(cls)
-        token._lock=threading.RLock();token._clock=clock;token._parsed_config=config
+        token._lock=source._lock;token._clock=clock;token._parsed_config=config
         token._state=_TrialState(config=config.to_bytes(),spec=spec,realm=realm,key=key,revoked=False,
-            issued=now,expires=spec.not_after,bound=None,nonce=secrets.token_hex(32),role='parent')
+            issued=now,expires=spec.not_after,bound=None,nonce=secrets.token_hex(32),role='parent',source=source)
         envelope=canonical(dict(purpose='issued-personal-local',realm=realm,config=json.loads(config.to_bytes()),
             spec=spec_wire(spec),nonce=token._state['nonce'],expires=spec.not_after))
         from app.smoke.tts_first_trial_coordinator import exclusive_stream
@@ -115,6 +120,7 @@ class TrialExecutionApproval:
             with self._lock:
                 state=self._state
                 if not hmac.compare_digest(source_key(state['realm']),state['key']):state['revoked']=True
+                if state['role']=='parent' and not state['source'].current():state['revoked']=True
                 if state['realm']==SYNTHETIC:
                     from app.services.personal_local_tts import _runtime_id
                     if self.config.runtime_id!=_runtime_id():state['revoked']=True

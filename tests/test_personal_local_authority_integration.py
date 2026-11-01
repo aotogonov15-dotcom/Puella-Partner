@@ -8,7 +8,7 @@ from app.services.tts_native_resources import _NativeResources
 from test_tts_service import service_factory,wait_until
 from test_personal_local_tts import activate,generate
 from test_personal_local_connection_integration import manager_for
-from test_personal_local_authority import issued
+from test_personal_local_authority import issued, source_store
 
 
 @pytest.mark.parametrize('fault',['none','stale','revision','runtime','timeout'])
@@ -49,10 +49,11 @@ def test_issued_native_child_handshake_and_single_generation(qapp,service_factor
     assert owner.observe()[0].complete and service._worker_generation==1
 
 
-@pytest.mark.parametrize('boundary',['create','resume','send','started','identity','partial','generation'])
+@pytest.mark.parametrize('boundary',['create','resume','send','started','identity','partial','generation','source'])
 def test_issued_boundary_failure_keeps_original_owner(qapp,service_factory,tmp_path,monkeypatch,boundary):
     approval,launch=issued(tmp_path)
     service=service_factory(**launch.tts_options())
+    source_fault=[]
     if boundary=='create':
         original=_NativeResources._start_native
         def start(owner):approval.revoke();return original(owner)
@@ -60,6 +61,16 @@ def test_issued_boundary_failure_keeps_original_owner(qapp,service_factory,tmp_p
     if boundary=='resume':
         original=_NativeResources.resume
         def resume(owner,authorize):approval.revoke();return original(owner,authorize)
+        monkeypatch.setattr(_NativeResources,'resume',resume)
+    if boundary=='source':
+        from app.services.personal_local_source import _SourceAuthority
+        original=_NativeResources.resume
+        def resume(owner,authorize):
+            source_fault.append(True)
+            source=approval._state['source']
+            path=_SourceAuthority._root()/source._state['binding']['approval_id']/'source-reservation.json'
+            path.write_bytes(b'{}')
+            return original(owner,authorize)
         monkeypatch.setattr(_NativeResources,'resume',resume)
     if boundary=='send':
         original=_NativeResources._pipe_io
@@ -92,7 +103,10 @@ def test_issued_boundary_failure_keeps_original_owner(qapp,service_factory,tmp_p
     manager.close_current('character_switch');service.shutdown()
     wait_until(qapp,service.is_quiescent,timeout=25)
     assert owner.observe()[0].complete
-    if boundary in {'create','resume'}:assert not owner._resumed
+    if boundary in {'create','resume','source'}:assert not owner._resumed
+    if boundary=='source':
+        assert source_fault==[True]
+        assert not approval._state['source'].current()
 
 
 @pytest.mark.parametrize('point',['queue','wire','close'])
@@ -102,7 +116,11 @@ def test_issued_cancel_or_revoke_does_not_abandon_wav_or_owner(qapp,service_fact
     manager,profiles=manager_for(service,tmp_path)
     data=activate(service,tmp_path,manager=manager,profiles=profiles)
     wait_until(qapp,lambda:data[-1].state!=CharacterSessionState.INITIALIZING,timeout=35)
-    assert data[-1].state==CharacterSessionState.ACTIVE
+    failure=data[-1].failure
+    assert data[-1].state==CharacterSessionState.ACTIVE,dict(
+        code=getattr(failure,'code',None),reason=getattr(failure,'reason',None),
+        approval_revoked=approval._state['revoked'],source_revoked=approval._state['source']._state['revoked'],
+        metrics=service._process.resources.startup_metrics())
     assert data[2].commit(data[3]).outcome.value=='committed'
     from app.services.tts_native_transport import NativeTtsProcess
     writes=[];original=NativeTtsProcess.write

@@ -1,6 +1,8 @@
 # Personal Local Connection — 発行・Native・子entry接続 / Offline
 
 基準6a34feb。実認可未発行、実issuer CLOSED、RealTTS NO-GO、旧source CLOSEDを維持する。
+後続963b84f基準の[承認source永続消費](personal-local-source-consumption.md)が、合成sourceに限り
+root外の永続単回予約を追加する。以下の当時の検証・残件記録は履歴として保持する。
 2026-10-17版の独立した方針原文はrepository内で未確認。実在AGENTS、architecture、本人のTaskを適用する。
 
 ## 変更箇所と責任

@@ -321,15 +321,24 @@ class PersonalLocalRealTrialLaunch:
             self._state['handoff_buffer']=b''
             return True
 
-    def native_current(self,owner):
+    def native_current(self,owner,*,require_lease=False,lease_first=False):
         with self._lock:
             if not self.requires_handoff:return self.admitted()
             process=self._state['worker']
-            current=(owner is not None and self.admitted() and self._state.get('native_owner') is owner
+            admitted=self.admitted()
+            # Only pure witness fields below this single admission, under the
+            # same source/Launch lock. No cached verdict across gates/effects.
+            scope=self._state.get('lease_scope')
+            lease=(self._state['lease'] and type(scope) is _CreatorLease
+                   and scope.launch is self and not scope.closed)
+            # Preserve verification_current's original short-circuit order:
+            # an absent lease alone must not revoke a valid native binding.
+            if lease_first and admitted and not lease:return False
+            current=(owner is not None and admitted and self._state.get('native_owner') is owner
                     and self._state.get('native_generation')==owner.generation
                     and process.resources is owner and self._state['session_id'] is not None)
             if not current:self._state['revoked']=True
-            return current
+            return current and (not require_lease or lease)
 
     def handoff_offer(self,owner):
         from app.services.personal_local_authority import sign,spec_wire

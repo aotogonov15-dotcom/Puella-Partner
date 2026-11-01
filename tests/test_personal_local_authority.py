@@ -15,9 +15,30 @@ from app.services.personal_local_trial import PersonalLocalRealTrialLaunch,canon
 from test_personal_local_connection import connection_config,approval
 
 
+@pytest.fixture(autouse=True)
+def source_store(tmp_path,monkeypatch):
+    from app.services.personal_local_source import SyntheticApprovalSource,_SourceAuthority
+    # A fresh explicit fixture ledger, separate from ALL trial roots. Child
+    # probes receive this same location through fixed test code, never a grant.
+    ledger=tmp_path.parent/(tmp_path.name+'-source')
+    monkeypatch.setattr(_SourceAuthority,'_root',classmethod(lambda cls:ledger))
+    SyntheticApprovalSource.provision_fixture()
+    return ledger
+
+
+def source_for(config,spec,approval_id=None):
+    from app.services.personal_local_source import SyntheticApprovalSource
+    approval_id=approval_id or hashlib.sha256(config.trial_id.encode()).hexdigest()[:32]
+    return SyntheticApprovalSource.approve(config,spec,approval_id=approval_id)
+
+
+def authorize(config,spec,**kwargs):
+    return TrialExecutionApproval.synthetic(config,spec,source=source_for(config,spec),**kwargs)
+
+
 def issued(root,**options):
     config=connection_config(root,trial_id='auth-'+hashlib.sha256(str(root).encode()).hexdigest()[:24],**options)
-    token=TrialExecutionApproval.synthetic(config,approval(config))
+    token=authorize(config,approval(config))
     return token,PersonalLocalRealTrialLaunch.from_approval(token)
 
 
@@ -36,10 +57,10 @@ def test_registered_issuance_is_exact_and_never_refunded(tmp_path):
     assert not copy.copy(token).current() and not copy.copy(launch).admitted()
     with pytest.raises(ValueError):PersonalLocalRealTrialLaunch.from_approval(token)
     config=launch.config
-    with pytest.raises(ValueError):TrialExecutionApproval.synthetic(config,approval(config))
+    with pytest.raises(ValueError):authorize(config,approval(config))
     launch.revoke()
     assert not launch.admitted()
-    with pytest.raises(ValueError):TrialExecutionApproval.synthetic(config,approval(config))
+    with pytest.raises(ValueError):authorize(config,approval(config))
 
 
 def test_unknown_issuance_and_clock_do_not_revive(tmp_path,monkeypatch):
@@ -47,9 +68,9 @@ def test_unknown_issuance_and_clock_do_not_revive(tmp_path,monkeypatch):
     config=connection_config(tmp_path,trial_id='unknown-'+hashlib.sha256(str(tmp_path).encode()).hexdigest()[:20])
     original=os.fsync
     monkeypatch.setattr(os,'fsync',lambda fd:(_ for _ in ()).throw(OSError('synthetic UNKNOWN')))
-    with pytest.raises(OSError):TrialExecutionApproval.synthetic(config,approval(config))
+    with pytest.raises(OSError):authorize(config,approval(config))
     monkeypatch.setattr(os,'fsync',original)
-    with pytest.raises(ValueError):TrialExecutionApproval.synthetic(config,approval(config))
+    with pytest.raises(ValueError):authorize(config,approval(config))
 
 
 @pytest.mark.parametrize('fault',['expiry','nonfinite','unknown'])
@@ -59,7 +80,7 @@ def test_expired_or_unknown_registered_source_never_revives(tmp_path,fault):
     def clock():
         if now[0]=='unknown':raise OSError('synthetic clock UNKNOWN')
         return now[0]
-    token=TrialExecutionApproval.synthetic(config,spec,clock=clock)
+    token=authorize(config,spec,clock=clock)
     launch=PersonalLocalRealTrialLaunch.from_approval(token)
     now[0]=spec.not_after if fault=='expiry' else float('nan') if fault=='nonfinite' else 'unknown'
     assert not token.current(launch)
@@ -71,7 +92,7 @@ def test_expired_or_unknown_registered_source_never_revives(tmp_path,fault):
 def test_public_id_cannot_be_reissued_in_a_different_root(tmp_path):
     token,launch=issued(tmp_path/'first')
     config=connection_config(tmp_path/'second',trial_id=launch.config.trial_id)
-    with pytest.raises(ValueError):TrialExecutionApproval.synthetic(config,approval(config))
+    with pytest.raises(ValueError):authorize(config,approval(config))
     # A copied, unregistered object has no authority even to revoke the original.
     copy.copy(token).revoke()
     assert token.current(launch)

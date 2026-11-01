@@ -7,6 +7,7 @@ from app.models.character_session import CharacterSessionState
 from test_tts_service import service_factory, wait_until
 from test_personal_local_tts import activate, generate
 from test_personal_local_connection import connection_config
+from test_personal_local_authority import source_store
 
 
 def manager_for(service, root):
@@ -104,7 +105,8 @@ def test_gui_no_audio_device_save_validate_release_and_close(qapp,tmp_path,regis
     if registered:
         from app.services.personal_local_authority import TrialExecutionApproval
         from test_personal_local_connection import approval
-        launch = PersonalLocalRealTrialLaunch.from_approval(TrialExecutionApproval.synthetic(config,approval(config)))
+        from test_personal_local_authority import authorize
+        launch = PersonalLocalRealTrialLaunch.from_approval(authorize(config,approval(config)))
     else:launch = PersonalLocalRealTrialLaunch.issue_synthetic(config)
     window, close, sessions, orchestrator = compose_offline_first_trial(qapp,paths,launch)
     product = window.product_composition
@@ -116,7 +118,12 @@ def test_gui_no_audio_device_save_validate_release_and_close(qapp,tmp_path,regis
         wait_until(qapp,lambda:startup.settings is not None and startup._start_result is not None,timeout=15)
         if startup.page == 'title':startup.title_screen.enter.click()
         startup.select_character(startup.profiles['smoke-test'],text_only=False)
-        wait_until(qapp,lambda:startup.page=='create_main',timeout=45)
+        try:wait_until(qapp,lambda:startup.page=='create_main',timeout=45)
+        except AssertionError:
+            owner=product.tts._process.resources
+            assert False,dict(page=startup.page,launch_revoked=launch._state['revoked'],
+                source_revoked=launch._state.get('approval')._state['source']._state['revoked'] if registered else None,
+                primary_failure=owner.observe()[0].primary_failure,metrics=owner.startup_metrics())
         startup.create_main()
         wait_until(qapp,lambda:startup.sending_ready,timeout=35)
         window.message_input.setText('合成入力')

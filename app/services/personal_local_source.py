@@ -1,0 +1,196 @@
+"""Fixture-only source consumption using the existing external registry/writer.
+
+Disk records are negative replay evidence, never grants. Real source provisioning
+and trust are deliberately absent. No conversation database or cleanup owner.
+"""
+from contextlib import closing
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import weakref
+
+from app.smoke.authority import OfflineAuthority,identity
+from app.smoke.budget import RequestBudget
+from app.smoke.paths import normalized_absolute, check_path
+from app.services.personal_local_trial import _TrialState, _ISSUED, _ISSUED_LOCK
+
+
+class _SourceAuthority(OfflineAuthority):
+    kind = 'personal-local-synthetic-source-v1'
+    _base_kind = kind
+
+    @classmethod
+    def _root(cls):
+        # Only a fixture ledger. There is NO real path/provider or configurable
+        # authority directory in the reviewed execution domain.
+        return normalized_absolute(os.environ['PUELLA_NATIVE_FIXTURE_ROOT']) / 'personal-local-source-v1'
+
+
+def _bytes(value):
+    return RequestBudget._bytes(value)
+
+
+def _binding(approval_id, config, spec):
+    from dataclasses import asdict
+    return dict(kind=_SourceAuthority.kind, approval_id=approval_id, trial_id=config.trial_id,
+                config_sha256=hashlib.sha256(config.to_bytes()).hexdigest(),
+                spec_sha256=hashlib.sha256(_bytes(asdict(spec))).hexdigest())
+
+
+def _registered(source):
+    with _ISSUED_LOCK:
+        ref = _ISSUED.get(source)
+        return ref is not None and ref() is source._state
+
+
+def _anchor(root):
+    # Called after the full canonical _base validation. These are immutable
+    # expected identities, NOT a cached positive currentness decision.
+    marker=root/'authority.json'
+    if marker.stat().st_size>4096:raise ValueError('source anchor refused')
+    return (marker.read_bytes(),identity(root.parent),identity(root),identity(root/'registry.sqlite3'))
+
+
+def _anchor_current(root,expected):
+    # Same fixed canonical path, no aliases, same parent/directory/database
+    # objects and exact marker, on EVERY check. Avoid repeated Win32 canonical
+    # name discovery inside the Native event pump; do not cache a True result.
+    marker=root/'authority.json'
+    check_path(marker)
+    return (identity(root.parent)==expected[1] and identity(root)==expected[2]
+            and identity(root/'registry.sqlite3')==expected[3]
+            and marker.stat().st_size<=4096 and marker.read_bytes()==expected[0])
+
+
+def _records(connection):
+    """Same registry lock/schema/identity, plus exact source-specific artifacts.
+
+    Directory without row (crash/UNKNOWN), row without directory/record, pending,
+    damage or extra artifacts poison the ledger; never repair or infer unused.
+    """
+    rows = connection.execute('SELECT trial_id,root,preparation FROM trials').fetchall()
+    if len(rows) > 256:
+        raise ValueError('source reservation capacity exhausted')
+    for approval_id, root, raw in rows:
+        record = json.loads(raw)
+        if (set(record) != {'kind','approval_id','trial_id','config_sha256','spec_sha256'}
+                or record['kind'] != _SourceAuthority.kind or record['approval_id'] != approval_id
+                or any(type(record[k]) is not str or re.fullmatch('[0-9a-f]{64}', record[k]) is None
+                       for k in ('config_sha256','spec_sha256'))
+                or _bytes(record).decode() != raw):
+            raise ValueError('source reservation mismatch')
+        directory = _SourceAuthority._root() / approval_id
+        check_path(directory)
+        if {p.name for p in directory.iterdir()} != {'source-reservation.json'}:
+            raise ValueError('source reservation UNKNOWN')
+        path = directory / 'source-reservation.json'
+        check_path(path)
+        if path.stat().st_size > 4096 or path.read_bytes() != raw.encode():
+            raise ValueError('source reservation not confirmed')
+    return rows
+
+
+class SyntheticApprovalSource:
+    """Registered source object, not caller JSON or a restorable disk capability."""
+    def __init__(self, *args, **kwargs):
+        raise ValueError('fixture source factory required')
+
+    @classmethod
+    def provision_fixture(cls):
+        """Explicit test setup only; never called by issue, reopen or current."""
+        _SourceAuthority.provision_new()
+
+    @classmethod
+    def approve(cls, config, spec, *, approval_id):
+        # The existing exact fixed-Fake validation runs BEFORE any ledger I/O.
+        from app.services.personal_local_authority import validate_synthetic
+        validate_synthetic(config, spec)
+        if type(approval_id) is not str or re.fullmatch('[0-9a-f]{32}', approval_id) is None:
+            raise ValueError('stable source approval identity required')
+        _SourceAuthority._base()  # No implicit initialization after loss/damage.
+        result = object.__new__(cls)
+        result._lock = threading.RLock()
+        result._state = _TrialState(binding=_binding(approval_id,config,spec),
+            root=config.root, ledger=str(_SourceAuthority._root()), anchor=_anchor(_SourceAuthority._root()),
+            revoked=False, reserved=False)
+        with _ISSUED_LOCK:
+            _ISSUED[result] = weakref.ref(result._state)
+        return result
+
+    def reserve(self, config, spec):
+        if type(self) is not SyntheticApprovalSource or not _registered(self):
+            raise ValueError('registered synthetic source required')
+        with self._lock:
+            state = self._state
+            if (state['revoked'] or state['reserved'] or state['binding'] != _binding(state['binding']['approval_id'],config,spec)
+                    or state['root'] != config.root or state['ledger'] != str(_SourceAuthority._root())):
+                state['revoked'] = True
+                raise ValueError('source approval already consumed or mismatched')
+            # In-process UNKNOWN is terminal even if storage was inaccessible.
+            state['revoked'] = True
+            with _SourceAuthority.registry() as connection:
+                rows = _records(connection)
+                approval_id = state['binding']['approval_id']
+                if len(rows) >= 256 or any(row[0] == approval_id or row[1] == config.root
+                        or json.loads(row[2])['trial_id'] == config.trial_id for row in rows):
+                    raise ValueError('source approval already consumed')
+                directory = _SourceAuthority._root() / approval_id
+                # Irreversible intent precedes fallible publication/COMMIT.
+                # Existing registry detects an orphan even after SQL rollback.
+                directory.mkdir()
+                RequestBudget._publish(directory / 'source-reservation.json', state['binding'])
+                connection.execute('INSERT INTO trials VALUES (?,?,?)',
+                    (approval_id,config.root,_bytes(state['binding']).decode()))
+                connection.commit()
+                _SourceAuthority._base()
+                if (approval_id,config.root,_bytes(state['binding']).decode()) not in _records(connection):
+                    raise ValueError('source reservation commit UNKNOWN')
+            state['reserved'], state['revoked'] = True, False
+
+    def valid_for(self, config, spec):
+        if type(self) is not SyntheticApprovalSource or not _registered(self):
+            return False
+        with self._lock:
+            state = self._state
+            return (not state['revoked'] and not state['reserved']
+                    and state['root'] == config.root and state['ledger'] == str(_SourceAuthority._root())
+                    and state['binding'] == _binding(state['binding']['approval_id'],config,spec))
+
+    def current(self):
+        if type(self) is not SyntheticApprovalSource or not _registered(self):
+            return False
+        with self._lock:
+            state = self._state
+            if state['revoked'] or not state['reserved']:
+                return False
+            try:
+                root=_SourceAuthority._root()
+                if state['ledger'] != str(root):
+                    raise ValueError('source location changed')
+                if not _anchor_current(root,state['anchor']):
+                    raise ValueError('source anchor changed')
+                # Read-only, no repair, reservation, retry or lock wait at an
+                # internal boundary. Durable consumption is performed once.
+                uri = (root / 'registry.sqlite3').as_uri() + '?mode=ro'
+                with closing(sqlite3.connect(uri,uri=True,timeout=0)) as connection:
+                    row = connection.execute('SELECT root,preparation FROM trials WHERE trial_id=?',
+                        (state['binding']['approval_id'],)).fetchall()
+                if row != [(state['root'],_bytes(state['binding']).decode())]:
+                    raise ValueError('source reservation lost')
+                directory = root / state['binding']['approval_id']
+                check_path(directory)
+                if {p.name for p in directory.iterdir()} != {'source-reservation.json'}:
+                    raise ValueError('source reservation UNKNOWN')
+                path = directory / 'source-reservation.json'
+                check_path(path)
+                if path.stat().st_size > 4096 or path.read_bytes() != _bytes(state['binding']):
+                    raise ValueError('source reservation changed')
+                if _SourceAuthority._root()!=root:
+                    raise ValueError('source location changed')
+                return True
+            except Exception:
+                state['revoked'] = True
+                return False

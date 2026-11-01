@@ -251,17 +251,21 @@ class _NativeResources:
         with self._lock:
             from app.services.personal_local_trial import is_trial
             owns_launch = self._local_launch is launch if is_trial(launch) else self._real_launch is launch
-            return (self._started and self._verification_stack is not None and self._assets_verified
+            physical=(self._started and self._verification_stack is not None and self._assets_verified
                     and owns_launch and self._verified_target==(self.generation,id(launch),launch.plan_bytes)
                     and not self._stop.is_set()
-                    and time.monotonic()<self._deadline and (self._resumed or time.monotonic()<self._verification_deadline)
-                    and launch.admitted() and (not is_trial(launch) or launch.lease_current())
+                    and time.monotonic()<self._deadline and (self._resumed or time.monotonic()<self._verification_deadline))
+            if not physical:return False
+            if is_trial(launch) and self._handoff_required():
+                return launch.native_current(self,require_lease=True,lease_first=True)
+            return (launch.admitted() and (not is_trial(launch) or launch.lease_current())
                     and (not self._handoff_required() or launch.native_current(self)))
 
     def _local_current(self, *, require_lease=False):
         if self._local_launch is None:return True
         from app.services.personal_local_trial import is_trial
-        if self._handoff_required() and not self._local_launch.native_current(self):return False
+        if self._handoff_required():
+            return self._local_launch.native_current(self,require_lease=require_lease)
         if require_lease and is_trial(self._local_launch):return self._local_launch.lease_current()
         return self._local_launch.admitted()
 

@@ -31,6 +31,11 @@ def identity(path):
 
 class OfflineAuthority:
     kind = KIND
+    _base_kind = KIND  # The existing shared registry domain, also for PreparedRealAuthority.
+
+    @classmethod
+    def _root(cls):
+        return AUTHORITY_ROOT
 
     def _create_directory(self):
         self.directory.mkdir()
@@ -43,10 +48,10 @@ class OfflineAuthority:
         self.external = SimpleNamespace(identity=paths.identity, contract=paths.contract,
             budget=self.directory / "request-budget.sqlite3", quota=self.directory / "quota")
 
-    @staticmethod
-    def provision_new():
+    @classmethod
+    def provision_new(cls):
         """Taskで一度だけ明示実行。Launcherは呼ばず、既存物を一切採用しない。"""
-        base = normalized_absolute(AUTHORITY_ROOT)
+        base = normalized_absolute(cls._root())
         if _canonical_directory(base) != base or base.exists() or not base.parent.is_dir():
             raise IsolationError("new canonical offline authority directory required")
         parent = identity(base.parent)
@@ -60,17 +65,17 @@ class OfflineAuthority:
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("CREATE TABLE trials (trial_id TEXT PRIMARY KEY, root TEXT UNIQUE NOT NULL, preparation TEXT NOT NULL)")
             connection.commit()
-        RequestBudget._publish(base / "authority.json", dict(kind=KIND, real_api_authorized=False,
+        RequestBudget._publish(base / "authority.json", dict(kind=cls._base_kind, real_api_authorized=False,
             path=str(base), parent_identity=parent, identity=identity(base), registry_identity=identity(database)))
-        OfflineAuthority._base()
+        cls._base()
 
-    @staticmethod
-    def _base():
-        base = normalized_absolute(AUTHORITY_ROOT)
+    @classmethod
+    def _base(cls):
+        base = normalized_absolute(cls._root())
         if _canonical_directory(base) != base:
             raise IsolationError("authority canonical path changed")
         check_path(base / "authority.json")
-        expected = dict(kind=KIND, real_api_authorized=False, path=str(base),
+        expected = dict(kind=cls._base_kind, real_api_authorized=False, path=str(base),
             parent_identity=identity(base.parent), identity=identity(base),
             registry_identity=identity(base / "registry.sqlite3"))
         if (base / "authority.json").read_bytes() != RequestBudget._bytes(expected):
@@ -80,7 +85,7 @@ class OfflineAuthority:
     @contextmanager
     def registry(cls):
         cls._base()
-        with closing(sqlite3.connect((AUTHORITY_ROOT / "registry.sqlite3").as_uri() + "?mode=rw", uri=True, timeout=5)) as connection:
+        with closing(sqlite3.connect((cls._root() / "registry.sqlite3").as_uri() + "?mode=rw", uri=True, timeout=5)) as connection:
             try:
                 connection.execute("PRAGMA synchronous=FULL")
                 connection.execute("BEGIN IMMEDIATE")
@@ -100,7 +105,7 @@ class OfflineAuthority:
                 if type(trial) is not str or re.fullmatch("[0-9a-f]{32}", trial) is None:
                     raise IsolationError("unknown registry identity")
                 allowed.add(trial)
-            for entry in AUTHORITY_ROOT.iterdir():
+            for entry in cls._root().iterdir():
                 check_path(entry)
                 if entry.name not in allowed:
                     raise IsolationError("unregistered authority artifact")
