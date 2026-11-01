@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_boundary_proof import boundary_proof
+from native_request_diagnostics import create_context, finish_host
 
 
 def boundary_events_since(root, before):
@@ -34,6 +36,8 @@ def main():
         raise ValueError("new outputs evidence and separate fixtures outside repository or inside that evidence required")
     root.mkdir(parents=True)
     fixture_root.mkdir(parents=True)
+    run_id = uuid4().hex
+    diagnostic_context = create_context(root, run_id)
     # Native Qt/shell caches must never use the repository's working directory.
     working_directory = root / "work"
     working_directory.mkdir()
@@ -63,8 +67,10 @@ def main():
         command = [sys.executable, "-I", "-S", "-B", str(bootstrap), str(root), mode, *arguments]
         host = VerificationHost()
         result = host.run(command, working_directory, env, timeout=180)
+        diagnostic = finish_host(root, run_id, result) if label == 'pytest' else 'UNKNOWN'
         reports.append(dict(label=label, command=command, working_directory=str(working_directory),
-                            expected_exit=expected, host=result))
+                            expected_exit=expected, host=result, run_id=run_id,
+                            diagnostic_context=diagnostic_context, request_diagnostic=diagnostic))
         (root / "runs.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
         print(json.dumps(dict(label=label, host=result)), flush=True)
         if (result["status"] != "exited" or result["exit_code"] != expected or not result["physical_return"]

@@ -17,6 +17,25 @@ from test_tts_service import make_real_character_manager, wait_for_session_state
 
 from app.services.tts_service import TtsFakeWorkerLaunch
 from test_tts_service import service_factory, reference_audio, wait_until
+from scripts.native_request_diagnostics import RequestObserver, run_journal, quiet
+
+
+@pytest.fixture(autouse=True)
+def request_diagnostic(request, monkeypatch):
+    if request.node.originalname != 'test_native_failure_timeout_and_protocol_close_without_restart':
+        yield None
+        return
+    import os
+    root = Path(os.environ['PUELLA_NATIVE_TEST_ROOT'])
+    journal = quiet(run_journal, root)
+    observer = quiet(RequestObserver, journal) if journal is not None else None
+    if observer is not None:
+        quiet(observer.install, monkeypatch)
+    try:
+        yield observer
+    finally:
+        quiet(lambda: observer.close())
+        quiet(lambda: journal.save(root))  # after service_factory's existing teardown
 
 
 @pytest.mark.parametrize('code',[0,5,87])
@@ -103,12 +122,16 @@ def test_partial_native_start_returns_all_owned_resources(qapp,service_factory,r
 
 
 @pytest.mark.parametrize('text',['__crash__','__timeout__','__invalid_utf8__','__malformed__'])
-def test_native_failure_timeout_and_protocol_close_without_restart(qapp,service_factory,reference_audio,text):
+def test_native_failure_timeout_and_protocol_close_without_restart(qapp,service_factory,reference_audio,text,request_diagnostic):
     service=service_factory(**TtsFakeWorkerLaunch.native_contract_tests().tts_options(),generation_timeout_ms=6000)
+    quiet(lambda: request_diagnostic.attach(service, {'__crash__':'crash', '__timeout__':'timeout',
+          '__invalid_utf8__':'invalid_utf8', '__malformed__':'malformed'}[text]))
     failures=[];service.generation_failed.connect(failures.append)
     stderr=[];service.stderr_received.connect(stderr.append)
+    quiet(lambda: request_diagnostic.note('request-call'))
     service.generate(text,reference_audio)
     wait_until(qapp,lambda:bool(failures),timeout=12)
+    quiet(lambda: request_diagnostic.assertion('REQUEST:' in ''.join(stderr)))
     assert 'REQUEST:' in ''.join(stderr) # actual Fake path, not cold-start timeout
     service.shutdown();wait_until(qapp,service.is_quiescent,timeout=12)
     snap,_=service._process.resources.observe()
