@@ -103,6 +103,10 @@ uv run pytest
 
 新しい通常経路の最初の縦切り実装は `python -m app.s1` です。[S1の起動・操作・保存契約・A1〜A10検証](docs/s1-fake-text.md)を参照してください。合成データ専用の明示した試験保存先で動き、旧起動入口と実API/TTSは使用しません。
 
+## S2 LLM接続基盤（Offline）
+
+`python -m app.s2 --provider openai-offline` で、同じ会話・保存経路へOpenAI Responses形式の模擬streamを接続できます。実通信入口はCLOSEDで、キーを読みません。[S2の起動・保証・検証・実API前の条件](docs/s2-llm-offline.md)を参照してください。既存のS1 Fake入口は維持します。
+
 ## 開発
 
 開発作業は [AGENTS.md](AGENTS.md) と [2026-11-02 開発運用方針](docs/development-policy-2026-11-02.md) を参照してください。

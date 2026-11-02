@@ -9,6 +9,7 @@ class GenerationEvent:
     generation: str
     kind: str
     text: str = ""
+    code: str = ""
 
 
 class FakeGeneration:

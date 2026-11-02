@@ -1,5 +1,5 @@
 """The GUI-thread owner serializes user intents and accepts results in event order."""
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from queue import Empty
 from threading import Event
 from time import monotonic
@@ -10,6 +10,7 @@ from .fake import FakeGeneration, GenerationEvent
 from .model import (CHARACTERS, InitialWrite, MAX_TEXT_BYTES, Request, TerminalWrite,
                     Turn, digest, identifier, now_us)
 from .storage import StorageWorker
+from app.models.llm_settings import LLMSettings
 
 
 @dataclass
@@ -32,10 +33,21 @@ class ConversationController(QObject):
     accepted = Signal(str)
     closed = Signal()
 
-    def __init__(self, target, *, storage=None, generation_factory=FakeGeneration, close_timeout=2.0, parent=None):
+    def __init__(self, target, *, storage=None, generation_factory=FakeGeneration, close_timeout=2.0,
+                 provider="fake", llm_settings=None, character_source=None, request_preparer=None, parent=None):
         super().__init__(parent)
+        if provider not in ("fake", "openai-offline", "openai"):
+            raise ValueError("provider")
+        if llm_settings is not None and type(llm_settings) is not LLMSettings:
+            raise ValueError("llm_settings")
         self.storage = storage or StorageWorker(target)
         self.generation_factory = generation_factory
+        self.provider = provider
+        self.llm_settings = llm_settings or LLMSettings()
+        self.character_source = character_source
+        self.request_preparer = request_preparer
+        self.notice = ""
+        self._stop_started = None
         self.snapshot = None
         self.active = None
         self.state = "starting"
@@ -56,6 +68,16 @@ class ConversationController(QObject):
     def _owner(self):
         if QThread.currentThread() != self.thread():
             raise RuntimeError("conversation intents require the GUI thread")
+
+    @property
+    def provider_label(self):
+        return {"fake": "Fake / Offline", "openai-offline": "OpenAI Responses / Offline 模擬応答",
+                "openai": "OpenAI / 実通信未承認"}[self.provider]
+
+    @property
+    def can_retry_cleanup(self):
+        return bool(self.active and self.active.worker and self._pending is None
+                    and getattr(self.active.worker, "cleanup_retry_supported", False))
 
     @property
     def can_send(self):
@@ -91,11 +113,22 @@ class ConversationController(QObject):
             return False
         conversation = next(c for c in self.snapshot.conversations if c.id == self.snapshot.selected)
         character = next(c for c in CHARACTERS if c[0] == conversation.character_id)
-        history = self.snapshot.history
-        request = Request(identifier(), conversation.id, character[0], character[1], character[2], text, history)
+        self.notice = ""
+        self._stop_started = None
+        try:
+            name, persona = self.character_source(character[0]) if self.character_source else character[1:]
+            if type(name) is not str or type(persona) is not str:
+                raise ValueError()
+            request = Request(identifier(), conversation.id, character[0], name, persona, text,
+                              self.snapshot.history, self.provider, llm_settings=self.llm_settings)
+            if self.request_preparer is not None:
+                request = self.request_preparer(request)
+        except Exception:
+            self._announce("idle", "要求設定または入力を確認できません。入力は未受付のまま保持します。")
+            return False
         initial = InitialWrite(self.storage.target.store_id, conversation.id, character[0], identifier(),
                                conversation.next_seq, text, now_us(), digest(request.persona),
-                               digest((request.provider, request.max_output_bytes, request.history, text)))
+                               digest((request.provider, request.max_output_bytes, asdict(request.llm_settings), request.history, text)))
         self.active = Active(request, initial, Event())
         self.partial = ""
         self._pending = ("initial", self.storage.submit("write", initial, self.active.initial_cancel), initial)
@@ -125,6 +158,8 @@ class ConversationController(QObject):
             if active.worker is not None:
                 active.worker.stop()
             return
+        if self._stop_started is None:
+            self._stop_started = monotonic()
         active.cancelled = True
         active.cancel_reason = reason
         active.initial_cancel.set()
@@ -161,12 +196,17 @@ class ConversationController(QObject):
         self._owner()
         if self._pending is not None:
             return False
+        if self.can_retry_cleanup:
+            self.active.worker.retry_cleanup()
+            if self.active.terminal_saved:
+                self._announce("stopping", "通信資源の終了確認を再試行しています。LLMは再実行しません。")
+                return True
         if self.active and self.active.result:
             command = self.active.terminal or self.active.initial
             operation = "write" if self.active.result.outcome == "absent" else "reconcile"
             purpose = "terminal" if self.active.terminal else "initial"
             self._pending = (purpose, self.storage.submit(operation, command), command)
-            self._announce("saving", "同じ操作を照合・保存しています。Fakeは再実行しません。")
+            self._announce("saving", "同じ操作を照合・保存しています。LLMは再実行しません。")
             return True
         if self.closing:
             self._begin_storage_close()
@@ -209,7 +249,14 @@ class ConversationController(QObject):
             if not active.terminal_saved:
                 return
             if active.worker is not None and not active.worker.physically_finished:
-                self._announce("stopping", "生成処理の終了を確認しています。")
+                if getattr(active.worker, "cleanup_unconfirmed", False):
+                    message = ("通信資源の終了未確認：終了確認を再試行できます。" if self.can_retry_cleanup else
+                               "通信資源の終了未確認：安全な再試行境界がなく、正常終了を保留しています。")
+                    self._announce("cleanup_unconfirmed", message)
+                elif self._stop_started is not None and monotonic() - self._stop_started >= self._close_timeout:
+                    self._announce("stopping", "停止未確認：生成・通信処理の帰還を待っています。")
+                else:
+                    self._announce("stopping", "生成処理の終了を確認しています。")
                 return
             self.active = None
             self.partial = ""
@@ -249,7 +296,7 @@ class ConversationController(QObject):
             else:
                 try:
                     active.worker = self.generation_factory(active.request)
-                    self._announce("generating", "受付完了。Fakeの返答を生成しています。")
+                    self._announce("generating", "受付完了。" + self.provider_label + "の返答を生成しています。")
                 except Exception:
                     self._save_terminal("FAILED", reason="provider_error")
             self.accepted.emit(active.request.user)
@@ -299,8 +346,11 @@ class ConversationController(QObject):
                 else:
                     self._save_terminal("FAILED", reason="provider_result_invalid")
             elif event.kind == "failed":
+                from app.llm.responses import ERROR_MESSAGES
+                self.notice = ERROR_MESSAGES.get(event.code, ERROR_MESSAGES["provider"])
                 self._save_terminal("FAILED", reason="provider_error")
-        if worker.physically_finished and active.terminal is None and self._pending is None:
+        if (worker.physically_finished and worker.events.empty()
+                and active.terminal is None and self._pending is None):
             self._save_terminal("CANCELLED", reason=active.cancel_reason) if active.cancelled else self._save_terminal("FAILED", reason="worker_finished_without_result")
 
     def poll(self):
@@ -316,7 +366,7 @@ class ConversationController(QObject):
                 result = future.result()
                 if purpose in ("startup", "snapshot"):
                     self.snapshot = result
-                    self._announce("idle", result.warning or "Fake・テキスト専用。合成データ用の試験保存先です。")
+                    self._announce("idle", self.notice or result.warning or (self.provider_label + "・テキスト専用。合成データ用の試験保存先です。"))
                 elif purpose == "close":
                     if not result:
                         self._announce("closing_unconfirmed", "終了未確認：保存担当が接続または排他を保持しています。終了確認を再試行できます。")

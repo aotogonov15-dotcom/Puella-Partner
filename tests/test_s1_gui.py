@@ -442,3 +442,20 @@ def test_a10_native_suspend_resume_and_eventloop_gap_invalidate_result(qapp, har
     assert controller.snapshot.turns[-1].status == "CANCELLED"
     assert len(harness.generations) == 1
     close(qapp, controller)
+
+
+def test_finished_producer_with_over_256_deltas_still_accepts_queued_final(qapp, harness):
+    controller = harness()
+    assert controller.send("大量deltaの合成入力")
+    wait(qapp, lambda: len(harness.generations) == 1)
+    generation = harness.generations[-1]
+    for _ in range(600):
+        generation.emit("delta", "a")
+    generation.emit("final", "deltaとは異なる正規完成文")
+    generation.returned = True
+    controller.poll()
+    assert controller.active.terminal is None and controller.state == "generating"
+    wait(qapp, lambda: controller.can_send)
+    assert controller.snapshot.turns[-1].status == "SUCCEEDED"
+    assert controller.snapshot.turns[-1].assistant == "deltaとは異なる正規完成文"
+    close(qapp, controller)

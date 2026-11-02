@@ -1,9 +1,11 @@
 """Immutable messages crossing the GUI/storage/Fake boundaries."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from time import time_ns
 from uuid import uuid4
+
+from app.models.llm_settings import LLMSettings
 
 MAX_TEXT_BYTES = 32768
 CHARACTERS = (("s1-akari", "あかり", "穏やかに話す合成キャラクター"),
@@ -59,6 +61,7 @@ class Request:
     history: tuple[tuple[str, str], ...]
     provider: str = "fake"
     max_output_bytes: int = MAX_TEXT_BYTES
+    llm_settings: LLMSettings = field(default_factory=LLMSettings)
 
 
 @dataclass(frozen=True)
