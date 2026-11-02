@@ -111,6 +111,10 @@ uv run pytest
 
 `python -m app.s3 --provider http-offline` で、実HTTP/h11処理をメモリ内NetworkBackendで検証できます。モデル・上限・期限の非秘密設定GUIを備え、実通信gateと資格情報取得はCLOSEDのままです。[S3の起動・保証・検証・限定実API試験案](docs/s3-http-offline.md)を参照してください。
 
+## S4 限定実API試験の準備
+
+`python -m app.s4 --preview` で固定2件の送信内容・hash・費用仮定・未承認条件を確認できます。`--offline --gui --sandbox <新規の合成保存先>` は同じHTTP経路を合成backendでリハーサルし、保存/終了判断の画面を表示します。実通信・実キー取得はCLOSEDのままです。[S4の起動・上限・承認事項](docs/s4-api-trial-prep.md)を参照してください。
+
 ## 開発
 
 開発作業は [AGENTS.md](AGENTS.md) と [2026-11-02 開発運用方針](docs/development-policy-2026-11-02.md) を参照してください。
