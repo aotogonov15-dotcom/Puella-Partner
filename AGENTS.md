@@ -17,7 +17,7 @@
 ## 安全境界
 
 - `Irodori-TTS` と `Aratako/Irodori-TTS`、その他の upstream repository は読み取り専用。upstream への書き込みは禁止。
-- 実 OpenAI API、実 GPU/TTS、LoRA 学習は、そのタスクで明示的に許可された場合だけ実行する。
+- 実API、実GPU/TTS、LoRA学習、依存関係の導入・更新やOS・runtime設定等の環境変更は、別途明示された承認範囲でのみ行う。既存環境で承認された通常の編集・テストまで環境変更扱いに広げない。
 - private な音声、モデル、データ、認証情報を commit しない。会話本文や秘密をログや repository 文書に載せない。
 
 ## Git操作
@@ -30,20 +30,23 @@
 
 ## 設計と検証の入口
 
-- 現在承認された設計は [docs/architecture.md](docs/architecture.md) から読む。重要な判断の理由は [docs/decisions/](docs/decisions/) を参照する。
+- 現行コード・従来経路の契約は [docs/architecture.md](docs/architecture.md)、判断理由は [docs/decisions/](docs/decisions/) から確認する。最新運用方針、明示採用された2026-11-02仕様補遺・S0との優先関係と所在は [開発運用方針](docs/development-policy-2026-11-02.md) を参照する。
 - 環境構築、起動、テストのコマンドは [README の開発節](README.md#開発) を参照する。
 - テストは観測可能な振る舞い、実装は現在の実際の動作の証拠。文書・テスト・実装が食い違う場合は矛盾と承認済み変更履歴を確認し、意図した動作を確定してから必要な箇所を揃える。
 
 ## Codex 開発運用
 
-以下は既存の設計・検証・安全・Git 規則を緩和せず、各 Task の許可範囲内で適用する。
+詳細は [2026-11-02 開発運用方針](docs/development-policy-2026-11-02.md) に従う。操作上の安全・Git境界を維持し、明示採用された仕様・保証の改訂と段階的再設計を、各Taskで許可された範囲内で進める。設計承認だけで実装・実行の許可が増えることはない。
 
 ### Implementation — Sol
 
 - Task の目的・acceptance criteria をもとに、調査・設計・実装・テスト・自己修正・local commit まで自律的に進める。通常の実装判断で逐一ユーザー承認を求めない。
-- 重大な architecture 変更、既存契約の緩和、scope の大幅拡張が不可避なら、その変更へ進む前に停止して相談する。
+- 未承認の重要な設計変更・保証緩和・scopeの大幅拡張が必要なら、その操作前に相談する。承認済みS0に沿う責任分離やOwner置換など、許可されたTask内の実装判断だけで再承認を求めない。
+- サブエージェントは独立調査・検証・レビューに有効な場面で活用し、人数や役割は固定しない。主担当が結果を検証・統合する。
 
 ### Independent Review — Astra
+
+- 内部の自己レビュー・サブエージェント確認と、重要変更へのAstra / Very High独立レビューを区別する。全Taskに固定のレビュー回数を課さず、再レビューは修正と影響範囲に集中する。
 
 - 実装報告を鵜呑みにせず、実コード・ADR・テスト・必要な独立 probe から評価する。blocking findings は再現条件・原因・期待動作・修正方向を示す。
 - 最後に Sol へ直接渡せる簡潔な Review Handoff（判定、blocking findings、必要な回帰検証、未解決事項）を付ける。

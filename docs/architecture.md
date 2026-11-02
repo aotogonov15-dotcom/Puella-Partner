@@ -1,15 +1,19 @@
 # Puella-Partner アーキテクチャ
 
+> 2026-11-02運用更新：本書は現行コード・従来経路の契約を確認する入口です。
+> 新経路には明示採用された製品仕様補遺と PUELLA-S0-20261102 を適用します。所在・優先関係は [開発運用方針](development-policy-2026-11-02.md) を参照してください。
+> 旧実装の維持を承認済み段階置換の条件にはしません。未移行経路の契約、RealTTS NO-GO、本番issuer・旧source CLOSEDは自動では変更されません。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
 phase別再開条件と正式保管`VERIFIED_RETAINED`／条件付きREADYはv2文書を適用する。未 upgrade v1 の ADR-0007 Recovery は維持する。
 
-本書は現在承認された設計の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、C1C0 の Turn write 契約、および [ADR-0003](decisions/0003-persistence-orchestration.md) の persistence orchestration 契約を記す。承認済み設計と実装状況は分けて読む。
+本書は現行コードと従来経路の設計・契約の入口である。Phase C/D の所有権基盤、独立審査で凍結された Phase E-A1C + A1C2 + A1C3 の統合契約、C1A0 の first initialization 判定を C1A0A2 で限定改訂した契約、C1C0 の Turn write 契約、および [ADR-0003](decisions/0003-persistence-orchestration.md) の persistence orchestration 契約を記す。承認済み設計と実装状況は分けて読む。
 
 ## 正本と矛盾の扱い
 
-1. 現在承認された設計は本書から確認する。[ADRs](decisions/) は重要な判断の理由を記録する。
+1. 本書が対象とする現行・従来経路の設計は本書から確認する。新経路の明示採用済み改訂との関係は冒頭の案内に従う。[ADRs](decisions/) は重要な判断の理由を記録する。
 2. テストは観測可能な振る舞いの証拠、実装は現在の実際の動作の証拠。[README](../README.md#開発) は操作・開発の入口である。
 3. 過去の Phase 報告、prompt、会話 transcript は履歴資料であり、現在の設計を自動的に上書きしない。
 4. 文書・テスト・実装に食い違いがあれば黙って一方を選ばない。矛盾と承認済み判断・変更履歴を記録し、意図した動作を確定してから設計、テスト、実装を必要に応じて一緒に更新する。

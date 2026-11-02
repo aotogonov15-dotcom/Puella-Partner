@@ -101,6 +101,9 @@ uv run pytest
 
 ## 開発
 
+開発作業は [AGENTS.md](AGENTS.md) と [2026-11-02 開発運用方針](docs/development-policy-2026-11-02.md) を参照してください。
+S1で使う仕様補遺・S0の所在と優先関係も同方針に記載しています。以下は現行経路の操作・実装状況であり、新経路の実装完了や実API/TTSの実行許可を意味しません。
+
 チャットの[停止UI](docs/chat-stop-ui.md)はlegacyと明示persistentの両経路で利用できます。
 現在の応答・音声へ停止を要求し、その後の送信は既存admissionと保存・終了barrierに従います。
 
