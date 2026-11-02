@@ -8,6 +8,8 @@
 
 [S2 LLM接続基盤](s2-llm-offline.md)は同じ会話・保存担当へResponses要求/stream処理を接続し、合成応答とSDK MockTransportで検証する。実client factoryと既存sourceはCLOSEDを維持する。
 
+[S3 HTTP接続処理](s3-http-offline.md)は固定endpoint・明示credential source・HTTPX/httpcore・下位close witnessを接続する。メモリ内backendで同じHTTP経路を検証し、実通信factoryはCLOSEDを維持する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

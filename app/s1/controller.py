@@ -36,7 +36,7 @@ class ConversationController(QObject):
     def __init__(self, target, *, storage=None, generation_factory=FakeGeneration, close_timeout=2.0,
                  provider="fake", llm_settings=None, character_source=None, request_preparer=None, parent=None):
         super().__init__(parent)
-        if provider not in ("fake", "openai-offline", "openai"):
+        if provider not in ("fake", "openai-offline", "openai-http-offline", "openai"):
             raise ValueError("provider")
         if llm_settings is not None and type(llm_settings) is not LLMSettings:
             raise ValueError("llm_settings")
@@ -72,6 +72,7 @@ class ConversationController(QObject):
     @property
     def provider_label(self):
         return {"fake": "Fake / Offline", "openai-offline": "OpenAI Responses / Offline 模擬応答",
+                "openai-http-offline": "OpenAI HTTP / Offline 模擬応答",
                 "openai": "OpenAI / 実通信未承認"}[self.provider]
 
     @property
