@@ -4,6 +4,8 @@
 > 新経路には明示採用された製品仕様補遺と PUELLA-S0-20261102 を適用します。所在・優先関係は [開発運用方針](development-policy-2026-11-02.md) を参照してください。
 > 旧実装の維持を承認済み段階置換の条件にはしません。未移行経路の契約、RealTTS NO-GO、本番issuer・旧source CLOSEDは自動では変更されません。
 
+新経路の最初の実装は[隔離したS1 Fakeテキスト会話](s1-fake-text.md)。`app.s1` は旧Owner群を構築せず、v2 schemaと共通DB排他を利用する。通常AppDataと実データへの切替は含まない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

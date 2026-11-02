@@ -56,6 +56,10 @@ from app.models.turn_evidence import (
     validate_turn_result_agreement,
 )
 from app.services import conversation_schema_v2 as schema
+from app.services.store_exclusive import (
+    ExclusiveOwner as _SharedExclusiveOwner, OwnershipError,
+    _local_owner_lock, _local_owners,
+)
 from app.models.recovery import RecoveryAction, RecoveryResult, RecoverySubmission, StartupFailure, StartupStage
 from app.models.conversation_rename import RenameCommand, RenameResult
 
@@ -440,76 +444,37 @@ def _resolve_target(app_root: Path) -> _Target:
                    anchor / ".PuellaPartner.conversations.intent.v1")
 
 
-_local_owner_lock = Lock()
-_local_owners: set[str] = set()
 # Keep the Python owner and QThread alive even if a caller drops its reference
 # while a physical close is still unsettled.
 _active_store_lock = Lock()
 _active_stores: set[ConversationStore] = set()
 
 
-class _ExclusiveOwner:
-    """A process-local guard plus a cross-process Windows named mutex."""
+class _ExclusiveOwner(_SharedExclusiveOwner):
+    """Legacy admission keeps its historical abandoned-mutex rejection."""
 
     def __init__(self, target: _Target) -> None:
-        self.key = str(target.database).casefold()
-        self.handle: int | None = None
-        self._local_acquired = False
+        try:
+            super().__init__(target.database)
+        except OwnershipError as exc:
+            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, str(exc)) from exc
 
     def acquire(self) -> None:
-        with _local_owner_lock:
-            if self.key in _local_owners:
-                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "store already owned", StartupFailure.TRANSIENT)
-            _local_owners.add(self.key)
-            self._local_acquired = True
         try:
-            if os.name != "nt":
-                raise OSError("Windows owner primitive unavailable")
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
-            kernel.CreateMutexW.restype = ctypes.c_void_p
-            kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
-            kernel.WaitForSingleObject.restype = ctypes.c_ulong
-            kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
-            kernel.CloseHandle.restype = ctypes.c_int
-            # Global spans Windows logon sessions that can reach the same A/P.
-            name = "Global\\PuellaPartner.Conversations." + sha256(self.key.encode("utf-8")).hexdigest()
-            handle = kernel.CreateMutexW(None, 0, name)
-            if not handle:
-                raise OSError(ctypes.get_last_error(), "CreateMutexW")
-            result = kernel.WaitForSingleObject(handle, 0)
-            if result != 0:  # WAIT_TIMEOUT/WAIT_ABANDONED/WAIT_FAILED all fail closed.
-                if result == 0x80:
-                    kernel.ReleaseMutex(ctypes.c_void_p(handle))
-                kernel.CloseHandle(ctypes.c_void_p(handle))
-                raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "exclusive ownership unavailable", StartupFailure.TRANSIENT)
-            self.handle = handle
-        except BaseException:
-            if self._local_acquired:
-                with _local_owner_lock:
-                    _local_owners.discard(self.key)
-                self._local_acquired = False
-            raise
+            super().acquire()
+            if self.abandoned:
+                super().release()
+                raise OwnershipError("exclusive ownership unavailable")
+        except OwnershipError as exc:
+            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, str(exc), StartupFailure.TRANSIENT) from exc
 
     def check(self) -> None:
-        if self.handle is None or not self._local_acquired or self.key not in _local_owners:
-            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "ownership lost")
-
-    def release(self) -> None:
-        if self.handle is not None:
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel.ReleaseMutex.argtypes = (ctypes.c_void_p,)
-            kernel.ReleaseMutex.restype = ctypes.c_int
-            kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
-            kernel.CloseHandle.restype = ctypes.c_int
-            if not kernel.ReleaseMutex(ctypes.c_void_p(self.handle)):
-                raise RuntimeError("storage mutex release failed")
-            kernel.CloseHandle(ctypes.c_void_p(self.handle))
-            self.handle = None
-        if self._local_acquired:
-            with _local_owner_lock:
-                _local_owners.discard(self.key)
-            self._local_acquired = False
+        try:
+            # Legacy maintenance file workers observe the held ownership;
+            # only acquisition/release and DB work require the owning thread.
+            super().check(require_owner_thread=False)
+        except OwnershipError as exc:
+            raise _AdmissionFailure(Admission.RECOVERY_BLOCKED, "ownership lost") from exc
 
 
 def _flush_directory(path: Path) -> None:

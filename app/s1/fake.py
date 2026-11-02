@@ -1,0 +1,42 @@
+"""Deterministic Fake producer. It owns no GUI or DB references."""
+from dataclasses import dataclass
+from queue import Queue
+from threading import Event, Thread
+
+
+@dataclass(frozen=True)
+class GenerationEvent:
+    generation: str
+    kind: str
+    text: str = ""
+
+
+class FakeGeneration:
+    def __init__(self, request):
+        self.request = request
+        self.events = Queue()
+        self.cancel = Event()
+        self._thread = Thread(target=self._run, name="PuellaS1Fake", daemon=False)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            text = self.request.character_name + '：\n「受け取りました。一緒に考えていきましょう。」'
+            parts = [text[i:i + 4] for i in range(0, len(text), 4)]
+            for part in parts:
+                if self.cancel.wait(0.04):
+                    return
+                self.events.put(GenerationEvent(self.request.generation, "delta", part))
+            self.events.put(GenerationEvent(self.request.generation, "final", text))
+        except Exception:
+            self.events.put(GenerationEvent(self.request.generation, "failed"))
+        finally:
+            self.events.put(GenerationEvent(self.request.generation, "finished"))
+
+    def stop(self):
+        self.cancel.set()
+
+    @property
+    def physically_finished(self):
+        self._thread.join(0)
+        return not self._thread.is_alive()
