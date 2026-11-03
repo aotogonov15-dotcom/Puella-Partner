@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
+import re
 import subprocess
 import sys
 from threading import Event, Thread, get_ident
@@ -42,6 +43,12 @@ def real_peer_factory(model_id):
 
 
 def _model(value):
+    if type(value) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is None:
+        raise TtsWorkerError("audio_model_refused")
+    return value
+
+
+def _synthetic_model(value):
     if type(value) is not str or value not in MODELS:
         raise TtsWorkerError("audio_model_refused")
     return value
@@ -65,7 +72,7 @@ class _FixedFakePeer:
     """
     def __init__(self, model_id, *, fault="none", request_timeout=3.0,
                  shutdown_timeout=0.5):
-        self.model_id = _model(model_id)
+        self.model_id = _synthetic_model(model_id)
         if fault not in _FAULTS:
             raise TtsWorkerError("audio_fixture_refused")
         if not 0 < request_timeout <= 30 or not 0 < shutdown_timeout <= 5:
@@ -290,17 +297,20 @@ def _offline_peer_factory(model_id):
 def offline_synthesizer_factory(model_id="synthetic-a", *, output_dir=None):
     """Return an allocation-free factory for our fixed offline peer only."""
     return partial(WorkerSynthesizer, peer_factory=_offline_peer_factory,
-                   model_id=_model(model_id), output_dir=output_dir)
+                   model_id=_synthetic_model(model_id), output_dir=output_dir)
 
 
 class WorkerSynthesizer:
     """S8 synthesizer interface; all operations belong to its single worker."""
     def __init__(self, *, peer_factory=None, model_id="synthetic-a", settings=None,
-                 references=None, output_dir=None):
+                 references=None, output_dir=None, voices=None):
         self.model_id = _model(model_id)
         self._factory = peer_factory if peer_factory is not None else real_peer_factory
         self._settings = normalize_settings(settings)
         self._references = deepcopy(references or {})
+        from .irodori_launch import freeze_voices
+        self._voices = freeze_voices(voices)
+        self._active_settings = None
         self._output_dir = Path(os.path.abspath(output_dir)) if output_dir is not None else None
         self._peer = None
         self._character = self._runtime = self._handle = self._revision = None
@@ -360,6 +370,13 @@ class WorkerSynthesizer:
         model = _model(self.model_id)
         settings = normalize_settings(self._settings)
         reference = deepcopy(self._references.get(character_id))
+        voice = self._voices.get(character_id)
+        if self._voices and voice is None:
+            raise TtsWorkerError("audio_voice_unavailable")
+        if voice is not None:
+            if voice.lora is not None:
+                raise TtsWorkerError("audio_lora_unsupported")
+            settings, reference = voice.settings, voice.reference
         if reference is not None:
             # Prepare and generation must share one effective reference identity.
             # Validate contradictions before creating or retiring any peer.
@@ -370,7 +387,7 @@ class WorkerSynthesizer:
                 if key in settings:
                     preprocessing.setdefault(key, settings[key])
             reference["preprocessing"] = preprocessing
-        spec = (character_id, model, settings, reference)
+        spec = (character_id, model, settings, reference, voice.revision if voice else None)
         if self._prepared_spec == spec and self.ready:
             return
         if self._peer is not None:
@@ -379,6 +396,7 @@ class WorkerSynthesizer:
         self._peer = self._factory(model)
         self._character = self._runtime = self._handle = self._revision = None
         self._reference = reference
+        self._active_settings = deepcopy(settings)
         try:
             preload = self._request("preload", cancel_event,
                                     output_dir=str(self._output_dir or Path.cwd().absolute()),
@@ -443,7 +461,7 @@ class WorkerSynthesizer:
         if self._output_dir is not None and not path.is_relative_to(self._output_dir):
             raise TtsWorkerError("audio_output_refused")
         frame = dict(text=text, output_path=str(path),
-                     settings=normalize_settings(self._settings),
+                     settings=normalize_settings(self._active_settings),
                      runtime_generation=self._runtime, character_session_id=self._character)
         if self._handle is None:
             frame["no_ref"] = True
@@ -493,6 +511,7 @@ class WorkerSynthesizer:
         peer = self._peer
         self._character = self._runtime = self._handle = self._revision = None
         self._prepared_spec = None
+        self._active_settings = None
         if peer is None:
             return
         try:

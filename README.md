@@ -7,6 +7,12 @@ Puella PartnerはPartnerアプリ本体です。音声合成には、外部のup
 新しい通常テキスト会話GUIは `python -m app.normal` です。キャラクター設定・履歴を使うOpenAI接続と、Fake/HTTP模擬を選べます。起動時の有料接続は無効で、GUIの明示同意・有効化後にだけ送信します。
 従来の `app.main` の立ち絵・音声経路も保持しています。旧source/issuerのCLOSED、RealTTS NO-GOは変更していません。
 
+## S10 Irodori接続候補（実起動CLOSED）
+
+新通常経路へ明示した起動・声設定とNative資源管理を接続し、模擬Nativeで検証しました。
+標準の実launchとentryはCLOSEDです。GUIの有効化や構成だけでは実モデルを起動しません。
+[接続・資源回収・検証・限定実TTS試験の条件](docs/s10-irodori-offline.md)を参照してください。
+
 ## S9 Worker接続のオフライン検証
 
 通常GUIの音声を無効化し、終了確認後に「Irodori Worker模擬（実モデルなし）」を選ぶと、

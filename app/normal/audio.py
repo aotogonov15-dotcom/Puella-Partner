@@ -35,7 +35,9 @@ from app.services.streaming_text_chunker import StreamingTextChunker
 from app.services.trial_wav import inspect_wave
 
 MAX_TEXT_BYTES = 32768
-MAX_WAV_BYTES = 262144
+# 30 s of 44.1 kHz mono FLOAT32 is about 5.3 MB. Keep realistic
+# Irodori segments finite without inheriting S8's short-tone-only bound.
+MAX_WAV_BYTES = 8 * 1024 * 1024
 
 
 class FakeSynthesizer:

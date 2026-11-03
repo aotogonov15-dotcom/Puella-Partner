@@ -88,6 +88,10 @@ class NormalWindow(ConversationWindow):
         self.audio_source_box = QComboBox()
         self.audio_source_box.addItem("Fake確認音（同一process）", "fake")
         self.audio_source_box.addItem("Irodori Worker模擬（実モデルなし）", "worker-offline")
+        self.audio_source_box.addItem("Irodori-TTS（構成未設定・CLOSED）", "irodori")
+        # Explicit typed composition can bind a candidate; this item is status,
+        # not a launch switch or a configuration/authorization file picker.
+        self.audio_source_box.model().item(2).setEnabled(False)
         self.audio_source_box.setAccessibleName("音声の接続方式（オフラインのみ）")
         self.audio_source_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.audio_source_box.setMinimumContentsLength(10)
@@ -359,8 +363,13 @@ class NormalWindow(ConversationWindow):
         return bool(ok)
 
     def _change_audio_source(self, index=None):
-        ok=self.controller.configure_audio_backend(self.audio_source_box.currentData(),
-            self.audio_model_box.currentData())
+        backend=self.audio_source_box.currentData()
+        model=self.audio_model_box.currentData()
+        # A bound Irodori candidate has an opaque ID, outside the Fake model
+        # list. Choose the destination's default when leaving that candidate.
+        if backend in ("fake","worker-offline") and model not in ("synthetic-a","synthetic-b"):
+            model="synthetic-a"
+        ok=self.controller.configure_audio_backend(backend,model)
         self.render()
         return bool(ok)
 
@@ -413,6 +422,9 @@ class NormalWindow(ConversationWindow):
         else:
             state = "無効"
         detail = str(getattr(self.controller, "audio_message", "") or audio.message or "")
+        if c.audio_backend=="irodori":
+            detail=c.irodori_status+"\n"+detail
+            self.audio_source_box.setItemText(2,"Irodori-TTS / "+c.audio_model+"（実起動CLOSED）")
         self.audio_status.setText("Fake音声（確認音）：" + state +
             ("。有効化すると確認音が鳴ります。" if not audio.enabled else "") +
             ("\n" + detail if detail else ""))

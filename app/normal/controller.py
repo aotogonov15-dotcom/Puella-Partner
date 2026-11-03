@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 import json
 
 from PySide6.QtCore import QCoreApplication
@@ -86,6 +87,7 @@ class NormalController(ConversationController):
         # Offline audio choices are session-local, never live launch authority.
         self.audio_backend="fake"
         self.audio_model="synthetic-a"
+        self.irodori_status="実Irodori-TTS起動は未承認（CLOSED）です。"
         self._audio_fault=""
         self._audio_revision=None
         # Resolve the optional module before allocating a storage worker.
@@ -160,6 +162,34 @@ class NormalController(ConversationController):
         if not self._audio_call("configure_synthesizer",factory,revision):
             return False
         self.audio_backend, self.audio_model=backend,model_id
+        self.changed.emit()
+        return True
+
+    def configure_irodori(self, spec, voices=None, *, peer_factory=None):
+        """Bind an explicit candidate; data and configuration grant no launch right.
+
+        peer_factory is a composition/test injection, never a GUI/JSON choice.
+        The production factory and Native backend keep their own CLOSED guard.
+        """
+        self._owner()
+        if not self.can_configure_audio:
+            return False
+        from .irodori_launch import production_synthesizer_factory
+        try:
+            factory=production_synthesizer_factory(spec, voices=voices, peer_factory=peer_factory)
+        except (ValueError, TypeError):
+            self.notice="Irodori接続構成を確認できません。テキスト会話は継続できます。"
+            self.changed.emit()
+            return False
+        if Path(spec.output_root)!=self.storage.target.root/"audio":
+            self.notice="Irodoriの音声出力先を、この会話保存先のaudioに合わせてください。"
+            self.changed.emit()
+            return False
+        if not self._audio_call("configure_synthesizer",factory,factory.revision):
+            return False
+        self.audio_backend, self.audio_model="irodori",spec.model_id
+        self.irodori_status=("接続検証は注入backendのみ。実Irodori-TTS起動はCLOSEDです。"
+            if peer_factory is not None else "実Irodori-TTS起動は未承認（CLOSED）です。")
         self.changed.emit()
         return True
 

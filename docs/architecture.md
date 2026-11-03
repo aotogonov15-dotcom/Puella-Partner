@@ -20,6 +20,8 @@
 
 [S9 Worker接続基盤](s9-tts-offline.md)はS8の単一音声workerへJSONL v4 adapterを接続する。固定stdlib Fake processで明示preload/claim/generate/shutdownと物理帰還を検証し、準備ticketの世代と設定revision、取消後のwriter帰還を照合する。旧Native/Owner/認可を移植せず、実launch factoryは常時CLOSED。実Irodori/GPUの稼働と旧Native READY保留の解消は含まない。
 
+[S10 Irodori接続](s10-irodori-offline.md)はimmutable launch/voice spec、遅延bootstrap、単一creatorのNativePeer/Win32BackendをS8/S9へ接続する。下位Job/process/pipe/releaseを選択再利用し、実launch/entryはCLOSEDのまま、同assemblyを依存注入と模擬Nativeで検証する。8MiBの有限WAV容量と既存clip枠を使用し、実モデル/GPU/Native帰還の検証・旧READY保留の解除は含まない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
