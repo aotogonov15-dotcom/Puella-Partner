@@ -1,0 +1,128 @@
+"""S11 limits around the unchanged normal NativePeer and its creator."""
+from pathlib import Path
+from time import monotonic
+
+from app.normal.irodori_launch import canonical, validate_launch_layout
+from app.normal.native_peer import NativePeer, Win32Backend
+from app.normal.tts_worker import TtsWorkerError
+from .gate import require_live, refused, write_once
+
+
+class TrialSpec:
+    def __init__(self, session):
+        self.session = session
+        self.launch = session.plan.launch
+
+    def __getattr__(self, name):
+        return getattr(self.launch, name)
+
+    @property
+    def command(self):
+        entry = str(Path(__file__).with_name("entry.py").absolute())
+        return (self.launch.interpreter, "-I", "-S", "-B", "-u", entry)
+
+    @property
+    def bootstrap_frame(self):
+        if self.session.proof is None:
+            refused()
+        return canonical(self.session.proof) + b"\n"
+
+
+class _Cancellation:
+    def __init__(self, session, event):
+        self.session, self.event = session, event
+
+    def is_set(self):
+        return (self.session.expired or self.session.failure is not None
+                or self.session.closed or (self.event is not None and self.event.is_set()))
+
+
+class RestrictedPeer:
+    def __init__(self, session, inner):
+        self.session, self.inner = session, inner
+        self._closed = False
+
+    @property
+    def returned(self):
+        return self.inner.returned
+
+    @property
+    def usable(self):
+        return not self._closed and not self.session.expired and self.inner.usable
+
+    @property
+    def historical_close_failure(self):
+        return self.inner.historical_close_failure
+
+    def request(self, frame, cancel_event=None):
+        try:
+            self.session.phase(frame)
+            reply = self.inner.request(frame, _Cancellation(self.session, cancel_event))
+            self.session.check()
+            if reply.get("ok") is not True:
+                refused("s11_worker_failed")
+            return reply
+        except BaseException:
+            self.session.fail("s11_request_failed")
+            self.inner.abort_and_wait()
+            raise
+
+    def abort_and_wait(self):
+        # Cleanup remains available after deadline/fault; no new admission.
+        return self.inner.abort_and_wait()
+
+    def close(self):
+        if self._closed:
+            return self.inner.close()
+        self._closed = True
+        try:
+            self.session.phase(dict(type="shutdown", id="parent-close"))
+            return self.inner.close()
+        except BaseException:
+            self.session.fail("s11_close_failed")
+            raise
+
+
+def _allocate(session):
+    with session._lock:
+        session.check()
+        if getattr(session, "_peer_allocated", False):
+            refused("s11_trial_consumed")
+        session._peer_allocated = True
+        write_once(Path(session.plan.root) / "evidence" / "worker.json",
+                   dict(plan=session.plan.fingerprint, consumed=True))
+        session.counts["worker"] = 1
+
+
+def trial_peer_factory(session, spec):
+    require_live(session)
+    if canonical(spec.record()) != canonical(session.plan.launch.record()):
+        refused("s11_plan_mismatch")
+    _allocate(session)
+    wrapped = TrialSpec(session)
+    def backend_factory(candidate):
+        require_live(session)
+        if candidate is not wrapped:
+            refused()
+        start_deadline = monotonic() + spec.timeouts.start
+        def admitted():
+            require_live(session)
+            if monotonic() >= start_deadline:
+                refused("s11_start_deadline")
+            return True
+        validate_launch_layout(spec)
+        from app.normal.native_peer import _load_win32_primitives
+        return Win32Backend(wrapped, primitives=_load_win32_primitives(),
+                            admission_check=admitted)
+    return RestrictedPeer(session, NativePeer(wrapped, backend_factory=backend_factory))
+
+
+def modelled_peer_factory(session, spec):
+    """Offline seam: only the existing synthetic Native model is reachable."""
+    if session.live or spec.model_id not in {"synthetic-a", "synthetic-b"}:
+        refused()
+    if canonical(spec.record()) != canonical(session.plan.launch.record()):
+        refused("s11_plan_mismatch")
+    _allocate(session)
+    from app.normal.native_peer import ModelledBackend
+    return RestrictedPeer(session, NativePeer(spec, backend_factory=ModelledBackend))

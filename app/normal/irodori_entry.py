@@ -4,7 +4,9 @@ assemble_bootstrap/assemble_entryは注入依存で同じ構成をオフライ�
 通信をOSで遮断するsandboxではない。既存trialのissuer/sourceは変更しない。
 """
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 import importlib
+import math
 import os
 from pathlib import Path
 import sys
@@ -48,6 +50,90 @@ def _local_only_hub(importer):
             setattr(hub, name, original)
 
 
+def _audio_snapshot(audio, *, error):
+    """独立したfloat32波形でskip条件を検査する。復号品質の保証ではない。"""
+    try:
+        shape = tuple(audio.shape)
+        if len(shape) not in (1, 2) or (len(shape) == 2 and shape[0] != 1):
+            raise ValueError("audio shape")
+        vector = audio.detach().float().cpu().reshape(-1).clone()
+        if vector.numel() == 0 or not vector.isfinite().all().item():
+            raise ValueError("empty or nonfinite audio")
+        power = float(vector.square().mean().item())
+        if not math.isfinite(power) or power <= 0:
+            raise ValueError("nonpositive or nonfinite power")
+        return shape, vector
+    except Exception:
+        raise RuntimeError(error) from None
+
+
+def _same_samples(left, right):
+    return left.numel() == right.numel() and not (left != right).any().item()
+
+
+class _WatermarkCompletions:
+    """1 synthesize内のencode完了を、その返却波形にだけ結び付ける。"""
+    def __init__(self):
+        self._active = ContextVar("irodori_watermark_completion", default=None)
+
+    def started(self, watermarker):
+        active = self._active.get()
+        if active is not None:
+            active["attempts"] += 1
+            active["receipt"] = None
+            if active["watermarker"] is not watermarker or active["attempts"] != 1:
+                raise RuntimeError("irodori_watermark_incomplete")
+        return active
+
+    @staticmethod
+    def completed(active, audios, snapshots, sample_rate):
+        if active is not None:
+            active["receipt"] = (tuple(audios), snapshots, sample_rate)
+
+    def synthesize(self, runtime, *args, **kwargs):
+        watermarker = getattr(runtime, "watermarker", None)
+        if watermarker is None or getattr(watermarker, "ready", False) is not True:
+            raise RuntimeError("irodori_watermark_unavailable")
+        if self._active.get() is not None:
+            raise RuntimeError("irodori_watermark_incomplete")
+        active = dict(watermarker=watermarker, attempts=0, receipt=None)
+        token = self._active.set(active)
+        try:
+            result = runtime.synthesize(*args, **kwargs)
+            receipt = active["receipt"]
+            if receipt is None or active["attempts"] != 1:
+                raise RuntimeError("irodori_watermark_incomplete")
+            audios, snapshots, sample_rate = receipt
+            returned = getattr(result, "audios", None)
+            returned_rate = getattr(result, "sample_rate", None)
+            if (runtime.watermarker is not watermarker or type(returned) is not list
+                    or len(returned) != len(audios)
+                    or any(actual is not encoded for actual, encoded in zip(returned, audios))
+                    or getattr(result, "audio", None) is not audios[0]
+                    or type(returned_rate) is not int or returned_rate != sample_rate):
+                raise RuntimeError("irodori_watermark_incomplete")
+            for audio, (shape, snapshot) in zip(result.audios, snapshots):
+                current_shape, current = _audio_snapshot(audio, error="irodori_watermark_incomplete")
+                if current_shape != shape or not _same_samples(current, snapshot):
+                    raise RuntimeError("irodori_watermark_incomplete")
+            return result
+        finally:
+            active.clear()
+            self._active.reset(token)
+
+
+class _WatermarkedRuntime:
+    """既存runtimeへの委譲を保ち、保存前の共通synthesize境界だけを検査する。"""
+    def __init__(self, runtime, completions):
+        self._runtime, self._completions = runtime, completions
+
+    def __getattr__(self, name):
+        return getattr(self._runtime, name)
+
+    def synthesize(self, *args, **kwargs):
+        return self._completions.synthesize(self._runtime, *args, **kwargs)
+
+
 @contextmanager
 def bind_local_dependencies(spec, tokenizer, watermark, *, importer, require_file):
     """Explicit local tokenizer/codec/watermark, no remote or silent fallback."""
@@ -55,6 +141,7 @@ def bind_local_dependencies(spec, tokenizer, watermark, *, importer, require_fil
     original_tokenizer = wrapper.__dict__["from_pretrained"]
     original_load = watermarker.__dict__["_load_backend"]
     original_encode = watermarker.__dict__["encode_batch"]
+    completions = _WatermarkCompletions()
     mapping = {spec.tokenizer_repo: spec.tokenizer}
     if spec.caption_tokenizer is not None:
         mapping[spec.caption_tokenizer_repo] = spec.caption_tokenizer
@@ -86,25 +173,33 @@ def bind_local_dependencies(spec, tokenizer, watermark, *, importer, require_fil
         return result
 
     def checked_encode(self, audios, *, sample_rate):
-        if not self.ready or not audios or not all(a.numel() > 0 for a in audios):
+        active = completions.started(self)
+        if (self.ready is not True or type(audios) is not list or not audios
+                or type(sample_rate) is not int or sample_rate <= 0):
             raise RuntimeError("irodori_watermark_unavailable")
+        before = [_audio_snapshot(audio, error="irodori_watermark_unavailable") for audio in audios]
         result = original_encode(self, audios, sample_rate=sample_rate)
-        if len(result) != len(audios) or not all(a.numel() > 0 for a in result):
+        if type(result) is not list or len(result) != len(before):
             raise RuntimeError("irodori_watermark_incomplete")
+        after = [_audio_snapshot(audio, error="irodori_watermark_incomplete") for audio in result]
+        if any(shape != old_shape or _same_samples(audio, old_audio)
+                for (shape, audio), (old_shape, old_audio) in zip(after, before)):
+            raise RuntimeError("irodori_watermark_incomplete")
+        completions.completed(active, result, after, sample_rate)
         return result
 
     try:
         wrapper.from_pretrained = classmethod(local_tokenizer)
         watermarker._load_backend = staticmethod(local_watermark)
         watermarker.encode_batch = checked_encode
-        yield
+        yield completions
     finally:
         wrapper.from_pretrained = original_tokenizer
         watermarker._load_backend = original_load
         watermarker.encode_batch = original_encode
 
 
-def configured_engine_factory(spec, voice_engine, runtime, *, require_file):
+def configured_engine_factory(spec, voice_engine, runtime, *, require_file, watermark_completions):
     """Reuse upstream generation/claim/close, replace only fixed-Hub load."""
     class ConfiguredEngine(voice_engine.VoiceEngine):
         def load(self):
@@ -117,7 +212,8 @@ def configured_engine_factory(spec, voice_engine, runtime, *, require_file):
                 codec_repo=spec.codec, codec_device=spec.codec_device,
                 codec_precision=spec.codec_precision, codec_deterministic_encode=True,
                 codec_deterministic_decode=True, compile_model=False, compile_dynamic=False)
-            self._runtime = runtime.InferenceRuntime.from_key(key)
+            self._runtime = _WatermarkedRuntime(
+                runtime.InferenceRuntime.from_key(key), watermark_completions)
     return ConfiguredEngine
 
 
@@ -135,12 +231,12 @@ def assemble_entry(spec, *, bindings=None):
             tokenizer = bindings.import_module("irodori_tts.tokenizer")
             watermark = bindings.import_module("irodori_tts.watermark")
             with bind_local_dependencies(spec, tokenizer, watermark,
-                    importer=bindings.import_module, require_file=bindings.require_file):
+                    importer=bindings.import_module, require_file=bindings.require_file) as completions:
                 engine = bindings.import_module("irodori_tts.voice_engine")
                 runtime = bindings.import_module("irodori_tts.inference_runtime")
                 worker = bindings.import_module("irodori_tts.local_worker")
                 factory = configured_engine_factory(spec, engine, runtime,
-                                                     require_file=bindings.require_file)
+                    require_file=bindings.require_file, watermark_completions=completions)
                 worker._configure_standard_streams(*bindings.streams)
                 worker.run_worker(*bindings.streams, engine_factory=factory)
 

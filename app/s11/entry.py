@@ -1,0 +1,136 @@
+"""S11 child: inspect the one-off handoff before any model/runtime import.
+
+Default normal entry stays permanently CLOSED. This entry is selected only by
+the explicitly approved S11 operator, not by a GUI/setting/environment switch.
+"""
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).absolute().parents[2]))
+
+from datetime import date
+from time import monotonic
+from types import SimpleNamespace
+
+from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
+from app.normal.irodori_launch import canonical
+from app.s11.gate import (MAX_PLAN, TrialPlan, TrialSession, ApprovedTrial, decode,
+                   read_bounded, refused, safe_path, write_once)
+
+
+def child_session(stream, *, clock=monotonic, today=None):
+    raw = stream.readline(MAX_PLAN + 1)
+    if not raw.endswith(b"\n") or len(raw) > MAX_PLAN:
+        refused("s11_record_refused")
+    proof = decode(raw)
+    if (type(proof) is not dict or set(proof) !=
+            {"schema", "plan", "approval", "deadline", "nonce"}
+            or proof["schema"] != "puella-s11-proof-v1"
+            or type(proof["deadline"]) not in (int, float)
+            or not 0 < proof["deadline"] - clock() <= 600
+            or type(proof["nonce"]) is not str or len(proof["nonce"]) != 32):
+        refused()
+    plan = TrialPlan.from_record(proof["plan"])
+    values = dict(proof["approval"])
+    try:
+        values["approved_on"] = date.fromisoformat(values["approved_on"])
+        approval = ApprovedTrial(**values)
+    except (ValueError, TypeError, KeyError):
+        refused()
+    # No child Git invocation and no extra GPU query. Bind the exact reviewed
+    # inventory and the parent's single-use durable handoff.
+    if (approval.plan_sha256 != plan.fingerprint
+            or approval.approved_on != (date.today() if today is None else today)
+            or any(v is not True for v in (approval.sony_personal_risk_accepted,
+                approval.gpu_metadata_confirmed, approval.runtime_inventory_reviewed,
+                approval.local_runtime_network_trust_accepted, approval.independent_review_passed))):
+        refused()
+    root = safe_path(plan.root, exists=True)
+    if decode(read_bounded(root / "evidence" / "authority.json")) != proof:
+        refused("s11_plan_mismatch")
+    start = decode(read_bounded(root / "evidence" / "start.json"))
+    if start != dict(plan=plan.fingerprint, live=True, deadline=proof["deadline"]):
+        refused()
+    write_once(root / "evidence" / "child-start.json",
+               dict(plan=plan.fingerprint, nonce=proof["nonce"]))
+    plan.verify_pins()
+    session = TrialSession(plan, live=True, clock=clock)
+    session.deadline = proof["deadline"]
+    session.counts["start"] = 1
+    return session
+
+
+class LimitedInput:
+    def __init__(self, stream, session):
+        self.stream, self.session = stream, session
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.stream.readline(MAX_PLAN + 1)
+        if not line:
+            raise StopIteration
+        if not line.endswith("\n") or len(line.encode("utf-8")) > MAX_PLAN:
+            refused("s11_request_refused")
+        self.session.phase(decode(line), side="child")
+        return line
+
+
+def check_cuda(spec, expected, *, importer, record):
+    # Only called inside the approved child runtime scope, before model load.
+    # NVML index 0 alone does not establish CUDA ordinal identity.
+    torch = importer("torch")
+    if torch.cuda.device_count() != 1:
+        refused("s11_gpu_mismatch")
+    device = torch.cuda.get_device_properties(0)
+    actual_uuid = str(getattr(device, "uuid", "")).lower().removeprefix("gpu-")
+    expected_uuid = expected["uuid"].lower().removeprefix("gpu-")
+    if (not actual_uuid or actual_uuid != expected_uuid
+            or device.name != expected["name"]
+            or device.major < 8
+            or torch.cuda.is_bf16_supported(including_emulation=False) is not True):
+        refused("s11_gpu_mismatch")
+    record(dict(cuda_ordinal=0, uuid=actual_uuid, name=device.name,
+                major=device.major, minor=device.minor, bf16=True))
+    # VRAM fit/peak and CUDA preemption remain unproven.
+
+
+class TrialBindings(_LocalRuntimeBindings):
+    def __init__(self, streams, session):
+        super().__init__(streams)
+        self.session = session
+
+    def runtime_scope(self, spec):
+        from contextlib import contextmanager
+        @contextmanager
+        def scope():
+            with super(TrialBindings, self).runtime_scope(spec):
+                self.session.check()
+                check_cuda(spec, self.session.plan.gpu_record,
+                    importer=super(TrialBindings, self).import_module,
+                    record=lambda value: write_once(Path(self.session.plan.root) /
+                        "evidence" / "cuda.json", value))
+                yield
+        return scope()
+
+    def import_module(self, name):
+        module = super().import_module(name)
+        if name != "irodori_tts.local_worker":
+            return module
+        def run_worker(input_stream, output_stream, error_stream, *, engine_factory):
+            return module.run_worker(LimitedInput(input_stream, self.session),
+                output_stream, error_stream, engine_factory=engine_factory)
+        return SimpleNamespace(run_worker=run_worker,
+            _configure_standard_streams=module._configure_standard_streams)
+
+
+def main():
+    session = child_session(sys.stdin.buffer)
+    bindings = TrialBindings((sys.stdin, sys.stdout, sys.stderr), session)
+    return assemble_entry(session.plan.launch, bindings=bindings)
+
+
+if __name__ == "__main__":
+    main()

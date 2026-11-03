@@ -63,8 +63,11 @@ class Win32Backend:
     The concrete production dependencies above are never selected automatically.
     Primitive close methods retain their own release receipts across retries.
     """
-    def __init__(self, spec, *, primitives=None):
+    def __init__(self, spec, *, primitives=None, admission_check=None):
+        if admission_check is not None and not callable(admission_check):
+            raise ValueError("audio_admission_refused")
         self.spec, self._primitives = spec, primitives
+        self._admission_check = admission_check
         self.job = self.process = None
         self.pipes = {}
         self._owner = None
@@ -106,6 +109,8 @@ class Win32Backend:
             raise TtsWorkerError("audio_worker_start_consumed")
         self._owner, self._attempted = get_ident(), True
         p = self._primitives
+        if self._admission_check is not None:
+            self._admission_check()
         # Store partial construction BEFORE any constructor can acquire a handle.
         self.job = p.Job.__new__(p.Job)
         self.job.__init__()
@@ -117,8 +122,11 @@ class Win32Backend:
             self.pipes[name].prepare()
         self.process = p.Process.__new__(p.Process)
         self.process.__init__(k)
+        options = {}
+        if self._admission_check is not None:
+            options["before_create"] = self._admission_check
         self.process.start(self.spec.command, self.spec.cwd, dict(self.spec.environment),
-                           stdio_handles=tuple(self.pipes[n].child for n in _STREAMS))
+                           stdio_handles=tuple(self.pipes[n].child for n in _STREAMS), **options)
         for pipe in self.pipes.values():
             pipe.close_child()
         if not k.AssignProcessToJobObject(self.job.handle, self.process._handle):
@@ -136,6 +144,8 @@ class Win32Backend:
                                  *(ctypes.byref(t) for t in times)):
             raise TtsWorkerError("audio_native_root_pending")
         record.identity_known = True
+        if self._admission_check is not None:
+            self._admission_check()
         if k.ResumeThread(self.process.info.thread) != 1:
             raise TtsWorkerError("audio_native_resume_unknown")
         self._started = True
