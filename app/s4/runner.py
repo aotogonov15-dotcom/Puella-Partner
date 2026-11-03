@@ -48,6 +48,10 @@ def _claim(target, plan):
 
 
 class OfflineTrial(QObject):
+    _mode = "offline"
+    _provider = "openai-http-offline"
+    _controller_type = ConversationController
+
     finished = Signal()
     changed = Signal()
 
@@ -56,9 +60,9 @@ class OfflineTrial(QObject):
         super().__init__(parent)
         self.plan = TrialPlan() if plan is None else plan
         self.plan.validate()
-        _claim(target, self.plan)
+        self._claim_target(target)
         self.budget = TrialBudget(self.plan)
-        self.credentials = SessionCredentials("synthetic-s4-offline-token")
+        self.credentials = self._create_credentials()
         self.backend_factory = backend_factory or (lambda index, control: SyntheticBackend())
         self.workers, self.backends = [], []
         self.phase = "startup"
@@ -73,8 +77,8 @@ class OfflineTrial(QObject):
         self._finished = False
         self._normal_completion = False
         self._last_notice = None
-        self.controller = ConversationController(target, storage=storage,
-            provider="openai-http-offline", llm_settings=self.plan.settings,
+        self.controller = self._controller_type(target, storage=storage,
+            provider=self._provider, llm_settings=self.plan.settings,
             character_source=self._character, request_preparer=self._prepare,
             generation_factory=self._generation, close_timeout=close_timeout, parent=self)
         self.controller.changed.connect(self._changed)
@@ -83,6 +87,19 @@ class OfflineTrial(QObject):
         self.timer.setInterval(10)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
+
+    def _claim_target(self, target):
+        _claim(target, self.plan)
+
+    def _create_credentials(self):
+        return SessionCredentials("synthetic-s4-offline-token")
+
+    def _transport(self, control, backend, reservation):
+        return _TrialTransport(control, backend, self.budget, reservation)
+
+    def _client(self, options, *, transport_factory):
+        return HttpResponsesClient(options, credential_source=self.credentials,
+                                   transport_factory=transport_factory)
 
     def _character(self, character_id):
         for index in range(2):
@@ -118,10 +135,8 @@ class OfflineTrial(QObject):
             def transport_factory(control, timeout):
                 backend = self.backend_factory(index, control)
                 self.backends.append(backend)
-                return _TrialTransport(control, backend, self.budget, reservation)
-            return HttpResponsesClient(options,
-                credential_source=self.credentials,
-                transport_factory=transport_factory)
+                return self._transport(control, backend, reservation)
+            return self._client(options, transport_factory=transport_factory)
         worker = ResponsesGeneration(request, client_factory=client_factory)
         self.workers.append(worker)
         return worker
@@ -205,7 +220,7 @@ class OfflineTrial(QObject):
                         or (active is not None and active.worker is not None
                             and not active.worker.physically_finished)))):
                 wait_state = "awaiting_cleanup"
-        return {**self.budget.summary(), "mode": "offline", "phase": self.phase,
+        return {**self.budget.summary(), "mode": self._mode, "phase": self.phase,
                 "plan_sha256": self.plan.fingerprint, "turn_statuses": list(self._statuses),
                 "normal_exit": normal_exit, "wait_state": wait_state, "controller_state": controller.state,
                 "trial_passed": self._finished and self._normal_completion,

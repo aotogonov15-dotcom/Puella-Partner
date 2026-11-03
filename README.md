@@ -232,3 +232,5 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 ```
 
 作業前後の状態確認は [AGENTS.md](AGENTS.md) と [repository-state helper](scripts/verify_repo_state.ps1) を参照してください。承認済み設計は [architecture.md](docs/architecture.md)、判断理由は [ADRs](docs/decisions/) にあります。実 OpenAI API と実 Irodori/GPU smoke は、それぞれのタスクで明示的な許可を得てから実行します。
+
+S5の限定実API試験の承認前準備は [S5記録](docs/s5-api-trial.md) を参照。

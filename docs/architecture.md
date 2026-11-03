@@ -1035,3 +1035,5 @@ class/module の配置、正確な UI 文言、OS 固有の durable publication 
 C1C Turn write の identity、payload、seq／revision、snapshot、receipt、物理照合は本書の C1C 節で確定し、C1C-I → C1C-T の順に実装済みである。本書と ADR-0003 が固定した volatile persistence owner core は実装済みで、R1、provider/UI wiringは明示opt-in製品compositionで接続済みである。storage-integrated AppClose は optional participant として実装し、default 通常送信への保存統合とは区別する。R2/R3/B1/R5 は独立 slice とし、C1AX は B1/R5 具体実装前に行う。
 
 ticket の具象 API/class 配置、non-materialized-data owner の UI/service への配置、typed failure/observation の具象型と通知手段は実装時に定める。inspection-only からの same-session terminalization／limited write recovery は採用せず、導入するなら別 ADR が必要である。これらの未決事項を、既存の正の一意 seq、provider-entry 前の PENDING COMMIT、terminal の一回限りの意味、v1 reason domain、immutable snapshot、物理所有権の緩和に使わない。
+
+S5は[S4固定計画を使う限定実API試験の準備](s5-api-trial.md)を追加する。既定の実通信gateと旧source/issuerはCLOSEDを維持する。
