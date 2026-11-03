@@ -82,6 +82,25 @@ class NormalWindow(ConversationWindow):
         self.safety_status = QLabel()
         self.safety_status.setWordWrap(True)
         row.addWidget(self.safety_status)
+        # Voice is independent of paid API consent and of text persistence.
+        # Keep the controls in one compact row so conversation space remains useful.
+        audio_row = QHBoxLayout()
+        self.audio_toggle_button = QPushButton("確認音を有効化")
+        self.audio_toggle_button.setAccessibleName("Fake音声の有効化・無効化")
+        self.audio_toggle_button.setToolTip(
+            "声を合成せず、発話ごとに確認音が鳴ります。有効化はこの起動中だけです。")
+        self.audio_toggle_button.clicked.connect(self._toggle_audio)
+        audio_row.addWidget(self.audio_toggle_button)
+        self.audio_status = QLabel()
+        self.audio_status.setWordWrap(True)
+        self.audio_status.setMinimumWidth(0)
+        self.audio_status.setAccessibleName("Fake音声の状態")
+        audio_row.addWidget(self.audio_status, 1)
+        self.audio_retry_button = QPushButton("音声の終了再確認")
+        self.audio_retry_button.setAccessibleName("音声資源の終了確認を再試行")
+        self.audio_retry_button.clicked.connect(self._retry_audio_cleanup)
+        audio_row.addWidget(self.audio_retry_button)
+        row.addLayout(audio_row)
         layout.insertWidget(2, provider)
 
         self.tabs = QTabWidget()
@@ -321,6 +340,56 @@ class NormalWindow(ConversationWindow):
             self._clear_api_consent()
         self.render()
         return bool(ok)
+
+    def _toggle_audio(self):
+        audio = getattr(self.controller, "audio", None)
+        if audio is None or self.controller.closing:
+            return False
+        if audio.enabled:
+            self.controller.disable_audio()
+            self.render()
+            return True
+        if not self._idle() or self.controller.audio_cleanup_unconfirmed:
+            return False
+        ok = self.controller.enable_audio()
+        self.render()
+        return bool(ok)
+
+    def _retry_audio_cleanup(self):
+        audio = getattr(self.controller, "audio", None)
+        if audio is None or not self.controller.can_retry_audio_cleanup:
+            return False
+        self.controller.retry_audio_cleanup()
+        self.render()
+        return True
+
+    def _render_audio(self):
+        audio = getattr(self.controller, "audio", None)
+        if audio is None:
+            self.audio_toggle_button.setEnabled(False)
+            self.audio_status.setText(str(getattr(self.controller, "audio_message", "") or
+                "Fake音声（確認音）は利用できません。"))
+            self.audio_retry_button.setVisible(False)
+            return
+        if self.controller.audio_cleanup_unconfirmed:
+            state = "終了未確認（UNKNOWN）"
+        elif self.controller.closing and not audio.physically_closed:
+            state = "終了待ち"
+        elif audio.enabled:
+            state = "有効／READY" if self.controller.audio_ready else "有効／準備未完了"
+        else:
+            state = "無効"
+        detail = str(getattr(self.controller, "audio_message", "") or audio.message or "")
+        self.audio_status.setText("Fake音声（確認音）：" + state +
+            ("。有効化すると確認音が鳴ります。" if not audio.enabled else "") +
+            ("\n" + detail if detail else ""))
+        self.audio_toggle_button.setText("確認音を無効化" if audio.enabled else "確認音を有効化")
+        self.audio_toggle_button.setEnabled(not self.controller.closing and
+            (audio.enabled or (self._idle() and not self.controller.audio_cleanup_unconfirmed)))
+        self.audio_retry_button.setVisible(self.controller.audio_cleanup_unconfirmed)
+        self.audio_retry_button.setEnabled(self.controller.can_retry_audio_cleanup)
+        # The text turn may already be saved while its audio is still playing.
+        self.stop_button.setEnabled(self.controller.active is not None or audio.can_stop)
 
     def _selected_character_id(self):
         snapshot = self.controller.snapshot
@@ -566,6 +635,7 @@ class NormalWindow(ConversationWindow):
             and (c.mode != "openai" or c.api_enabled)
             and (c.mode == "fake" or c.session_requests_used < c.preferences.max_session_requests))
         self._render_usage()
+        self._render_audio()
         # Show product names and conversation titles; internal IDs remain hidden.
         if c.snapshot:
             conversations={item.id:item for item in c.snapshot.conversations}

@@ -1,0 +1,717 @@
+"""Fake speech on the normal path, independent of LLM and text persistence.
+
+Factories are allocation-free callables. synthesizer_factory() returns an object
+with prepare(character_id), generate(text, output_path), close(); these operations
+belong exclusively to one Python worker. player_factory(parent=...) returns a GUI
+adapter with play/stop/poll/is_quiescent/shutdown/retry_cleanup and the cleanup
+properties used by _QtPlayer below. No real model, credential, or network entry.
+"""
+from collections import deque
+from dataclasses import dataclass, field
+from hashlib import sha256
+import math
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import stat
+import struct
+from threading import Event, Thread, get_ident
+from time import monotonic
+from uuid import uuid4
+import wave
+
+from app.services.streaming_text_chunker import StreamingTextChunker
+from app.services.trial_wav import inspect_wave
+
+MAX_TEXT_BYTES = 32768
+MAX_WAV_BYTES = 262144
+
+
+class FakeSynthesizer:
+    """A quiet confirmation tone, not synthesized speech or an Irodori model."""
+    def prepare(self, character_id):
+        self.character_id = character_id
+
+    def generate(self, text, output_path):
+        rate, frames = 24000, 3600
+        tone = 440 + (sum(text.encode("utf-8")) % 5) * 55
+        data = bytearray()
+        for i in range(frames):
+            envelope = min(1, i / 240, (frames - 1 - i) / 240)
+            data.extend(struct.pack("<h", int(900 * envelope * math.sin(2 * math.pi * tone * i / rate))))
+        with wave.open(str(output_path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(rate)
+            output.writeframes(data)
+
+    def close(self):
+        pass
+
+
+def _inspect(path):
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or path.is_symlink() or before.st_nlink != 1
+            or getattr(before, "st_file_attributes", 0) & 0x400
+            or not 44 <= before.st_size <= MAX_WAV_BYTES):
+        raise ValueError("audio_artifact_invalid")
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError("audio_artifact_changed")
+        def read_at(offset, size):
+            source.seek(offset)
+            value = source.read(size)
+            if len(value) != size:
+                raise ValueError("audio_artifact_short")
+            return value
+        inspect_wave(read_at, opened.st_size)
+        source.seek(0)
+        checksum = sha256(source.read(MAX_WAV_BYTES + 1)).hexdigest()
+    after = path.lstat()
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    if identity(before) != identity(after):
+        raise ValueError("audio_artifact_changed")
+    return identity(after), checksum
+
+
+class _Worker:
+    def __init__(self, factory):
+        self.commands, self.events = Queue(), Queue()
+        self.resources_closed = False
+        self.thread = Thread(target=self._run, args=(factory,), name="PuellaFakeAudio", daemon=False)
+        self.thread.start()
+
+    def _run(self, factory):
+        synth = None
+        try:
+            synth = factory()
+        except Exception:
+            # Factory contract: construction does not acquire external resources.
+            self.events.put(("prepare_failed", None))
+            self.resources_closed = True
+            return
+        while True:
+            command = self.commands.get()
+            kind, value = command
+            if kind == "prepare":
+                try:
+                    synth.prepare(value)
+                    self.events.put(("ready", value))
+                except Exception:
+                    self.events.put(("prepare_failed", value))
+            elif kind == "generate":
+                ticket = value
+                if ticket.cancelled.is_set():
+                    self.events.put(("discarded", ticket))
+                    continue
+                try:
+                    synth.generate(ticket.text, ticket.path)
+                    ticket.fingerprint = _inspect(ticket.path)
+                    self.events.put(("generated", ticket))
+                except Exception:
+                    self.events.put(("generation_failed", ticket))
+            elif kind == "close":
+                try:
+                    synth.close()
+                except Exception:
+                    self.events.put(("close_failed", None))
+                else:
+                    self.resources_closed = True
+                    self.events.put(("closed", None))
+                    return
+
+
+@dataclass
+class _Operation:
+    generation: str
+    character: str
+    mode: str = "active"
+    raw: str = ""
+    quote: str | None = None
+    malformed: bool = False
+    finished: bool = False
+    pending: deque = field(default_factory=deque)
+    clips: deque = field(default_factory=deque)
+    next_seq: int = 0
+
+
+@dataclass
+class _Clip:
+    operation: _Operation
+    seq: int
+    text: str
+    path: Path
+    id: str = field(default_factory=lambda: uuid4().hex)
+    cancelled: Event = field(default_factory=Event)
+    fingerprint: object = None
+
+
+class _QtPlayer:
+    """Lazy AudioPlayer adapter. Qt objects never belong to the Python worker."""
+    def __init__(self, *, parent=None):
+        self.parent = parent
+        self.player = None
+        self.events = deque()
+        self._shutdown = False
+        self._destroy_requested = False
+        self._destroyed = False
+        self._release_failed = False
+
+    def _ensure(self):
+        if self.player is not None:
+            return
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtMultimedia import QAudioOutput
+        from app.services.audio_player import AudioPlayer
+        parent = self.parent or QCoreApplication.instance()
+        if parent is None:
+            raise RuntimeError("audio_gui_required")
+        output = QAudioOutput()
+        output.setVolume(0.05)
+        self.player = AudioPlayer(audio_output=output, parent=parent)
+        output.setParent(self.player)
+        self.player.playback_attempt_started.connect(
+            lambda e: self.events.append(("started", e.playback_id, "")))
+        self.player.playback_terminal.connect(
+            lambda e: self.events.append(("terminal", e.playback_id, e.outcome)))
+        self.player.source_released.connect(
+            lambda e: self.events.append(("released", e.playback_id, "")))
+        self.player.source_release_failed.connect(self._release_failure)
+        self.player.destroyed.connect(self._on_destroyed)
+
+    def _release_failure(self, event):
+        self._release_failed = True
+        self.events.append(("release_failed", event.playback_id, ""))
+
+    def _on_destroyed(self, *args):
+        self._destroyed = True
+        self.player = None
+
+    def play(self, path, *, playback_id, start_authorized):
+        if self._shutdown:
+            return False
+        self._ensure()
+        return self.player.play(path, playback_id=playback_id, start_authorized=start_authorized)
+
+    def stop(self):
+        if self.player is not None:
+            self.player.stop()
+
+    def poll(self):
+        if self._shutdown and self.player is not None and self.player.is_quiescent():
+            self._release_failed = False
+            if not self._destroy_requested:
+                self._destroy_requested = True
+                self.player.deleteLater()
+        events = tuple(self.events)
+        self.events.clear()
+        return events
+
+    def is_quiescent(self):
+        return self.player is None or self.player.is_quiescent()
+
+    def shutdown(self):
+        self._shutdown = True
+        if self.player is not None:
+            self.player.shutdown()
+
+    def retry_cleanup(self):
+        if self.player is not None:
+            self.player.retry_pending_releases()
+            if self.player.is_quiescent():
+                self._release_failed = False
+
+    @property
+    def cleanup_unconfirmed(self):
+        return self._release_failed
+
+    @property
+    def can_retry_cleanup(self):
+        return self._release_failed and self.player is not None
+
+    @property
+    def physically_closed(self):
+        return self._shutdown and (self._destroyed or self.player is None)
+
+
+class AudioPipeline:
+    def __init__(self, root, *, parent=None, synthesizer_factory=None,
+                 player_factory=None, max_clips=2):
+        if type(max_clips) is not int or not 1 <= max_clips <= 8:
+            raise ValueError("audio_clip_limit")
+        self.root = Path(root).absolute()
+        self.parent = parent
+        self.synthesizer_factory = synthesizer_factory or FakeSynthesizer
+        self.player_factory = player_factory or _QtPlayer
+        self.max_clips = max_clips
+        self._owner_id = get_ident()
+        self._worker = self._player = self._job = self._playing = None
+        self._current = None
+        self._drains = []
+        self._clips = {}
+        self._garbage = set()
+        self._session = None
+        self._enabled = self._ready = self._preparing = False
+        self._character = None
+        self._worker_closing = self._closing = False
+        self._worker_cleanup = self._retry_pending = False
+        self._player_unknown = False
+        self._format_warning = ""
+        self._wait_started = None
+        self._revision = 0
+        self._message = "音声：無効（Fake確認音）"
+        self._warning = ""
+
+    def _owner(self):
+        if get_ident() != self._owner_id:
+            raise RuntimeError("audio actions require the GUI owner")
+
+    def _touch(self, message=None):
+        self._revision += 1
+        if message is not None:
+            self._message = message
+
+    @property
+    def enabled(self):
+        return self._enabled
+
+    @property
+    def ready(self):
+        return (self._enabled and self._ready and not self._worker_closing
+                and not self._closing and not self._player_unknown)
+
+    @property
+    def can_stop(self):
+        return bool(self._job or self._playing or self._clips or
+                    (self._current and self._current.mode == "active"
+                     and (not self._current.finished or self._current.pending)))
+
+    @property
+    def busy(self):
+        return (self._preparing or self.can_stop or bool(self._drains)
+                or self._worker_closing or self._player_unknown
+                or (not self._enabled and not self.physically_closed))
+
+    @property
+    def revision(self):
+        return self._revision
+
+    @property
+    def message(self):
+        warnings = [w for w in (self._format_warning, self._warning) if w]
+        suffix = (" / " + " / ".join(warnings)) if warnings else ""
+        if self.cleanup_unconfirmed:
+            return "音声の終了未確認：処理・再生参照の帰還を待っています。" + suffix
+        return self._message + suffix
+
+    @property
+    def cleanup_unconfirmed(self):
+        return bool(self._worker_cleanup or self._player_unknown or
+                    self._player_flag("cleanup_unconfirmed") or
+                    (self._wait_started is not None and monotonic() - self._wait_started >= 2
+                     and (self._job or self._worker_closing or self._playing)))
+
+    @property
+    def can_retry_cleanup(self):
+        return bool((self._worker_cleanup and self._worker is not None
+                     and self._worker.thread.is_alive()) or self._player_unknown or
+                    self._player_flag("can_retry_cleanup") or self._garbage)
+
+    @property
+    def physically_closed(self):
+        worker = self._worker
+        worker_closed = worker is None or (not worker.thread.is_alive() and worker.resources_closed)
+        player_closed = self._player is None or self._player_flag("physically_closed")
+        return bool(worker_closed and player_closed and not self._player_unknown
+                    and self._job is None and not self._playing)
+
+    def _player_flag(self, name):
+        if self._player is None:
+            return False
+        try:
+            return bool(getattr(self._player, name))
+        except Exception:
+            self._player_unknown = True
+            return False
+
+    def _player_quiet(self):
+        try:
+            return self._player is None or bool(self._player.is_quiescent())
+        except Exception:
+            self._player_unknown = True
+            self._touch("再生資源の状態を確認できません。")
+            return False
+
+    def _session_dir(self):
+        if self._session is not None:
+            return self._session
+        parent = self.root / "audio"
+        for path in (parent, *parent.parents):
+            if path.exists() and (path.is_symlink() or
+                    getattr(path.stat(), "st_file_attributes", 0) & 0x400):
+                raise ValueError("audio_namespace_invalid")
+        parent.mkdir(exist_ok=True)
+        session = parent / uuid4().hex
+        session.mkdir()
+        self._session = session
+        return session
+
+    def enable(self, character_id):
+        self._owner()
+        self.poll()
+        if self._closing or not isinstance(character_id, str) or not character_id:
+            return False
+        if self.ready and self._character == character_id:
+            return True
+        if self.busy or (self._worker is not None and not self._worker.resources_closed
+                         and not self._worker.thread.is_alive()):
+            return False
+        try:
+            self._session_dir()
+            if self._player is None or self._player_flag("physically_closed"):
+                self._player = self.player_factory(parent=self.parent)
+            if self._worker is None:
+                self._worker = _Worker(self.synthesizer_factory)
+            self._enabled, self._ready, self._preparing = True, False, True
+            self._character = character_id
+            self._worker.commands.put(("prepare", character_id))
+            self._touch("Fake確認音を準備しています。")
+            return True
+        except Exception:
+            self._enabled = self._ready = self._preparing = False
+            self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
+            return False
+
+    def _cancel_operation(self, operation):
+        if operation is None or operation.mode == "cancelled":
+            return
+        operation.mode = "cancelled"
+        operation.pending.clear()
+        operation.quote = None
+        for clip in tuple(operation.clips):
+            self._release_clip(clip)
+        operation.clips.clear()
+        if self._job and self._job.operation is operation:
+            self._job.cancelled.set()
+            self._wait_started = monotonic()
+        if self._playing and self._playing.operation is operation:
+            self._wait_started = monotonic()
+            try:
+                self._player.stop()
+            except Exception:
+                self._player_unknown = True
+                self._touch("音声の再生停止を確認できません。")
+
+    def cancel(self):
+        self._owner()
+        self._cancel_operation(self._current)
+        for operation in self._drains:
+            self._cancel_operation(operation)
+        self._drains.clear()
+        self._current = None
+        self._touch("音声を停止しました。")
+        self.poll()
+
+    def _close_worker(self):
+        if self._worker is not None and not self._worker_closing:
+            self._worker_closing = True
+            self._worker.commands.put(("close", None))
+            self._wait_started = monotonic()
+
+    def disable(self):
+        self._owner()
+        self._enabled = self._ready = False
+        self.cancel()
+        self._close_worker()
+        if self._player is not None:
+            try:
+                self._player.shutdown()
+            except Exception:
+                self._player_unknown = True
+                self._touch("音声の再生資源終了を確認できません。")
+        self._touch("音声：無効（終了確認中）" if not self.physically_closed else "音声：無効")
+        self.poll()
+
+    def begin_close(self):
+        self._owner()
+        self._closing = True
+        self.disable()
+
+    def accepted(self, generation, character_id):
+        self._owner()
+        # A character switch cancels all audio; a new turn in the same
+        # character freezes only the already inspected clips for draining.
+        changed = character_id != self._character
+        if changed:
+            self._cancel_operation(self._current)
+            for operation in self._drains:
+                self._cancel_operation(operation)
+            self._drains.clear()
+        elif self._current is not None and self._current.mode == "active":
+            old = self._current
+            old.mode = "drain"
+            old.pending.clear()
+            old.quote = None
+            if self._job and self._job.operation is old:
+                self._job.cancelled.set()
+            self._drains.append(old)
+        self._current = None
+        self._format_warning = ""
+        if (self._enabled and not self._closing and not self._worker_closing
+                and self._worker is not None and not self._player_unknown):
+            self._current = _Operation(generation, character_id)
+            if changed:
+                self._character = character_id
+                self._ready, self._preparing = False, True
+                self._worker.commands.put(("prepare", character_id))
+                self._touch("選択キャラクターのFake確認音を準備しています。")
+            else:
+                self._touch("Fake音声：セリフを待っています。")
+        self.poll()
+
+    def _operation(self, generation):
+        operation = self._current
+        return operation if operation and operation.generation == generation and operation.mode == "active" else None
+
+    def _extract(self, operation, text):
+        for char in text:
+            if operation.malformed:
+                break
+            if operation.quote is None:
+                if char == "「":
+                    operation.quote = ""
+                elif char == "」":
+                    operation.malformed = True
+            elif char in "「『』":
+                operation.malformed = True
+                operation.quote = None
+            elif char == "」":
+                chunker = StreamingTextChunker(min_chars=1)
+                chunks = chunker.feed(operation.quote) + chunker.finish()
+                operation.pending.extend(c.speech_text for c in chunks if c.is_speakable and c.speech_text)
+                operation.quote = None
+            else:
+                operation.quote += char
+        if operation.malformed:
+            self._format_warning = "セリフ記法を確認できないため、以後の音声抽出を停止しました。"
+            self._touch()
+
+    def delta(self, generation, text):
+        self._owner()
+        operation = self._operation(generation)
+        if operation is None or operation.finished:
+            return
+        try:
+            if not isinstance(text, str) or "\x00" in text:
+                raise ValueError()
+            value = operation.raw + text
+            if len(value.encode("utf-8")) > MAX_TEXT_BYTES:
+                raise ValueError()
+            operation.raw = value
+            self._extract(operation, text)
+            self.poll()
+        except Exception:
+            self._cancel_operation(operation)
+            self._touch("音声抽出に失敗しました。テキスト本文・保存は維持します。")
+
+    def complete(self, generation, canonical_text):
+        self._owner()
+        operation = self._operation(generation)
+        if operation is None:
+            return
+        if canonical_text != operation.raw:
+            self._cancel_operation(operation)
+            self._touch("完成本文が途中表示と異なるため、この返答の音声を停止しました。")
+        else:
+            operation.finished = True
+            if operation.quote is not None:
+                operation.quote = None
+                operation.malformed = True
+                self._format_warning = "閉じていないセリフを読み飛ばしました。確認済み音声だけを再生します。"
+                self._touch()
+            self.poll()
+
+    def failed(self, generation):
+        self._owner()
+        operation = self._operation(generation)
+        if operation is not None:
+            self._cancel_operation(operation)
+            self._touch("LLM失敗のため、この返答の音声を停止しました。")
+        self.poll()
+
+    def _release_clip(self, clip):
+        self._clips.pop(clip.id, None)
+        try:
+            clip.path.unlink(missing_ok=True)
+            self._garbage.discard(clip.path)
+        except OSError:
+            self._garbage.add(clip.path)
+            self._warning = "補助音声を削除できませんでした（再生・保存の終了とは別です）。"
+        self._touch()
+
+    def _worker_events(self):
+        if self._worker is None:
+            return
+        while True:
+            try:
+                kind, value = self._worker.events.get_nowait()
+            except Empty:
+                break
+            if kind == "ready":
+                if not self._worker_closing and value == self._character:
+                    self._preparing = False
+                    self._ready = True
+                    self._touch("Fake確認音：READY（実TTSではありません）。")
+            elif kind == "prepare_failed" and value in (None, self._character):
+                self._ready = self._preparing = False
+                self._cancel_operation(self._current)
+                self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
+            elif kind in ("generated", "generation_failed", "discarded"):
+                ticket = value
+                if self._job is ticket:
+                    self._job = None
+                operation = ticket.operation
+                valid = (kind == "generated" and not ticket.cancelled.is_set()
+                         and operation is self._current and operation.mode == "active"
+                         and self.ready)
+                if valid:
+                    for old in self._drains:
+                        self._cancel_operation(old)
+                    self._drains.clear()
+                    operation.clips.append(ticket)
+                    self._touch("Fake確認音を生成・検査しました。")
+                else:
+                    self._release_clip(ticket)
+                    if kind == "generation_failed" and operation.mode == "active":
+                        self._cancel_operation(operation)
+                        self._touch("Fake音声の生成・検査に失敗しました。テキスト会話は維持します。")
+            elif kind == "close_failed":
+                self._worker_cleanup = True
+                self._retry_pending = False
+                self._touch("音声生成資源の終了を確認できません。")
+            elif kind == "closed":
+                self._worker_cleanup = self._preparing = self._retry_pending = False
+                self._touch()
+        if not self._worker.thread.is_alive() and not self._worker.resources_closed:
+            if not self._worker_cleanup:
+                self._worker_cleanup = True
+                self._touch("生成workerの終了を確認できません。")
+        if not self._worker.thread.is_alive() and self._worker.resources_closed and self._job is None:
+            self._worker = None
+            self._worker_closing = False
+            self._preparing = False
+
+    def _player_events(self):
+        if self._player is None:
+            return
+        try:
+            events = self._player.poll()
+            for kind, identity, outcome in events:
+                clip = self._playing
+                if clip is None or clip.id != identity:
+                    continue
+                if kind == "released":
+                    self._playing = None
+                    self._release_clip(clip)
+                elif kind == "terminal" and outcome not in ("completed", "cancelled"):
+                    self._cancel_operation(clip.operation)
+                    self._touch("Fake音声を再生できませんでした。テキスト会話は維持します。")
+                elif kind == "release_failed":
+                    self._touch("再生参照の解放を確認できません。")
+                elif kind == "started" and clip.operation.mode != "cancelled" and self._enabled and not self._closing:
+                    self._touch("Fake確認音を再生中です。")
+        except Exception:
+            self._player_unknown = True
+            self._touch("再生資源の状態を確認できません。")
+
+    def _pump(self):
+        if self._closing or not self._enabled or self._player_unknown:
+            return
+        operation = self._current
+        if (self.ready and self._job is None and operation is not None
+                and operation.mode == "active" and operation.pending
+                and len(self._clips) < self.max_clips and len(self._garbage) < 32):
+            text = operation.pending.popleft()
+            clip = _Clip(operation, operation.next_seq, text,
+                         self._session_dir() / (uuid4().hex + ".wav"))
+            operation.next_seq += 1
+            self._clips[clip.id] = clip
+            self._job = clip
+            self._worker.commands.put(("generate", clip))
+            self._touch("Fake確認音を順次生成しています。")
+        if self._playing is not None or self._player is None or not self._player_quiet():
+            return
+        candidates = [*self._drains, self._current]
+        for operation in candidates:
+            if operation is None or operation.mode == "cancelled" or not operation.clips:
+                continue
+            clip = operation.clips[0]
+            try:
+                if _inspect(clip.path) != clip.fingerprint:
+                    raise ValueError("audio_artifact_changed")
+                operation.clips.popleft()
+                self._playing = clip
+                accepted = self._player.play(
+                    clip.path, playback_id=clip.id,
+                    start_authorized=lambda item=clip: (
+                        self._playing is item and item.operation.mode in ("active", "drain")
+                        and not self._closing and self._enabled))
+                if accepted is False and self._playing is clip and self._player_quiet():
+                    self._playing = None
+                    self._release_clip(clip)
+                    self._cancel_operation(operation)
+                    self._touch("Fake音声の再生開始を確認できませんでした。")
+            except Exception:
+                if self._playing is clip and self._player_quiet():
+                    self._playing = None
+                    self._release_clip(clip)
+                self._cancel_operation(operation)
+                self._touch("Fake音声を再生できませんでした。テキスト会話は維持します。")
+            break
+
+    def poll(self):
+        self._owner()
+        self._worker_events()
+        self._player_events()
+        self._drains = [o for o in self._drains if o.clips or
+                        (self._playing is not None and self._playing.operation is o)]
+        if self._job is None and self._playing is None and not self._worker_closing:
+            self._wait_started = None
+        self._pump()
+        operation = self._current
+        if (self.ready and self._playing is None and self._job is None and not self._clips
+                and not self._drains and operation is not None and operation.mode == "active"
+                and not operation.pending and self._message in (
+                    "Fake確認音を再生中です。", "Fake確認音を生成・検査しました。",
+                    "Fake確認音を順次生成しています。")):
+            self._touch("Fake音声：再生完了・READY。" if operation.finished else
+                        "Fake音声：次のセリフを待っています。")
+        if (not self._enabled and self._message == "音声：無効（終了確認中）"
+                and self.physically_closed):
+            self._touch("音声：無効")
+
+    def retry_cleanup(self):
+        self._owner()
+        if self._worker_cleanup and not self._retry_pending and self._worker is not None:
+            self._retry_pending = True
+            self._worker.commands.put(("close", None))
+        if self._player is not None and (self._player_unknown or self._player_flag("can_retry_cleanup")):
+            try:
+                self._player.retry_cleanup()
+                if self._player_quiet():
+                    if not self._enabled:
+                        self._player.shutdown()
+                    self._player_unknown = False
+            except Exception:
+                self._player_unknown = True
+                self._touch("再生資源の終了を再確認できません。")
+        for path in tuple(self._garbage):
+            try:
+                path.unlink(missing_ok=True)
+                self._garbage.remove(path)
+            except OSError:
+                pass
+        if not self._garbage:
+            self._warning = ""
+        self.poll()

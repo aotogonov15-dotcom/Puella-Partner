@@ -65,7 +65,7 @@ class _Job:
 
 class NormalController(ConversationController):
     def __init__(self,target,*,mode="fake",runtime=None,catalog=None,storage=None,
-                 backend_factory=None,close_timeout=2.0,parent=None):
+                 backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None):
         if mode not in ("fake","http-offline","openai"):
             raise ValueError("mode")
         self.mode=mode
@@ -82,6 +82,13 @@ class NormalController(ConversationController):
         self._jobs={}
         self._backend_factory=backend_factory
         self._new_character=None
+        self.audio=None
+        self._audio_fault=""
+        self._audio_revision=None
+        # Resolve the optional module before allocating a storage worker.
+        if audio_factory is None:
+            from .audio import AudioPipeline
+            audio_factory=AudioPipeline
         owner=storage or normal_storage(target,self.catalog.characters)
         # The normal owner lives under the GUI application even for direct composition.
         # Self-bound callbacks form cycles; worker-thread GC must not destroy QTimers.
@@ -90,7 +97,107 @@ class NormalController(ConversationController):
             llm_settings=self.preferences.llm,characters=self.catalog.characters,
             character_source=self._character,request_preparer=self._prepare,
             generation_factory=self._generation,close_timeout=close_timeout,parent=parent)
+        self.audio=audio_factory(target.root,parent=self)
+        self._audio_revision=self.audio.revision
         self.message="会話保存先を確認しています。"
+
+    @property
+    def audio_message(self):
+        return self._audio_fault or (self.audio.message if self.audio is not None else "音声なし")
+
+    @property
+    def audio_ready(self):
+        return bool(not self._audio_fault and self.audio is not None and self.audio.ready)
+
+    @property
+    def audio_cleanup_unconfirmed(self):
+        return bool(self._audio_fault or (self.audio is not None and self.audio.cleanup_unconfirmed))
+
+    @property
+    def can_retry_audio_cleanup(self):
+        return bool(self.audio is not None and (self.audio.can_retry_cleanup or
+            (self._audio_fault and self.audio.physically_closed)))
+
+    def _audio_call(self, method, *args):
+        # Audio is an observer, never a persistence or LLM admission authority.
+        if self.audio is None:
+            return None
+        if self._audio_fault and method not in ("cancel","disable","begin_close","poll","retry_cleanup"):
+            return None
+        try:
+            return getattr(self.audio,method)(*args)
+        except Exception:
+            self._audio_fault="音声処理を確認できません。テキストは継続できます。音声資源の終了を確認してください。"
+            try:
+                self.audio.cancel()
+            except Exception:
+                pass
+            self.changed.emit()
+            return None
+
+    def enable_audio(self):
+        self._owner()
+        if not self.idle_boundary() or self._audio_fault or self.snapshot is None:
+            return False
+        conversation=next(c for c in self.snapshot.conversations if c.id==self.snapshot.selected)
+        result=self._audio_call("enable",conversation.character_id)
+        self.changed.emit()
+        return bool(result)
+
+    def disable_audio(self):
+        self._owner()
+        self._audio_call("disable")
+        self.changed.emit()
+
+    def retry_audio_cleanup(self):
+        self._owner()
+        self._audio_call("retry_cleanup")
+        if self.audio is not None and self.audio.physically_closed:
+            self._audio_fault=""
+        self.changed.emit()
+
+    def _request_committed(self, request):
+        if self.active is not None and not self.active.cancelled and not self.closing:
+            self._audio_call("accepted",request.generation,request.character_id)
+
+    def _delta_received(self, request, text):
+        self._audio_call("delta",request.generation,text)
+
+    def _save_terminal(self, status, text=None, reason=None):
+        active=self.active
+        first=active is not None and active.terminal is None
+        super()._save_terminal(status,text,reason)
+        if first:
+            if status=="SUCCEEDED":
+                self._audio_call("complete",active.request.generation,text)
+            else:
+                self._audio_call("failed",active.request.generation)
+
+    def stop(self, reason="user_cancelled"):
+        self._owner()
+        self._audio_call("cancel")
+        super().stop(reason)
+        self.changed.emit()
+
+    def switch(self, conversation_id):
+        # Stop audio only for a valid, different conversation selection.
+        if (not self.closing and self.snapshot is not None
+                and self.state not in ("unsaved","pending","failed")
+                and conversation_id!=self.snapshot.selected
+                and any(c.id==conversation_id for c in self.snapshot.conversations)):
+            self._audio_call("cancel")
+        return super().switch(conversation_id)
+
+    def _begin_storage_close(self):
+        self._audio_call("begin_close")
+        if self.audio is not None:
+            self._audio_call("poll")
+            if not self.audio.physically_closed:
+                self._announce("audio_closing","音声の終了未確認：生成・再生参照の帰還を待っています。"+self.audio_message)
+                return
+            # An explicit physical-close witness resolves earlier observer errors.
+            self._audio_fault=""
+        super()._begin_storage_close()
 
     @staticmethod
     def _provider_for(mode):
@@ -105,7 +212,7 @@ class NormalController(ConversationController):
         if (state in ("cleanup_unconfirmed","closing_unconfirmed")
                 or (self.api_enabled and self.api_access_state=="unknown")):
             self._revoke_access()
-        message=message.replace("合成データ用の試験保存先です。","この保存先に会話を保存します。").replace("試験保存先","会話保存先")
+        message=message.replace("・テキスト専用。","。").replace("合成データ用の試験保存先です。","この保存先に会話を保存します。").replace("試験保存先","会話保存先")
         super()._announce(state,message)
 
     def _revoke_access(self):
@@ -128,6 +235,7 @@ class NormalController(ConversationController):
     def begin_close(self):
         self._owner()
         self._revoke_access()
+        self._audio_call("begin_close")
         super().begin_close()
 
     def interrupt_resume(self):
@@ -322,6 +430,8 @@ class NormalController(ConversationController):
 
     def poll(self):
         self._owner()
+        # S1 adjudicates a suspend/resume gap before any audio result can start.
+        # In particular, do not pump a queued old WAV before its cancellation.
         # A failed final save can hold S1 before cleanup_unconfirmed is announced.
         # Observe resource uncertainty independently of the save barrier.
         if self.api_enabled and self.api_access_state=="unknown":
@@ -330,6 +440,10 @@ class NormalController(ConversationController):
         self._collect_usage()
         super().poll()
         self._collect_usage()
+        self._audio_call("poll")
+        if self.audio is not None and self.audio.revision!=self._audio_revision:
+            self._audio_revision=self.audio.revision
+            self.changed.emit()
         if self._new_character is not None and self.idle_boundary() and self.snapshot:
             conversation=next((c for c in self.snapshot.conversations if c.character_id==self._new_character),None)
             if conversation:

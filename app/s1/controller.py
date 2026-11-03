@@ -292,7 +292,8 @@ class ConversationController(QObject):
                                   for c in self.snapshot.conversations)
             self.snapshot = replace(self.snapshot, conversations=conversations,
                                     turns=(*self.snapshot.turns, Turn(active.initial.turn_id, active.initial.seq, "PENDING", active.request.user, None)))
-            # All state is installed before emitting user-visible acceptance.
+            # All state is installed before observers and user-visible acceptance.
+            self._request_committed(active.request)
             if active.cancelled or self.closing:
                 self._save_terminal("CANCELLED", reason=active.cancel_reason)
             else:
@@ -305,6 +306,12 @@ class ConversationController(QObject):
         else:
             active.terminal_saved = True
             self._announce("settling", "返答を保存しました。" if active.completed_text is not None else "保存済み発言を残して中断しました。")
+
+    def _request_committed(self, request):
+        """Optional observer after initial commit, before producer start."""
+
+    def _delta_received(self, request, text):
+        """Optional observer for a validated, current producer delta."""
 
     def _generation_error(self, code):
         from app.llm.responses import ERROR_MESSAGES
@@ -337,6 +344,7 @@ class ConversationController(QObject):
                     if len((self.partial + event.text).encode("utf-8")) > MAX_TEXT_BYTES:
                         raise ValueError()
                     self.partial += event.text
+                    self._delta_received(active.request, event.text)
                     self.changed.emit()
                 except (ValueError, UnicodeError):
                     worker.stop()

@@ -16,6 +16,8 @@
 
 [S7 通常GUI](s7-normal-gui.md)は[ADR-0010](decisions/0010-normal-gui-session-access.md)に従い、通常入口だけへ起動中のSessionRuntimeを接続する。起動/接続先選択はCLOSED、GUI明示同意で有効化し、失効epochを要求へ固定する。会話/保存ownerを増やさず、既存Runtime/旧gateも変更しない。S7自体の実APIは別承認で未試験。
 
+[S8 Fake音声](s8-fake-audio.md)は通常会話の保存確定・delta・終端を観測し、単一Fake workerとGUI上の下位playerへ分離する。新発話commitで検査済み旧clipだけをDRAINへ残し、新clip確定で取消・参照帰還後に引き継ぐ。音声故障でテキストを失わせず、終了時は音声の実帰還後にDBを閉じる。既定は無効で、実TTS/GPU/APIの許可は増やさない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
