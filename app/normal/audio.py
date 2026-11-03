@@ -1,10 +1,21 @@
 """Fake speech on the normal path, independent of LLM and text persistence.
 
-Factories are allocation-free callables. synthesizer_factory() returns an object
+Factories are resource-free callables. synthesizer_factory() returns an object
 with prepare(character_id), generate(text, output_path), close(); these operations
-belong exclusively to one Python worker. player_factory(parent=...) returns a GUI
-adapter with play/stop/poll/is_quiescent/shutdown/retry_cleanup and the cleanup
-properties used by _QtPlayer below. No real model, credential, or network entry.
+belong exclusively to one Python worker. Optional prepare_cancellable(character_id,
+cancel_event) and generate_cancellable(text, output_path, cancel_event) replace the
+corresponding legacy method only on that worker. A method's return or exception
+must mean its writer and command processing have physically returned, including
+cancelled work. close() succeeds only after all backend resources (including any
+process and pipe threads) have returned; an acknowledgement alone is insufficient.
+A failed close retains the same backend for explicit cleanup retry. Optional
+ready: bool is observed only on the worker; losing readiness never replays old
+work and requires preparation before a later operation can generate.
+
+player_factory(parent=...) returns a GUI adapter with play/stop/poll/is_quiescent/
+shutdown/retry_cleanup and the cleanup properties used by _QtPlayer below. This
+module keeps the confirmation-tone default and has no real model, credential,
+network, or backend launch entry.
 """
 from collections import deque
 from dataclasses import dataclass, field
@@ -91,26 +102,57 @@ class _Worker:
             self.events.put(("prepare_failed", None))
             self.resources_closed = True
             return
+        prepared = None
         while True:
             command = self.commands.get()
             kind, value = command
             if kind == "prepare":
+                ticket = value
+                prepared = None
+                outcome = "prepare_discarded"
                 try:
-                    synth.prepare(value)
-                    self.events.put(("ready", value))
+                    if not ticket.cancelled.is_set():
+                        prepare = getattr(synth, "prepare_cancellable", None)
+                        if callable(prepare):
+                            prepare(ticket.character, ticket.cancelled)
+                        else:
+                            synth.prepare(ticket.character)
+                        if not ticket.cancelled.is_set():
+                            if self._backend_ready(synth):
+                                outcome = "ready"
+                                prepared = ticket
+                            else:
+                                outcome = "prepare_failed"
                 except Exception:
-                    self.events.put(("prepare_failed", value))
+                    if not ticket.cancelled.is_set():
+                        outcome = "prepare_failed"
+                finally:
+                    ticket.settled.set()
+                    self.events.put((outcome, ticket))
             elif kind == "generate":
                 ticket = value
-                if ticket.cancelled.is_set():
-                    self.events.put(("discarded", ticket))
-                    continue
+                outcome = "discarded"
                 try:
-                    synth.generate(ticket.text, ticket.path)
-                    ticket.fingerprint = _inspect(ticket.path)
-                    self.events.put(("generated", ticket))
+                    if not ticket.cancelled.is_set():
+                        generate = getattr(synth, "generate_cancellable", None)
+                        if callable(generate):
+                            generate(ticket.text, ticket.path, ticket.cancelled)
+                        else:
+                            synth.generate(ticket.text, ticket.path)
+                        if not ticket.cancelled.is_set():
+                            ticket.fingerprint = _inspect(ticket.path)
+                            outcome = "generated"
                 except Exception:
-                    self.events.put(("generation_failed", ticket))
+                    if not ticket.cancelled.is_set():
+                        outcome = "generation_failed"
+                # Readiness must be invalidated before releasing the GUI's job
+                # slot; otherwise it could dispatch a new job to a closed peer.
+                if prepared is not None and not self._backend_ready(synth):
+                    self.events.put(("readiness_lost", (prepared, ticket)))
+                    prepared = None
+                    if outcome == "generated":
+                        outcome = "generation_failed"
+                self.events.put((outcome, ticket))
             elif kind == "close":
                 try:
                     synth.close()
@@ -120,6 +162,25 @@ class _Worker:
                     self.resources_closed = True
                     self.events.put(("closed", None))
                     return
+
+
+    @staticmethod
+    def _backend_ready(synth):
+        try:
+            return getattr(synth, "ready", True) is True
+        except Exception:
+            return False
+
+
+@dataclass(frozen=True, eq=False)
+class _Preparation:
+    """Exact preparation identity; Events change without changing its identity."""
+    epoch: int
+    character: str
+    revision: str
+    worker: _Worker
+    cancelled: Event = field(default_factory=Event)
+    settled: Event = field(default_factory=Event)
 
 
 @dataclass
@@ -243,6 +304,7 @@ class AudioPipeline:
         self.root = Path(root).absolute()
         self.parent = parent
         self.synthesizer_factory = synthesizer_factory or FakeSynthesizer
+        self._synthesizer_revision = "default-fake"
         self.player_factory = player_factory or _QtPlayer
         self.max_clips = max_clips
         self._owner_id = get_ident()
@@ -254,6 +316,9 @@ class AudioPipeline:
         self._session = None
         self._enabled = self._ready = self._preparing = False
         self._character = None
+        self._prepare_epoch = 0
+        self._preparation = None
+        self._prepare_jobs = {}
         self._worker_closing = self._closing = False
         self._worker_cleanup = self._retry_pending = False
         self._player_unknown = False
@@ -273,6 +338,33 @@ class AudioPipeline:
             self._message = message
 
     @property
+    def synthesizer_revision(self):
+        return self._synthesizer_revision
+
+    def configure_synthesizer(self, factory, revision):
+        """Replace a resource-free factory only after explicit physical release.
+
+        The caller owns the conversation's idle boundary and its immutable config
+        snapshot. This method does not enable audio or construct a backend. A
+        repeated revision is a no-op, subject to the same release requirements.
+        """
+        self._owner()
+        if (self._closing or self._enabled or not callable(factory)
+                or not isinstance(revision, str) or not revision or "\x00" in revision):
+            return False
+        self.poll()
+        if self.busy or not self.physically_closed:
+            return False
+        if revision == self._synthesizer_revision:
+            return True
+        self.synthesizer_factory = factory
+        self._synthesizer_revision = revision
+        self._character = self._preparation = None
+        self._ready = False
+        self._touch()
+        return True
+
+    @property
     def enabled(self):
         return self._enabled
 
@@ -283,7 +375,7 @@ class AudioPipeline:
 
     @property
     def can_stop(self):
-        return bool(self._job or self._playing or self._clips or
+        return bool(self._prepare_jobs or self._job or self._playing or self._clips or
                     (self._current and self._current.mode == "active"
                      and (not self._current.finished or self._current.pending)))
 
@@ -310,7 +402,8 @@ class AudioPipeline:
         return bool(self._worker_cleanup or self._player_unknown or
                     self._player_flag("cleanup_unconfirmed") or
                     (self._wait_started is not None and monotonic() - self._wait_started >= 2
-                     and (self._job or self._worker_closing or self._playing)))
+                     and (self._job or self._worker_closing or self._playing
+                          or self._cancelled_preparation_pending())))
 
     @property
     def can_retry_cleanup(self):
@@ -324,7 +417,7 @@ class AudioPipeline:
         worker_closed = worker is None or (not worker.thread.is_alive() and worker.resources_closed)
         player_closed = self._player is None or self._player_flag("physically_closed")
         return bool(worker_closed and player_closed and not self._player_unknown
-                    and self._job is None and not self._playing)
+                    and not self._prepare_jobs and self._job is None and not self._playing)
 
     def _player_flag(self, name):
         if self._player is None:
@@ -357,6 +450,34 @@ class AudioPipeline:
         self._session = session
         return session
 
+    def _cancelled_preparation_pending(self):
+        return any(ticket.cancelled.is_set() for ticket in self._prepare_jobs.values())
+
+    def _cancel_preparation(self, *, invalidate=False):
+        waiting = False
+        for ticket in self._prepare_jobs.values():
+            if not ticket.cancelled.is_set():
+                ticket.cancelled.set()
+                waiting = True
+        current = self._preparation
+        if current is not None and (invalidate or current.cancelled.is_set()):
+            current.cancelled.set()
+            self._preparation = None
+            self._ready = self._preparing = False
+        if waiting:
+            self._wait_started = monotonic()
+
+    def _prepare(self, character_id):
+        self._cancel_preparation(invalidate=True)
+        self._prepare_epoch += 1
+        ticket = _Preparation(self._prepare_epoch, character_id,
+                              self._synthesizer_revision, self._worker)
+        self._preparation = ticket
+        self._prepare_jobs[ticket.epoch] = ticket
+        self._character = character_id
+        self._ready, self._preparing = False, True
+        self._worker.commands.put(("prepare", ticket))
+
     def enable(self, character_id):
         self._owner()
         self.poll()
@@ -373,9 +494,8 @@ class AudioPipeline:
                 self._player = self.player_factory(parent=self.parent)
             if self._worker is None:
                 self._worker = _Worker(self.synthesizer_factory)
-            self._enabled, self._ready, self._preparing = True, False, True
-            self._character = character_id
-            self._worker.commands.put(("prepare", character_id))
+            self._enabled = True
+            self._prepare(character_id)
             self._touch("Fake確認音を準備しています。")
             return True
         except Exception:
@@ -405,6 +525,7 @@ class AudioPipeline:
 
     def cancel(self):
         self._owner()
+        self._cancel_preparation()
         self._cancel_operation(self._current)
         for operation in self._drains:
             self._cancel_operation(operation)
@@ -461,10 +582,8 @@ class AudioPipeline:
         if (self._enabled and not self._closing and not self._worker_closing
                 and self._worker is not None and not self._player_unknown):
             self._current = _Operation(generation, character_id)
-            if changed:
-                self._character = character_id
-                self._ready, self._preparing = False, True
-                self._worker.commands.put(("prepare", character_id))
+            if changed or self._preparation is None:
+                self._prepare(character_id)
                 self._touch("選択キャラクターのFake確認音を準備しています。")
             else:
                 self._touch("Fake音声：セリフを待っています。")
@@ -558,15 +677,51 @@ class AudioPipeline:
                 kind, value = self._worker.events.get_nowait()
             except Empty:
                 break
-            if kind == "ready":
-                if not self._worker_closing and value == self._character:
-                    self._preparing = False
+            if kind in ("ready", "prepare_failed", "prepare_discarded"):
+                ticket = value
+                if ticket is None:
+                    # Resource-free factory construction failed before commands
+                    # could run. Its return settles every unstarted preparation.
+                    for pending in self._prepare_jobs.values():
+                        pending.cancelled.set()
+                        pending.settled.set()
+                    self._prepare_jobs.clear()
+                    self._ready = self._preparing = False
+                    self._preparation = None
+                    self._worker_closing = True
+                    self._cancel_operation(self._current)
+                    self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
+                    continue
+                if (ticket.worker is not self._worker or not ticket.settled.is_set()
+                        or self._prepare_jobs.get(ticket.epoch) is not ticket):
+                    continue
+                del self._prepare_jobs[ticket.epoch]
+                if ticket is not self._preparation:
+                    continue
+                self._preparing = False
+                valid = (not ticket.cancelled.is_set() and self._enabled
+                         and not self._worker_closing and not self._closing
+                         and ticket.revision == self._synthesizer_revision)
+                if kind == "ready" and valid:
                     self._ready = True
                     self._touch("Fake確認音：READY（実TTSではありません）。")
-            elif kind == "prepare_failed" and value in (None, self._character):
-                self._ready = self._preparing = False
-                self._cancel_operation(self._current)
-                self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
+                elif kind == "prepare_failed" and valid:
+                    self._ready = False
+                    self._cancel_operation(self._current)
+                    self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
+            elif kind == "readiness_lost":
+                preparation, job = value
+                if preparation is self._preparation:
+                    self._preparation = None
+                    self._ready = self._preparing = False
+                    operation = self._current
+                    if (self._enabled and not self._closing and not self._worker_closing
+                            and operation is not None and operation.mode == "active"
+                            and operation is not job.operation):
+                        self._prepare(operation.character)
+                        self._touch("音声生成資源を次の返答に向けて準備し直しています。")
+                    else:
+                        self._touch("音声生成資源の準備が失われました。テキスト会話は維持します。")
             elif kind in ("generated", "generation_failed", "discarded"):
                 ticket = value
                 if self._job is ticket:
@@ -597,7 +752,8 @@ class AudioPipeline:
             if not self._worker_cleanup:
                 self._worker_cleanup = True
                 self._touch("生成workerの終了を確認できません。")
-        if not self._worker.thread.is_alive() and self._worker.resources_closed and self._job is None:
+        if (not self._worker.thread.is_alive() and self._worker.resources_closed
+                and self._job is None and not self._prepare_jobs):
             self._worker = None
             self._worker_closing = False
             self._preparing = False
@@ -676,7 +832,8 @@ class AudioPipeline:
         self._player_events()
         self._drains = [o for o in self._drains if o.clips or
                         (self._playing is not None and self._playing.operation is o)]
-        if self._job is None and self._playing is None and not self._worker_closing:
+        if (self._job is None and self._playing is None and not self._worker_closing
+                and not self._cancelled_preparation_pending()):
             self._wait_started = None
         self._pump()
         operation = self._current

@@ -84,6 +84,23 @@ class NormalWindow(ConversationWindow):
         row.addWidget(self.safety_status)
         # Voice is independent of paid API consent and of text persistence.
         # Keep the controls in one compact row so conversation space remains useful.
+        source_row = QHBoxLayout()
+        self.audio_source_box = QComboBox()
+        self.audio_source_box.addItem("Fake確認音（同一process）", "fake")
+        self.audio_source_box.addItem("Irodori Worker模擬（実モデルなし）", "worker-offline")
+        self.audio_source_box.setAccessibleName("音声の接続方式（オフラインのみ）")
+        self.audio_source_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.audio_source_box.setMinimumContentsLength(10)
+        self.audio_source_box.setToolTip("音声を無効化し、終了確認後に切り替えます。実TTSの起動機能ではありません。")
+        self.audio_source_box.activated.connect(self._change_audio_source)
+        source_row.addWidget(self.audio_source_box, 1)
+        self.audio_model_box = QComboBox()
+        for model in ("synthetic-a", "synthetic-b"):
+            self.audio_model_box.addItem("模擬モデル / " + model, model)
+        self.audio_model_box.setAccessibleName("Worker模擬モデル")
+        self.audio_model_box.activated.connect(self._change_audio_source)
+        source_row.addWidget(self.audio_model_box, 1)
+        row.addLayout(source_row)
         audio_row = QHBoxLayout()
         self.audio_toggle_button = QPushButton("確認音を有効化")
         self.audio_toggle_button.setAccessibleName("Fake音声の有効化・無効化")
@@ -341,6 +358,12 @@ class NormalWindow(ConversationWindow):
         self.render()
         return bool(ok)
 
+    def _change_audio_source(self, index=None):
+        ok=self.controller.configure_audio_backend(self.audio_source_box.currentData(),
+            self.audio_model_box.currentData())
+        self.render()
+        return bool(ok)
+
     def _toggle_audio(self):
         audio = getattr(self.controller, "audio", None)
         if audio is None or self.controller.closing:
@@ -364,6 +387,16 @@ class NormalWindow(ConversationWindow):
         return True
 
     def _render_audio(self):
+        c=self.controller
+        self.audio_source_box.blockSignals(True)
+        self.audio_model_box.blockSignals(True)
+        self.audio_source_box.setCurrentIndex(self.audio_source_box.findData(c.audio_backend))
+        self.audio_model_box.setCurrentIndex(self.audio_model_box.findData(c.audio_model))
+        self.audio_source_box.blockSignals(False)
+        self.audio_model_box.blockSignals(False)
+        self.audio_source_box.setEnabled(c.can_configure_audio)
+        self.audio_model_box.setVisible(c.audio_backend=="worker-offline")
+        self.audio_model_box.setEnabled(c.can_configure_audio)
         audio = getattr(self.controller, "audio", None)
         if audio is None:
             self.audio_toggle_button.setEnabled(False)

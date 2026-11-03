@@ -83,6 +83,9 @@ class NormalController(ConversationController):
         self._backend_factory=backend_factory
         self._new_character=None
         self.audio=None
+        # Offline audio choices are session-local, never live launch authority.
+        self.audio_backend="fake"
+        self.audio_model="synthetic-a"
         self._audio_fault=""
         self._audio_revision=None
         # Resolve the optional module before allocating a storage worker.
@@ -134,6 +137,31 @@ class NormalController(ConversationController):
                 pass
             self.changed.emit()
             return None
+
+    @property
+    def can_configure_audio(self):
+        audio=self.audio
+        return bool(self.idle_boundary() and not self._audio_fault and audio is not None
+            and not audio.enabled and not audio.busy and audio.physically_closed)
+
+    def configure_audio_backend(self, backend, model_id="synthetic-a"):
+        self._owner()
+        if (backend not in ("fake","worker-offline")
+                or model_id not in ("synthetic-a","synthetic-b")
+                or not self.can_configure_audio):
+            return False
+        if backend=="fake":
+            from .audio import FakeSynthesizer
+            factory, revision, model_id=FakeSynthesizer, "default-fake", "synthetic-a"
+        else:
+            from .tts_worker import offline_synthesizer_factory
+            factory=offline_synthesizer_factory(model_id, output_dir=self.storage.target.root/"audio")
+            revision="worker-offline:"+model_id
+        if not self._audio_call("configure_synthesizer",factory,revision):
+            return False
+        self.audio_backend, self.audio_model=backend,model_id
+        self.changed.emit()
+        return True
 
     def enable_audio(self):
         self._owner()
