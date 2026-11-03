@@ -1,0 +1,104 @@
+"""Non-secret application settings. No credentials or live consent are persisted."""
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from decimal import Decimal
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile
+from app.models.llm_settings import LLMSettings
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    llm: LLMSettings = field(default_factory=lambda: LLMSettings(
+        model="gpt-4.1-mini", max_output_tokens=1024, max_input_bytes=262144,
+        read_timeout_seconds=10, total_timeout_seconds=60))
+    max_session_requests: int = 20
+
+    def validate(self):
+        if type(self) is not AppSettings or type(self.llm) is not LLMSettings:
+            raise ValueError("settings_invalid")
+        self.llm.validate()
+        if self.llm.model.lower().startswith("sk-"):
+            raise ValueError("model_invalid")
+        if self.llm.model.startswith("gpt-4.1") and self.llm.reasoning_effort is not None:
+            raise ValueError("reasoning_not_supported")
+        if type(self.max_session_requests) is not int or not 1 <= self.max_session_requests <= 10000:
+            raise ValueError("session_limit")
+
+    def record(self):
+        self.validate()
+        return {"schema": "puella-normal-settings-v1", "llm": asdict(self.llm),
+                "max_session_requests": self.max_session_requests}
+
+
+def reference_price(model):
+    if model != "gpt-4.1-mini":
+        return None
+    from .metering import PriceReference
+    return PriceReference(model, Decimal("0.40"), Decimal("1.60"), Decimal("0.10"), date(2026,11,3))
+
+
+class Preferences:
+    def __init__(self, root):
+        self.path = Path(root)/"settings.json"
+        self.value, self.warning, self._revision = AppSettings(), "", None
+        self.reload()
+
+    def reload(self):
+        self.value, self.warning, self._revision = AppSettings(), "", None
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.warning = "settings_unreadable"
+            return
+        self._revision = sha256(raw).hexdigest()
+        try:
+            def pairs(items):
+                result={}
+                for key,value in items:
+                    if key in result:
+                        raise ValueError()
+                    result[key]=value
+                return result
+            value=json.loads(raw,object_pairs_hook=pairs)
+            if type(value) is not dict or set(value)!={"schema","llm","max_session_requests"} or value["schema"]!="puella-normal-settings-v1":
+                raise ValueError()
+            parsed=AppSettings(LLMSettings(**value["llm"]),value["max_session_requests"])
+            parsed.validate()
+            self.value=parsed
+        except Exception:
+            self.warning="settings_invalid_preserved"
+
+    def save(self, value, *, replace_invalid=False):
+        value.validate()
+        if self.warning and not replace_invalid:
+            raise ValueError("settings_invalid_preserved")
+        lock=QLockFile(str(self.path)+".lock")
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            raise ValueError("settings_busy")
+        temporary=self.path.with_name("."+os.urandom(12).hex()+".settings.tmp")
+        try:
+            actual=sha256(self.path.read_bytes()).hexdigest() if self.path.exists() else None
+            if actual!=self._revision:
+                raise ValueError("settings_changed")
+            raw=(json.dumps(value.record(),ensure_ascii=False,sort_keys=True)+"\n").encode()
+            with temporary.open("xb") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.path)
+            if self.path.read_bytes()!=raw:
+                raise ValueError("settings_publication_unknown")
+            self.value,self.warning,self._revision=value,"",sha256(raw).hexdigest()
+        except OSError:
+            raise ValueError("settings_save_unconfirmed") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+            lock.unlock()

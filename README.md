@@ -7,6 +7,12 @@ Puella PartnerはPartnerアプリ本体です。音声合成には、外部のup
 立ち絵表示とテキスト会話のGUIを提供します。明示Fakeで通常チャット・保存・再開を確認できます。
 実OpenAI Responses APIの利用は個別認可が必要で、通常起動からの実通信は現在閉鎖しています。
 
+## S6 新しい通常のキャラクター会話
+
+`python -m app.normal --data-dir <新規保存先> --create` で、GUIからキャラクターの作成・編集、選択、複数ターンの会話・保存・停止・再起動を利用できます。再起動時は `--create` を外します。
+既定はFake、`--mode http-offline` は実HTTP処理の模擬応答です。OpenAI接続・usage記録の処理は実装しましたが、実通信入口はCLOSEDで、S6の実API試験は未実施です。
+[起動手順・保存/費用の保証・検証・実API前の承認事項](docs/s6-normal-character-conversation.md)を参照してください。以下の旧 `app.main` の説明とは入口と保存先が異なります。
+
 ## セットアップ
 
 Python 3.10以上とuvを用意して、依存関係を同期します。

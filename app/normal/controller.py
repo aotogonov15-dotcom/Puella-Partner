@@ -1,0 +1,294 @@
+"""Ordinary multi-turn conversation on S1's event and persistence owner."""
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+import json
+
+from PySide6.QtCore import QCoreApplication
+
+from app.llm.generation import ResponsesGeneration
+from app.llm.http_offline import SyntheticBackend
+from app.llm.offline import synthetic_events
+from app.llm.responses import LLMFailure, prepare_request, text_bytes, MAX_PERSONA_BYTES
+from app.s1.model import MAX_TEXT_BYTES
+from app.s1.controller import ConversationController
+from app.s1.fake import FakeGeneration
+from app.s5.credentials import WindowsUserSessionCredentials
+
+from .catalog import Catalog, CatalogError
+from .metering import UsageCollector, UsageLedger, TokenUsage
+from .runtime import Runtime, OwnedClient, NormalTransport
+from .settings import AppSettings, Preferences, reference_price
+from .storage import normal_storage
+
+
+class _SyntheticRegistry:
+    HKEY_CURRENT_USER="synthetic-hkcu"
+    KEY_QUERY_VALUE=1
+    REG_SZ=1
+    @staticmethod
+    def OpenKey(*args):
+        return object()
+    @staticmethod
+    def QueryValueEx(handle,name):
+        return "synthetic-normal-private-token",1
+    @staticmethod
+    def CloseKey(handle):
+        pass
+
+
+def synthetic_backend(request,control):
+    text=("【HTTP模擬応答】"+request.character_name+"：\n"+request.user+
+          "\n成功履歴 "+str(len(request.history))+" 往復の文脈を受け取りました。")
+    events=list(synthetic_events(text))
+    used_input=120+40*len(request.history)
+    used_output=min(request.llm_settings.max_output_tokens,24)
+    for event in events:
+        if event["type"]=="response.completed":
+            event["response"]["usage"]={"input_tokens":used_input,"output_tokens":used_output,
+                "total_tokens":used_input+used_output,"input_tokens_details":{"cached_tokens":0},
+                "output_tokens_details":{"reasoning_tokens":0}}
+    data=b"".join(("event: "+event["type"]+"\ndata: "+
+        json.dumps(event,ensure_ascii=False,separators=(",",":"))+"\n\n").encode() for event in events)
+    backend=SyntheticBackend()
+    backend.wire=b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "+str(len(data)).encode()+b"\r\nConnection: close\r\n\r\n"+data
+    return backend
+
+
+@dataclass
+class _Job:
+    worker: object
+    collector: object
+    outcome: str | None=None
+    backend: object=None
+
+
+class NormalController(ConversationController):
+    def __init__(self,target,*,mode="fake",runtime=None,catalog=None,storage=None,
+                 backend_factory=None,close_timeout=2.0,parent=None):
+        if mode not in ("fake","http-offline","openai"):
+            raise ValueError("mode")
+        self.mode=mode
+        self.runtime=Runtime() if runtime is None else runtime
+        self.api_enabled=False
+        self.catalog=Catalog(target.root/"characters") if catalog is None else catalog
+        self.preference_store=Preferences(target.root)
+        self.preferences=self.preference_store.value
+        self.settings_warning=self.preference_store.warning
+        self.session_requests_used=0
+        self.usage_ledger=UsageLedger(target.root/"usage")
+        self._jobs={}
+        self._backend_factory=backend_factory
+        self._new_character=None
+        owner=storage or normal_storage(target,self.catalog.characters)
+        # The normal owner lives under the GUI application even for direct composition.
+        # Self-bound callbacks form cycles; worker-thread GC must not destroy QTimers.
+        parent=QCoreApplication.instance() if parent is None else parent
+        super().__init__(target,storage=owner,provider=self._provider_for(mode),
+            llm_settings=self.preferences.llm,characters=self.catalog.characters,
+            character_source=self._character,request_preparer=self._prepare,
+            generation_factory=self._generation,close_timeout=close_timeout,parent=parent)
+        self.message="会話保存先を確認しています。"
+
+    @staticmethod
+    def _provider_for(mode):
+        return {"fake":"fake","http-offline":"openai-http-offline","openai":"openai"}[mode]
+
+    @property
+    def provider_label(self):
+        return {"fake":"Fake / ローカル模擬","http-offline":"OpenAI HTTP / 模擬・外部送信なし",
+                "openai":"OpenAI / https://api.openai.com/v1/responses"}[self.mode]
+
+    def _announce(self,state,message):
+        message=message.replace("合成データ用の試験保存先です。","この保存先に会話を保存します。").replace("試験保存先","会話保存先")
+        super()._announce(state,message)
+
+    def idle_boundary(self):
+        return self.state=="idle" and self.active is None and self._pending is None and not self.closing
+
+    @property
+    def can_send(self):
+        return super().can_send and (self.mode=="fake" or (
+            self.session_requests_used<self.preferences.max_session_requests
+            and (self.mode!="openai" or self.api_enabled)))
+
+    @property
+    def native_construction_unconfirmed(self):
+        return any(getattr(job.backend,"construction_failed",False) for job in self._jobs.values())
+
+    @property
+    def can_retry_cleanup(self):
+        return False if self.native_construction_unconfirmed else super().can_retry_cleanup
+
+    def _character(self,cid):
+        profile=self.catalog.get(cid)
+        return profile.display_name,profile.build_instructions()
+
+    def _live_guard(self):
+        if self.mode!="openai" or not self.api_enabled or self.closing:
+            raise LLMFailure("not_authorized")
+        self.runtime.require()
+
+    def enable_api(self):
+        self._owner()
+        if self.mode!="openai" or not self.idle_boundary():
+            return False
+        try:
+            self.runtime.require()
+        except Exception:
+            self.notice="実通信入口はCLOSEDです。別途承認された限定検証まで有効化できません。"
+            self.changed.emit()
+            return False
+        self.api_enabled=True
+        self.notice="OpenAIへの有料送信をこの起動中だけ有効にしました。"
+        self.changed.emit()
+        return True
+
+    def disable_api(self):
+        self._owner()
+        self.api_enabled=False
+        if self.active is not None:
+            self.stop("user_cancelled")
+        self.notice="有料送信を無効にしました。受理済みの保存・終了処理を決着します。"
+        self.changed.emit()
+
+    def set_mode(self,mode):
+        self._owner()
+        if mode not in ("fake","http-offline","openai") or not self.idle_boundary():
+            return False
+        self.api_enabled=False
+        self.mode,self.provider=mode,self._provider_for(mode)
+        self.notice=self.provider_label
+        self.changed.emit()
+        return True
+
+    def apply_preferences(self,value,replace_invalid=False):
+        self._owner()
+        if not self.idle_boundary():
+            return False
+        try:
+            value.validate()
+            self.preference_store.save(value,replace_invalid=replace_invalid)
+        except Exception:
+            self.settings_warning="設定を保存できません。元の設定と入力を保持しています。"
+            self.changed.emit()
+            return False
+        self.preferences,self.llm_settings=value,value.llm
+        self.settings_warning=""
+        self.api_enabled=False
+        self.changed.emit()
+        return True
+
+    def save_character(self,profile):
+        self._owner()
+        if not self.idle_boundary():
+            return False
+        try:
+            new_id=profile.character_id not in {p.character_id for p in self.catalog.profiles}
+            self.catalog.save(profile)
+            self.characters=self.catalog.characters
+        except Exception:
+            self.notice="キャラクター設定を保存できません。競合・破損・保存結果未確認の対象は上書きしません。"
+            self.characters=self.catalog.characters
+            self.changed.emit()
+            return False
+        if new_id:
+            self._new_character=profile.character_id
+            self._pending=("snapshot",self.storage.submit("sync_characters",self.characters),None)
+            self._announce("loading","設定を保存しました。新しい会話を準備しています。")
+        else:
+            self.notice="キャラクター設定を保存しました。次の要求から使用します。"
+            self.changed.emit()
+        return True
+
+    def _prepare(self,request):
+        text_bytes(request.persona,maximum=MAX_PERSONA_BYTES,nonempty=True)
+        text_bytes(request.user,maximum=MAX_TEXT_BYTES,nonempty=True)
+        if self.mode=="fake":
+            return request
+        if self.session_requests_used>=self.preferences.max_session_requests:
+            raise LLMFailure("input_limit")
+        if self.mode=="openai":
+            self._live_guard()
+        return prepare_request(request)
+
+    def _generation(self,request):
+        if self.mode=="fake":
+            return FakeGeneration(request)
+        if self.session_requests_used>=self.preferences.max_session_requests:
+            raise LLMFailure("input_limit")
+        self.session_requests_used+=1
+        collector=UsageCollector()
+        self.usage_ledger.begin(request.generation,request.llm_settings.model,
+            reference_price(request.llm_settings.model),source="provider" if self.mode=="openai" else "synthetic")
+        live=self.mode=="openai"
+        guard=self._live_guard if live else (lambda:None)
+        source=None
+        job=_Job(None,collector)
+        def client_factory(options):
+            def transport_factory(control,timeout):
+                guard()
+                backend=(self.runtime.backend(request,control) if live else
+                         (synthetic_backend(request,control) if self._backend_factory is None
+                          else self._backend_factory(request,control)))
+                job.backend=backend
+                return NormalTransport(control,backend)
+            return OwnedClient(options,credential_source=source,
+                transport_factory=transport_factory,collector=collector)
+        try:
+            source=(self.runtime.source(guard) if live else
+                    WindowsUserSessionCredentials(guard,registry_factory=_SyntheticRegistry))
+            worker=ResponsesGeneration(request,client_factory=client_factory)
+            job.worker=worker
+            self._jobs[request.generation]=job
+            return worker
+        except Exception:
+            if source is not None:
+                source.close()
+            self.usage_ledger.finish(request.generation,None,outcome="FAILED")
+            raise
+
+    def _write_result(self,purpose,result):
+        super()._write_result(purpose,result)
+        if (purpose=="terminal" and result.outcome=="committed" and self.active is not None
+                and self.active.request.generation in self._jobs):
+            self._jobs[self.active.request.generation].outcome=self.active.terminal.status
+
+    def _collect_usage(self):
+        changed=False
+        for generation,job in list(self._jobs.items()):
+            if job.worker is not None and job.worker.physically_finished and job.outcome is not None:
+                self.usage_ledger.finish(generation,job.collector.snapshot(),outcome=job.outcome)
+                del self._jobs[generation]
+                changed=True
+        if changed:
+            self.changed.emit()
+
+    def poll(self):
+        self._collect_usage()
+        super().poll()
+        self._collect_usage()
+        if self._new_character is not None and self.idle_boundary() and self.snapshot:
+            conversation=next((c for c in self.snapshot.conversations if c.character_id==self._new_character),None)
+            if conversation:
+                self._new_character=None
+                self.switch(conversation.id)
+
+    def cost_preview(self):
+        model=self.preferences.llm.model
+        price=reference_price(model)
+        warning="参考単価による未検証の概算です。実請求の上限を保証しません。"
+        if model=="gpt-4.1-mini":
+            warning+=" このモデルはDeprecated、2027-01-14停止予定です。"
+        if date.today()>date(2026,11,10):
+            warning+=" 料金・モデル情報の確認日が古いため再確認してください。"
+        if price is None:
+            return {"model":model,"known":False,"estimated_request_usd":None,
+                    "warning":"料金未登録のため概算できません。利用権限・現在単価を確認してください。"}
+        assumed=self.preferences.llm.max_input_bytes+2048
+        output=self.preferences.llm.max_output_tokens
+        estimated=price.cost(TokenUsage(assumed,output,assumed+output))
+        return {"model":model,"known":True,"input_usd_per_million":str(price.input_usd_per_million),
+                "output_usd_per_million":str(price.output_usd_per_million),
+                "estimated_request_usd":str(estimated),"warning":warning,
+                "input_tokens_assumed":assumed,"source":"2026-11-03 reference; input bytes treated as tokens plus overhead"}

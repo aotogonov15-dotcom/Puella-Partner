@@ -34,7 +34,7 @@ class ConversationController(QObject):
     closed = Signal()
 
     def __init__(self, target, *, storage=None, generation_factory=FakeGeneration, close_timeout=2.0,
-                 provider="fake", llm_settings=None, character_source=None, request_preparer=None, parent=None):
+                 provider="fake", llm_settings=None, character_source=None, request_preparer=None, characters=CHARACTERS, parent=None):
         super().__init__(parent)
         if provider not in ("fake", "openai-offline", "openai-http-offline", "openai"):
             raise ValueError("provider")
@@ -44,6 +44,7 @@ class ConversationController(QObject):
         self.generation_factory = generation_factory
         self.provider = provider
         self.llm_settings = llm_settings or LLMSettings()
+        self.characters = tuple(characters)
         self.character_source = character_source
         self.request_preparer = request_preparer
         self.notice = ""
@@ -83,7 +84,7 @@ class ConversationController(QObject):
     @property
     def can_send(self):
         return (self.state == "idle" and not self.closing and self.snapshot is not None
-                and any(c.id == self.snapshot.selected and c.character_id in {item[0] for item in CHARACTERS}
+                and any(c.id == self.snapshot.selected and c.character_id in {item[0] for item in self.characters}
                         for c in self.snapshot.conversations))
 
     @property
@@ -113,7 +114,7 @@ class ConversationController(QObject):
             self._announce("idle", "入力はUTF-8で32KiB以内・NULなしにしてください。")
             return False
         conversation = next(c for c in self.snapshot.conversations if c.id == self.snapshot.selected)
-        character = next(c for c in CHARACTERS if c[0] == conversation.character_id)
+        character = next(c for c in self.characters if c[0] == conversation.character_id)
         self.notice = ""
         self._stop_started = None
         try:

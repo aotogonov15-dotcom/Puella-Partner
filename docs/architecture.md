@@ -12,6 +12,8 @@
 
 [S4 限定試験準備](s4-api-trial-prep.md)は固定計画/本文hashと最大2試行の非返却枠をS1/S3経路へ接続する。新sandboxだけで合成HTTPを検証し、実通信gate・旧sourceはCLOSEDを維持する。
 
+[S6 通常のキャラクター会話](s6-normal-character-conversation.md)は `app.normal` を入口に、S1の会話・保存owner、S2/S3の要求/HTTP処理を再利用する。キャラクター編集・複数ターン・全体設定・usageと参考料金を接続し、S5の限定2枠や旧Owner/issuerを通常会話へ持ち込まない。専用の明示保存先のみを扱い、実通信の標準guardはCLOSED。S6の実APIは未試験で、旧経路のCLOSED/RealTTS NO-GO/Native READY保留も維持する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

@@ -20,6 +20,12 @@ from .model import (CHARACTERS, Conversation, InitialWrite, MAX_TEXT_BYTES, Snap
                     StoreProblem, TerminalWrite, Turn, WriteResult, identifier, now_us)
 
 
+def conversation_title(name):
+    # Auto-generated display title has a separate schema contract from profile text.
+    clean="".join(" " if ord(char)<32 or 127<=ord(char)<=159 or char in "\u2028\u2029" else char for char in name)
+    return (clean.strip()[:76] or "キャラクター")+"との会話"
+
+
 @dataclass(frozen=True)
 class Sandbox:
     root: Path
@@ -58,7 +64,8 @@ class Sandbox:
 class Store:
     """Synchronous core; every method is called exclusively on its owner thread."""
 
-    def __init__(self, target, hook=None):
+    def __init__(self, target, hook=None, *, characters=CHARACTERS):
+        self.characters = tuple(characters)
         self.target = target
         self.owner = ExclusiveOwner(target.database)
         self.connection = None
@@ -104,10 +111,10 @@ class Store:
             schema.verify(self.connection, self.target.store_id)
             self.connection.execute("BEGIN IMMEDIATE")
             try:
-                for cid, name, _ in CHARACTERS:
+                for cid, name, _ in self.characters:
                     created = now_us()
                     self.connection.execute("INSERT INTO conversations VALUES (?, ?, ?, 'LIVE', ?, ?, 1, 1, 1, NULL, NULL, NULL)",
-                                            (identifier(), cid, name + "との会話", created, created))
+                                            (identifier(), cid, conversation_title(name), created, created))
                 self.connection.commit()
             except BaseException:
                 self.connection.rollback()
@@ -278,9 +285,9 @@ class Store:
 class StorageWorker:
     """Plain Python worker: GUI polls Futures; it never mutates GUI/Qt state."""
 
-    def __init__(self, target, *, hook=None):
+    def __init__(self, target, *, hook=None, store_factory=Store):
         self.target = target
-        self._store = Store(target, hook)
+        self._store = store_factory(target, hook)
         self._queue = Queue()
         self._gate = Lock()
         self._closing = False

@@ -1,0 +1,67 @@
+"""Actual normal CLI/manual GUI through guarded fresh processes."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+def run_probe(tmp_path,scenario):
+    root=Path(__file__).resolve().parents[1]
+    target=tmp_path/"normal-data"
+    environment={
+        "SYSTEMROOT":"C:/Windows","WINDIR":"C:/Windows","PATH":"C:/Windows/System32",
+        "TEMP":str(tmp_path),"TMP":str(tmp_path),"PYTHONPATH":str(root),
+        "PYTHONIOENCODING":"utf-8","QT_QPA_PLATFORM":"offscreen",
+        "OPENAI_API_KEY":"synthetic-environment-secret",
+        "OPENAI_CUSTOM_HEADERS":"Authorization: synthetic-environment-secret",
+        "HTTP_PROXY":"http://synthetic.invalid:9999","HTTPS_PROXY":"http://synthetic.invalid:9999",
+        "SSLKEYLOGFILE":str(tmp_path/"forbidden.keylog"),"SSL_CERT_FILE":"synthetic-forbidden-ca",
+        "PUELLA_ENABLE_LIVE":"1","PUELLA_NORMAL_LIVE":"1","PUELLA_S5_LIVE":"1",
+    }
+    process=subprocess.run([sys.executable,"-B",str(root/"tests/normal_exec_probe.py"),scenario,str(target)],
+        cwd=root,env=environment,capture_output=True,text=True,encoding="utf-8",timeout=25)
+    assert process.returncode==0,process.stdout+process.stderr
+    proof=json.loads(process.stdout.strip())
+    assert proof["pass"] is True
+    for field in ("environment_lookups","network_attempts","credential_file_reads",
+                  "registry_attempts","forbidden_imports"):
+        assert proof[field]==0
+    assert not (tmp_path/"forbidden.keylog").exists()
+    assert "synthetic-private" not in process.stdout+process.stderr
+    return proof
+
+
+@pytest.mark.parametrize("scenario",["live","invalid-key","invalid-mode","invalid-limit","missing-data-dir"])
+def test_closed_and_invalid_cli_never_reads_key_or_creates_store(tmp_path,scenario):
+    proof=run_probe(tmp_path,scenario)
+    assert proof["exit_code"]==2
+    assert not (tmp_path/"normal-data").exists()
+
+
+@pytest.mark.parametrize("mode",["fake","http"])
+def test_manual_character_multi_turn_gui_persists_and_restarts(tmp_path,mode):
+    first=run_probe(tmp_path,"normal-"+mode)
+    assert first["normal_exit"] and first["turn_count"]==4
+    assert first["request_history_counts"]==[0,1,2,0] and first["persona_matches"]
+    assert run_probe(tmp_path,"live-existing")["preserved_existing_data"]
+    assert run_probe(tmp_path,"existing-create")["preserved_existing_data"]
+    resumed=run_probe(tmp_path,"restart-"+mode)
+    assert resumed["normal_exit"] and resumed["turn_count"]==5
+    assert resumed["request_history_counts"]==[3]
+
+
+@pytest.mark.parametrize("scenario",["stop","switch-stop","resume"])
+def test_stop_switch_and_synthetic_resume_do_not_save_partial_or_replay(tmp_path,scenario):
+    proof=run_probe(tmp_path,scenario)
+    assert proof["synthetic_cancel"] and proof["normal_exit"]
+    assert proof["statuses"][:2]==["SUCCEEDED","CANCELLED"]
+
+
+def test_unknown_directory_is_not_adopted_or_overwritten(tmp_path):
+    target=tmp_path/"normal-data"
+    target.mkdir()
+    (target/"keep.txt").write_text("synthetic-unrelated-data")
+    assert run_probe(tmp_path,"unknown-store")["preserved_existing_data"]
+    assert (target/"keep.txt").read_text()=="synthetic-unrelated-data"
