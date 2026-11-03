@@ -73,6 +73,9 @@ class Store:
         self.unsettled = None
         self.selection_broken = False
 
+    def _verify_schema(self, connection, *, read_only=False):
+        schema.verify(connection, self.target.store_id, read_only=read_only)
+
     def _connect(self):
         # mode=rw prevents missing/corrupt/unknown stores from becoming empty DBs.
         raw = self.target.database.open("rb")
@@ -91,7 +94,7 @@ class Store:
         connection = sqlite3.connect(self.target.database.as_uri() + "?mode=rw", uri=True,
                                      isolation_level=None, timeout=1)
         try:
-            schema.verify(connection, self.target.store_id, read_only=True)
+            self._verify_schema(connection, read_only=True)
             connection.execute("PRAGMA query_only=OFF")
             schema.configure(connection)
         except BaseException:
@@ -108,7 +111,7 @@ class Store:
             self.connection = sqlite3.connect(self.target.database, isolation_level=None)
             schema.configure(self.connection)
             schema.bootstrap(self.connection, self.target.store_id)
-            schema.verify(self.connection, self.target.store_id)
+            self._verify_schema(self.connection)
             self.connection.execute("BEGIN IMMEDIATE")
             try:
                 for cid, name, _ in self.characters:
@@ -133,7 +136,7 @@ class Store:
         except BaseException:
             self.connection.rollback()
             raise
-        schema.verify(self.connection, self.target.store_id)
+        self._verify_schema(self.connection)
         return self.snapshot()
 
     def _ready(self):

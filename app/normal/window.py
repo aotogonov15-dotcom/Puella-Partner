@@ -23,6 +23,7 @@ class NormalWindow(ConversationWindow):
         self._api_was_enabled = False
         self._api_last_error = None
         self._api_access_revision = getattr(controller, "api_access_revision", 0)
+        self._memory_dialog = None
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
@@ -64,7 +65,7 @@ class NormalWindow(ConversationWindow):
         self.credentials_help_button.clicked.connect(self._show_credentials_help)
         controls.addWidget(self.credentials_help_button)
         row.addLayout(controls)
-        self.api_scope = QLabel("OpenAIへの送信内容：入力・キャラクター設定・送信対象の成功履歴。有料APIの料金が発生します。")
+        self.api_scope = QLabel("OpenAIへの送信内容：入力・キャラ設定・成功履歴・利用するメモと過去会話。有料APIの料金が発生します。")
         self.api_scope.setWordWrap(True)
         row.addWidget(self.api_scope)
         self.api_consent = QCheckBox("外部送信とAPI料金を確認し、同意する")
@@ -134,11 +135,64 @@ class NormalWindow(ConversationWindow):
         self.settings_toggle = QPushButton("設定・キャラクター・利用状況を開く")
         self.settings_toggle.setCheckable(True)
         self.settings_toggle.toggled.connect(self._toggle_settings)
-        layout.insertWidget(4, self.settings_toggle)
+        memory_controls = QWidget()
+        memory_row = QHBoxLayout(memory_controls)
+        memory_row.setContentsMargins(0, 0, 0, 0)
+        self.memory_button = QPushButton("記憶・過去の会話")
+        self.memory_button.setAccessibleName("選択中キャラクターの記憶・過去の会話")
+        self.memory_button.clicked.connect(self.open_memory)
+        self.memory_status = QLabel()
+        self.memory_status.setWordWrap(True)
+        self.memory_status.setTextFormat(Qt.PlainText)
+        memory_row.addWidget(self.settings_toggle)
+        memory_row.addWidget(self.memory_button)
+        memory_row.addWidget(self.memory_status, 1)
+        layout.insertWidget(4, memory_controls)
         layout.insertWidget(5, self.tabs)
+        controller.memory_changed.connect(self._render_memory)
         self.tabs.setVisible(False)
         self._fill_preferences()
         self.render()
+
+    def open_memory(self):
+        if self._memory_dialog is not None:
+            self._memory_dialog.raise_()
+            self._memory_dialog.activateWindow()
+            return False
+        if not self._idle() or self._new_character_draft or self.controller.memory_busy:
+            return False
+        character_id = self._selected_character_id()
+        try:
+            name = self.controller.catalog.get(character_id).display_name
+        except Exception:
+            return False
+        from .memory_dialog import MemoryDialog
+        dialog = MemoryDialog(self.controller, character_id, name, self)
+        self._memory_dialog = dialog
+        dialog.finished.connect(lambda *_: self._memory_closed(dialog))
+        dialog.open()
+        self.render()
+        return True
+
+    def _memory_closed(self, dialog):
+        if self._memory_dialog is dialog:
+            self._memory_dialog = None
+        dialog.deleteLater()
+        self.render()
+
+    def _render_memory(self):
+        c = self.controller
+        self.memory_button.setEnabled(self._idle() and not self._new_character_draft
+            and not c.memory_busy and self._memory_dialog is None)
+        self.memory_status.setText("メモ " + ("使用" if c.memory_enabled else "不使用") +
+            "／次回参照 " + str(len(c.memory_selected_ids)) + "件／自動検索 " +
+            ("有効" if c.memory_auto_search else "無効"))
+        self.memory_status.setToolTip("選択した過去会話は次の1回だけ参照します。" +
+                                     ("\n" + c.memory_notice if c.memory_notice else ""))
+        details = c.message + ("\n" + c.notice if c.notice and c.notice not in c.message else "")
+        if c.memory_notice and c.memory_notice not in details:
+            details += "\n" + c.memory_notice
+        self.status.setText(details)
 
     def _toggle_settings(self, visible):
         self.tabs.setVisible(visible)
@@ -681,6 +735,9 @@ class NormalWindow(ConversationWindow):
             and (c.mode == "fake" or c.session_requests_used < c.preferences.max_session_requests))
         self._render_usage()
         self._render_audio()
+        self._render_memory()
+        if getattr(c, "memory_preparing", False):
+            self.stop_button.setEnabled(True)
         # Show product names and conversation titles; internal IDs remain hidden.
         if c.snapshot:
             conversations={item.id:item for item in c.snapshot.conversations}
@@ -710,6 +767,10 @@ class NormalWindow(ConversationWindow):
         self.safety_status.setVisible(bool(self.safety_status.text()))
 
     def closeEvent(self, event):
+        dialog = self._memory_dialog
+        if dialog is not None and dialog.isVisible() and not dialog.request_close():
+            event.ignore()
+            return
         if (not self.controller.closing and self.controller.state != "closed"
                 and hasattr(self, "character_group") and not self._discard_character_draft()):
             event.ignore()

@@ -103,6 +103,7 @@ def make_driver():
             self.probe_histories=[]
             self.probe_persona_matches=[]
             self.probe_cancelled=False
+            self.probe_pending_send=None
             self.probe_timer=QtCore.QTimer(self)
             self.probe_timer.setInterval(5)
             self.probe_timer.timeout.connect(self.drive)
@@ -126,6 +127,13 @@ def make_driver():
             assert window.send_button.isEnabled()
             window.editor.setPlainText(text)
             window.send_button.click()
+            if controller.active is None:
+                assert controller.memory_preparing and controller.state=="memory_loading"
+                self.probe_pending_send=(text,history_count)
+                return
+            self.observe_send(text,history_count)
+        def observe_send(self,text,history_count):
+            controller=self.probe_window.controller
             active=controller.active
             assert active is not None and active.request.user==text
             self.probe_histories.append(len(active.request.history))
@@ -151,6 +159,12 @@ def make_driver():
                     self.probe_window=windows[0]
                 w=self.probe_window
                 c=w.controller
+                if self.probe_pending_send is not None:
+                    if c.active is None:
+                        assert c.memory_preparing
+                        return
+                    self.observe_send(*self.probe_pending_send)
+                    self.probe_pending_send=None
                 if c.state in ("failed","pending","unsaved","cleanup_unconfirmed","closing_unconfirmed"):
                     self.fail("unexpected_controller_state")
                     return

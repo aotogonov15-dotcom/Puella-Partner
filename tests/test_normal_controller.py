@@ -177,7 +177,10 @@ def test_new_character_title_is_schema_safe_and_profile_remains_exact(qapp,norma
         next(x for x in c.snapshot.conversations if x.id==c.snapshot.selected).character_id=="normal-new",timeout=5)
     assert c.catalog.get("normal-new").display_name==name
     if "\x00" in name:
-        assert c.send("合成") is False and c.active is None
+        # Memory lookup precedes request validation, but does not accept a turn.
+        assert c.send("合成") and c.memory_preparing and c.active is None
+        wait(qapp, lambda: not c.memory_busy and c.state == "idle")
+        assert c.active is None and rows(c) == [] and "未受付" in c.message
     healthy=next(x.id for x in c.snapshot.conversations if x.character_id=="s1-akari")
     assert c.switch(healthy)
     settle(qapp,c)

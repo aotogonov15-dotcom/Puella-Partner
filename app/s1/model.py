@@ -62,6 +62,7 @@ class Request:
     provider: str = "fake"
     max_output_bytes: int = MAX_TEXT_BYTES
     llm_settings: LLMSettings = field(default_factory=LLMSettings)
+    memory_context: str = ""
 
 
 @dataclass(frozen=True)

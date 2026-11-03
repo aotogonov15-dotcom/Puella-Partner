@@ -74,7 +74,7 @@ def bootstrap(connection, store_id):
         raise
 
 
-def verify(connection, expected_store_id, *, read_only=False):
+def verify(connection, expected_store_id, *, read_only=False, additional_ddl=None):
     from app.models.recovery import StartupFailure
     if read_only:
         connection.execute("PRAGMA query_only=ON")
@@ -85,7 +85,11 @@ def verify(connection, expected_store_id, *, read_only=False):
         configure(connection)
     _require(connection.execute("PRAGMA user_version").fetchone() == (2,), "user version", StartupFailure.VERSION)
     actual = dict(connection.execute("SELECT name, sql FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_autoindex_%'"))
-    _require(actual == DDL, "schema drift")
+    extension = {} if additional_ddl is None else additional_ddl
+    _require(type(extension) is dict and not (DDL.keys() & extension.keys())
+             and all(type(name) is str and type(sql) is str for name, sql in extension.items()),
+             "invalid schema extension")
+    _require(actual == {**DDL, **extension}, "schema drift")
     _require(connection.execute("SELECT * FROM store_meta").fetchall() == [(1, FORMAT_TAG, expected_store_id, 2)], "store identity")
     rows = connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
     _require(len(rows) == 2 and rows[0][0] == 1 and type(rows[0][1]) is int and rows[0][1] >= 0

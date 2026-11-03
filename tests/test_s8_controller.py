@@ -178,7 +178,7 @@ def test_terminal_save_retry_does_not_repeat_audio_or_llm(qapp, compose):
             raise OSError("synthetic-fault")
     c, audio = compose(hook)
     assert c.send("再保存の合成入力")
-    wait(qapp, lambda: c.active.worker is not None)
+    wait(qapp, lambda: c.active is not None and c.active.worker is not None)
     worker = c.active.worker
     worker.emit("final", "保存する合成完成文")
     worker.physically_finished = True

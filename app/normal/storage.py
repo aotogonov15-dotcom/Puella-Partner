@@ -8,6 +8,7 @@ import re
 from app.services.store_exclusive import canonical_database_path
 from app.s1.model import StoreProblem, identifier, now_us
 from app.s1.storage import Store, StorageWorker, conversation_title
+from .memory import MemoryStoreMixin
 
 
 @dataclass(frozen=True)
@@ -46,9 +47,10 @@ class NormalTarget:
         return cls(target,record["store_id"])
 
 
-class NormalStore(Store):
+class NormalStore(MemoryStoreMixin, Store):
     def open(self):
         snapshot=super().open()
+        self._initialize_memory()
         result=self.sync_characters(self.characters, selected=snapshot.selected or None)
         return replace(result,warning=snapshot.warning) if snapshot.warning and not result.warning else result
 

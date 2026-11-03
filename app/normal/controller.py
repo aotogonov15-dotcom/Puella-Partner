@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 import json
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, Signal
 
 from app.llm.generation import ResponsesGeneration
 from app.llm.http_offline import SyntheticBackend
@@ -21,6 +21,8 @@ from .metering import UsageCollector, UsageLedger, TokenUsage
 from .runtime import Runtime, OwnedClient, NormalTransport
 from .settings import AppSettings, Preferences, reference_price
 from .storage import normal_storage
+from .memory_controller import MemoryControls
+from .memory_context import attach_memory
 
 
 class _SyntheticRegistry:
@@ -64,11 +66,15 @@ class _Job:
     backend: object=None
 
 
-class NormalController(ConversationController):
+class NormalController(MemoryControls, ConversationController):
+    memory_changed = Signal()
+    memory_completed = Signal(str, object)
+
     def __init__(self,target,*,mode="fake",runtime=None,catalog=None,storage=None,
                  backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None):
         if mode not in ("fake","http-offline","openai"):
             raise ValueError("mode")
+        self._memory_init()
         self.mode=mode
         self.runtime=Runtime() if runtime is None else runtime
         self.api_enabled=False
@@ -215,6 +221,8 @@ class NormalController(ConversationController):
         self.changed.emit()
 
     def _request_committed(self, request):
+        self.memory_selected_ids = ()
+        self.memory_changed.emit()
         if self.active is not None and not self.active.cancelled and not self.closing:
             self._audio_call("accepted",request.generation,request.character_id)
 
@@ -233,16 +241,25 @@ class NormalController(ConversationController):
 
     def stop(self, reason="user_cancelled"):
         self._owner()
+        self._memory_cancel()
+        if self.memory_preparing:
+            self._announce("stopping", "記憶の確認を中断しました。保存担当の結果を待っています。発言は未受付です。")
         self._audio_call("cancel")
         super().stop(reason)
         self.changed.emit()
 
     def switch(self, conversation_id):
+        self._owner()
+        if not self._memory_database_available:
+            return False
+        if self.memory_busy and not self.memory_preparing:
+            return False
         # Stop audio only for a valid, different conversation selection.
         if (not self.closing and self.snapshot is not None
                 and self.state not in ("unsaved","pending","failed")
                 and conversation_id!=self.snapshot.selected
                 and any(c.id==conversation_id for c in self.snapshot.conversations)):
+            self._memory_switch()
             self._audio_call("cancel")
         return super().switch(conversation_id)
 
@@ -310,11 +327,12 @@ class NormalController(ConversationController):
             self._revoke_access()
 
     def idle_boundary(self):
-        return self.state=="idle" and self.active is None and self._pending is None and not self.closing
+        return (self.state=="idle" and self.active is None and self._pending is None
+                and not self.closing and not self.memory_busy)
 
     @property
     def can_send(self):
-        return super().can_send and (self.mode=="fake" or (
+        return super().can_send and self._memory_database_available and not self.memory_busy and (self.mode=="fake" or (
             self.session_requests_used<self.preferences.max_session_requests
             and (self.mode!="openai" or self.api_enabled)))
 
@@ -393,7 +411,7 @@ class NormalController(ConversationController):
 
     def save_character(self,profile):
         self._owner()
-        if not self.idle_boundary():
+        if not self.idle_boundary() or not self._memory_database_available:
             return False
         try:
             new_id=profile.character_id not in {p.character_id for p in self.catalog.profiles}
@@ -416,6 +434,12 @@ class NormalController(ConversationController):
     def _prepare(self,request):
         text_bytes(request.persona,maximum=MAX_PERSONA_BYTES,nonempty=True)
         text_bytes(request.user,maximum=MAX_TEXT_BYTES,nonempty=True)
+        request, packed = attach_memory(request, self._memory_payload,
+                                        include_notes=self.memory_enabled)
+        self.memory_last_context = packed.payload
+        self.memory_last_counts = (packed.notes, packed.references, packed.omitted)
+        self.memory_notice = (f"送信対象：登録メモ{packed.notes}件、過去会話{packed.references}件。"
+                              + packed.warning)
         if self.mode=="fake":
             return request
         if self.session_requests_used>=self.preferences.max_session_requests:
@@ -497,6 +521,7 @@ class NormalController(ConversationController):
             self.changed.emit()
         self._collect_usage()
         super().poll()
+        self._poll_memory()
         self._collect_usage()
         self._audio_call("poll")
         if self.audio is not None and self.audio.revision!=self._audio_revision:

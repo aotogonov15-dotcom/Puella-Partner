@@ -130,7 +130,8 @@ class ConversationController(QObject):
             return False
         initial = InitialWrite(self.storage.target.store_id, conversation.id, character[0], identifier(),
                                conversation.next_seq, text, now_us(), digest(request.persona),
-                               digest((request.provider, request.max_output_bytes, asdict(request.llm_settings), request.history, text)))
+                               digest((request.provider, request.max_output_bytes, asdict(request.llm_settings), request.history, text)
+                                      + ((request.memory_context,) if request.memory_context else ())))
         self.active = Active(request, initial, Event())
         self.partial = ""
         self._pending = ("initial", self.storage.submit("write", initial, self.active.initial_cancel), initial)
