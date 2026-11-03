@@ -306,6 +306,10 @@ class ConversationController(QObject):
             active.terminal_saved = True
             self._announce("settling", "返答を保存しました。" if active.completed_text is not None else "保存済み発言を残して中断しました。")
 
+    def _generation_error(self, code):
+        from app.llm.responses import ERROR_MESSAGES
+        self.notice = ERROR_MESSAGES.get(code, ERROR_MESSAGES["provider"])
+
     def _drain_generation(self):
         active = self.active
         if active is None or active.worker is None:
@@ -348,8 +352,7 @@ class ConversationController(QObject):
                 else:
                     self._save_terminal("FAILED", reason="provider_result_invalid")
             elif event.kind == "failed":
-                from app.llm.responses import ERROR_MESSAGES
-                self.notice = ERROR_MESSAGES.get(event.code, ERROR_MESSAGES["provider"])
+                self._generation_error(event.code)
                 self._save_terminal("FAILED", reason="provider_error")
         if (worker.physically_finished and worker.events.empty()
                 and active.terminal is None and self._pending is None):

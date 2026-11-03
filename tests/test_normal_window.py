@@ -25,6 +25,19 @@ def no_live_io(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", denied)
     monkeypatch.setattr(socket.socket, "connect", denied)
     monkeypatch.setattr(socket.socket, "connect_ex", denied)
+    import app.s5.credentials as credentials
+    import app.normal.runtime as normal_runtime
+    import app.normal.session_runtime as session_runtime
+    import builtins
+    monkeypatch.setattr(credentials, "_native_registry", denied)
+    monkeypatch.setattr(normal_runtime, "WitnessedNativeBackend", denied)
+    monkeypatch.setattr(session_runtime, "WitnessedNativeBackend", denied)
+    original_import = builtins.__import__
+    def safe_import(name, *args, **kwargs):
+        if name == "winreg":
+            raise AssertionError("real registry import prohibited")
+        return original_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", safe_import)
     original_get, original_item = os._Environ.get, os._Environ.__getitem__
     forbidden = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                  "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE"}
@@ -244,6 +257,7 @@ def test_terminal_save_failure_keeps_s1_decisions_and_never_reissues_http(qapp, 
     window.send_button.click()
     wait(qapp, lambda: c.state == "unsaved")
     assert window.copy_button.isEnabled() and window.retry_button.isEnabled()
+    assert "保存し直す" in window.retry_button.text()
     assert window.discard_button.isEnabled() and window.unsaved.toPlainText()
     assert not window.provider_box.isEnabled() and not window.new_character_button.isEnabled()
     with monkeypatch.context() as scoped:
@@ -352,3 +366,246 @@ def test_invalid_settings_repair_requires_explicit_confirmation(qapp,gui,tmp_pat
     assert window._repair_settings()
     assert c.preferences.llm.model=="custom-offline-model"
     assert not c.settings_warning and path.read_bytes()!=raw
+
+
+class _CountedRegistry(_SyntheticRegistry):
+    def __init__(self, calls):
+        self.calls = calls
+
+    def OpenKey(self, *args):
+        self.calls.append("open")
+        return super().OpenKey(*args)
+
+    def QueryValueEx(self, *args):
+        self.calls.append("read")
+        return super().QueryValueEx(*args)
+
+    def CloseKey(self, *args):
+        self.calls.append("close")
+        return super().CloseKey(*args)
+
+
+def _session(calls, backend_factory=None):
+    from app.normal.session_runtime import SessionRuntime
+    return SessionRuntime(registry_factory=lambda: _CountedRegistry(calls),
+        backend_factory=backend_factory or (lambda request, control: SyntheticBackend("合成の通常返答")))
+
+
+def _enable_from_gui(window):
+    assert not window.api_consent.isChecked()
+    assert not window.api_button.isEnabled()
+    window.api_consent.setChecked(True)
+    window.api_button.click()
+    assert window.controller.api_enabled
+    assert window.controller.api_access_state == "enabled"
+
+
+def test_s7_gui_session_activation_and_key_help_are_deferred_until_send(qapp, gui, monkeypatch):
+    calls, requests, help_text = [], [], []
+    def backend(request, control):
+        requests.append(request)
+        return SyntheticBackend("合成の通常返答")
+    c, window = gui(runtime=_session(calls, backend))
+    window.provider_box.setCurrentIndex(window.provider_box.findData("openai"))
+    assert c.mode == "openai" and c.api_access_state == "closed"
+    assert not c.api_enabled and not window.api_consent.isChecked()
+    assert not window.send_button.isEnabled() and calls == [] and requests == []
+    monkeypatch.setattr(QMessageBox, "information", lambda _, title, body: help_text.append(body))
+    window.credentials_help_button.click()
+    assert len(help_text) == 1
+    assert "HKCU\\Environment\\OPENAI_API_KEY" in help_text[0]
+    assert "REG_SZ" in help_text[0] and "実際の送信時だけ" in help_text[0]
+    _enable_from_gui(window)
+    assert calls == [] and requests == [] and "この起動中のみ" in window.connection_status.text()
+    assert "gpt-4.1-mini" in window.applied_status.text()
+    assert "残り 20 回" in window.applied_status.text()
+    assert "強制上限ではありません" in window.cost_status.text()
+    window.editor.setPlainText("合成キャラクターと最初の会話")
+    window.send_button.click()
+    wait(qapp, lambda: c.state == "idle" and c.active is None and c.snapshot.turns)
+    assert calls == ["open", "read", "close"] and len(requests) == 1
+    assert requests[0].persona and requests[0].history == ()
+    assert c.snapshot.turns[-1].assistant == "合成の通常返答"
+    assert c.api_enabled and "残り 19 回" in window.applied_status.text()
+    assert "参考見積" in window.cost_status.text() and "強制上限ではありません" in window.cost_status.text()
+    target = c.storage.target.root
+    c.begin_close()
+    wait(qapp, lambda: c.state == "closed")
+    reopened, reopened_window = gui(mode="openai", runtime=_session(calls), target=NormalTarget.prepare(target))
+    assert reopened.snapshot.turns[-1].assistant == "合成の通常返答"
+    assert reopened.api_access_state == "closed" and not reopened.api_enabled
+    assert not reopened_window.api_consent.isChecked() and not reopened_window.send_button.isEnabled()
+    assert calls == ["open", "read", "close"]
+
+
+@pytest.mark.parametrize("action", ["disable", "settings", "provider", "resume", "close"])
+def test_s7_gui_revoke_actions_require_fresh_consent_without_key_reads(qapp, gui, action):
+    calls = []
+    c, window = gui(mode="openai", runtime=_session(calls))
+    _enable_from_gui(window)
+    if action == "disable":
+        window.api_button.click()
+    elif action == "settings":
+        window.tokens_spin.setValue(64)
+        window.apply_settings_button.click()
+    elif action == "provider":
+        window.provider_box.setCurrentIndex(window.provider_box.findData("fake"))
+        window.provider_box.setCurrentIndex(window.provider_box.findData("openai"))
+    elif action == "resume":
+        c.interrupt_resume()
+    else:
+        window.close_button.click()
+    assert not c.api_enabled and not window.api_consent.isChecked()
+    assert calls == [] and not window.send_button.isEnabled()
+    if action != "close":
+        assert c.api_access_state == "closed" and not window.api_button.isEnabled()
+        _enable_from_gui(window)
+        assert calls == []
+
+
+def test_s7_gui_stop_only_current_request_and_next_turn_keeps_session(qapp, gui):
+    calls, requests = [], []
+    def backend(request, control):
+        requests.append(request)
+        return SyntheticBackend("停止する長い合成返答" * 60, delay=.01) if len(requests) == 1 else SyntheticBackend("次の完成返答")
+    c, window = gui(mode="openai", runtime=_session(calls, backend))
+    _enable_from_gui(window)
+    window.editor.setPlainText("停止する合成入力")
+    window.send_button.click()
+    wait(qapp, lambda: bool(c.partial))
+    window.stop_button.click()
+    wait(qapp, lambda: c.state == "idle" and c.active is None)
+    assert c.snapshot.turns[-1].status == "CANCELLED"
+    assert c.api_enabled and c.api_access_state == "enabled"
+    assert window.api_consent.isChecked() and window.send_button.isEnabled()
+    window.editor.setPlainText("再同意なしの次の合成入力")
+    window.send_button.click()
+    wait(qapp, lambda: c.state == "idle" and c.active is None and len(c.snapshot.turns) == 2)
+    assert c.snapshot.turns[-1].assistant == "次の完成返答"
+    assert calls.count("read") == 2 and len(requests) == 2
+    assert requests[1].history == ()  # Cancelled turns never enter later context.
+
+
+@pytest.mark.parametrize("failure,expected", [(401,"authentication"), (429,"rate_limit"), (503,"server"), ("connect","connection")])
+def test_s7_gui_api_errors_revoke_and_show_safe_guidance_without_retry(qapp, gui, failure, expected):
+    calls, requests = [], []
+    def backend(request, control):
+        requests.append(request)
+        if failure == "connect":
+            from app.llm.responses import LLMFailure
+            raise LLMFailure("connection")
+        value = SyntheticBackend()
+        body = b"SENSITIVE_PROVIDER_BODY_SHOULD_NOT_RENDER"
+        value.wire = ("HTTP/1.1 " + str(failure) + " Error\r\nContent-Length: " + str(len(body)) +
+                      "\r\nConnection: close\r\n\r\n").encode() + body
+        return value
+    c, window = gui(mode="openai", runtime=_session(calls, backend))
+    _enable_from_gui(window)
+    window.editor.setPlainText("エラー条件用の合成入力")
+    window.send_button.click()
+    wait(qapp, lambda: c.state == "idle" and c.active is None and c.snapshot.turns)
+    assert c.snapshot.turns[-1].status == "FAILED"
+    assert not c.api_enabled and c.api_access_state == "closed"
+    assert c.last_error_code == expected and not window.api_consent.isChecked()
+    assert not window.api_button.isEnabled() and not window.send_button.isEnabled()
+    assert "CLOSED" in window.connection_status.text() and window.safety_status.text()
+    assert "SENSITIVE_PROVIDER_BODY" not in "\n".join((window.status.text(), window.safety_status.text(), window.history.toPlainText()))
+    for _ in range(3):
+        qapp.processEvents()
+    assert len(requests) == 1 and calls.count("read") == 1
+
+
+def test_s7_gui_unknown_resource_state_preserves_saved_turn_and_manual_cleanup(qapp, gui):
+    fault, calls, requests = [True], [], []
+    gui.faults.append(fault)
+    class CloseFaultBackend(SyntheticBackend):
+        def connect_tcp(self, *args, **kwargs):
+            stream = super().connect_tcp(*args, **kwargs)
+            original = stream.close
+            def close():
+                if fault[0]:
+                    raise OSError("synthetic-close-fault")
+                original()
+            stream.close = close
+            return stream
+    def backend(request, control):
+        requests.append(request)
+        return CloseFaultBackend("完成保存後の合成close失敗")
+    c, window = gui(mode="openai", runtime=_session(calls, backend))
+    _enable_from_gui(window)
+    window.editor.setPlainText("合成の終了未確認")
+    window.send_button.click()
+    wait(qapp, lambda: c.api_access_state == "unknown" and c.active is not None and c.active.terminal_saved)
+    assert not c.api_enabled and not window.api_consent.isChecked()
+    assert "UNKNOWN" in window.connection_status.text()
+    assert not window.api_button.isEnabled() and not window.send_button.isEnabled()
+    assert window.retry_button.isEnabled() and c.unsaved_text is None
+    assert "通信資源の終了確認" in window.retry_button.text()
+    assert c.active.terminal.status == "SUCCEEDED"
+    assert c.active.terminal.text == "完成保存後の合成close失敗"
+    fault[0] = False
+    window.retry_button.click()
+    wait(qapp, lambda: c.state == "idle" and c.active is None and c.api_access_state == "closed")
+    assert not window.api_consent.isChecked() and len(requests) == 1
+    assert c.snapshot.turns[-1].status == "SUCCEEDED"
+
+
+def test_s7_gui_model_draft_is_distinct_from_applied_cost_and_requires_reenable_on_save(qapp, gui):
+    calls = []
+    c, window = gui(mode="openai", runtime=_session(calls))
+    _enable_from_gui(window)
+    window.model_edit.setText("custom-price-unknown-model")
+    assert "未適用" in window.settings_draft_status.text()
+    assert "gpt-4.1-mini" in window.applied_status.text()
+    assert "金額未確認" not in window.cost_status.text()
+    window.apply_settings_button.click()
+    assert not c.api_enabled and not window.api_consent.isChecked()
+    assert "custom-price-unknown-model" in window.applied_status.text()
+    assert "金額未確認" in window.cost_status.text()
+    assert "一致" in window.settings_draft_status.text()
+    assert calls == [] and not window.api_button.isEnabled()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_s7_gui_connection_and_settings_fit_screen_with_main_actions_accessible(qapp, gui, enabled):
+    c, window = gui(mode="openai", runtime=_session([]))
+    if enabled:
+        _enable_from_gui(window)
+    window.show()
+    qapp.processEvents()
+    assert window.history.height() >= 100
+    window.settings_toggle.click()
+    qapp.processEvents()
+    available = window.screen().availableGeometry()
+    assert window.width() <= available.width() and window.height() <= available.height()
+    assert window.close_button.isVisible() and window.editor.isVisible()
+    assert window.tabs.height() >= 140
+    assert window.api_button.isVisible() and window.api_consent.isVisible()
+
+
+def test_s7_gui_long_character_name_does_not_push_controls_off_screen(qapp, gui):
+    c, window = gui()
+    selected = next(item for item in c.snapshot.conversations if item.id == c.snapshot.selected)
+    profile = replace(c.catalog.get(selected.character_id), display_name="合成の長い表示名" * 80)
+    assert c.save_character(profile)
+    window.render()
+    window.show()
+    qapp.processEvents()
+    assert profile.display_name in window.conversation_box.currentText()
+    available = window.screen().availableGeometry()
+    assert window.width() <= available.width() and window.height() <= available.height()
+    assert c.catalog.get(profile.character_id).display_name == profile.display_name
+
+
+@pytest.mark.parametrize("action", ["disable", "resume"])
+def test_s7_gui_revocation_clears_checked_consent_even_before_activation(qapp, gui, action):
+    calls = []
+    c, window = gui(mode="openai", runtime=_session(calls))
+    window.api_consent.setChecked(True)
+    assert window.api_button.isEnabled() and not c.api_enabled
+    revision = c.api_access_revision
+    c.disable_api() if action == "disable" else c.interrupt_resume()
+    assert c.api_access_revision > revision
+    assert c.api_access_state == "closed" and not c.api_enabled
+    assert not window.api_consent.isChecked() and not window.api_button.isEnabled()
+    assert calls == [] and not c.snapshot.turns

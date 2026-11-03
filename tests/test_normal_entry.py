@@ -33,7 +33,7 @@ def run_probe(tmp_path,scenario):
     return proof
 
 
-@pytest.mark.parametrize("scenario",["live","invalid-key","invalid-mode","invalid-limit","missing-data-dir"])
+@pytest.mark.parametrize("scenario",["invalid-key","invalid-mode","invalid-limit"])
 def test_closed_and_invalid_cli_never_reads_key_or_creates_store(tmp_path,scenario):
     proof=run_probe(tmp_path,scenario)
     assert proof["exit_code"]==2
@@ -45,7 +45,6 @@ def test_manual_character_multi_turn_gui_persists_and_restarts(tmp_path,mode):
     first=run_probe(tmp_path,"normal-"+mode)
     assert first["normal_exit"] and first["turn_count"]==4
     assert first["request_history_counts"]==[0,1,2,0] and first["persona_matches"]
-    assert run_probe(tmp_path,"live-existing")["preserved_existing_data"]
     assert run_probe(tmp_path,"existing-create")["preserved_existing_data"]
     resumed=run_probe(tmp_path,"restart-"+mode)
     assert resumed["normal_exit"] and resumed["turn_count"]==5

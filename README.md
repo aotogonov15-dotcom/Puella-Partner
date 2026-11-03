@@ -4,13 +4,18 @@
 
 Puella PartnerはPartnerアプリ本体です。音声合成には、外部のupstreamプロジェクトを基にしたIrodori-TTS backendを使用します。
 
-立ち絵表示とテキスト会話のGUIを提供します。明示Fakeで通常チャット・保存・再開を確認できます。
-実OpenAI Responses APIの利用は個別認可が必要で、通常起動からの実通信は現在閉鎖しています。
+新しい通常テキスト会話GUIは `python -m app.normal` です。キャラクター設定・履歴を使うOpenAI接続と、Fake/HTTP模擬を選べます。起動時の有料接続は無効で、GUIの明示同意・有効化後にだけ送信します。
+従来の `app.main` の立ち絵・音声経路も保持しています。旧source/issuerのCLOSED、RealTTS NO-GOは変更していません。
 
-## S6 新しい通常のキャラクター会話
+## S7 通常GUIのOpenAIキャラクター会話
+
+引数なしの `python -m app.normal` で保存先を新規作成／再度開けます。モデル設定を保存し、OpenAIを選択、同意して「この起動中だけ接続を有効化」後に送信します。設定・キャラ・履歴・stream・保存・停止・切替・終了・再起動を同じ新経路で扱います。有効化状態やキー値は保存しません。
+[起動・操作・資格情報・使用量/参考料金・既知制約・次回実API承認](docs/s7-normal-gui.md)を参照してください。S7の検証はオフラインまでで、通常GUIの実API確認は別承認です。
+
+## S6実装時の経路（履歴）
 
 `python -m app.normal --data-dir <新規保存先> --create` で、GUIからキャラクターの作成・編集、選択、複数ターンの会話・保存・停止・再起動を利用できます。再起動時は `--create` を外します。
-既定はFake、`--mode http-offline` は実HTTP処理の模擬応答です。OpenAI接続・usage記録の処理は実装しましたが、実通信入口はCLOSEDで、S6の実API試験は未実施です。
+既定はFake、`--mode http-offline` は実HTTP処理の模擬応答です。S6実装時は実通信入口CLOSEDで、後日の同SHAによる限定4 POST試験は成功3・取消1、正常終了しました。現在の通常GUIでの有効化は上記S7を参照してください。
 [起動手順・保存/費用の保証・検証・実API前の承認事項](docs/s6-normal-character-conversation.md)を参照してください。以下の旧 `app.main` の説明とは入口と保存先が異なります。
 
 ## セットアップ
@@ -21,7 +26,7 @@ Python 3.10以上とuvを用意して、依存関係を同期します。
 uv sync
 ```
 
-## Chat Providerと実LLM認可
+## 従来入口 app.main のChat Providerと実LLM認可
 
 `--chat-provider fake`で固定の合成応答を選択できます。タイトルに`Fake / Offline`を表示します。
 保存・別PID再開には既存の明示`--persistent`を併用します。引数なしの保存は従来どおりOFFです。

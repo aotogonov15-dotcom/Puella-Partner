@@ -20,11 +20,17 @@ class NormalWindow(ConversationWindow):
         self._new_character_draft = False
         self._filling_character = False
         self._character_original_texts = {}
+        self._api_was_enabled = False
+        self._api_last_error = None
+        self._api_access_revision = getattr(controller, "api_access_revision", 0)
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
                     min(1000, max(400, available.height()-60)))
         layout = self.centralWidget().layout()
+        # Preserve full names without letting one long character name widen the app.
+        self.conversation_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.conversation_box.setMinimumContentsLength(12)
         # A long path must remain exactly copyable without forcing the window wide.
         old_destination = layout.itemAt(1).widget()
         layout.removeWidget(old_destination)
@@ -50,10 +56,13 @@ class NormalWindow(ConversationWindow):
         self.provider_box.addItem("OpenAI API", "openai")
         self.provider_box.setAccessibleName("会話の接続先")
         self.provider_box.currentIndexChanged.connect(self._change_mode)
-        self.api_button = QPushButton("有料APIを有効化")
+        self.api_button = QPushButton("この起動中だけ接続を有効化")
         self.api_button.clicked.connect(self._toggle_api)
         controls.addWidget(self.provider_box, 1)
         controls.addWidget(self.api_button)
+        self.credentials_help_button = QPushButton("APIキーの準備・参照方法")
+        self.credentials_help_button.clicked.connect(self._show_credentials_help)
+        controls.addWidget(self.credentials_help_button)
         row.addLayout(controls)
         self.api_scope = QLabel("OpenAIへの送信内容：入力・キャラクター設定・送信対象の成功履歴。有料APIの料金が発生します。")
         self.api_scope.setWordWrap(True)
@@ -66,6 +75,10 @@ class NormalWindow(ConversationWindow):
         self.connection_status.setWordWrap(True)
         self.connection_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         row.addWidget(self.connection_status)
+        self.applied_status = QLabel()
+        self.applied_status.setWordWrap(True)
+        self.applied_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row.addWidget(self.applied_status)
         self.safety_status = QLabel()
         self.safety_status.setWordWrap(True)
         row.addWidget(self.safety_status)
@@ -130,6 +143,8 @@ class NormalWindow(ConversationWindow):
         self.repair_settings_button.clicked.connect(self._repair_settings)
         self.settings_status = QLabel()
         self.settings_status.setWordWrap(True)
+        self.settings_draft_status = QLabel()
+        self.settings_draft_status.setWordWrap(True)
         self.cost_status = QLabel()
         self.cost_status.setWordWrap(True)
         form.addRow("モデル名", self.model_edit)
@@ -142,8 +157,14 @@ class NormalWindow(ConversationWindow):
         form.addRow(self.apply_settings_button)
         form.addRow(self.repair_settings_button)
         form.addRow(self.settings_status)
+        form.addRow(self.settings_draft_status)
         form.addRow(self.cost_status)
         self._scroll_tab("LLM設定", self.settings_group)
+        self.model_edit.textChanged.connect(self._refresh_settings_draft)
+        for field in (self.tokens_spin, self.input_bytes_spin, self.read_timeout_spin,
+                      self.total_timeout_spin, self.session_limit_spin):
+            field.valueChanged.connect(self._refresh_settings_draft)
+        self.reasoning_box.currentIndexChanged.connect(self._refresh_settings_draft)
 
     def _build_character_tab(self):
         self.character_group = QWidget()
@@ -215,6 +236,36 @@ class NormalWindow(ConversationWindow):
         self.reasoning_box.setCurrentIndex(self.reasoning_box.findData(settings.reasoning_effort))
         self.session_limit_spin.setValue(preferences.max_session_requests)
 
+    def _preferences_dirty(self):
+        settings = self.controller.preferences.llm
+        return (self.model_edit.text() != settings.model
+            or self.tokens_spin.value() != settings.max_output_tokens
+            or self.input_bytes_spin.value() != settings.max_input_bytes
+            or self.read_timeout_spin.value() != settings.read_timeout_seconds
+            or self.total_timeout_spin.value() != settings.total_timeout_seconds
+            or self.reasoning_box.currentData() != settings.reasoning_effort
+            or self.session_limit_spin.value() != self.controller.preferences.max_session_requests)
+
+    def _refresh_settings_draft(self, *_):
+        if hasattr(self, "settings_draft_status"):
+            self.settings_draft_status.setText(
+                "未適用の設定があります。送信には適用済み設定を使用します。OpenAI接続は設定保存後に再有効化が必要です。"
+                if self._preferences_dirty() else "設定欄と適用済み設定は一致しています。")
+
+    def _clear_api_consent(self):
+        # Controller notifications may arrive during render; avoid recursive render.
+        self.api_consent.blockSignals(True)
+        self.api_consent.setChecked(False)
+        self.api_consent.blockSignals(False)
+
+    def _show_credentials_help(self):
+        QMessageBox.information(self, "APIキーの参照方法・準備",
+            "参照元は、このWindowsユーザーの HKCU\\Environment\\OPENAI_API_KEY（REG_SZ）だけです。\n"
+            "起動・接続先の選択・接続の有効化ではキーを読みません。実際の送信時だけ読み、メモリ内で使用します。\n"
+            "この画面ではキーの値を表示・入力・保存・検査しません。キーを会話欄やモデル名へ貼り付けないでください。\n"
+            "ご自身のOpenAI Platformで、既存キーの有効性、Project・Organization・課金先、モデル利用権限を確認してください。\n"
+            "有効化だけではキーや利用権限は確認されません。自動再送・fallback・確認用の追加APIは行いません。")
+
     def apply_settings(self, checked=False, *, replace_invalid=False):
         if not self._idle():
             return False
@@ -231,7 +282,12 @@ class NormalWindow(ConversationWindow):
             ok = self.controller.apply_preferences(updated, replace_invalid=replace_invalid)
         except (TypeError, ValueError):
             ok = False
-        self.settings_status.setText("設定を保存しました。次の要求から適用します。" if ok else
+        if ok:
+            self._clear_api_consent()
+        success = "設定を保存しました。次の要求から適用します。"
+        if self.controller.mode == "openai":
+            success += "再開する場合は、再度同意して接続を有効化してください。"
+        self.settings_status.setText(success if ok else
             "設定を保存できません。モデル名・上限・期限と設定ファイルの状態を確認してください。")
         self.render()
         return bool(ok)
@@ -249,18 +305,20 @@ class NormalWindow(ConversationWindow):
         mode = self.provider_box.itemData(index)
         if mode is not None and mode != self.controller.mode:
             if self.controller.set_mode(mode):
-                self.api_consent.setChecked(False)
+                self._clear_api_consent()
         self.render()
 
     def _toggle_api(self):
         if self.controller.api_enabled:
             self.controller.disable_api()
-            self.api_consent.setChecked(False)
+            self._clear_api_consent()
             self.render()
             return True
         if not self._idle() or self.controller.mode != "openai" or not self.api_consent.isChecked():
             return False
         ok = self.controller.enable_api()
+        if not ok:
+            self._clear_api_consent()
         self.render()
         return bool(ok)
 
@@ -419,22 +477,53 @@ class NormalWindow(ConversationWindow):
         self.provider_box.setCurrentIndex(self.provider_box.findData(c.mode))
         self.provider_box.blockSignals(False)
         self.provider_box.setEnabled(allowed)
+        api_state = getattr(c, "api_access_state", "enabled" if c.api_enabled else "closed")
+        error = getattr(c, "last_error_code", None)
+        revision = getattr(c, "api_access_revision", 0)
+        if (revision != self._api_access_revision
+                or (self._api_was_enabled and not c.api_enabled) or c.closing
+                or api_state in ("closing", "unknown")
+                or (error is not None and error != self._api_last_error)):
+            self._clear_api_consent()
+        self._api_was_enabled, self._api_last_error = c.api_enabled, error
+        self._api_access_revision = revision
         self.api_scope.setVisible(c.mode == "openai")
         self.api_consent.setVisible(c.mode == "openai")
         self.api_button.setVisible(c.mode == "openai")
-        self.api_consent.setEnabled(allowed and c.mode == "openai" and not c.api_enabled)
-        self.api_button.setText("有料APIを無効化" if c.api_enabled else "有料APIを有効化")
+        self.credentials_help_button.setVisible(c.mode == "openai")
+        self.api_consent.setEnabled(allowed and c.mode == "openai" and not c.api_enabled
+                                   and api_state == "closed")
+        self.api_button.setText("接続を無効化して停止" if c.api_enabled else "この起動中だけ接続を有効化")
         self.api_button.setEnabled(c.mode == "openai" and
-            (c.api_enabled or (allowed and self.api_consent.isChecked())))
+            (c.api_enabled or (allowed and api_state == "closed" and self.api_consent.isChecked())))
         if c.mode == "openai":
-            self.connection_status.setText(
-                "送信先：https://api.openai.com/v1/responses\n資格情報：Windows Userの既存キーをメモリ内で使用。"
-                "状態：" + ("有効" if c.api_enabled else "未有効／実通信は承認された接続環境だけで利用できます。"))
+            states = {
+                "enabled": "有効（この起動中のみ）。停止は現在の要求だけを中断します。",
+                "closed": "無効（CLOSED）。同意して有効化後、送信ボタンを押すと外部送信します。",
+                "closing": "無効化済み／終了処理中。保存・通信資源の終了を待っています。",
+                "unknown": "無効／資源の終了未確認（UNKNOWN）。正常終了は確認できていません。",
+            }
+            self.connection_status.setText("接続：" + states.get(api_state, states["unknown"]) +
+                "\n送信先：https://api.openai.com/v1/responses ／ 既存キーは送信時のみ参照")
+            settings = c.preferences.llm
+            remaining = max(0, c.preferences.max_session_requests-c.session_requests_used)
+            self.applied_status.setText("適用済み：" + settings.model + " ／ 出力上限 " +
+                str(settings.max_output_tokens) + " tokens ／ この起動の残り " + str(remaining) +
+                " 回（使用 " + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) + "）")
         else:
             self.connection_status.setText(
                 "通信・API課金なし。" + ("Fake応答を使用します。" if c.mode == "fake" else "HTTP形式の合成応答を使用します。"))
+        self.applied_status.setVisible(c.mode == "openai")
         self.status.setText(c.message + ("\n"+c.notice if c.notice and c.notice not in c.message else ""))
-        self.safety_status.setText(str(c.settings_warning or ""))
+        guidance = {
+            "authentication": "既存キーとProject・モデルの利用権限をOpenAI Platformで確認し、再度同意して有効化してください。",
+            "rate_limit": "API利用制限を確認してください。自動再送はしません。再開する場合は再度同意して有効化してください。",
+            "timeout": "応答期限を超えました。保存・終了状態を確認してから、必要なら再度同意して有効化してください。",
+            "connection": "接続できませんでした。通信環境と保存・終了状態を確認してください。自動再送はしません。",
+            "not_authorized": "接続は有効になっていません。接続状態と案内を確認してください。",
+        }
+        error_text = guidance.get(error, "API処理を確認できません。保存・終了状態を確認してから、必要なら再度同意して有効化してください。") if error else ""
+        self.safety_status.setText("\n".join(text for text in (str(c.settings_warning or ""), error_text) if text))
         catalog_errors=tuple(getattr(c.catalog,"errors",()))
         if catalog_errors:
             self.safety_status.setText(self.safety_status.text()+
@@ -449,9 +538,11 @@ class NormalWindow(ConversationWindow):
         preview = c.cost_preview()
         amount = preview.get("estimated_request_usd")
         self.cost_status.setText(
-            "現在の設定の参考見積：" + ("金額未確認" if amount is None else "USD " + str(amount)) +
+            "適用済み設定の参考見積：" + ("金額未確認" if amount is None else "USD " + str(amount)) +
             " ／ この起動中のLLM要求：" + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) +
-            "\n" + str(preview.get("warning") or "推計は確定請求額・請求上限を保証しません。"))
+            "\n参考額・要求回数の上限は、課金額の強制上限ではありません。\n" +
+            str(preview.get("warning") or "推計は確定請求額・請求上限を保証しません。"))
+        self._refresh_settings_draft()
         character_id = self._selected_character_id()
         if character_id != self._loaded_character_id:
             self._loaded_character_id = character_id
@@ -486,15 +577,22 @@ class NormalWindow(ConversationWindow):
                     except Exception:
                         name="利用不可（設定確認不可）"
                     self.conversation_box.setItemText(index,name+" — "+item.title)
+        active = c.active
+        persistence_pending = (active is not None and active.result is not None
+            and active.result.outcome in ("absent", "pending", "conflict"))
+        if c.can_retry_cleanup:
+            self.retry_button.setText("通信資源の終了確認を再試行")
+        elif c.closing and c.state == "closing_unconfirmed" and not persistence_pending:
+            self.retry_button.setText("終了確認を再試行")
+        else:
+            self.retry_button.setText("保存し直す / 結果を照合")
         if getattr(c, "native_construction_unconfirmed", False):
             self.safety_status.setText(self.safety_status.text()+
                 "\n接続/TLS構築中の資源終了を確認できません。cleanup再試行では解消できません。"
                 "保存を決着し、必要なら強制終了（異常終了）を選んでください。")
-            active = c.active
-            persistence_pending = (active is not None and active.result is not None
-                and active.result.outcome in ("absent", "pending", "conflict"))
             if not persistence_pending:
                 self.retry_button.setEnabled(False)
+        self.safety_status.setVisible(bool(self.safety_status.text()))
 
     def closeEvent(self, event):
         if (not self.controller.closing and self.controller.state != "closed"

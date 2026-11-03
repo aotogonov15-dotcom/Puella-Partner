@@ -71,6 +71,8 @@ class NormalController(ConversationController):
         self.mode=mode
         self.runtime=Runtime() if runtime is None else runtime
         self.api_enabled=False
+        self.api_access_revision=0
+        self.last_error_code=None
         self.catalog=Catalog(target.root/"characters") if catalog is None else catalog
         self.preference_store=Preferences(target.root)
         self.preferences=self.preference_store.value
@@ -100,8 +102,46 @@ class NormalController(ConversationController):
                 "openai":"OpenAI / https://api.openai.com/v1/responses"}[self.mode]
 
     def _announce(self,state,message):
+        if (state in ("cleanup_unconfirmed","closing_unconfirmed")
+                or (self.api_enabled and self.api_access_state=="unknown")):
+            self._revoke_access()
         message=message.replace("合成データ用の試験保存先です。","この保存先に会話を保存します。").replace("試験保存先","会話保存先")
         super()._announce(state,message)
+
+    def _revoke_access(self):
+        self.api_access_revision+=1
+        revoke=getattr(self.runtime,"deactivate",None)
+        if callable(revoke):
+            revoke()
+        self.api_enabled=False
+
+    @property
+    def api_access_state(self):
+        worker=None if self.active is None else self.active.worker
+        if (self.native_construction_unconfirmed or self.shutdown_unconfirmed
+                or (worker is not None and getattr(worker,"cleanup_unconfirmed",False))):
+            return "unknown"
+        if self.closing and self.state!="closed":
+            return "closing"
+        return "enabled" if self.mode=="openai" and self.api_enabled else "closed"
+
+    def begin_close(self):
+        self._owner()
+        self._revoke_access()
+        super().begin_close()
+
+    def interrupt_resume(self):
+        self._owner()
+        self._revoke_access()
+        super().interrupt_resume()
+        self.notice="中断・復帰を検知しました。有料APIは無効です。再開する場合はもう一度同意して有効化してください。"
+        self.changed.emit()
+
+    def _generation_error(self,code):
+        super()._generation_error(code)
+        self.last_error_code=code
+        if self.mode=="openai":
+            self._revoke_access()
 
     def idle_boundary(self):
         return self.state=="idle" and self.active is None and self._pending is None and not self.closing
@@ -134,19 +174,24 @@ class NormalController(ConversationController):
         if self.mode!="openai" or not self.idle_boundary():
             return False
         try:
+            activate=getattr(self.runtime,"activate",None)
+            if callable(activate):
+                activate()
             self.runtime.require()
         except Exception:
+            self._revoke_access()
             self.notice="実通信入口はCLOSEDです。別途承認された限定検証まで有効化できません。"
             self.changed.emit()
             return False
         self.api_enabled=True
-        self.notice="OpenAIへの有料送信をこの起動中だけ有効にしました。"
+        self.last_error_code=None
+        self.notice="OpenAIへの有料送信をこの起動中だけ有効にしました。キーと利用権限は送信時に確認します。"
         self.changed.emit()
         return True
 
     def disable_api(self):
         self._owner()
-        self.api_enabled=False
+        self._revoke_access()
         if self.active is not None:
             self.stop("user_cancelled")
         self.notice="有料送信を無効にしました。受理済みの保存・終了処理を決着します。"
@@ -156,7 +201,8 @@ class NormalController(ConversationController):
         self._owner()
         if mode not in ("fake","http-offline","openai") or not self.idle_boundary():
             return False
-        self.api_enabled=False
+        self._revoke_access()
+        self.last_error_code=None
         self.mode,self.provider=mode,self._provider_for(mode)
         self.notice=self.provider_label
         self.changed.emit()
@@ -173,9 +219,9 @@ class NormalController(ConversationController):
             self.settings_warning="設定を保存できません。元の設定と入力を保持しています。"
             self.changed.emit()
             return False
+        self._revoke_access()
         self.preferences,self.llm_settings=value,value.llm
         self.settings_warning=""
-        self.api_enabled=False
         self.changed.emit()
         return True
 
@@ -228,14 +274,24 @@ class NormalController(ConversationController):
         def client_factory(options):
             def transport_factory(control,timeout):
                 guard()
-                backend=(self.runtime.backend(request,control) if live else
-                         (synthetic_backend(request,control) if self._backend_factory is None
-                          else self._backend_factory(request,control)))
+                if live:
+                    bound_backend=getattr(self.runtime,"backend_for",None)
+                    backend=(bound_backend(request,control,guard) if callable(bound_backend)
+                             else self.runtime.backend(request,control))
+                else:
+                    backend=(synthetic_backend(request,control) if self._backend_factory is None
+                             else self._backend_factory(request,control))
                 job.backend=backend
                 return NormalTransport(control,backend)
             return OwnedClient(options,credential_source=source,
                 transport_factory=transport_factory,collector=collector)
         try:
+            if live:
+                bind=getattr(self.runtime,"bind_request",None)
+                if callable(bind):
+                    if self.active is None or self.active.request.generation!=request.generation:
+                        raise LLMFailure("not_authorized")
+                    guard=bind(self._live_guard,self.active.initial_cancel)
             source=(self.runtime.source(guard) if live else
                     WindowsUserSessionCredentials(guard,registry_factory=_SyntheticRegistry))
             worker=ResponsesGeneration(request,client_factory=client_factory)
@@ -265,6 +321,12 @@ class NormalController(ConversationController):
             self.changed.emit()
 
     def poll(self):
+        self._owner()
+        # A failed final save can hold S1 before cleanup_unconfirmed is announced.
+        # Observe resource uncertainty independently of the save barrier.
+        if self.api_enabled and self.api_access_state=="unknown":
+            self._revoke_access()
+            self.changed.emit()
         self._collect_usage()
         super().poll()
         self._collect_usage()
