@@ -82,6 +82,7 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         self._protection_init()
         self._memory_init()
         self.mode=mode
+        self.presentation_ready=True
         self.runtime=Runtime() if runtime is None else runtime
         self.api_enabled=False
         self.api_access_revision=0
@@ -364,7 +365,7 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
 
     @property
     def can_send(self):
-        return (not self.conversation_busy and not self._conversation_unconfirmed
+        return (self.presentation_ready and not self.conversation_busy and not self._conversation_unconfirmed
             and super().can_send) and self._memory_database_available and not self.memory_busy and (self.mode=="fake" or (
             self.session_requests_used<self.preferences.max_session_requests
             and (self.mode!="openai" or self.api_enabled)))

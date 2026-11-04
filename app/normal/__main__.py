@@ -13,6 +13,7 @@ def main(argv=None):
         parser.error("create_requires_data_dir")
     target = None
     startup_preferences = None
+    startup_destination = "conversation"
     if args.data_dir is not None:
         from .storage import NormalTarget
         try:
@@ -23,14 +24,14 @@ def main(argv=None):
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     if target is None:
-        from .launch import choose_target
+        from .launch import choose_initial_target
         from .startup import StartupPreferences, default_startup_path
         try:
             startup_preferences = StartupPreferences(default_startup_path())
         except Exception:
             # Optional convenience state never prevents explicit data selection.
             startup_preferences = None
-        target = choose_target(preferences=startup_preferences)
+        target, startup_destination = choose_initial_target(preferences=startup_preferences)
         if target is None:
             return 0
     from app.s1.window import SleepFilter
@@ -39,7 +40,8 @@ def main(argv=None):
     from .window import NormalWindow
     controller = NormalController(target, mode=args.mode, runtime=SessionRuntime(), parent=app)
     window = NormalWindow(controller, data_destination_guard=(
-        startup_preferences.check_target if startup_preferences is not None else None))
+        startup_preferences.check_target if startup_preferences is not None else None),
+        startup_preferences=startup_preferences, startup_destination=startup_destination)
     if startup_preferences is not None:
         from .startup import remember_when_ready
         remember_when_ready(controller, startup_preferences)

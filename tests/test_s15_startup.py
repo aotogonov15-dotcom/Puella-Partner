@@ -38,7 +38,7 @@ def test_recent_roundtrip_and_explicit_forget_preserve_data(gui, tmp_path):
     loaded = StartupPreferences(p.path)
     assert loaded.recent.root == str(c.storage.target.root)
     assert loaded.recent.store_id == c.storage.target.store_id
-    assert set(json.loads(p.path.read_bytes())) == {"schema", "recent"}
+    assert set(json.loads(p.path.read_bytes())) == {"schema", "recent", "destination", "last"}
     before = c.storage.target.database.read_bytes()
     loaded.forget()
     assert StartupPreferences(p.path).recent is None

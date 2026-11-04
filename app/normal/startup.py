@@ -1,4 +1,4 @@
-"""One explicitly selected recent target; never data, credentials or consent."""
+"""Optional application startup choices; never credentials or runtime authority."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -8,12 +8,28 @@ import re
 
 from PySide6.QtCore import QLockFile, QStandardPaths
 from app.services.store_exclusive import OwnershipError, canonical_database_path
+from .catalog import _decode, _valid_id
+
+
+DESTINATIONS = {
+    "home": "ホーム",
+    "last_character_main": "前回キャラクターのメイン会話",
+    "last_conversation": "前回開いた会話",
+    "character_selection": "キャラクター選択",
+}
+MAX_STARTUP_BYTES = 16384
 
 
 @dataclass(frozen=True)
 class RecentTarget:
     root: str
     store_id: str
+
+
+@dataclass(frozen=True)
+class LastConversation:
+    character_id: str
+    conversation_id: str
 
 
 class StartupStateError(ValueError):
@@ -27,15 +43,31 @@ def default_startup_path():
     return Path(directory) / "PuellaPartner" / "startup.json"
 
 
+def _read_state(path):
+    # Keep bounded parser input while retaining a full revision for explicit
+    # replacement of an oversized, invalid convenience file.
+    raw = bytearray()
+    revision = sha256()
+    with path.open("rb") as source:
+        while block := source.read(65536):
+            revision.update(block)
+            remaining = MAX_STARTUP_BYTES + 1 - len(raw)
+            if remaining > 0:
+                raw.extend(block[:remaining])
+    return bytes(raw), revision.hexdigest()
+
+
 class StartupPreferences:
-    """Small, optional launcher state, outside every conversation namespace.
+    """Optional, global navigation hints outside every conversation namespace.
 
     Invalid or concurrently changed state is never silently replaced. A remembered
-    path grants neither permission to open data nor permission to send requests.
+    path or conversation grants no permission to send or activate any backend.
     """
     def __init__(self, path):
         self.path = Path(path)
         self.recent = None
+        self.destination = "home"
+        self.last = None
         self.warning = ""
         self._revision = None
         self.available = True
@@ -43,41 +75,53 @@ class StartupPreferences:
             canonical_database_path(self.path)
             canonical_database_path(Path(str(self.path) + ".lock"))
         except OwnershipError:
-            # Optional settings must not prevent a valid, independently checked
-            # conversation target from opening. Do not read/write this location.
             self.available = False
             self.warning = "startup_location_unavailable"
             return
         try:
-            raw = self.path.read_bytes()
+            raw, self._revision = _read_state(self.path)
         except FileNotFoundError:
             return
         except OSError:
             self.warning = "startup_unreadable"
             return
-        self._revision = sha256(raw).hexdigest()
         try:
-            if len(raw) > 16384:
+            if len(raw) > MAX_STARTUP_BYTES:
                 raise ValueError()
-            def pairs(items):
-                result = {}
-                for key, value in items:
-                    if key in result:
-                        raise ValueError()
-                    result[key] = value
-                return result
-            record = json.loads(raw, object_pairs_hook=pairs)
-            if (type(record) is not dict or set(record) != {"schema", "recent"}
-                    or record["schema"] != "puella-startup-v1"):
+            record = _decode(raw)
+            version = record.get("schema")
+            if version == "puella-startup-v1":
+                if set(record) != {"schema", "recent"}:
+                    raise ValueError()
+            elif version == "puella-startup-v2":
+                if (set(record) != {"schema", "recent", "destination", "last"}
+                        or type(record["destination"]) is not str
+                        or record["destination"] not in DESTINATIONS):
+                    raise ValueError()
+            else:
                 raise ValueError()
+            recent = None
             if record["recent"] is not None:
                 value = record["recent"]
                 if type(value) is not dict or set(value) != {"root", "store_id"}:
                     raise ValueError()
-                self.recent = self._checked(value["root"], value["store_id"])
+                recent = self._checked(value["root"], value["store_id"])
+            last = None
+            if version == "puella-startup-v2" and record["last"] is not None:
+                value = record["last"]
+                if recent is None or type(value) is not dict or set(value) != {"character_id", "conversation_id"}:
+                    raise ValueError()
+                last = self._checked_last(value["character_id"], value["conversation_id"])
+            self.recent, self.last = recent, last
+            self.destination = record["destination"] if version == "puella-startup-v2" else "home"
         except Exception:
-            self.recent = None
+            self.recent, self.last, self.destination = None, None, "home"
             self.warning = "startup_invalid_preserved"
+
+    def reload(self):
+        # Explicit read-only observation, including after an uncertain publication.
+        self.__init__(self.path)
+        return self
 
     @staticmethod
     def _checked(root, store_id):
@@ -87,14 +131,18 @@ class StartupPreferences:
             raise StartupStateError("startup_invalid")
         return RecentTarget(root, store_id)
 
+    @staticmethod
+    def _checked_last(character_id, conversation_id):
+        if (not _valid_id(character_id) or type(conversation_id) is not str
+                or re.fullmatch("[0-9a-f]{32}", conversation_id) is None):
+            raise StartupStateError("startup_last_invalid")
+        return LastConversation(character_id, conversation_id)
+
     def check_target(self, root):
-        # The convenience file must never become a conversation directory,
-        # or live inside one. Resolve existing aliases before any creation.
         if not self.available:
             return
         selected = canonical_database_path(Path(root))
-        # Both fixed filenames are reserved: a directory at the lock path would
-        # permanently prevent QLockFile acquisition even if startup.json is absent.
+        # Both fixed names remain reserved even before the first settings write.
         for reserved in (self.path, Path(str(self.path) + ".lock")):
             startup = canonical_database_path(reserved)
             if (selected == startup or selected.is_relative_to(startup)
@@ -103,17 +151,33 @@ class StartupPreferences:
 
     def remember(self, target):
         self.check_target(target.root)
-        self._write(self._checked(str(target.root), target.store_id))
+        recent = self._checked(str(target.root), target.store_id)
+        self._write(recent, destination=self.destination,
+                    last=self.last if recent == self.recent else None)
+
+    def remember_conversation(self, target, character_id, conversation_id):
+        self.check_target(target.root)
+        recent = self._checked(str(target.root), target.store_id)
+        last = self._checked_last(character_id, conversation_id)
+        self._write(recent, destination=self.destination, last=last)
+
+    def set_destination(self, destination):
+        if type(destination) is not str or destination not in DESTINATIONS:
+            raise StartupStateError("startup_destination_invalid")
+        self._write(self.recent, destination=destination, last=self.last)
 
     def forget(self):
-        # Only the explicit launcher action may replace a damaged convenience file.
-        self._write(None, replace_invalid=True)
+        self._write(None, destination=self.destination, last=None, replace_invalid=True)
 
-    def _write(self, recent, *, replace_invalid=False):
+    def _write(self, recent, *, destination, last, replace_invalid=False):
         if not self.available:
             raise StartupStateError("startup_location_unavailable")
         if self.warning and not replace_invalid:
             raise StartupStateError("startup_invalid_preserved")
+        if type(destination) is not str or destination not in DESTINATIONS:
+            raise StartupStateError("startup_destination_invalid")
+        if last is not None and recent is None:
+            raise StartupStateError("startup_last_invalid")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(self.path) + ".lock")
         lock.setStaleLockTime(0)
@@ -122,22 +186,27 @@ class StartupPreferences:
         temporary = self.path.with_name("." + os.urandom(12).hex() + ".startup.tmp")
         try:
             try:
-                actual = sha256(self.path.read_bytes()).hexdigest()
+                _, actual = _read_state(self.path)
             except FileNotFoundError:
                 actual = None
             if actual != self._revision:
                 raise StartupStateError("startup_changed")
-            record = {"schema": "puella-startup-v1", "recent": None if recent is None else
-                      {"root": recent.root, "store_id": recent.store_id}}
+            record = {"schema": "puella-startup-v2",
+                      "recent": None if recent is None else {"root": recent.root, "store_id": recent.store_id},
+                      "destination": destination,
+                      "last": None if last is None else {"character_id": last.character_id,
+                                                        "conversation_id": last.conversation_id}}
             raw = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
             with temporary.open("xb") as output:
                 output.write(raw)
                 output.flush()
                 os.fsync(output.fileno())
             temporary.replace(self.path)
-            if self.path.read_bytes() != raw:
+            checked, revision = _read_state(self.path)
+            if checked != raw:
                 raise StartupStateError("startup_publication_unknown")
-            self.recent, self.warning, self._revision = recent, "", sha256(raw).hexdigest()
+            self.recent, self.destination, self.last = recent, destination, last
+            self.warning, self._revision = "", revision
         except OSError:
             raise StartupStateError("startup_save_unconfirmed") from None
         finally:
@@ -148,7 +217,7 @@ class StartupPreferences:
 
 
 def remember_when_ready(controller, preferences):
-    """Remember only a successfully opened store, after the DB owner validated it."""
+    """Remember the opened store, not a home/selection view's conversation."""
     def ready():
         if controller.closing or controller.state == "closed":
             controller.changed.disconnect(ready)

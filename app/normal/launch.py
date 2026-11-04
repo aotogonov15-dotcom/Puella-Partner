@@ -4,9 +4,13 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QLabel, QLineEdit,
     QMessageBox, QPushButton, QVBoxLayout)
 
 from .storage import NormalTarget
+from .startup_settings import StartupSettingsPanel
 
 
 _TARGET_ERROR = "会話保存先を確認できません。既存データは置換しません。新規作成には未作成の保存先を指定してください。"
+_STARTUP_NOTE = ("正常に開いた保存先を起動履歴に記録します。保存先は自動では開きません。"
+                 "再開時は前回選んだキャラクターと保存済み会話を開きます。"
+                 "有料接続・音声は毎回無効で起動します。旧版データの自動取込みはしません。")
 
 
 class LaunchDialog(QDialog):
@@ -14,7 +18,7 @@ class LaunchDialog(QDialog):
         super().__init__(parent)
         self.preferences = preferences
         self.action = None
-        self.setWindowTitle("Puella Partner — 会話を始める")
+        self.setWindowTitle("Puella Partner — ホーム")
         self.resize(540, 320)
         layout = QVBoxLayout(self)
         title = QLabel("前回の会話を再開するか、保存先を選んでください。")
@@ -35,11 +39,14 @@ class LaunchDialog(QDialog):
         self.message.setWordWrap(True)
         self.message.setTextFormat(Qt.PlainText)
         layout.addWidget(self.message)
-        self.note = QLabel("正常に開いた保存先を起動履歴に記録します。保存先は自動では開きません。"
-                      "再開時は前回選んだキャラクターと保存済み会話を開きます。"
-                      "有料接続・音声は毎回無効で起動します。旧版データの自動取込みはしません。")
+        self.note = QLabel(_STARTUP_NOTE)
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
+        self.settings_panel = StartupSettingsPanel(preferences, self)
+        layout.addWidget(self.settings_panel)
+        self.destination_box = self.settings_panel.destination_box
+        self.save_destination_button = self.settings_panel.save_button
+        self.settings_panel.reload_button.clicked.connect(self._refresh_recent)
         self.cancel_button = QPushButton("終了")
         self.cancel_button.clicked.connect(self.reject)
         layout.addWidget(self.cancel_button)
@@ -59,7 +66,12 @@ class LaunchDialog(QDialog):
         self.accept()
 
     def refresh(self):
+        self.settings_panel.refresh()
+        self._refresh_recent()
+
+    def _refresh_recent(self):
         recent = self.preferences.recent if self.preferences else None
+        self.note.setText(_STARTUP_NOTE)
         self.recent_path.setText(recent.root if recent else "前回の保存先は未登録です")
         self.recent_path.setCursorPosition(0)
         self.resume_button.setEnabled(recent is not None)
@@ -73,6 +85,9 @@ class LaunchDialog(QDialog):
             self.message.setText("起動履歴の保存場所を確認できません。今回は起動履歴を読み書きせず、保存先の手動選択で続行できます。")
             self.note.setText("起動履歴は今回使用しません。旧版データの自動取込みはしません。"
                              "有料接続・音声は毎回無効で起動します。")
+
+    def save_destination(self):
+        return self.settings_panel.save()
 
     def forget(self):
         if self.preferences is None:
@@ -143,3 +158,28 @@ def choose_target(parent=None, *, preferences=None):
         except Exception:
             # Paths and exception messages may contain private text or secrets.
             QMessageBox.warning(parent, "保存先を開けません", _TARGET_ERROR)
+
+
+def choose_initial_target(parent=None, *, preferences=None):
+    """Resolve the configured initial route; never substitute another chat."""
+    if preferences is None:
+        return choose_target(parent, preferences=None), "conversation"
+    destination = preferences.destination
+    if preferences.available and not preferences.warning and destination == "home":
+        # HOME keeps the explicit S15 launcher actions. Saving a new destination
+        # here affects the next launch, not this already chosen startup route.
+        return choose_target(parent, preferences=preferences), "conversation"
+    if preferences.available and not preferences.warning and preferences.recent is not None:
+        recent = preferences.recent
+        try:
+            preferences.check_target(recent.root)
+            target = NormalTarget.prepare(recent.root)
+            if target.store_id != recent.store_id:
+                raise ValueError()
+            return target, destination
+        except Exception:
+            pass
+    QMessageBox.warning(parent, "起動先を確認できません",
+        "設定した起動先の保存先を確認できません。会話を自動では開かず、保存先を選び直します。"
+        "会話データの作成・置換は行いません。")
+    return choose_target(parent, preferences=preferences), "character_selection"

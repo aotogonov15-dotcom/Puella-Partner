@@ -10,11 +10,13 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 from app.models.character_profile import CharacterProfile
 from app.s1.window import ConversationWindow
 from .conversation_window import ConversationNavigation
+from .navigation import WindowNavigation
 
 
-class NormalWindow(ConversationNavigation, ConversationWindow):
+class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
-    def __init__(self, controller, *, data_destination_guard=None):
+    def __init__(self, controller, *, data_destination_guard=None, startup_preferences=None, startup_destination="conversation"):
+        controller.presentation_ready = False
         self._data_destination_guard = data_destination_guard
         self._drafts = {}
         self._draft_context = None
@@ -35,6 +37,7 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         self.resize(min(980, max(320, available.width()-40)),
                     min(1000, max(400, available.height()-60)))
         layout = self.centralWidget().layout()
+        self._conversation_header = layout.itemAt(0).widget()
         # Preserve full names without letting one long character name widen the app.
         self.conversation_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.conversation_box.setMinimumContentsLength(12)
@@ -164,6 +167,7 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         self.tabs.setVisible(False)
         self._build_conversation_navigation(layout)
         self._fill_preferences()
+        self._build_navigation(startup_preferences, startup_destination)
         self.render()
 
     def _draft_text_for(self, conversation_id):
@@ -706,7 +710,7 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         self.data_button.setEnabled(c.can_protect_data and not self._character_dirty
             and not self._new_character_draft and self._memory_dialog is None)
         self.setWindowTitle("Puella Partner — キャラクター会話 / " + c.provider_label)
-        header = self.centralWidget().layout().itemAt(0).widget()
+        header = self._conversation_header
         header.setText("キャラクター会話 • " + c.provider_label)
         self.provider_box.blockSignals(True)
         self.provider_box.setCurrentIndex(self.provider_box.findData(c.mode))
@@ -828,8 +832,11 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         if self._management_dialog is not None:
             self.memory_button.setEnabled(False)
             self.data_button.setEnabled(False)
+        self._render_navigation()
 
     def closeEvent(self, event):
+        if getattr(self, "_startup_dialog", None) is not None:
+            self._startup_dialog.reject()
         if self._management_dialog is not None and not self._management_dialog.request_close():
             event.ignore()
             return
