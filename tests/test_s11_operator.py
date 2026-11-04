@@ -277,3 +277,140 @@ def test_nested_event_loop_exit_cannot_return_with_live_controller(qapp, trial, 
     assert result["closure"]["controller_closed"]
     assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
     assert result["synthetic_generation_count"] == 0
+
+
+@pytest.mark.parametrize("expire", [False, True], ids=["committed", "deadline"])
+def test_main_creation_waits_for_same_db_owner_before_audio(qapp, trial, monkeypatch, expire):
+    from app.normal.storage import NormalStore
+    clock = [0.0]
+    session = trial(lambda: clock[0])
+    entered, release = Event(), Event()
+    controllers, peers, calls = [], [], []
+    create = NormalStore.create_main
+    def held(store, *args, **kwargs):
+        calls.append(args[0])
+        assert store.connection.execute("SELECT COUNT(*) FROM conversations").fetchone() == (0,)
+        entered.set()
+        assert release.wait(4)
+        return create(store, *args, **kwargs)
+    monkeypatch.setattr(NormalStore, "create_main", held)
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if not entered.is_set():
+            return
+        c = controllers[0]
+        if not observation:
+            observation.update(db_closed=c.storage.physically_closed,
+                conversations=c.snapshot.conversations, selected=c.snapshot.selected,
+                can_send=c.can_send, peers=len(peers), sends=c.send_count)
+        if expire:
+            clock[0] = 601
+            if session.failure is None:
+                return
+            observation["closing"] = c.closing
+            observation["db_closed_while_pending"] = c.storage.physically_closed
+        release.set()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert entered.is_set() and calls == [session.plan.character_id]
+    assert observation["conversations"] == () and observation["selected"] == ""
+    assert not observation["can_send"] and not observation["db_closed"]
+    assert observation["peers"] == observation["sends"] == 0
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    database = __import__("pathlib").Path(session.plan.root) / "chat/conversations/conversations.sqlite3"
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        assert connection.execute(
+            "SELECT character_id,role FROM normal_conversation_roles").fetchall() == [
+                (session.plan.character_id, "MAIN")]
+        assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        connection.close()
+    if expire:
+        assert observation["closing"] and not observation["db_closed_while_pending"]
+        assert result["state"] == "UNKNOWN" and result["failure"] == "s11_deadline"
+        assert result["accepted_turns"] == result["synthetic_generation_count"] == 0
+        assert peers == [] and rows(session) == []
+    else:
+        assert result["state"] == "PASS"
+        assert result["accepted_turns"] == result["synthetic_generation_count"] == 1
+        assert len(peers) == 1 and peers[0].returned
+        assert rows(session) == [("SUCCEEDED", session.plan.user, session.plan.assistant)]
+
+
+@pytest.mark.parametrize("outcome", ["absent", "pending", "exception", "wrong-role"])
+def test_main_creation_failure_never_starts_tts_or_retries(qapp, trial, monkeypatch, outcome):
+    from app.normal.conversations import ConversationResult
+    from app.normal.storage import NormalStore
+    session = trial()
+    calls, peers = [], []
+    create = NormalStore.create_main
+    def failed(store, *args, **kwargs):
+        calls.append(args[0])
+        if outcome == "exception":
+            raise OSError("synthetic MAIN failure")
+        if outcome == "absent":
+            return ConversationResult("absent", store.snapshot())
+        result = create(store, *args, **kwargs)
+        if outcome == "pending":
+            # Model a committed write whose result cannot yet be confirmed.
+            return ConversationResult("pending", code="synthetic_unconfirmed")
+        snapshot = replace(result.snapshot, conversations=tuple(
+            replace(c, role="SUB") for c in result.snapshot.conversations))
+        return replace(result, snapshot=snapshot)
+    monkeypatch.setattr(NormalStore, "create_main", failed)
+    controllers, observation = [], {}
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    timer = QTimer()
+    timer.setInterval(5)
+    def confirm():
+        if controllers and session.failure and controllers[0]._conversation_unconfirmed:
+            c = controllers[0]
+            observation.update(closing=c.closing, db_closed=c.storage.physically_closed,
+                recorded=load_evidence(session, "result.json")["state"])
+            # Test-only confirmation releases the existing UNKNOWN close barrier.
+            # It checks the same DB intent, never creates a second MAIN.
+            observation["reconcile"] = c.reconcile_conversations()
+            timer.stop()
+    timer.timeout.connect(confirm)
+    timer.start()
+    try:
+        result = operator._run(session, lambda spec: peers.append(spec))
+    finally:
+        timer.stop()
+    assert calls == [session.plan.character_id] and peers == []
+    if outcome in ("pending", "exception"):
+        assert observation == dict(closing=True, db_closed=False, recorded="UNKNOWN", reconcile=True)
+    assert result["state"] == "UNKNOWN" and not result["normal_exit"]
+    expected = "s11_owner_unconfirmed" if outcome in ("pending", "exception") else "s11_main_creation_failed"
+    assert result["failure"] == expected
+    assert result["counts"] == dict(start=1, preload=0,
+        claim_character=0, generate=0, shutdown=0)
+    assert result["counts"].get("worker", 0) == 0
+    assert result["accepted_turns"] == result["synthetic_generation_count"] == 0
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert rows(session) == []

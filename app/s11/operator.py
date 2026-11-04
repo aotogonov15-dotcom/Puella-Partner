@@ -237,13 +237,24 @@ class _Operator:
                 self.fail("s11_deadline")
             elif self.session.failure:
                 self.fail(self.session.failure)
-            elif (c.state in ("failed", "pending", "unsaved", "cleanup_unconfirmed",
+            elif (c.state in ("failed", "pending", "conversation_pending", "unsaved", "cleanup_unconfirmed",
                               "closing_unconfirmed")
                     or c.shutdown_unconfirmed or c.audio_cleanup_unconfirmed):
                 self.fail("s11_owner_unconfirmed")
             if c.closing:
                 return
             if self.phase == "startup" and c.idle_boundary():
+                # Current normal stores require an explicit MAIN. Use the GUI's
+                # same asynchronous DB-owner operation, once, before TTS starts.
+                self.phase = "main"
+                if not c.create_main():
+                    self.fail("s11_main_creation_failed")
+            elif self.phase == "main" and c.idle_boundary():
+                conversation = c.selected_conversation
+                if (conversation is None or conversation.role != "MAIN"
+                        or conversation.character_id != self.plan.character_id or not c.can_send):
+                    self.fail("s11_main_creation_failed")
+                    return
                 voice = VoiceSnapshot(self.plan.settings, reference=None,
                                       revision=self.plan.fingerprint)
                 if not c.configure_irodori(self.plan.launch,
