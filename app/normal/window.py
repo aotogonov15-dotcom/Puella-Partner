@@ -368,10 +368,19 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         form.addRow("話し方（1行1項目）", self.character_speaking_style)
         form.addRow("返答ルール（1行1項目）", self.character_rules)
         form.addRow("追加指示（長文・改行可）", self.character_prompt)
-        form.addRow(self.save_character_button)
-        form.addRow(self.new_character_button)
-        form.addRow(self.character_status)
-        self._scroll_tab("キャラクター設定", self.character_group)
+        # Creation/save remain reachable even when the long form is scrolled.
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        actions = QHBoxLayout()
+        actions.addWidget(self.new_character_button)
+        actions.addWidget(self.save_character_button)
+        layout.addLayout(actions)
+        self.character_scroll = QScrollArea()
+        self.character_scroll.setWidgetResizable(True)
+        self.character_scroll.setWidget(self.character_group)
+        layout.addWidget(self.character_scroll, 1)
+        layout.addWidget(self.character_status)
+        self.tabs.addTab(tab, "キャラクター設定")
 
     def _build_usage_tab(self):
         tab = QWidget()
@@ -616,6 +625,9 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.tabs.setCurrentIndex(1)
         self.settings_toggle.setChecked(True)
         self.render()
+        self.character_scroll.ensureWidgetVisible(self.character_name)
+        self.character_name.setFocus()
+        self.character_name.selectAll()
         return True
 
     def save_character(self):
