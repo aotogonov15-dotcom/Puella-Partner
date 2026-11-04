@@ -141,8 +141,21 @@ def _search_text(value):
 def _excerpt(text, query):
     if len(text.encode("utf-8")) <= MAX_HISTORY_EXCERPT_BYTES:
         return text, False
-    # Keep a literal match visible, including when it occurs far into a long turn.
-    index = text.casefold().find(query.casefold()) if query else 0
+    # Search uses NFC/newline normalization. Apply the same transformation only
+    # to the excerpt copy; the canonical saved conversation remains unchanged.
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    if len(text.encode("utf-8")) <= MAX_HISTORY_EXCERPT_BYTES:
+        return text, False
+    folded_index = text.casefold().find(_search_text(query)) if query else 0
+    index = 0
+    if folded_index > 0:
+        # casefold may expand a character (e.g. ß -> ss). Its string index
+        # cannot be used directly as an index into the displayed text.
+        consumed = 0
+        for index, character in enumerate(text):
+            consumed += len(character.casefold())
+            if consumed > folded_index:
+                break
     start = max(0, index - 80)
     prefix = "…" if start else ""
     content = text[start:].encode("utf-8")[:MAX_HISTORY_EXCERPT_BYTES - len(prefix.encode()) - 3].decode("utf-8", errors="ignore")
@@ -347,6 +360,19 @@ class MemoryStoreMixin:
         assistant, assistant_cut = _excerpt(row[6], query)
         return HistoryReference(character_id,row[1],row[0],row[2],user,assistant,row[16],row[8],user_cut or assistant_cut)
 
+    def _search_reference(self, row, character_id, query):
+        # Reuse the exact excerpt rule both for GUI search and selected reloads.
+        corpus = _search_text(row[4]) + "\n" + _search_text(row[6])
+        matched = tuple(term for term in _search_terms(query) if term in corpus)
+        literal = query.casefold() in corpus
+        score = (1000 if literal else 0) + sum(min(32, len(term)) for term in matched)
+        reference = self._reference(row, character_id,
+            query if literal else (matched[0] if matched else ""))
+        return HistoryReference(reference.character_id, reference.conversation_id,
+            reference.turn_id, reference.seq, reference.user, reference.assistant,
+            reference.conversation_title, reference.accepted_at_us, reference.truncated,
+            matched, score)
+
     def search_memory_history(self, character_id, query, max_results=MAX_HISTORY_RESULTS):
         return self._search_memory_history(character_id, query, max_results)
 
@@ -361,27 +387,23 @@ class MemoryStoreMixin:
             self.hook("memory_before_search", character_id, self.connection)
             rows = self._history_rows(character_id)
             found = []
-            terms = _search_terms(query)
             for row in rows:
-                corpus = _search_text(row[4]) + "\n" + _search_text(row[6])
-                matched = tuple(term for term in terms if term in corpus)
-                literal = query.casefold() in corpus
-                score = (1000 if literal else 0) + sum(min(32,len(term)) for term in matched)
-                # Validate even nonmatches before reading them as a search corpus.
-                reference = self._reference(row, character_id, query if literal else (matched[0] if matched else ""))
-                if score and row[0] not in excluded:
-                    reference = HistoryReference(reference.character_id,reference.conversation_id,reference.turn_id,
-                        reference.seq,reference.user,reference.assistant,reference.conversation_title,
-                        reference.accepted_at_us,reference.truncated,matched,score)
+                # Validate nonmatches as well as matches before returning data.
+                reference = self._search_reference(row, character_id, query)
+                if reference.score and row[0] not in excluded:
                     found.append(reference)
             found.sort(key=lambda reference: reference.score,reverse=True)
             return HistorySearchResult(character_id,query,tuple(found[:max_results]),scanned=len(rows))
         except Exception:
             return HistorySearchResult(character_id,query,available=False,code="memory_search_unavailable")
 
-    def memory_context(self, character_id, query="", selected_turn_ids=(), exclude_turn_ids=()):
+    def memory_context(self, character_id, query="", selected_turn_ids=(), exclude_turn_ids=(),
+                       selected_query=""):
         snapshot = self._memory_snapshot(character_id)
         try:
+            selected_query = normalize_memory_text(selected_query)
+            if len(selected_query.encode("utf-8")) > MAX_MEMORY_QUERY_BYTES:
+                raise ValueError()
             if (type(selected_turn_ids) is not tuple or type(exclude_turn_ids) is not tuple
                     or len(selected_turn_ids) > MAX_HISTORY_RESULTS or len(exclude_turn_ids) > MAX_EXCLUDED_TURNS
                     or any(not _valid_id(value) for value in (*selected_turn_ids,*exclude_turn_ids))
@@ -390,8 +412,10 @@ class MemoryStoreMixin:
             references = []
             if selected_turn_ids:
                 rows = self._history_rows(character_id, selected_turn_ids)
-                by_id = {row[0]: self._reference(row,character_id) for row in rows}
-                if set(by_id) != set(selected_turn_ids):
+                by_id = {row[0]: (self._search_reference(row, character_id, selected_query)
+                    if selected_query else self._reference(row, character_id)) for row in rows}
+                if (set(by_id) != set(selected_turn_ids)
+                        or selected_query and any(not ref.score for ref in by_id.values())):
                     raise ValueError()
                 references.extend(by_id[tid] for tid in selected_turn_ids if tid not in exclude_turn_ids)
             if query:

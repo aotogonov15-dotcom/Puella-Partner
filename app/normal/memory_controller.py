@@ -24,6 +24,8 @@ class MemoryControls:
         self.memory_notes = ()
         self.memory_results = ()
         self.memory_selected_ids = ()
+        self._memory_search_query = ""
+        self._memory_selected_query = ""
         self.memory_last_context = ""
         self.memory_last_counts = (0, 0, 0)
         self._memory_pending = None
@@ -85,6 +87,7 @@ class MemoryControls:
             return False
         self.memory_results = ()
         self.memory_selected_ids = ()
+        self._memory_search_query = self._memory_selected_query = ""
         return self._memory_submit("search_memory_history", character_id, query)
 
     def memory_apply(self, character_id, turn_ids):
@@ -96,6 +99,7 @@ class MemoryControls:
                 or not set(turn_ids).issubset({r.turn_id for r in self.memory_results})):
             return False
         self.memory_selected_ids = tuple(turn_ids)
+        self._memory_selected_query = self._memory_search_query
         self.memory_notice = f"過去会話{len(turn_ids)}件を次の送信で参照します。メモには登録しません。"
         self._memory_changed()
         return True
@@ -105,6 +109,7 @@ class MemoryControls:
         if not self._memory_allowed(character_id):
             return False
         self.memory_selected_ids = ()
+        self._memory_selected_query = ""
         self.memory_notice = "次の送信で参照する過去会話を解除しました。"
         self._memory_changed()
         return True
@@ -134,6 +139,7 @@ class MemoryControls:
         self._memory_cancel()
         self.memory_character_id = ""
         self.memory_notes = self.memory_results = self.memory_selected_ids = ()
+        self._memory_search_query = self._memory_selected_query = ""
         self.memory_last_context = ""
         self.memory_last_counts = (0, 0, 0)
         self.memory_notice = ""
@@ -156,7 +162,8 @@ class MemoryControls:
             # recent history: any dedup/budget omission is then visible.
             excluded = tuple(t for t in excluded if t not in self.memory_selected_ids)
             query = query_prefix(text) if self.memory_auto_search else ""
-            future = self.storage.submit("memory_context", cid, query, self.memory_selected_ids, excluded)
+            future = self.storage.submit("memory_context", cid, query, self.memory_selected_ids,
+                                         excluded, self._memory_selected_query)
         except Exception:
             self.memory_notice = "記憶を確認できません。記憶なしで会話を続けます。"
             return super().send(text)
@@ -234,6 +241,7 @@ class MemoryControls:
                     }.get(result.outcome, "記憶を保存できません。再読込して状態を確認してください。")
             elif job.operation == "search" and isinstance(result, HistorySearchResult):
                 self.memory_results = result.references if result.available else ()
+                self._memory_search_query = result.query if result.available else ""
                 self.memory_notice = (f"保存済み成功会話から{len(self.memory_results)}件見つかりました。"
                     if result.available else "過去会話の検索を利用できません。")
         if matched and not self._memory_database_available:

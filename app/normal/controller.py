@@ -222,6 +222,7 @@ class NormalController(MemoryControls, ConversationController):
 
     def _request_committed(self, request):
         self.memory_selected_ids = ()
+        self._memory_selected_query = ""
         self.memory_changed.emit()
         if self.active is not None and not self.active.cancelled and not self.closing:
             self._audio_call("accepted",request.generation,request.character_id)
