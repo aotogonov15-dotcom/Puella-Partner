@@ -23,6 +23,7 @@ from .settings import AppSettings, Preferences, reference_price
 from .storage import normal_storage
 from .memory_controller import MemoryControls
 from .memory_context import attach_memory
+from .data_protection import DataProtectionControls
 
 
 class _SyntheticRegistry:
@@ -66,7 +67,8 @@ class _Job:
     backend: object=None
 
 
-class NormalController(MemoryControls, ConversationController):
+class NormalController(DataProtectionControls, MemoryControls, ConversationController):
+    protection_completed = Signal(object)
     memory_changed = Signal()
     memory_completed = Signal(str, object)
 
@@ -74,6 +76,7 @@ class NormalController(MemoryControls, ConversationController):
                  backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None):
         if mode not in ("fake","http-offline","openai"):
             raise ValueError("mode")
+        self._protection_init()
         self._memory_init()
         self.mode=mode
         self.runtime=Runtime() if runtime is None else runtime
@@ -251,6 +254,8 @@ class NormalController(MemoryControls, ConversationController):
 
     def switch(self, conversation_id):
         self._owner()
+        if self.protection_busy:
+            return False
         if not self._memory_database_available:
             return False
         if self.memory_busy and not self.memory_preparing:
@@ -329,7 +334,7 @@ class NormalController(MemoryControls, ConversationController):
 
     def idle_boundary(self):
         return (self.state=="idle" and self.active is None and self._pending is None
-                and not self.closing and not self.memory_busy)
+                and not self.closing and not self.memory_busy and not self.protection_busy)
 
     @property
     def can_send(self):
@@ -513,6 +518,7 @@ class NormalController(MemoryControls, ConversationController):
 
     def poll(self):
         self._owner()
+        self._poll_protection()
         # S1 adjudicates a suspend/resume gap before any audio result can start.
         # In particular, do not pump a queued old WAV before its cancellation.
         # A failed final save can hold S1 before cleanup_unconfirmed is announced.

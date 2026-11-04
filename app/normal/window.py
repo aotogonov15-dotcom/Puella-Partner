@@ -24,6 +24,7 @@ class NormalWindow(ConversationWindow):
         self._api_last_error = None
         self._api_access_revision = getattr(controller, "api_access_revision", 0)
         self._memory_dialog = None
+        self._data_dialog = None
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
@@ -147,11 +148,36 @@ class NormalWindow(ConversationWindow):
         memory_row.addWidget(self.settings_toggle)
         memory_row.addWidget(self.memory_button)
         memory_row.addWidget(self.memory_status, 1)
+        self.data_button = QPushButton("バックアップ・復元")
+        self.data_button.clicked.connect(self.open_data_protection)
+        memory_row.addWidget(self.data_button)
         layout.insertWidget(4, memory_controls)
         layout.insertWidget(5, self.tabs)
         controller.memory_changed.connect(self._render_memory)
         self.tabs.setVisible(False)
         self._fill_preferences()
+        self.render()
+
+    def open_data_protection(self):
+        if self._data_dialog is not None:
+            self._data_dialog.raise_()
+            self._data_dialog.activateWindow()
+            return False
+        if (not self.controller.can_protect_data or self._character_dirty
+                or self._new_character_draft or self._memory_dialog is not None):
+            return False
+        from .data_dialog import DataProtectionDialog
+        dialog = DataProtectionDialog(self.controller, self)
+        self._data_dialog = dialog
+        dialog.finished.connect(lambda *_: self._data_closed(dialog))
+        dialog.open()
+        self.render()
+        return True
+
+    def _data_closed(self, dialog):
+        if self._data_dialog is dialog:
+            self._data_dialog = None
+        dialog.deleteLater()
         self.render()
 
     def open_memory(self):
@@ -638,6 +664,8 @@ class NormalWindow(ConversationWindow):
             return
         c = self.controller
         allowed = self._idle()
+        self.data_button.setEnabled(c.can_protect_data and not self._character_dirty
+            and not self._new_character_draft and self._memory_dialog is None)
         self.setWindowTitle("Puella Partner — キャラクター会話 / " + c.provider_label)
         header = self.centralWidget().layout().itemAt(0).widget()
         header.setText("キャラクター会話 • " + c.provider_label)
@@ -767,6 +795,9 @@ class NormalWindow(ConversationWindow):
         self.safety_status.setVisible(bool(self.safety_status.text()))
 
     def closeEvent(self, event):
+        if self._data_dialog is not None and not self._data_dialog.request_close():
+            event.ignore()
+            return
         dialog = self._memory_dialog
         if dialog is not None and dialog.isVisible() and not dialog.request_close():
             event.ignore()

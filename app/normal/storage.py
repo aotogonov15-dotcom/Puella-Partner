@@ -48,6 +48,34 @@ class NormalTarget:
 
 
 class NormalStore(MemoryStoreMixin, Store):
+    def create_backup(self, destination):
+        from .backup import create_backup
+        return create_backup(self, destination)
+
+    def restore_backup(self, source, destination):
+        from .backup import BackupResult, _Invalid, _absolute, _require, _store_ready, restore_backup
+        try:
+            _store_ready(self)
+            target, original, restored = _absolute(self.target.root), _absolute(source), _absolute(destination)
+            # A restore never reads from or writes inside the live namespace.
+            for candidate in (original, restored):
+                a, b = str(candidate).casefold().rstrip("\\/"), str(target).casefold().rstrip("\\/")
+                _require(a != b and not a.startswith(b + os.sep) and not b.startswith(a + os.sep),
+                         "backup_destination_related")
+        except _Invalid as error:
+            return BackupResult("rejected", error.code)
+        except Exception:
+            return BackupResult("rejected", "backup_source_unavailable")
+        return restore_backup(source, destination)
+
+    def verify_backup(self, source):
+        from .backup import BackupResult, _store_ready, verify_backup
+        try:
+            _store_ready(self)
+        except Exception:
+            return BackupResult("rejected", "backup_source_unavailable")
+        return verify_backup(source)
+
     def open(self):
         snapshot=super().open()
         self._initialize_memory()
