@@ -12,9 +12,10 @@ from .data_protection import _MESSAGES, _REASONS
 
 
 class DataProtectionDialog(QDialog):
-    def __init__(self, controller=None, parent=None):
+    def __init__(self, controller=None, parent=None, *, destination_guard=None):
         super().__init__(parent)
         self.controller = controller
+        self._destination_guard = destination_guard
         self.last_result = None
         self._worker = None
         self._future = None
@@ -119,6 +120,12 @@ class DataProtectionDialog(QDialog):
             return False
         if self.controller is None and operation == "create_backup":
             return False
+        if operation in ("create_backup", "restore_backup") and self._destination_guard is not None:
+            try:
+                self._destination_guard(paths[1] if operation == "restore_backup" else paths[0])
+            except Exception:
+                self._completed(BackupResult("rejected", "backup_destination_related", None))
+                return False
         if self.controller is not None:
             if not self.controller.protect_data(operation, *paths):
                 return False

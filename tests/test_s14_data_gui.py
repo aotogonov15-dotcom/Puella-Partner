@@ -192,17 +192,16 @@ def test_startup_restore_chooses_verified_new_target(qapp, gui, tmp_path, monkey
     assert d.last_result.outcome == "complete"
     d.close_button.click()
     destination = tmp_path / "launcher-restored"
-    selected = {}
+    from app.normal.launch import LaunchDialog
     def choose_restore(box):
-        selected[id(box)] = next(b for b in box.buttons() if b.text() == "バックアップから復元")
-        return 0
+        box.action = "restore"
+        return QDialog.DialogCode.Accepted
     def restore_exec(dialog):
         assert dialog.start("restore_backup", backup, destination)
         wait(qapp, lambda: not dialog.busy)
         assert dialog.last_result.outcome == "complete"
         return QDialog.DialogCode.Accepted
-    monkeypatch.setattr(QMessageBox, "exec", choose_restore)
-    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: selected[id(box)])
+    monkeypatch.setattr(LaunchDialog, "exec", choose_restore)
     monkeypatch.setattr(DataProtectionDialog, "exec", restore_exec)
     target = choose_target()
     assert target.root == destination and c.storage.target.root != destination

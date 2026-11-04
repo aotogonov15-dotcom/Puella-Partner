@@ -12,6 +12,7 @@ def main(argv=None):
     if args.create and args.data_dir is None:
         parser.error("create_requires_data_dir")
     target = None
+    startup_preferences = None
     if args.data_dir is not None:
         from .storage import NormalTarget
         try:
@@ -23,7 +24,13 @@ def main(argv=None):
     app.setQuitOnLastWindowClosed(False)
     if target is None:
         from .launch import choose_target
-        target = choose_target()
+        from .startup import StartupPreferences, default_startup_path
+        try:
+            startup_preferences = StartupPreferences(default_startup_path())
+        except Exception:
+            # Optional convenience state never prevents explicit data selection.
+            startup_preferences = None
+        target = choose_target(preferences=startup_preferences)
         if target is None:
             return 0
     from app.s1.window import SleepFilter
@@ -31,7 +38,11 @@ def main(argv=None):
     from .session_runtime import SessionRuntime
     from .window import NormalWindow
     controller = NormalController(target, mode=args.mode, runtime=SessionRuntime(), parent=app)
-    window = NormalWindow(controller)
+    window = NormalWindow(controller, data_destination_guard=(
+        startup_preferences.check_target if startup_preferences is not None else None))
+    if startup_preferences is not None:
+        from .startup import remember_when_ready
+        remember_when_ready(controller, startup_preferences)
     sleep_filter = SleepFilter(controller)
     app.installNativeEventFilter(sleep_filter)
     controller.closed.connect(app.quit)

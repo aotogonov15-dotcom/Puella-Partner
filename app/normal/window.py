@@ -13,7 +13,8 @@ from app.s1.window import ConversationWindow
 
 class NormalWindow(ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
-    def __init__(self, controller):
+    def __init__(self, controller, *, data_destination_guard=None):
+        self._data_destination_guard = data_destination_guard
         self._loaded_character_id = None
         self._editing_profile = None
         self._character_dirty = False
@@ -167,7 +168,8 @@ class NormalWindow(ConversationWindow):
                 or self._new_character_draft or self._memory_dialog is not None):
             return False
         from .data_dialog import DataProtectionDialog
-        dialog = DataProtectionDialog(self.controller, self)
+        dialog = DataProtectionDialog(self.controller, self,
+            destination_guard=self._data_destination_guard)
         self._data_dialog = dialog
         dialog.finished.connect(lambda *_: self._data_closed(dialog))
         dialog.open()
