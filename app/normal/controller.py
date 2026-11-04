@@ -24,6 +24,7 @@ from .storage import normal_storage
 from .memory_controller import MemoryControls
 from .memory_context import attach_memory
 from .data_protection import DataProtectionControls
+from .conversation_controller import ConversationControls
 
 
 class _SyntheticRegistry:
@@ -67,7 +68,7 @@ class _Job:
     backend: object=None
 
 
-class NormalController(DataProtectionControls, MemoryControls, ConversationController):
+class NormalController(ConversationControls, DataProtectionControls, MemoryControls, ConversationController):
     protection_completed = Signal(object)
     memory_changed = Signal()
     memory_completed = Signal(str, object)
@@ -76,6 +77,7 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
                  backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None):
         if mode not in ("fake","http-offline","openai"):
             raise ValueError("mode")
+        self._conversation_init()
         self._protection_init()
         self._memory_init()
         self.mode=mode
@@ -206,8 +208,10 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
         self._owner()
         if not self.idle_boundary() or self._audio_fault or self.snapshot is None:
             return False
-        conversation=next(c for c in self.snapshot.conversations if c.id==self.snapshot.selected)
-        result=self._audio_call("enable",conversation.character_id)
+        character_id=self.selected_character_id
+        if character_id not in {item[0] for item in self.characters}:
+            return False
+        result=self._audio_call("enable",character_id)
         self.changed.emit()
         return bool(result)
 
@@ -254,22 +258,41 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
 
     def switch(self, conversation_id):
         self._owner()
-        if self.protection_busy:
+        if self.protection_busy or self._conversation_job is not None or self._conversation_unconfirmed:
             return False
         if not self._memory_database_available:
             return False
         if self.memory_busy and not self.memory_preparing:
             return False
+        # A return to the current conversation supersedes a queued destination.
+        if (not self.closing and self.snapshot is not None
+                and self.state not in ("unsaved","pending","failed")
+                and any(c.id==conversation_id for c in self.snapshot.conversations)):
+            self._conversation_destination = None
+            if conversation_id == self.snapshot.selected:
+                self._next_selection = None
         # Stop audio only for a valid, different conversation selection.
         if (not self.closing and self.snapshot is not None
                 and self.state not in ("unsaved","pending","failed")
                 and conversation_id!=self.snapshot.selected
                 and any(c.id==conversation_id for c in self.snapshot.conversations)):
+            self._conversation_destination = None
             self._memory_switch()
             self._audio_call("cancel")
         return super().switch(conversation_id)
 
+    def _load(self):
+        # Normal navigation writes have the same confirmation barrier as create.
+        selected = self._next_selection or (self.snapshot.selected if self.snapshot else None)
+        self._next_selection = None
+        self._conversation_job = ("snapshot", self.storage.submit("snapshot", selected))
+        self._announce("conversation_change", "会話を読み込んでいます。")
+
     def _begin_storage_close(self):
+        if self._conversation_job is not None or self._conversation_unconfirmed:
+            self._announce("conversation_closing_unconfirmed",
+                "会話の変更結果を確認してから終了します。未確認の場合は保存状態を再確認してください。")
+            return
         self._audio_call("begin_close")
         if self.audio is not None:
             self._audio_call("poll")
@@ -315,6 +338,7 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
 
     def begin_close(self):
         self._owner()
+        self._conversation_destination = None
         self._revoke_access()
         self._audio_call("begin_close")
         super().begin_close()
@@ -334,11 +358,13 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
 
     def idle_boundary(self):
         return (self.state=="idle" and self.active is None and self._pending is None
-                and not self.closing and not self.memory_busy and not self.protection_busy)
+                and not self.closing and not self.memory_busy and not self.protection_busy
+                and self._conversation_job is None and not self._conversation_unconfirmed)
 
     @property
     def can_send(self):
-        return super().can_send and self._memory_database_available and not self.memory_busy and (self.mode=="fake" or (
+        return (not self.conversation_busy and not self._conversation_unconfirmed
+            and super().can_send) and self._memory_database_available and not self.memory_busy and (self.mode=="fake" or (
             self.session_requests_used<self.preferences.max_session_requests
             and (self.mode!="openai" or self.api_enabled)))
 
@@ -527,6 +553,16 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
             self._revoke_access()
             self.changed.emit()
         self._collect_usage()
+        # Startup/catalog snapshots can also contain a navigation write. Check
+        # owner state before S1 can schedule close after a failed Future.
+        if (self._pending is not None and self._pending[0] in ("startup", "snapshot")
+                and self._pending[1].done() and self._conversation_job is None):
+            try:
+                failed = self._pending[1].exception() is not None
+            except Exception:
+                failed = True
+            if failed:
+                self._conversation_job = ("conversation_status", self.storage.submit("conversation_status"))
         super().poll()
         self._poll_memory()
         self._collect_usage()
@@ -534,11 +570,16 @@ class NormalController(DataProtectionControls, MemoryControls, ConversationContr
         if self.audio is not None and self.audio.revision!=self._audio_revision:
             self._audio_revision=self.audio.revision
             self.changed.emit()
+        self._poll_conversations()
         if self._new_character is not None and self.idle_boundary() and self.snapshot:
-            conversation=next((c for c in self.snapshot.conversations if c.character_id==self._new_character),None)
-            if conversation:
-                self._new_character=None
-                self.switch(conversation.id)
+            character_id = self._new_character
+            self._new_character = None
+            self.select_character(character_id)
+
+    def retry(self):
+        if self._conversation_unconfirmed:
+            return self.reconcile_conversations()
+        return super().retry()
 
     def cost_preview(self):
         model=self.preferences.llm.model

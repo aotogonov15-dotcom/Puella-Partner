@@ -9,12 +9,15 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 
 from app.models.character_profile import CharacterProfile
 from app.s1.window import ConversationWindow
+from .conversation_window import ConversationNavigation
 
 
-class NormalWindow(ConversationWindow):
+class NormalWindow(ConversationNavigation, ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
     def __init__(self, controller, *, data_destination_guard=None):
         self._data_destination_guard = data_destination_guard
+        self._drafts = {}
+        self._draft_context = None
         self._loaded_character_id = None
         self._editing_profile = None
         self._character_dirty = False
@@ -129,6 +132,7 @@ class NormalWindow(ConversationWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setMaximumHeight(370)
+        self.tabs.setMinimumHeight(140)
         self.tabs.setAccessibleName("会話設定と利用記録")
         self._build_settings_tab()
         self._build_character_tab()
@@ -156,6 +160,7 @@ class NormalWindow(ConversationWindow):
         layout.insertWidget(5, self.tabs)
         controller.memory_changed.connect(self._render_memory)
         self.tabs.setVisible(False)
+        self._build_conversation_navigation(layout)
         self._fill_preferences()
         self.render()
 
@@ -519,10 +524,7 @@ class NormalWindow(ConversationWindow):
         self.stop_button.setEnabled(self.controller.active is not None or audio.can_stop)
 
     def _selected_character_id(self):
-        snapshot = self.controller.snapshot
-        if snapshot is None:
-            return None
-        return next((c.character_id for c in snapshot.conversations if c.id == snapshot.selected), None)
+        return self.controller.selected_character_id
 
     def _character_values(self):
         return {"display_name": self.character_name.text(),
@@ -602,14 +604,7 @@ class NormalWindow(ConversationWindow):
         return bool(ok)
 
     def _select(self, index):
-        selected = self.conversation_box.itemData(index)
-        snapshot = self.controller.snapshot
-        if (hasattr(self, "character_group") and snapshot is not None
-                and selected is not None and selected != snapshot.selected
-                and not self._discard_character_draft()):
-            self.render()
-            return
-        super()._select(index)
+        return self._select_conversation(index)
 
     def _render_usage(self):
         ledger = self.controller.usage_ledger
@@ -660,7 +655,14 @@ class NormalWindow(ConversationWindow):
             self.usage_status.setText(self.usage_status.text() +
                 "\n利用記録の一部を保存・確認できません。表示には未確認分が含まれます。")
 
+    def _render_conversation_selection(self, snapshot):
+        if hasattr(self, "character_box"):
+            self._render_conversation_navigation()
+        else:
+            super()._render_conversation_selection(snapshot)
+
     def render(self):
+        self._restore_conversation_draft()
         super().render()
         if not hasattr(self, "settings_group"):
             return
@@ -768,17 +770,6 @@ class NormalWindow(ConversationWindow):
         self._render_memory()
         if getattr(c, "memory_preparing", False):
             self.stop_button.setEnabled(True)
-        # Show product names and conversation titles; internal IDs remain hidden.
-        if c.snapshot:
-            conversations={item.id:item for item in c.snapshot.conversations}
-            for index in range(self.conversation_box.count()):
-                item=conversations.get(self.conversation_box.itemData(index))
-                if item is not None:
-                    try:
-                        name=c.catalog.get(item.character_id).display_name
-                    except Exception:
-                        name="利用不可（設定確認不可）"
-                    self.conversation_box.setItemText(index,name+" — "+item.title)
         active = c.active
         persistence_pending = (active is not None and active.result is not None
             and active.result.outcome in ("absent", "pending", "conflict"))
@@ -795,6 +786,7 @@ class NormalWindow(ConversationWindow):
             if not persistence_pending:
                 self.retry_button.setEnabled(False)
         self.safety_status.setVisible(bool(self.safety_status.text()))
+        self._render_conversation_navigation()
 
     def closeEvent(self, event):
         if self._data_dialog is not None and not self._data_dialog.request_close():
@@ -805,7 +797,7 @@ class NormalWindow(ConversationWindow):
             event.ignore()
             return
         if (not self.controller.closing and self.controller.state != "closed"
-                and hasattr(self, "character_group") and not self._discard_character_draft()):
+                and hasattr(self, "character_group") and not self._confirm_exit_drafts()):
             event.ignore()
             return
         super().closeEvent(event)

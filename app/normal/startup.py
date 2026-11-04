@@ -150,12 +150,12 @@ class StartupPreferences:
 def remember_when_ready(controller, preferences):
     """Remember only a successfully opened store, after the DB owner validated it."""
     def ready():
-        if controller.state == "starting":
+        if controller.closing or controller.state == "closed":
+            controller.changed.disconnect(ready)
+            return
+        if controller.state != "idle" or controller.snapshot is None:
             return
         controller.changed.disconnect(ready)
-        if (controller.state != "idle" or controller.snapshot is None
-                or not controller.snapshot.selected or controller.closing):
-            return
         try:
             preferences.remember(controller.storage.target)
         except Exception:

@@ -20,6 +20,7 @@ class MemoryControls:
         self.memory_enabled = True
         self.memory_auto_search = False
         self.memory_character_id = ""
+        self.memory_conversation_id = ""
         self.memory_notice = ""
         self.memory_notes = ()
         self.memory_results = ()
@@ -49,6 +50,13 @@ class MemoryControls:
         selected = next((c for c in self.snapshot.conversations if c.id == self.snapshot.selected), None)
         return ("", "") if selected is None else (selected.character_id, selected.id)
 
+    @property
+    def memory_can_edit(self):
+        if self.snapshot is None:
+            return False
+        selected = next((c for c in self.snapshot.conversations if c.id == self.snapshot.selected), None)
+        return selected is not None and getattr(selected, "role", "MAIN") == "MAIN"
+
     def _memory_allowed(self, character_id):
         return self.idle_boundary() and self._memory_selection()[0] == character_id
 
@@ -60,8 +68,9 @@ class MemoryControls:
         self._owner()
         if not self._memory_allowed(character_id):
             return False
-        future = self.storage.submit(operation, character_id, *args)
+        future = self.storage.submit(operation, character_id, *args, self._memory_selection()[1])
         self.memory_character_id = character_id
+        self.memory_conversation_id = self._memory_selection()[1]
         self.memory_operation = {"list_memory":"list", "save_memory":"save",
             "delete_memory":"delete", "search_memory_history":"search"}[operation]
         self._memory_pending = _MemoryJob(self.memory_operation, future, character_id,
@@ -75,10 +84,18 @@ class MemoryControls:
 
     def memory_save(self, character_id, note_id=None, expected_revision=None,
                     title="", body="", enabled=True):
+        if not self.memory_can_edit:
+            self.memory_notice = "メモの編集はメイン会話で行ってください。サブ・旧会話では参照専用です。"
+            self._memory_changed()
+            return False
         return self._memory_submit("save_memory", character_id,
             note_id, expected_revision, title, body, enabled, note_id=note_id)
 
     def memory_delete(self, character_id, note_id, expected_revision):
+        if not self.memory_can_edit:
+            self.memory_notice = "メモの編集はメイン会話で行ってください。サブ・旧会話では参照専用です。"
+            self._memory_changed()
+            return False
         return self._memory_submit("delete_memory", character_id,
             note_id, expected_revision, note_id=note_id)
 
@@ -88,11 +105,12 @@ class MemoryControls:
         self.memory_results = ()
         self.memory_selected_ids = ()
         self._memory_search_query = self._memory_selected_query = ""
-        return self._memory_submit("search_memory_history", character_id, query)
+        return self._memory_submit("search_memory_history", character_id, query, 5)
 
     def memory_apply(self, character_id, turn_ids):
         self._owner()
         if (not self._memory_allowed(character_id) or self.memory_character_id != character_id
+                or self.memory_conversation_id != self._memory_selection()[1]
                 or type(turn_ids) not in (tuple, list) or len(turn_ids) > 5
                 or any(type(t) is not str for t in turn_ids)
                 or len(set(turn_ids)) != len(turn_ids)
@@ -138,6 +156,7 @@ class MemoryControls:
         self._memory_epoch += 1
         self._memory_cancel()
         self.memory_character_id = ""
+        self.memory_conversation_id = ""
         self.memory_notes = self.memory_results = self.memory_selected_ids = ()
         self._memory_search_query = self._memory_selected_query = ""
         self.memory_last_context = ""
@@ -163,7 +182,7 @@ class MemoryControls:
             excluded = tuple(t for t in excluded if t not in self.memory_selected_ids)
             query = query_prefix(text) if self.memory_auto_search else ""
             future = self.storage.submit("memory_context", cid, query, self.memory_selected_ids,
-                                         excluded, self._memory_selected_query)
+                                         excluded, self._memory_selected_query, conversation)
         except Exception:
             self.memory_notice = "記憶を確認できません。記憶なしで会話を続けます。"
             return super().send(text)
@@ -171,6 +190,7 @@ class MemoryControls:
             epoch=self._memory_epoch, mode=self.mode, cancelled=False)
         self._memory_pending = _MemoryJob("context", future, cid, conversation, self._memory_epoch)
         self.memory_operation, self.memory_character_id = "context", cid
+        self.memory_conversation_id = conversation
         self._announce("memory_loading", "送信する記憶を確認中です。まだ発言は受付していません。")
         self._memory_changed()
         return True
@@ -199,6 +219,14 @@ class MemoryControls:
                                   and result.snapshot.database_available is True)
             if matched:
                 self._memory_database_available = self._memory_database_available and database_available
+            if (type(result) is MemoryContext and database_available
+                    and (result.conversation_id != job.conversation_id
+                         or result.snapshot.conversation_id != job.conversation_id
+                         or result.snapshot.character_id != job.character_id)):
+                result = MemoryContext(MemorySnapshot(job.character_id, available=False,
+                    code="memory_scope_unavailable", conversation_id=job.conversation_id),
+                    search_available=False, code="memory_scope_unavailable",
+                    conversation_id=job.conversation_id)
             if (matched and not database_available and pending is not None):
                 self.memory_notice = "保存担当の決着が未確認です。記憶を再読込して確認するか終了してください。発言は未受付です。"
                 self._announce("idle", self.memory_notice)
@@ -218,6 +246,7 @@ class MemoryControls:
                 self._announce("idle", "未受付：記憶の確認を中断しました。入力は保持しています。")
         elif matched:
             self.memory_character_id = job.character_id
+            self.memory_conversation_id = job.conversation_id
             if job.operation == "list" and isinstance(result, MemorySnapshot):
                 self._memory_database_available = result.database_available is True
                 self.memory_notes = result.notes if result.available else ()
@@ -237,6 +266,7 @@ class MemoryControls:
                         "duplicate":"同じ内容のメモがあります。既存メモを編集してください。",
                         "invalid":"メモの内容・文字数を確認してください。",
                         "limit":"保存できるメモの上限です。",
+                        "readonly":"メモの編集はメイン会話で行ってください。サブ・旧会話では参照専用です。",
                         "unknown":"保存結果が未確認です。再保存せず、再読込して確認してください。",
                     }.get(result.outcome, "記憶を保存できません。再読込して状態を確認してください。")
             elif job.operation == "search" and isinstance(result, HistorySearchResult):

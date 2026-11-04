@@ -9,6 +9,7 @@ from app.normal.storage import NormalTarget
 from app.normal.window import NormalWindow
 from test_normal_window import no_live_io
 from test_s1_gui import wait
+from normal_test_setup import ensure_mains
 from test_s8_audio import Synth, Player
 from test_s8_controller import Producer
 
@@ -32,6 +33,7 @@ def composition(qapp, tmp_path):
         window = NormalWindow(c)
         made.append((c, window, synth, player, workers))
         wait(qapp, c.idle_boundary)
+        ensure_mains(qapp, c)
         return c, window, synth, player
     yield make
     for c, window, synth, player, workers in made:

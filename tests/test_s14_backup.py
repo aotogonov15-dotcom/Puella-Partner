@@ -25,6 +25,9 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="normal store owner uses
 def store(tmp_path):
     value = NormalStore(NormalTarget.prepare(tmp_path / "synthetic-normal", create=True))
     value.open()
+    for character_id, _, _ in CHARACTERS:
+        assert value.create_main(character_id).outcome == "committed"
+    value.snapshot(value.snapshot().conversations[0].id)
     try:
         yield value
     finally:
@@ -69,7 +72,8 @@ def _files(root):
 def test_roundtrip_keeps_conversations_memory_profiles_settings_selection_and_usage(store, tmp_path):
     root = store.target.root
     initial = _turn(store)
-    assert store.save_memory("s1-akari", None, None, "合成メモ", "合成の本人編集本文", False).outcome == "committed"
+    assert store.save_memory("s1-akari", None, None, "合成メモ", "合成の本人編集本文", False,
+        conversation_id=store.snapshot().conversations[0].id).outcome == "committed"
     catalog = Catalog(root / "characters")
     catalog.save(replace(catalog.get("s1-akari"), detailed_prompt="本人の合成詳細指示"))
     settings = Preferences(root)
@@ -560,7 +564,8 @@ def test_snapshot_retains_exact_database_bytes_schema_rows_and_memory_rowids(sto
     _turn(store)
     note_ids = []
     for number in range(3):
-        result = store.save_memory("s1-akari", None, None, "", "合成の同時刻メモ" + str(number), True)
+        result = store.save_memory("s1-akari", None, None, "", "合成の同時刻メモ" + str(number), True,
+            conversation_id=store.snapshot().conversations[0].id)
         note_ids.append(result.note.id)
     store.connection.execute("UPDATE normal_memory_notes SET rowid=-rowid")
     for nid, rowid in zip(note_ids, (100, 3, 800)):

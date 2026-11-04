@@ -21,6 +21,7 @@ from app.services.character_profile_loader import CharacterProfileLoader
 from app.services.store_exclusive import canonical_database_path
 from .catalog import MAX_FILE_BYTES, _decode, _valid_id
 from .memory import MEMORY_DDL, MemoryStoreMixin
+from .conversations import CONVERSATION_DDL, extension_ddl, verify_conversations
 from .metering import UsageLedger
 from .settings import AppSettings
 
@@ -250,11 +251,11 @@ def _validate_data(root, names, *, marker_raw=None):
              and int.from_bytes(header[60:64], "big") == 2, "backup_database_unsupported")
     connection = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
     try:
-        extension_names = {row[0] for row in connection.execute(
-            "SELECT name FROM sqlite_schema WHERE name IN ('normal_memory_meta','normal_memory_notes')")}
-        _require(not extension_names or extension_names == set(MEMORY_DDL), "backup_memory_invalid")
-        schema.verify(connection, store_id, read_only=True,
-                      additional_ddl=MEMORY_DDL if extension_names else {})
+        known = extension_ddl(connection, MEMORY_DDL)
+        extension_names = set(known) & MEMORY_DDL.keys()
+        schema.verify(connection, store_id, read_only=True, additional_ddl=known)
+        if set(CONVERSATION_DDL) <= known.keys():
+            verify_conversations(connection, store_id)
         _require(connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is None,
                  "backup_pending_turn")
         if extension_names:

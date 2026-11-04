@@ -111,9 +111,8 @@ class ConversationWindow(QMainWindow):
                 self, "異常終了", "未完了の処理があります。これは正常終了ではありません。未保存の文章を失う可能性があります。強制終了しますか？") == QMessageBox.Yes:
             os._exit(2)
 
-    def render(self):
+    def _render_conversation_selection(self, snapshot):
         controller = self.controller
-        snapshot = controller.snapshot
         if snapshot:
             self.conversation_box.blockSignals(True)
             self.conversation_box.clear()
@@ -123,6 +122,10 @@ class ConversationWindow(QMainWindow):
             self.conversation_box.blockSignals(False)
         self.conversation_box.setEnabled(snapshot is not None and not controller.closing
                                          and controller.state not in ("unsaved", "pending", "failed", "loading"))
+    def render(self):
+        controller = self.controller
+        snapshot = controller.snapshot
+        self._render_conversation_selection(snapshot)
         parts = []
         if snapshot:
             labels = {"PENDING": "返答待ち", "SUCCEEDED": "保存済み", "CANCELLED": "中断", "INTERRUPTED": "中断", "FAILED": "失敗", "REJECTED": "未受付"}

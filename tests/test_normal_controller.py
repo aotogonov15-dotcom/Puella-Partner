@@ -44,6 +44,8 @@ def normal(qapp,tmp_path):
             backend_factory=backend_factory,runtime=runtime,close_timeout=.03)
         items.append(c)
         wait(qapp,lambda:c.state in ("idle","failed"))
+        from normal_test_setup import ensure_mains
+        ensure_mains(qapp, c)
         return c
     make.releases=releases
     yield make
@@ -173,8 +175,10 @@ def test_new_character_title_is_schema_safe_and_profile_remains_exact(qapp,norma
     c=normal(mode="fake")
     profile=replace(c.catalog.profiles[0],character_id="normal-new",display_name=name)
     assert c.save_character(profile)
-    wait(qapp,lambda:c.state=="idle" and c.snapshot and
-        next(x for x in c.snapshot.conversations if x.id==c.snapshot.selected).character_id=="normal-new",timeout=5)
+    wait(qapp,lambda:c.state=="idle" and c.selected_character_id=="normal-new" and not c.conversation_busy,timeout=5)
+    assert c.selected_conversation is None
+    assert c.create_main()
+    wait(qapp,lambda:c.state=="idle" and not c.conversation_busy,timeout=5)
     assert c.catalog.get("normal-new").display_name==name
     if "\x00" in name:
         # Memory lookup precedes request validation, but does not accept a turn.
@@ -195,27 +199,26 @@ def test_new_character_title_is_schema_safe_and_profile_remains_exact(qapp,norma
     assert len(reopened.snapshot.conversations)==3
 
 
-@pytest.mark.parametrize("stage",["catalog_before_commit","catalog_after_commit"])
+@pytest.mark.parametrize("stage",["conversation_before_commit","conversation_after_commit"])
 def test_new_conversation_commit_ambiguity_does_not_duplicate(qapp,normal,stage):
     fault=[False]
     def hook(current,command,connection):
         if fault[0] and current==stage:
-            raise OSError("synthetic-catalog-fault")
+            raise OSError("synthetic-conversation-fault")
     c=normal(mode="fake",hook=hook)
+    initial_count=len(c.snapshot.conversations)
     fault[0]=True
-    profile=replace(c.catalog.profiles[0],character_id="normal-new",display_name="新規")
-    assert c.save_character(profile)
-    wait(qapp,lambda:c.state in ("idle","failed"),timeout=5)
-    if stage=="catalog_after_commit":
-        assert c.state=="idle" and len(c.snapshot.conversations)==3
-    else:
-        assert c.state=="failed"
+    assert c.create_sub("合成の障害試験")
+    wait(qapp,lambda:not c.conversation_busy,timeout=5)
+    assert c.state=="idle"
+    assert len(c.snapshot.conversations)==initial_count+(stage=="conversation_after_commit")
     fault[0]=False
     root=c.storage.target.root
     c.begin_close()
     wait(qapp,lambda:c.state=="closed")
     reopened=normal(path=root,create=False,mode="fake")
-    assert len(reopened.snapshot.conversations)==3 and reopened.can_send
+    assert len(reopened.snapshot.conversations)==initial_count+(stage=="conversation_after_commit")
+    assert reopened.can_send
 
 
 def test_credential_close_failure_remains_owned_until_retry(qapp,normal):

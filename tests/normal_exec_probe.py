@@ -117,6 +117,10 @@ def make_driver():
                 self.quit()
         def select(self,conversation):
             window=self.probe_window
+            item=next(v for v in window.controller.snapshot.conversations if v.id==conversation)
+            if item.character_id!=window.controller.selected_character_id:
+                window.character_box.setCurrentIndex(window.character_box.findData(item.character_id))
+                return
             index=window.conversation_box.findData(conversation)
             assert index>=0
             window.conversation_box.setCurrentIndex(index)
@@ -173,6 +177,14 @@ def make_driver():
                         return
                     profiles=c.catalog.profiles
                     assert len(profiles)>=2
+                    missing=next((p.character_id for p in profiles if not any(
+                        v.character_id==p.character_id and v.role=="MAIN" for v in c.snapshot.conversations)),None)
+                    if missing is not None:
+                        if c.selected_character_id!=missing:
+                            w.character_box.setCurrentIndex(w.character_box.findData(missing))
+                        else:
+                            w.main_button.click()
+                        return
                     first_id=profiles[0].character_id
                     other_id=profiles[1].character_id
                     self.probe_first=next(item.id for item in c.snapshot.conversations if item.character_id==first_id)

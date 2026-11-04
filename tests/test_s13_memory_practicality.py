@@ -15,6 +15,19 @@ from test_normal_window import gui, no_live_io
 from test_s1_gui import wait
 
 
+def explicit_mains(store):
+    # Scenario setup adopts S16's explicit creation contract; product startup
+    # must remain empty until the user performs the corresponding GUI action.
+    for cid, _, _ in store.characters:
+        assert store.create_main(cid).outcome == "committed"
+    store.select_character("s1-akari")
+
+
+def main_id(store, cid="s1-akari"):
+    return next(c.id for c in store.snapshot().conversations
+                if c.character_id == cid and c.role == "MAIN")
+
+
 def seed_turn(store, text, answer, *, cid="s1-akari"):
     conversation = next(c for c in store.snapshot().conversations if c.character_id == cid)
     initial = InitialWrite(store.target.store_id, conversation.id, cid, identifier(),
@@ -33,6 +46,7 @@ def scenario(qapp, gui, tmp_path):
         catalog = Catalog(target.root / "characters")
         store = NormalStore(target, characters=catalog.characters)
         store.open()
+        explicit_mains(store)
         ids = []
         try:
             for text, past_answer, cid in past:
@@ -124,10 +138,9 @@ def save_note(qapp, c, d, title, body, enabled=True):
 
 
 def choose(qapp, c, w, cid):
-    conversation = next(x.id for x in c.snapshot.conversations if x.character_id == cid)
-    index = w.conversation_box.findData(conversation)
+    index = w.character_box.findData(cid)
     assert index >= 0
-    w.conversation_box.setCurrentIndex(index)
+    w.character_box.setCurrentIndex(index)
     wait(qapp, c.idle_boundary)
     assert w._selected_character_id() == cid
 
@@ -278,6 +291,7 @@ def test_notes_off_does_not_erase_successful_conversation_history(qapp, scenario
 def test_unicode_search_offsets_preserve_fact_and_original_saved_text(tmp_path, prefix, ending, query, expected):
     store = NormalStore(NormalTarget.prepare(tmp_path / "synthetic-unicode", create=True))
     store.open()
+    explicit_mains(store)
     try:
         original = prefix + ending
         tid = seed_turn(store, "架空の約束を記録して。", original)
@@ -285,7 +299,8 @@ def test_unicode_search_offsets_preserve_fact_and_original_saved_text(tmp_path, 
         assert found.available and len(found.references) == 1
         reference = found.references[0]
         assert expected in reference.assistant
-        context = store.memory_context("s1-akari", selected_turn_ids=(tid,), selected_query=query)
+        context = store.memory_context("s1-akari", selected_turn_ids=(tid,), selected_query=query,
+                                       conversation_id=main_id(store))
         assert context.search_available and context.references == found.references
         assert len(reference.assistant.encode("utf-8")) <= 2048
         assert store.snapshot().turns[-1].assistant == original
@@ -297,10 +312,12 @@ def test_unicode_search_offsets_preserve_fact_and_original_saved_text(tmp_path, 
 def test_invalid_selection_query_cannot_replace_or_leak_reference(tmp_path, query):
     store = NormalStore(NormalTarget.prepare(tmp_path / "synthetic-invalid", create=True))
     store.open()
+    explicit_mains(store)
     try:
         tid = seed_turn(store, "合成の参照", "白桃は6月3日。")
-        assert store.save_memory("s1-akari", None, None, "", "利用可能な本人メモ", True).outcome == "committed"
-        context = store.memory_context("s1-akari", selected_turn_ids=(tid,), selected_query=query)
+        assert store.save_memory("s1-akari", None, None, "", "利用可能な本人メモ", True, main_id(store)).outcome == "committed"
+        context = store.memory_context("s1-akari", selected_turn_ids=(tid,), selected_query=query,
+                                       conversation_id=main_id(store))
         assert not context.search_available and not context.references
         assert context.snapshot.available and context.snapshot.notes[0].body == "利用可能な本人メモ"
     finally:

@@ -48,7 +48,13 @@ def tick():
         assert not c.api_enabled and not c.audio.enabled and not window.api_consent.isChecked()
         if progress["step"] == 0:
             if operation == "create":
-                window.conversation_box.setCurrentIndex(window.conversation_box.count()-1)
+                cid=c.characters[-1][0]
+                if c.selected_character_id != cid:
+                    window.character_box.setCurrentIndex(window.character_box.findData(cid))
+                    return
+                if c.selected_conversation is None:
+                    window.main_button.click()
+                    return
                 progress["step"] = 1
             else:
                 assert c.snapshot.selected == c.snapshot.conversations[-1].id

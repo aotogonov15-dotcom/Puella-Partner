@@ -10,6 +10,7 @@ from app.s1.fake import GenerationEvent
 from app.s1.model import TerminalWrite
 from test_normal_window import no_live_io
 from test_s1_gui import wait
+from normal_test_setup import ensure_mains
 
 
 class AudioSpy:
@@ -98,6 +99,8 @@ def compose(qapp, tmp_path):
             return worker
         c.generation_factory = create
         wait(qapp, c.idle_boundary)
+        ensure_mains(qapp, c)
+        audio.calls.clear()  # Observe the tested request, not setup navigation.
         assert c.enable_audio()
         return c, audio
     make.releases = releases

@@ -11,6 +11,7 @@ from app.normal.storage import NormalTarget
 from app.normal.window import NormalWindow
 from test_normal_window import no_live_io
 from test_s1_gui import wait
+from normal_test_setup import ensure_mains
 
 
 class SpyAudio:
@@ -102,6 +103,8 @@ def ui(qapp, tmp_path):
             audio_factory=lambda root, parent=None: audio)
         made.append((controller, None, audio))
         wait(qapp, controller.idle_boundary)
+        ensure_mains(qapp, controller)
+        audio.calls.clear()  # Begin observations after explicit conversation setup.
         window = NormalWindow(controller)
         made[-1] = (controller, window, audio)
         window.show()

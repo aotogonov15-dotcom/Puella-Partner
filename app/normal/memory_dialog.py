@@ -14,6 +14,7 @@ class MemoryDialog(QDialog):
         super().__init__(parent)
         self.controller = controller
         self.character_id = character_id
+        self.conversation_id = controller.snapshot.selected if controller.snapshot is not None else ""
         self._notes = ()
         self._results = ()
         self._editing_note = None
@@ -29,7 +30,10 @@ class MemoryDialog(QDialog):
         self.resize(min(900, max(320, available.width()-40)),
                     min(780, max(400, available.height()-60)))
         layout = QVBoxLayout(self)
-        self.character_label = QLabel("対象キャラクター：" + character_name)
+        selected = next((item for item in controller.snapshot.conversations
+            if item.id == self.conversation_id), None) if controller.snapshot is not None else None
+        self.character_label = QLabel("対象キャラクター：" + character_name +
+            (" ／ " + getattr(selected, "title", "") if selected is not None else ""))
         self.character_label.setTextFormat(Qt.PlainText)
         self.character_label.setWordWrap(True)
         layout.addWidget(self.character_label)
@@ -75,10 +79,10 @@ class MemoryDialog(QDialog):
     def _build_notes_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        hint = QLabel("このキャラクター専用のメモです。最大64件、件名256 bytes・本文4,096 bytes（UTF-8）。"
+        self.notes_hint = QLabel("このキャラクター専用のメモです。最大64件、件名256 bytes・本文4,096 bytes（UTF-8）。"
                       "有効にして保存したメモを会話で使います。")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        self.notes_hint.setWordWrap(True)
+        layout.addWidget(self.notes_hint)
         split = QSplitter(Qt.Horizontal)
         self.notes_list = QListWidget()
         self.notes_list.setAccessibleName("登録メモ一覧")
@@ -130,8 +134,9 @@ class MemoryDialog(QDialog):
     def _build_history_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        hint = QLabel("このキャラクターの保存済み成功会話だけを検索します。直近200往復から最大5件、"
-                      "入力・返答それぞれ最大2,048 bytesの抜粋です。検索だけでは送信対象になりません。")
+        hint = QLabel("このキャラクターのメイン・サブ・旧会話から保存済み成功往復を明示検索します。"
+                      "直近200往復から最大5件、入力・返答それぞれ最大2,048 bytesの抜粋です。"
+                      "検索だけでは送信しません。選択した参照は今の会話の次の送信1回だけに使います。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         search = QHBoxLayout()
@@ -190,8 +195,11 @@ class MemoryDialog(QDialog):
 
     def _same_character(self):
         snapshot = self.controller.snapshot
-        return bool(snapshot is not None and any(item.id == snapshot.selected
+        return bool(snapshot is not None and any(item.id == snapshot.selected == self.conversation_id
             and item.character_id == self.character_id for item in snapshot.conversations))
+
+    def _editable(self):
+        return self._allowed() and bool(getattr(self.controller, "memory_can_edit", True))
 
     def _allowed(self):
         c = self.controller
@@ -253,7 +261,7 @@ class MemoryDialog(QDialog):
         self._fill_note(note)
 
     def new_note(self):
-        if not self._allowed() or not self._confirm_discard():
+        if not self._editable() or not self._confirm_discard():
             return False
         self._fill_note(None)
         self._fill_notes_list()
@@ -261,7 +269,7 @@ class MemoryDialog(QDialog):
         return True
 
     def revert_note(self):
-        if not self._allowed() or not self.dirty or not self._confirm_discard():
+        if not self._editable() or not self.dirty or not self._confirm_discard():
             return False
         note_id = self._editing_note.id if self._editing_note is not None else None
         latest = next((note for note in self._notes if note.id == note_id), None)
@@ -288,7 +296,7 @@ class MemoryDialog(QDialog):
         return self._submit("list", lambda: self.controller.memory_list(self.character_id))
 
     def save_note(self):
-        if not self._allowed() or not self.dirty:
+        if not self._editable() or not self.dirty:
             return False
         title, body, enabled = self._values()
         try:
@@ -305,7 +313,7 @@ class MemoryDialog(QDialog):
             title=title, body=body, enabled=enabled))
 
     def delete_note(self):
-        if not self._allowed() or self._editing_note is None:
+        if not self._editable() or self._editing_note is None:
             return False
         if QMessageBox.question(self, "メモの削除",
                 "このメモを削除します。編集中の変更も破棄されます。削除しますか？") != QMessageBox.Yes:
@@ -402,7 +410,9 @@ class MemoryDialog(QDialog):
     def _memory_completed(self, operation, result):
         if operation != self._pending_operation:
             return
-        if self.controller.memory_character_id != self.character_id:
+        if (not self._same_character() or self.controller.memory_character_id != self.character_id
+                or getattr(self.controller, "memory_conversation_id", self.conversation_id) != self.conversation_id
+                or (getattr(result, "conversation_id", "") not in ("", self.conversation_id))):
             self._pending_operation = None
             self._pending_note_id = None
             self.status.setText("対象の異なる読込結果は反映しません。入力を保持しています。一覧を再読込してください。")
@@ -458,6 +468,14 @@ class MemoryDialog(QDialog):
 
     def _refresh_state(self, *_):
         allowed = self._allowed()
+        editable = self._editable()
+        self.notes_hint.setText(
+            "メイン会話で管理する記憶メモです。最大64件、件名256 bytes・本文4,096 bytes（UTF-8）。"
+            "有効にして保存したメモを会話で使います。"
+            if bool(getattr(self.controller, "memory_can_edit", True)) else
+            "メインの記憶メモを参照しています。この会話では編集できません。"
+            "編集する場合はこの画面を閉じ、メイン会話を開いて記憶を編集してください。"
+            "サブ・旧会話だけの独自メモは今回未対応です。")
         self.memory_enabled.blockSignals(True)
         self.memory_auto_search.blockSignals(True)
         self.memory_enabled.setChecked(self.controller.memory_enabled)
@@ -466,14 +484,14 @@ class MemoryDialog(QDialog):
         self.memory_auto_search.blockSignals(False)
         self.memory_enabled.setEnabled(allowed)
         self.memory_auto_search.setEnabled(allowed)
-        self.note_title.setReadOnly(not allowed)
-        self.note_body.setReadOnly(not allowed)
-        self.note_enabled.setEnabled(allowed)
+        self.note_title.setReadOnly(not editable)
+        self.note_body.setReadOnly(not editable)
+        self.note_enabled.setEnabled(editable)
         self.notes_list.setEnabled(allowed)
-        self.new_note_button.setEnabled(allowed)
-        self.save_note_button.setEnabled(allowed and self.dirty)
-        self.revert_note_button.setEnabled(allowed and self.dirty)
-        self.delete_note_button.setEnabled(allowed and self._editing_note is not None)
+        self.new_note_button.setEnabled(editable)
+        self.save_note_button.setEnabled(editable and self.dirty)
+        self.revert_note_button.setEnabled(editable and self.dirty)
+        self.delete_note_button.setEnabled(editable and self._editing_note is not None)
         self.refresh_notes_button.setEnabled(allowed)
         self.search_edit.setReadOnly(not allowed)
         self.search_button.setEnabled(allowed)
@@ -488,7 +506,8 @@ class MemoryDialog(QDialog):
         self.scope_label.setText("会話に渡す内容：" +
             ("有効な登録メモ" if self.controller.memory_enabled else "登録メモは使わない") +
             " ／ 選択済み過去会話 " + str(applied) + "件（次の1回だけ）" +
-            (" ／ 関連する保存済み成功会話を自動検索して追加" if self.controller.memory_auto_search else " ／ 自動検索なし") +
+            (" ／ 保存済み成功会話を自動検索して追加（メインは自身、サブは自身とメイン、旧会話は自身だけ）"
+             if self.controller.memory_auto_search else " ／ 自動検索なし") +
             "。記憶と過去会話は出典を含め合計8,192 bytes（UTF-8）まで、過去会話は最大5件です。"
             "LLM設定の入力上限によりさらに減る場合があります。OpenAI接続では外部送信され、使用量や料金が不明でも、無料とは限りません。")
         if not self._same_character():

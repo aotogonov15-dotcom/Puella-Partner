@@ -57,7 +57,7 @@ def no_live_io(monkeypatch):
 @pytest.fixture
 def gui(qapp, tmp_path):
     controllers, windows, releases, faults = [], [], [], []
-    def make(*, mode="fake", target=None, hook=None, backend_factory=None, runtime=None):
+    def make(*, mode="fake", target=None, hook=None, backend_factory=None, runtime=None, empty=False):
         target = target or NormalTarget.prepare(tmp_path / ("normal-" + str(len(controllers))), create=True)
         catalog = Catalog(target.root / "characters")
         owner = normal_storage(target, catalog.characters, hook=hook)
@@ -65,6 +65,9 @@ def gui(qapp, tmp_path):
             backend_factory=backend_factory, runtime=runtime, close_timeout=.03)
         controllers.append(controller)
         wait(qapp, lambda: controller.state == "idle" and controller._pending is None)
+        if not empty:
+            from normal_test_setup import ensure_mains
+            ensure_mains(qapp, controller)
         window = NormalWindow(controller)
         windows.append(window)
         return controller, window
@@ -217,7 +220,10 @@ def test_new_character_gui_save_creates_and_selects_its_conversation(qapp, gui):
     window.character_prompt.setPlainText(long_text)
     window.save_character_button.click()
     wait(qapp, lambda: c.state == "idle" and c._pending is None and
-        next(item for item in c.snapshot.conversations if item.id == c.snapshot.selected).character_id == new_id)
+        c.selected_character_id == new_id and not c.conversation_busy)
+    assert not c.selected_conversation
+    window.main_button.click()
+    wait(qapp, lambda: c.state == "idle" and not c.conversation_busy and c.selected_conversation is not None)
     assert c.catalog.get(new_id).detailed_prompt == long_text
     assert window.character_name.text() == "新しい合成キャラクター"
     assert window.send_button.isEnabled()
@@ -233,13 +239,13 @@ def test_unsaved_character_draft_does_not_leak_to_another_selection(qapp, gui, m
     original_name = window.character_name.text()
     window.character_name.setText("保存しない下書き")
     monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.No)
-    other = next(i for i in range(window.conversation_box.count())
-                 if window.conversation_box.itemData(i) != original_selected)
-    window.conversation_box.setCurrentIndex(other)
+    other = next(i for i in range(window.character_box.count())
+                 if window.character_box.itemData(i) != c.selected_character_id)
+    window.character_box.setCurrentIndex(other)
     assert c.snapshot.selected == original_selected
     assert window.character_name.text() == "保存しない下書き"
     monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
-    window.conversation_box.setCurrentIndex(other)
+    window.character_box.setCurrentIndex(other)
     wait(qapp, lambda: c.snapshot.selected != original_selected and c.state == "idle")
     assert window.character_name.text() != "保存しない下書き"
     original_cid = next(item.character_id for item in c.snapshot.conversations if item.id == original_selected)

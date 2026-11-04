@@ -9,6 +9,7 @@ import pytest
 from app.normal.memory import (MAX_HISTORY_CANDIDATES, MAX_HISTORY_EXCERPT_BYTES,
     MAX_MEMORY_NOTES, MEMORY_DDL, MemoryNote)
 from app.normal.storage import NormalStore, NormalTarget, normal_storage
+from app.normal.conversations import CONVERSATION_DDL
 from app.s1.model import CHARACTERS, InitialWrite, StoreProblem, TerminalWrite, digest, identifier, now_us
 from app.s1.storage import Store
 from app.services import conversation_schema_v2 as schema
@@ -22,6 +23,9 @@ def store(tmp_path):
     target = NormalTarget.prepare(tmp_path / "synthetic-normal", create=True)
     value = NormalStore(target)
     value.open()
+    for cid, _, _ in CHARACTERS:
+        assert value.create_main(cid).outcome == "committed"
+    value.select_character("s1-akari")
     try:
         yield value
     finally:
@@ -29,8 +33,21 @@ def store(tmp_path):
         assert value.close()
 
 
+def memory_call(store, method, cid, *args, **kwargs):
+    """S16 tests explicitly address the character's already-created main."""
+    try:
+        row = store.connection.execute(
+            "SELECT conversation_id FROM normal_conversation_roles WHERE character_id=? AND role='MAIN'",
+            (cid,)).fetchone()
+    except Exception:
+        row = None
+    # An unknown scope exercises production refusal, never an implicit main.
+    conversation_id = row[0] if row else "0" * 32
+    return getattr(store, method)(cid, *args, conversation_id=conversation_id, **kwargs)
+
+
 def save(store, body="合成の関係メモ", *, cid="s1-akari", title="合成タイトル", enabled=True):
-    return store.save_memory(cid, None, None, title, body, enabled)
+    return memory_call(store, "save_memory", cid, None, None, title, body, enabled)
 
 
 def turn(store, *, cid="s1-akari", text="合成の保存済みキーワード", answer="合成の成功応答", status="SUCCEEDED"):
@@ -51,13 +68,13 @@ def test_crud_is_manual_character_scoped_revision_checked_and_immutable(store):
     with pytest.raises(FrozenInstanceError):
         first.body = "changed"
     assert not store.list_memory("s1-hikari").notes
-    assert store.save_memory("s1-hikari", first.id, 1, "", "別キャラ編集", True).outcome == "conflict"
-    updated = store.save_memory(first.character_id, first.id, 1, "編集", "本人による訂正", False)
+    assert memory_call(store, "save_memory", "s1-hikari", first.id, 1, "", "別キャラ編集", True).outcome == "conflict"
+    updated = memory_call(store, "save_memory", first.character_id, first.id, 1, "編集", "本人による訂正", False)
     assert updated.outcome == "committed" and updated.note.revision == 2 and not updated.note.enabled
-    assert store.save_memory(first.character_id, first.id, 1, "", "古い編集", True).outcome == "conflict"
-    assert store.delete_memory(first.character_id, first.id, 1).outcome == "conflict"
-    assert store.delete_memory("s1-hikari", first.id, 2).outcome == "conflict"
-    assert store.delete_memory(first.character_id, first.id, 2).outcome == "committed"
+    assert memory_call(store, "save_memory", first.character_id, first.id, 1, "", "古い編集", True).outcome == "conflict"
+    assert memory_call(store, "delete_memory", first.character_id, first.id, 1).outcome == "conflict"
+    assert memory_call(store, "delete_memory", "s1-hikari", first.id, 2).outcome == "conflict"
+    assert memory_call(store, "delete_memory", first.character_id, first.id, 2).outcome == "committed"
     assert store.list_memory(first.character_id).notes == ()
     turn(store)
     assert store.list_memory(first.character_id).notes == ()  # No automatic promotion.
@@ -77,7 +94,7 @@ def test_normalization_detects_duplicates_without_collapsing_internal_space(stor
 def test_invalid_input_is_body_free_and_never_changes_rows(store, kwargs):
     args = dict(cid="s1-akari",note_id=None,expected_revision=None,title="",body="synthetic",enabled=True)
     args.update(kwargs)
-    result = store.save_memory(args.pop("cid"), **args)
+    result = memory_call(store, "save_memory", args.pop("cid"), **args)
     assert result.outcome in ("invalid","unavailable")
     assert "synthetic" not in result.code and not store.list_memory("s1-akari").notes
 
@@ -88,8 +105,8 @@ def test_note_count_and_utf8_limits_keep_edits_and_deletion_available(store):
         assert save(store, f"合成メモ-{number}").outcome == "committed"
     assert len(store.list_memory(first.character_id).notes) == MAX_MEMORY_NOTES
     assert save(store, "上限を越す新規").outcome == "limit"
-    assert store.save_memory(first.character_id,first.id,1,"","既存編集",True).outcome == "committed"
-    assert store.delete_memory(first.character_id,first.id,2).outcome == "committed"
+    assert memory_call(store, "save_memory", first.character_id,first.id,1,"","既存編集",True).outcome == "committed"
+    assert memory_call(store, "delete_memory", first.character_id,first.id,2).outcome == "committed"
     assert save(store,"削除後の新規").outcome == "committed"
 
 
@@ -104,9 +121,9 @@ def test_uncertain_writes_are_not_retried_and_refresh_reports_current_rows(store
             raise OSError("synthetic-private-error-must-not-escape")
     store.hook = hook
     if kind == "delete":
-        operation = lambda: store.delete_memory(original.character_id,original.id,original.revision)
+        operation = lambda: memory_call(store, "delete_memory", original.character_id,original.id,original.revision)
     else:
-        operation = lambda: store.save_memory("s1-akari", original.id if original else None, original.revision if original else None,"","訂正した合成メモ",True)
+        operation = lambda: memory_call(store, "save_memory", "s1-akari", original.id if original else None, original.revision if original else None,"","訂正した合成メモ",True)
     result = operation()
     assert result.outcome == "unknown" and result.code == "memory_write_unknown"
     assert operation().outcome == "unavailable"
@@ -154,7 +171,7 @@ def test_restart_keeps_note_identity_revision_and_base_turns(store):
         reopened.open()
         assert reopened.list_memory(first.character_id).notes == (first,)
         assert reopened.search_memory_history(first.character_id,"キーワード").references[0].turn_id == completed.turn_id
-        assert reopened.memory_context(first.character_id).snapshot.notes == (first,)
+        assert memory_call(reopened, "memory_context", first.character_id).snapshot.notes == (first,)
     finally:
         assert reopened.close()
 
@@ -168,8 +185,9 @@ def test_old_base_normal_db_adds_only_known_tables_and_old_store_stays_strict(tm
     upgraded = NormalStore(NormalTarget.prepare(target.root))
     upgraded.open()
     assert upgraded.snapshot().turns[0].id == completed.turn_id
+    assert upgraded.adopt_main("s1-akari", completed.conversation_id).outcome == "committed"
     assert save(upgraded).outcome == "committed"
-    schema.verify(upgraded.connection,target.store_id,additional_ddl=MEMORY_DDL)
+    schema.verify(upgraded.connection,target.store_id,additional_ddl={**MEMORY_DDL, **CONVERSATION_DDL})
     assert upgraded.connection.execute("PRAGMA user_version").fetchone() == (2,)
     assert upgraded.close()
     before = target.database.read_bytes()
@@ -188,7 +206,7 @@ def test_corrupt_memory_row_fails_only_its_character_without_replacement(store):
     store.connection.execute("UPDATE normal_memory_notes SET body='  unnormalized synthetic  ' WHERE note_id=?",(first.id,))
     assert not store.list_memory(first.character_id).available
     assert store.list_memory(other.character_id).notes == (other,)
-    assert store.save_memory(first.character_id,first.id,1,"","overwrite",True).outcome == "unavailable"
+    assert memory_call(store, "save_memory", first.character_id,first.id,1,"","overwrite",True).outcome == "unavailable"
     turn(store,text="メモ不整合でも本文保存")
     root=store.target.root
     assert store.close()
@@ -255,14 +273,14 @@ def test_context_reloads_current_selected_rows_excludes_recent_and_never_autopro
     one=turn(store,text="synthetic keyword one")
     two=turn(store,text="synthetic keyword two")
     cross=turn(store,cid="s1-hikari",text="synthetic keyword cross")
-    context=store.memory_context(note.character_id,"keyword",(one.turn_id,),(two.turn_id,))
+    context=memory_call(store, "memory_context", note.character_id,"keyword",(one.turn_id,),(two.turn_id,))
     assert context.snapshot.notes == (note,)
     assert [r.turn_id for r in context.references] == [one.turn_id]
-    invalid=store.memory_context(note.character_id,"",(cross.turn_id,))
+    invalid=memory_call(store, "memory_context", note.character_id,"",(cross.turn_id,))
     assert not invalid.search_available and not invalid.references and invalid.snapshot.notes == (note,)
-    assert not store.memory_context(note.character_id).references  # Empty query performs no automatic search.
+    assert not memory_call(store, "memory_context", note.character_id).references  # Empty query performs no automatic search.
     store.connection.execute("DELETE FROM turns WHERE turn_id=?",(one.turn_id,))
-    invalid=store.memory_context(note.character_id,"",(one.turn_id,))
+    invalid=memory_call(store, "memory_context", note.character_id,"",(one.turn_id,))
     assert not invalid.search_available and not invalid.references
     assert store.list_memory(note.character_id).notes == (note,)
 
@@ -276,7 +294,7 @@ def test_search_failure_preserves_manual_notes_and_recent_history(store):
     store.hook=hook
     result=store.search_memory_history(note.character_id,"合成")
     assert not result.available and "private" not in result.code
-    context=store.memory_context(note.character_id,"合成")
+    context=memory_call(store, "memory_context", note.character_id,"合成")
     assert context.snapshot.notes == (note,) and not context.search_available
     assert store.snapshot().history
     turn(store,text="検索失敗後の新規会話")
@@ -288,11 +306,12 @@ def test_worker_serializes_memory_cas_and_closes_the_one_existing_owner(tmp_path
     worker=normal_storage(target,CHARACTERS,hook=lambda stage,*_: observed.append(get_ident()) if stage.startswith("memory_") else None)
     try:
         worker.startup.result(10)
-        first=worker.submit("save_memory","s1-akari",None,None,"","合成メモ",True).result(10).note
-        a=worker.submit("save_memory",first.character_id,first.id,1,"","合成更新A",True)
-        b=worker.submit("save_memory",first.character_id,first.id,1,"","合成更新B",True)
+        main = worker.submit("create_main", "s1-akari").result(10).snapshot.selected
+        first=worker.submit("save_memory","s1-akari",None,None,"","合成メモ",True,main).result(10).note
+        a=worker.submit("save_memory",first.character_id,first.id,1,"","合成更新A",True,main)
+        b=worker.submit("save_memory",first.character_id,first.id,1,"","合成更新B",True,main)
         assert [a.result(10).outcome,b.result(10).outcome] == ["committed","conflict"]
-        assert worker.submit("memory_context",first.character_id).result(10).snapshot.notes[0].body == "合成更新A"
+        assert worker.submit("memory_context",first.character_id,"",(),(),"",main).result(10).snapshot.notes[0].body == "合成更新A"
         assert len(set(observed)) == 1 and observed[0] != get_ident()
     finally:
         assert worker.submit("close").result(10)
@@ -356,7 +375,7 @@ def test_memory_schema_failure_does_not_create_an_empty_replacement_or_lose_turn
     try:
         snapshot=normal.open()
         assert snapshot.turns[0].id == completed.turn_id
-        assert not normal.memory_context("s1-akari").snapshot.available
+        assert not memory_call(normal, "memory_context", "s1-akari").snapshot.available
         # Refresh reports whichever complete schema is actually durable, and
         # never reconstructs a missing table during an active session.
         refreshed=normal.list_memory("s1-akari")
@@ -369,7 +388,7 @@ def test_memory_schema_failure_does_not_create_an_empty_replacement_or_lose_turn
 def test_context_excludes_recent_before_ranking_so_older_matches_remain_available(store):
     older=turn(store,text="historicalkeyword older")
     recent=tuple(turn(store,text=f"historicalkeyword recent-{index}").turn_id for index in range(8))
-    context=store.memory_context("s1-akari","historicalkeyword",(),recent)
+    context=memory_call(store, "memory_context", "s1-akari","historicalkeyword",(),recent)
     assert context.search_available and [reference.turn_id for reference in context.references] == [older.turn_id]
 
 
@@ -381,7 +400,7 @@ def test_deleted_conversation_is_excluded_but_independent_manual_memory_remains(
     store.connection.execute("UPDATE conversations SET state='DELETED',title=NULL,deleted_at_us=?,delete_op_id=? WHERE conversation_id=?",(now_us(),identifier(),saved.conversation_id))
     store.connection.commit()
     assert not store.search_memory_history(note.character_id,"deletedconversationkeyword").references
-    assert not store.memory_context(note.character_id,"",(saved.turn_id,)).search_available
+    assert not memory_call(store, "memory_context", note.character_id,"",(saved.turn_id,)).search_available
     assert store.list_memory(note.character_id).notes == (note,)
 
 

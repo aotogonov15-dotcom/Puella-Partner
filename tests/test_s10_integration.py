@@ -15,6 +15,7 @@ from app.normal.storage import NormalTarget
 from app.normal.window import NormalWindow
 from test_normal_window import no_live_io
 from test_s1_gui import wait
+from normal_test_setup import ensure_mains
 from test_s8_audio import Player
 
 
@@ -40,6 +41,7 @@ def connected(qapp,tmp_path,monkeypatch):
         w=NormalWindow(c)
         made.append((c,w,player))
         wait(qapp,c.idle_boundary)
+        ensure_mains(qapp,c)
         w.show()
         return c,w,player
     def peer_factory(spec):

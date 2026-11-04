@@ -35,12 +35,15 @@ def _key(value):
     return unicodedata.normalize("NFC", value).strip()
 
 
-def pack_memory(context, character_id, *, budget=8192, include_notes=True, history=()):
+def pack_memory(context, character_id, *, budget=8192, include_notes=True, history=(), conversation_id=None):
     """References are historical excerpts, never new confirmed user facts."""
     if context is None:
         return PackedMemory()
     if type(context) is not MemoryContext or context.snapshot.character_id != character_id:
         return PackedMemory(warning="記憶の対象を確認できないため使用しません。")
+    if conversation_id is not None and any(scope and scope != conversation_id for scope in (
+            context.conversation_id, context.snapshot.conversation_id)):
+        return PackedMemory(warning="記憶の会話対象を確認できないため使用しません。")
     notes, refs, warnings = [], [], []
     duplicate_refs = 0
     if not context.snapshot.available:
@@ -108,7 +111,7 @@ def attach_memory(request, context, *, include_notes=True):
         - len(MEMORY_GUIDANCE.encode("utf-8"))))
     try:
         packed = pack_memory(context, request.character_id, budget=budget,
-                             include_notes=include_notes, history=request.history)
+                             include_notes=include_notes, history=request.history, conversation_id=request.conversation_id)
     except (ValueError, TypeError, AttributeError, UnicodeError):
         packed = PackedMemory(warning="記憶の整合性を確認できないため使用しません。")
     return replace(request, memory_context=packed.payload), packed
