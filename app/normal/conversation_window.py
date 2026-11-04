@@ -32,6 +32,9 @@ class ConversationNavigation:
         self.adopt_button = QPushButton("この既存会話をメインにする")
         self.adopt_button.clicked.connect(self._adopt_main)
         lower.addWidget(self.adopt_button)
+        self.manage_button = QPushButton("会話を整理")
+        self.manage_button.clicked.connect(self.open_conversation_management)
+        lower.addWidget(self.manage_button)
         rows.addLayout(lower)
         self.conversation_hint = QLabel()
         self.conversation_hint.setWordWrap(False)
@@ -146,8 +149,11 @@ class ConversationNavigation:
         self.character_box.setCurrentIndex(self.character_box.findData(cid))
         self.character_box.blockSignals(False)
         available = (c.can_navigate_conversations and self._memory_dialog is None
-                     and self._data_dialog is None and not self._new_character_draft)
+                     and self._data_dialog is None and self._management_dialog is None
+                     and not self._new_character_draft)
         self.character_box.setEnabled(available)
+        self.manage_button.setEnabled(c.can_manage_conversations and not self._new_character_draft
+            and self._memory_dialog is None and self._data_dialog is None)
         selected = c.selected_conversation
         conversations = tuple(v for v in c.snapshot.conversations if v.character_id == cid) if c.snapshot else ()
         main = next((v for v in conversations if v.role == "MAIN"), None)

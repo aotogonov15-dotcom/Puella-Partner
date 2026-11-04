@@ -7,6 +7,7 @@ class ConversationControls:
         self._conversation_job = None
         self._conversation_destination = None
         self._conversation_unconfirmed = False
+        self._management_intent = None
 
     @property
     def selected_character_id(self):
@@ -40,9 +41,18 @@ class ConversationControls:
             and not self.protection_busy and self._memory_database_available
             and (not self.memory_busy or self.memory_preparing))
 
-    def _conversation_submit(self, operation, *args):
-        self._memory_switch()
-        self._audio_call("cancel")
+    def _conversation_submit(self, operation, *args, preserve_context=False):
+        if not preserve_context:
+            self._audio_call("cancel")
+            if operation == "delete_conversation":
+                intent = self._management_intent
+                if (not self.can_delete_conversation or intent is None
+                        or not self._management_target_matches(intent[1])):
+                    self._management_intent = None
+                    self.notice = "音声の停止または会話の状態を確認できないため、削除していません。"
+                    self.changed.emit()
+                    return False
+            self._memory_switch()
         self._conversation_job = (operation, self.storage.submit(operation, *args))
         self._announce("conversation_change", "会話の保存状態を確認しています。")
         return True
@@ -106,6 +116,47 @@ class ConversationControls:
             return False
         return self._conversation_submit("reconcile_conversations")
 
+    def _management_target_matches(self, expected):
+        current = self.selected_conversation
+        return current is not None and current == expected and current.character_id == self.selected_character_id
+
+    @property
+    def can_delete_conversation(self):
+        item = self.selected_conversation
+        audio = self.audio
+        return bool(self.can_manage_conversations and item is not None
+            and item.role in ("SUB", "LEGACY") and not self._jobs
+            and not self.native_construction_unconfirmed and not self.audio_cleanup_unconfirmed
+            and (audio is None or not getattr(audio, "busy", True)))
+
+    def rename_conversation(self, title, *, expected=None):
+        self._owner()
+        target = self.selected_conversation if expected is None else expected
+        if (not self.can_manage_conversations or not self._management_target_matches(target)
+                or self.native_construction_unconfirmed):
+            return False
+        operation_id = uuid4().hex
+        self._management_intent = ("rename_conversation", target, operation_id)
+        return self._conversation_submit("rename_conversation", target.character_id, target.id,
+            target.revision, title, operation_id, preserve_context=True)
+
+    def delete_conversation(self, *, expected=None):
+        self._owner()
+        target = self.selected_conversation if expected is None else expected
+        if not self.can_delete_conversation or not self._management_target_matches(target):
+            return False
+        operation_id = uuid4().hex
+        self._management_intent = ("delete_conversation", target, operation_id)
+        return self._conversation_submit("delete_conversation", target.character_id, target.id,
+            target.revision, operation_id)
+
+    def repair_selection(self):
+        self._owner()
+        if not self.can_manage_conversations:
+            return False
+        self._management_intent = ("repair_selection", None, None)
+        return self._conversation_submit("repair_selection", preserve_context=True)
+
     def _poll_conversations(self):
         job = self._conversation_job
         if job is not None and job[1].done():
@@ -124,10 +175,29 @@ class ConversationControls:
                 else:
                     raise ValueError()
                 if outcome in ("committed", "absent", "conflict") and snapshot is not None:
+                    intent = self._management_intent
+                    if intent and outcome == "committed":
+                        operation, target, operation_id = intent
+                        if operation != "repair_selection" and getattr(result, "operation_id", None) != operation_id:
+                            raise ValueError()
+                        if operation == "repair_selection" and getattr(snapshot, "selection_repair_needed", False):
+                            outcome = "conflict"
                     self.snapshot = snapshot
                     self._conversation_unconfirmed = False
-                    self.notice = (snapshot.warning or ("会話を開きました。" if outcome == "committed" else
-                        "会話の変更は完了しませんでした。保存状態を確認してから操作してください。"))
+                    if intent:
+                        operation, target, _ = intent
+                        self._management_intent = None
+                        success = {"rename_conversation": "会話名を変更しました。",
+                                   "delete_conversation": "会話本文を削除しました。独立した記憶メモ・他の会話は保持しています。",
+                                   "repair_selection": "選択設定を修復しました。"}
+                        self.notice = (success[operation] if outcome == "committed" else
+                            "変更は完了しませんでした。入力と保存状態を確認してください。")
+                        if snapshot.warning:
+                            self.notice += "\n" + snapshot.warning
+                        self.management_finished.emit(operation, outcome, target)
+                    else:
+                        self.notice = (snapshot.warning or ("会話を開きました。" if outcome == "committed" else
+                            "会話の変更は完了しませんでした。保存状態を確認してから操作してください。"))
                     if not self.closing:
                         self._announce("idle", self.notice)
                 else:

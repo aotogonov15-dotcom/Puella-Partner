@@ -29,6 +29,7 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         self._api_access_revision = getattr(controller, "api_access_revision", 0)
         self._memory_dialog = None
         self._data_dialog = None
+        self._management_dialog = None
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
@@ -159,9 +160,42 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
         layout.insertWidget(4, memory_controls)
         layout.insertWidget(5, self.tabs)
         controller.memory_changed.connect(self._render_memory)
+        controller.management_finished.connect(self._management_finished)
         self.tabs.setVisible(False)
         self._build_conversation_navigation(layout)
         self._fill_preferences()
+        self.render()
+
+    def _draft_text_for(self, conversation_id):
+        return self.editor.toPlainText() if self._draft_context == conversation_id else self._drafts.get(conversation_id, "")
+
+    def _management_finished(self, operation, outcome, target):
+        if operation == "delete_conversation" and outcome == "committed" and target is not None:
+            self._drafts.pop(target.id, None)
+            if self._draft_context == target.id:
+                self.editor.clear()
+                self._draft_context = None
+
+    def open_conversation_management(self):
+        if self._management_dialog is not None:
+            self._management_dialog.raise_()
+            self._management_dialog.activateWindow()
+            return False
+        if (not self.controller.can_manage_conversations or self._new_character_draft
+                or self._memory_dialog is not None or self._data_dialog is not None):
+            return False
+        from .conversation_dialog import ConversationManagementDialog
+        dialog = ConversationManagementDialog(self.controller, self)
+        self._management_dialog = dialog
+        dialog.finished.connect(lambda *_: self._management_closed(dialog))
+        dialog.open()
+        self.render()
+        return True
+
+    def _management_closed(self, dialog):
+        if self._management_dialog is dialog:
+            self._management_dialog = None
+        dialog.deleteLater()
         self.render()
 
     def open_data_protection(self):
@@ -169,7 +203,7 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
             self._data_dialog.raise_()
             self._data_dialog.activateWindow()
             return False
-        if (not self.controller.can_protect_data or self._character_dirty
+        if (self._management_dialog is not None or not self.controller.can_protect_data or self._character_dirty
                 or self._new_character_draft or self._memory_dialog is not None):
             return False
         from .data_dialog import DataProtectionDialog
@@ -192,7 +226,8 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
             self._memory_dialog.raise_()
             self._memory_dialog.activateWindow()
             return False
-        if not self._idle() or self._new_character_draft or self.controller.memory_busy:
+        if (not self._idle() or self._new_character_draft or self.controller.memory_busy
+                or self._management_dialog is not None):
             return False
         character_id = self._selected_character_id()
         try:
@@ -787,8 +822,17 @@ class NormalWindow(ConversationNavigation, ConversationWindow):
                 self.retry_button.setEnabled(False)
         self.safety_status.setVisible(bool(self.safety_status.text()))
         self._render_conversation_navigation()
+        intent = c._management_intent
+        self.editor.setReadOnly(c.closing or bool(intent and intent[0] == "delete_conversation"
+            and intent[1] is not None and intent[1].id == self._draft_context))
+        if self._management_dialog is not None:
+            self.memory_button.setEnabled(False)
+            self.data_button.setEnabled(False)
 
     def closeEvent(self, event):
+        if self._management_dialog is not None and not self._management_dialog.request_close():
+            event.ignore()
+            return
         if self._data_dialog is not None and not self._data_dialog.request_close():
             event.ignore()
             return

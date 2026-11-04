@@ -31,11 +31,14 @@ CONVERSATION_DDL = {
 class NormalConversation(Conversation):
     role: str = "LEGACY"
     main_id: str | None = None
+    revision: int = 1
+    title_revision: int = 1
 
 
 @dataclass(frozen=True)
 class NormalSnapshot(Snapshot):
     character_id: str = ""
+    selection_repair_needed: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,7 @@ class ConversationResult:
     outcome: str
     snapshot: NormalSnapshot | None = None
     code: str = ""
+    operation_id: str | None = None
 
 
 def extension_ddl(connection, memory_ddl, *, allow_partial_memory=False):

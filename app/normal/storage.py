@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 
 from app.services.store_exclusive import canonical_database_path
-from app.s1.model import StoreProblem, Turn, identifier, now_us
+from app.s1.model import Snapshot, StoreProblem, Turn, identifier, now_us
 from app.services import conversation_schema_v2 as schema
 from app.s1.storage import Store, StorageWorker, conversation_title
 from .memory import MemoryStoreMixin, MEMORY_DDL
+from .catalog import _decode
 from .conversations import (CONVERSATION_DDL, NormalConversation, NormalSnapshot, ConversationResult, extension_ddl, verify_conversations)
 
 
@@ -124,6 +125,23 @@ class NormalStore(MemoryStoreMixin, Store):
                 (character_id, selected or None)]
 
     def _inspect_conversation_intent(self, intent):
+        if intent["kind"] in ("rename", "delete"):
+            row = self.connection.execute(
+                "SELECT " + schema._CONVERSATION_COLUMNS + " FROM conversations WHERE conversation_id=?",
+                (intent["id"],)).fetchone()
+            role = self.connection.execute(
+                "SELECT role,main_id FROM normal_conversation_roles WHERE conversation_id=?",
+                (intent["id"],)).fetchone()
+            navigation = self.connection.execute(
+                "SELECT character_id,conversation_id,selected FROM normal_conversation_navigation ORDER BY character_id").fetchall()
+            if row == intent["before"] and role == intent["role_before"] and navigation == intent["navigation_before"]:
+                return "absent"
+            if row != intent["after"] or role != intent["role_after"]:
+                return "conflict"
+            if intent["kind"] == "delete" and self.connection.execute(
+                    "SELECT 1 FROM turns WHERE conversation_id=? LIMIT 1", (intent["id"],)).fetchone() is not None:
+                return "conflict"
+            return "committed" if navigation == intent["navigation_after"] else "conflict"
         if intent["kind"] == "create":
             row = self.connection.execute(
                 "SELECT conversation_id,character_id,title,created_at_us,updated_at_us FROM conversations WHERE conversation_id=?",
@@ -154,21 +172,33 @@ class NormalStore(MemoryStoreMixin, Store):
             self.hook("conversation_before_begin", intent, self.connection)
             self.connection.execute("BEGIN IMMEDIATE")
             action()
-            self._set_navigation(intent["character"], intent["id"])
+            self._set_navigation(intent["character"], intent.get("result_id", intent["id"]))
             self.hook("conversation_before_commit", intent, self.connection)
             self.connection.commit()
             self.hook("conversation_after_commit", intent, self.connection)
             outcome = "committed"
         except Exception:
             if not self._conversation_fence():
-                return ConversationResult("pending", code="conversation_fence_pending")
+                return ConversationResult("pending", code="conversation_fence_pending", operation_id=intent.get("opid"))
             outcome = self._inspect_conversation_intent(intent)
+        return self._conversation_result(intent, outcome)
+
+    def _conversation_result(self, intent, outcome):
         if outcome in ("committed", "absent"):
+            # The snapshot is part of the result witness. Retain the same intent
+            # if publishing that witness fails; reconciliation must never repeat
+            # a destructive mutation or substitute a fresh no-op success.
             self._conversation_pending = None
-            snapshot = self._snapshot_data(intent["character"], intent["id"] if outcome == "committed" else None)
+            try:
+                snapshot = self._snapshot_data(intent["character"],
+                    intent.get("result_id", intent["id"]) if outcome == "committed" else None,
+                    previous_selection=intent.get("selection_before") if outcome == "committed" else None)
+            except Exception:
+                self._conversation_pending = intent
+                return ConversationResult("pending", code="conversation_snapshot_unconfirmed", operation_id=intent.get("opid"))
             return ConversationResult(outcome, snapshot,
-                "" if outcome == "committed" else "conversation_not_committed")
-        return ConversationResult("conflict", code="conversation_result_conflict")
+                "" if outcome == "committed" else "conversation_not_committed", intent.get("opid"))
+        return ConversationResult("conflict", code="conversation_result_conflict", operation_id=intent.get("opid"))
 
     def conversation_status(self):
         # Owner-thread metadata only; available even after failed startup.
@@ -179,25 +209,86 @@ class NormalStore(MemoryStoreMixin, Store):
         if intent is None:
             return ConversationResult("committed", self.snapshot())
         if not self._conversation_fence():
-            return ConversationResult("pending", code="conversation_fence_pending")
-        outcome = self._inspect_conversation_intent(intent)
-        if outcome not in ("committed", "absent"):
-            return ConversationResult("conflict", code="conversation_result_conflict")
-        self._conversation_pending = None
-        result = self._snapshot_data(intent["character"], intent["id"] if outcome == "committed" else None)
-        return ConversationResult(outcome, result,
-            "" if outcome == "committed" else "conversation_not_committed")
+            return ConversationResult("pending", code="conversation_fence_pending", operation_id=intent.get("opid"))
+        try:
+            outcome = self._inspect_conversation_intent(intent)
+        except Exception:
+            return ConversationResult("pending", code="conversation_inspection_unconfirmed", operation_id=intent.get("opid"))
+        return self._conversation_result(intent, outcome)
 
     def _checked_character(self, character_id):
         if character_id not in {item[0] for item in self.characters}:
             raise StoreProblem("character_unavailable")
         return next(item[1] for item in self.characters if item[0] == character_id)
 
-    def _snapshot_data(self, character_id=None, selected=None):
+    def _selection_bytes(self):
+        """Return only a validated convenience pointer; never overwrite broken input implicitly."""
+        try:
+            with (self.target.root / "selection.json").open("rb") as source:
+                raw = source.read(4097)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            self.selection_broken = True
+            return None
+        try:
+            value = _decode(raw)
+            if (len(raw) > 4096 or type(value) is not dict or set(value) != {"conversation_id"}
+                    or type(value["conversation_id"]) is not str
+                    or re.fullmatch("[0-9a-f]{32}", value["conversation_id"]) is None
+                    or self.connection.execute(
+                        "SELECT 1 FROM conversations WHERE conversation_id=? AND state='LIVE'",
+                        (value["conversation_id"],)).fetchone() is None):
+                raise ValueError()
+            return raw
+        except (ValueError, TypeError, KeyError):
+            self.selection_broken = True
+            return None
+
+    def _publish_selection(self, selected, *, explicit=False, previous_selection=None):
+        pointer = self.target.root / "selection.json"
+        if not explicit:
+            # An exact pointer verified before deletion may now name its tombstone.
+            try:
+                expected_deleted_pointer = False
+                if previous_selection is not None:
+                    with pointer.open("rb") as source:
+                        expected_deleted_pointer = source.read(4097) == previous_selection
+            except OSError:
+                expected_deleted_pointer = False
+            if not expected_deleted_pointer:
+                self._selection_bytes()
+            if self.selection_broken:
+                return "選択設定を確認できません。設定を保持しています。選択設定の修復を実行してください。"
+        temp = self.target.root / (identifier() + ".selection.tmp")
+        warning = ""
+        try:
+            self.hook("selection_before_publish", selected, self.connection)
+            if selected:
+                with temp.open("x", encoding="utf-8") as output:
+                    json.dump({"conversation_id": selected}, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                temp.replace(pointer)
+            else:
+                pointer.unlink(missing_ok=True)
+            self.hook("selection_after_publish", selected, self.connection)
+            self.selection_broken = False
+        except OSError:
+            self.selection_broken = True
+            warning = "選択設定を保存できません。会話の保存は継続できます。選択設定の修復を実行してください。"
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                warning = "選択設定の補助ファイルを削除できません。会話の保存は継続できます。"
+        return warning
+
+    def _snapshot_data(self, character_id=None, selected=None, *, previous_selection=None, publish=True):
         self._ready()
         verify_conversations(self.connection, self.target.store_id)
         rows = self.connection.execute(
-            "SELECT c.conversation_id,c.character_id,c.title,c.next_turn_seq,r.role,r.main_id "
+            "SELECT c.conversation_id,c.character_id,c.title,c.next_turn_seq,r.role,r.main_id,c.revision,c.title_revision "
             "FROM conversations c JOIN normal_conversation_roles r USING(conversation_id) "
             "WHERE c.state='LIVE' ORDER BY c.character_id,CASE r.role WHEN 'MAIN' THEN 0 WHEN 'SUB' THEN 1 ELSE 2 END,c.created_at_us,c.conversation_id").fetchall()
         conversations = tuple(NormalConversation(*row) for row in rows)
@@ -231,24 +322,20 @@ class NormalStore(MemoryStoreMixin, Store):
         recent = self.connection.execute(
             "SELECT user_text,assistant_text FROM turns WHERE conversation_id=? AND status='SUCCEEDED' ORDER BY turn_seq DESC LIMIT 8",
             (selected,)).fetchall()
-        warning = ""
-        if selected and not self.selection_broken:
-            temp = self.target.root / (identifier() + ".selection.tmp")
-            try:
-                temp.write_text(json.dumps({"conversation_id": selected}), encoding="utf-8")
-                temp.replace(self.target.root / "selection.json")
-            except OSError:
-                warning = "選択設定を保存できません。会話の保存は継続できます。"
-            finally:
-                try:
-                    temp.unlink(missing_ok=True)
-                except OSError:
-                    warning = "選択設定の補助ファイルを削除できません。会話の保存は継続できます。"
-        return NormalSnapshot(conversations, selected or "", turns, warning, tuple(reversed(recent)), character_id)
+        warning = self._publish_selection(selected, previous_selection=previous_selection) if publish else ""
+        return NormalSnapshot(conversations, selected or "", turns, warning,
+                              tuple(reversed(recent)), character_id, self.selection_broken)
 
     def snapshot(self, selected=None, character_id=None):
         if not self._conversation_initialized:
-            return super().snapshot(selected)
+            # Store.open calls this once before normal extensions are initialized.
+            # Hand off only a strictly validated legacy selection; the base
+            # snapshot would normalize malformed pointers before we can warn.
+            self._ready()
+            raw = self._selection_bytes()
+            legacy = _decode(raw)["conversation_id"] if raw is not None else ""
+            warning = "選択設定を確認できません。設定を保持しています。" if self.selection_broken else ""
+            return Snapshot((), legacy, (), warning)
         result = self._snapshot_data(character_id, selected)
         if not self._navigation_matches(result.character_id, result.selected):
             intent = {"kind": "navigation", "character": result.character_id, "id": result.selected}
@@ -264,9 +351,10 @@ class NormalStore(MemoryStoreMixin, Store):
 
     def _conversation_rejected(self, code, character_id=None):
         if self._conversation_pending is not None:
-            return ConversationResult("pending", code=code)
+            return ConversationResult("pending", code=code, operation_id=self._conversation_pending.get("opid"))
         try:
-            snapshot = self._snapshot_data(character_id)
+            known_character = character_id if character_id in {item[0] for item in self.characters} else None
+            snapshot = self._snapshot_data(known_character)
         except Exception:
             return ConversationResult("pending", code=code)
         return ConversationResult("conflict", snapshot, code)
@@ -330,6 +418,112 @@ class NormalStore(MemoryStoreMixin, Store):
                 (conversation_id,)))
         except Exception:
             return self._conversation_rejected("conversation_operation_unavailable")
+
+    def _manage_conversation(self, kind, character_id, conversation_id, expected_revision, opid, title=None):
+        def reject(code):
+            result = self._conversation_rejected(code, character_id)
+            safe_opid = opid if type(opid) is str and re.fullmatch("[0-9a-f]{32}", opid) else None
+            return replace(result, operation_id=result.operation_id or safe_opid)
+        try:
+            self._ready()
+            self._checked_character(character_id)
+            if (type(conversation_id) is not str or re.fullmatch("[0-9a-f]{32}", conversation_id) is None
+                    or type(opid) is not str or re.fullmatch("[0-9a-f]{32}", opid) is None
+                    or type(expected_revision) is not int or expected_revision < 1):
+                return reject("conversation_input_invalid")
+            if kind == "rename" and not schema._valid_title(title):
+                return reject("conversation_title_invalid")
+            verify_conversations(self.connection, self.target.store_id)
+            row = self.connection.execute(
+                "SELECT " + schema._CONVERSATION_COLUMNS + " FROM conversations WHERE conversation_id=?",
+                (conversation_id,)).fetchone()
+            role = self.connection.execute(
+                "SELECT role,main_id FROM normal_conversation_roles WHERE conversation_id=?", (conversation_id,)).fetchone()
+            if row is None or row[1] != character_id or role is None:
+                return reject("conversation_scope_invalid")
+            # A stable ID proves only the exact operation's persisted result.
+            duplicate = (row[6] == expected_revision + 1 and
+                ((kind == "rename" and row[3] == "LIVE" and row[2] == title and row[10] == opid)
+                 or (kind == "delete" and row[3] == "DELETED" and row[11] == opid
+                     and role == ("LEGACY", None) and self.connection.execute(
+                         "SELECT 1 FROM turns WHERE conversation_id=? LIMIT 1", (conversation_id,)).fetchone() is None)))
+            if duplicate:
+                return ConversationResult("committed", self.snapshot(character_id=character_id), operation_id=opid)
+            if row[3] != "LIVE" or row[6] != expected_revision:
+                return reject("conversation_revision_conflict")
+            if kind == "delete" and role[0] == "MAIN":
+                return reject("conversation_main_delete_unsupported")
+            if self.connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is not None:
+                return reject("conversation_turn_pending")
+            if self.connection.execute(
+                    "SELECT 1 FROM conversations WHERE last_rename_op_id=? OR delete_op_id=? LIMIT 1", (opid, opid)).fetchone():
+                return reject("conversation_operation_id_conflict")
+            before_navigation = self.connection.execute(
+                "SELECT character_id,conversation_id,selected FROM normal_conversation_navigation ORDER BY character_id").fetchall()
+            current = next((nav[1] for nav in before_navigation if nav[0] == character_id), None)
+            result_id = current or conversation_id
+            if kind == "delete" and result_id == conversation_id:
+                fallback = self.connection.execute(
+                    "SELECT c.conversation_id FROM conversations c JOIN normal_conversation_roles r USING(conversation_id) "
+                    "WHERE c.character_id=? AND c.state='LIVE' AND c.conversation_id!=? "
+                    "ORDER BY CASE r.role WHEN 'MAIN' THEN 0 WHEN 'SUB' THEN 1 ELSE 2 END,c.created_at_us,c.conversation_id LIMIT 1",
+                    (character_id, conversation_id)).fetchone()
+                result_id = fallback[0] if fallback else ""
+            after_navigation = {nav[0]: (nav[0], nav[1], 0) for nav in before_navigation}
+            after_navigation[character_id] = (character_id, result_id or None, 1)
+            stamp = max(now_us(), row[5])
+            after = list(row)
+            after[5], after[6] = stamp, expected_revision + 1
+            if kind == "rename":
+                after[2], after[7], after[10] = title, row[7] + 1, opid
+            else:
+                after[2], after[3], after[9], after[11] = None, "DELETED", stamp, opid
+            intent = {"kind": kind, "id": conversation_id, "character": character_id, "opid": opid,
+                "before": row, "after": tuple(after), "role_before": role,
+                "role_after": role if kind == "rename" else ("LEGACY", None),
+                "navigation_before": before_navigation,
+                "navigation_after": sorted(after_navigation.values()), "result_id": result_id,
+                "selection_before": self._selection_bytes()}
+            def action():
+                if self._inspect_conversation_intent(intent) != "absent":
+                    raise StoreProblem("conversation_revision_conflict")
+                if self.connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is not None:
+                    raise StoreProblem("conversation_turn_pending")
+                if kind == "rename":
+                    changed = self.connection.execute(
+                        "UPDATE conversations SET title=?,updated_at_us=?,revision=revision+1,title_revision=title_revision+1,last_rename_op_id=? "
+                        "WHERE conversation_id=? AND character_id=? AND state='LIVE' AND revision=?",
+                        (title, stamp, opid, conversation_id, character_id, expected_revision)).rowcount
+                else:
+                    self.connection.execute("DELETE FROM turns WHERE conversation_id=?", (conversation_id,))
+                    changed = self.connection.execute(
+                        "UPDATE conversations SET title=NULL,state='DELETED',updated_at_us=?,revision=revision+1,deleted_at_us=?,delete_op_id=? "
+                        "WHERE conversation_id=? AND character_id=? AND state='LIVE' AND revision=?",
+                        (stamp, stamp, opid, conversation_id, character_id, expected_revision)).rowcount
+                    self.connection.execute(
+                        "UPDATE normal_conversation_roles SET role='LEGACY',main_id=NULL WHERE conversation_id=?", (conversation_id,))
+                if changed != 1:
+                    raise StoreProblem("conversation_revision_conflict")
+            return self._apply_conversation(intent, action)
+        except Exception:
+            return reject("conversation_operation_unavailable")
+
+    def rename_conversation(self, character_id, conversation_id, expected_revision, new_title, opid):
+        return self._manage_conversation("rename", character_id, conversation_id, expected_revision, opid, new_title)
+
+    def delete_conversation(self, character_id, conversation_id, expected_revision, opid):
+        return self._manage_conversation("delete", character_id, conversation_id, expected_revision, opid)
+
+    def repair_selection(self):
+        try:
+            self._ready()
+            snapshot = self._snapshot_data(publish=False)
+            warning = self._publish_selection(snapshot.selected, explicit=True)
+            result = replace(snapshot, warning=warning, selection_repair_needed=self.selection_broken)
+            return ConversationResult("conflict" if self.selection_broken else "committed", result,
+                                      "selection_repair_failed" if self.selection_broken else "")
+        except Exception:
+            return self._conversation_rejected("selection_repair_unavailable")
 
     def create_backup(self, destination):
         from .backup import create_backup
