@@ -255,7 +255,7 @@ class WindowNavigation:
         self._record_presented(epoch)
         if self._current_navigation(epoch) and self.page == "conversation" and c.idle_boundary():
             c.presentation_ready = True
-            self.send_button.setEnabled(c.can_send and bool(self.editor.toPlainText().strip()))
+            self._refresh_send_availability()
 
     def _tick_navigation(self):
         if self._routing:

@@ -168,6 +168,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self._build_conversation_navigation(layout)
         self._fill_preferences()
         self._build_navigation(startup_preferences, startup_destination)
+        self.editor.textChanged.connect(self._refresh_send_availability)
         self.render()
 
     def _draft_text_for(self, conversation_id):
@@ -712,6 +713,12 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         else:
             super()._render_conversation_selection(snapshot)
 
+    def _refresh_send_availability(self):
+        c = self.controller
+        self.send_button.setEnabled(c.can_send and not self._new_character_draft
+            and (c.mode != "openai" or c.api_enabled)
+            and (c.mode == "fake" or c.session_requests_used < c.preferences.max_session_requests))
+
     def render(self):
         self._restore_conversation_draft()
         super().render()
@@ -813,9 +820,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             field.setEnabled(editor_allowed)
         self.save_character_button.setEnabled(editor_allowed)
         self.new_character_button.setEnabled(allowed)
-        self.send_button.setEnabled(c.can_send and not self._new_character_draft
-            and (c.mode != "openai" or c.api_enabled)
-            and (c.mode == "fake" or c.session_requests_used < c.preferences.max_session_requests))
+        self._refresh_send_availability()
         self._render_usage()
         self._render_audio()
         self._render_memory()
