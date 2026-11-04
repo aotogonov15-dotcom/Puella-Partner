@@ -4,6 +4,8 @@
 
 Puella PartnerはPartnerアプリ本体です。音声合成には、外部のupstreamプロジェクトを基にしたIrodori-TTS backendを使用します。
 
+[テキスト先行版の使い方](docs/text-first-guide.md)に、起動・保存先・資格情報・参考料金・バックアップ・旧版互換性をまとめています。
+
 新しい通常テキスト会話GUIは `python -m app.normal` です。キャラクター設定・履歴を使うOpenAI接続と、Fake/HTTP模擬を選べます。起動時の有料接続は無効で、GUIの明示同意・有効化後にだけ送信します。
 従来の `app.main` の立ち絵・音声経路も保持しています。旧source/issuerのCLOSED、RealTTS NO-GOは変更していません。
 
@@ -49,7 +51,7 @@ Puella PartnerはPartnerアプリ本体です。音声合成には、外部のup
 ## S7 通常GUIのOpenAIキャラクター会話
 
 引数なしの `python -m app.normal` で保存先を新規作成／再度開けます。モデル設定を保存し、OpenAIを選択、同意して「この起動中だけ接続を有効化」後に送信します。設定・キャラ・履歴・stream・保存・停止・切替・終了・再起動を同じ新経路で扱います。有効化状態やキー値は保存しません。
-[起動・操作・資格情報・使用量/参考料金・既知制約・次回実API承認](docs/s7-normal-gui.md)を参照してください。S7の検証はオフラインまでで、通常GUIの実API確認は別承認です。
+[起動・操作・資格情報・使用量/参考料金・既知制約・次回実API承認](docs/s7-normal-gui.md)を参照してください。S7実装時の検証記録はオフラインまでです。後日の限定実API試験では通常GUIの会話・保存・途中表示・停止を確認しました。実証範囲と未検証事項は上記の利用ガイドと各Taskの完了記録を区別して参照してください。今後の実API試験には別承認が必要です。
 
 ## S6実装時の経路（履歴）
 
@@ -121,7 +123,9 @@ TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_comple
 
 現在、生成したWAVはその場の再生と安全なsource解放のためだけに扱い、会話履歴からの音声再生、音声履歴、WAV retentionは提供していません。実機でのOpenAI/Irodori-TTSを通したlatency・音切れ評価は環境依存のため、fakeによるcontract testとは別に確認が必要です。
 
-## 起動
+## 従来入口 app.main の起動
+
+以下は旧経路の説明です。テキスト先行版は `app.normal` と上記の利用ガイドを使ってください。
 
 ```powershell
 uv run python -m app.main
