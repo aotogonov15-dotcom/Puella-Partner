@@ -39,6 +39,17 @@ def session(plan, **kwargs):
     return value
 
 
+@pytest.fixture
+def fake_finalization(monkeypatch):
+    from app.s11 import entry
+    events = []
+    def register(session):
+        events.append("early")
+        return lambda: events.append("late")
+    monkeypatch.setattr(entry, "register_finalization", register)
+    return events
+
+
 def frame(plan, kind):
     value = dict(type=kind, id="synthetic-id")
     if kind == "preload":
@@ -254,7 +265,7 @@ def test_child_close_observation_contains_only_fixed_phase_and_timing(plan):
         observer("worker_returned")
 
 
-def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch):
+def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch, fake_finalization):
     from app.s11 import entry
     s = session(plan)
     expected_bindings = object()
@@ -264,8 +275,15 @@ def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch)
         assert child is s
         return expected_bindings
     monkeypatch.setattr(entry, "TrialBindings", make_bindings)
+    original_write = entry.write_once
+    def write(path, record):
+        original_write(path, record)
+        if path.name == "child-close-entry_returned.json":
+            fake_finalization.append("entry_returned")
+    monkeypatch.setattr(entry, "write_once", write)
     def assemble(launch, *, bindings, close_observer):
         assert launch is plan.launch and bindings is expected_bindings
+        fake_finalization.append("assembly")
         for phase in ("worker_returned", "dependencies_released", "runtime_released"):
             close_observer(phase)
         return outcome
@@ -273,9 +291,10 @@ def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch)
     assert entry.main() is outcome
     assert len(list((Path(plan.root) / "evidence").glob("child-close-*.json"))) == 4
     assert not s.closed and s.failure is None
+    assert fake_finalization == ["early", "assembly", "entry_returned", "late"]
 
 
-def test_child_assembly_exception_keeps_identity_without_entry_return_marker(plan, monkeypatch):
+def test_child_assembly_exception_keeps_identity_without_entry_return_marker(plan, monkeypatch, fake_finalization):
     from app.s11 import entry
     s = session(plan)
     original = ValueError("synthetic assembly failure")
@@ -288,11 +307,45 @@ def test_child_assembly_exception_keeps_identity_without_entry_return_marker(pla
     with pytest.raises(ValueError) as caught:
         entry.main()
     assert caught.value is original
+    assert fake_finalization == ["early"]
     assert not (Path(plan.root) / "evidence/child-close-entry_returned.json").exists()
 
 
+@pytest.mark.parametrize("stage", ["early", "late"])
+def test_child_main_registration_failure_preserves_boundary_and_fixed_error(plan, monkeypatch, stage):
+    from app.s11 import entry
+    s = session(plan)
+    events = []
+    failure = RuntimeError("s11_finalization_registration_failed")
+    monkeypatch.setattr(entry, "child_session", lambda stream: s)
+    monkeypatch.setattr(entry, "TrialBindings", lambda streams, child: object())
+    def register(child):
+        assert child is s
+        events.append("early")
+        if stage == "early":
+            raise failure
+        def arm():
+            events.append("late")
+            raise failure
+        return arm
+    monkeypatch.setattr(entry, "register_finalization", register)
+    def assemble(*args, **kwargs):
+        events.append("assembly")
+    monkeypatch.setattr(entry, "assemble_entry", assemble)
+    monkeypatch.setattr(entry, "_child_close_observer", lambda child: lambda phase: events.append(phase))
+    expected = "s11_finalization_registration_failed" if stage == "early" else "irodori_close_evidence_failed"
+    with pytest.raises(RuntimeError, match="^" + expected + "$") as caught:
+        entry.main()
+    if stage == "early":
+        assert caught.value is failure
+        assert events == ["early"]
+    else:
+        assert caught.value.__suppress_context__
+        assert events == ["early", "assembly", "entry_returned", "late"]
+
+
 @pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])
-def test_child_entry_return_observation_failure_surfaces_fixed_error_only(plan, monkeypatch, interruption):
+def test_child_entry_return_observation_failure_surfaces_fixed_error_only(plan, monkeypatch, interruption, fake_finalization):
     import traceback
     from app.s11 import entry
     s = session(plan)

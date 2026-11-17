@@ -36,7 +36,8 @@ class FixedFakeSpec:
 
     def __post_init__(self):
         if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst",
-                              "shutdown_non_daemon_wait", "shutdown_atexit_wait"}:
+                              "shutdown_non_daemon_wait", "shutdown_atexit_wait", "finalization_normal",
+                              "finalization_thread_wait", "finalization_atexit_wait", "finalization_tail_wait"}:
             raise ValueError("s27_fixed_fault_refused")
         if self.model_id != "synthetic-a":
             raise ValueError("s27_fixed_model_refused")
@@ -295,6 +296,46 @@ def test_main_return_does_not_replace_interpreter_and_exact_native_return(tmp_pa
     assert requests.count("shutdown") == 1
     assert before == (requests, observations, backend._debug_events_pumped)
     assert peer.historical_close_failure
+
+
+@pytest.mark.parametrize("fault,marker_count,normal", [
+    ("finalization_normal", 3, True),
+    ("finalization_thread_wait", 1, False),
+    ("finalization_atexit_wait", 2, False),
+    ("finalization_tail_wait", 3, False),
+])
+def test_finalization_markers_bound_waits_without_replacing_native_return(tmp_path, fixed_native, fault, marker_count, normal):
+    from app.s11.finalization import verify_finalization
+    spec = FixedFakeSpec(tmp_path / "native", fault=fault,
+        timeouts=TtsTimeouts(start=10, preload=10, prepare=5, generate=5, shutdown=1))
+    synth, peer, backends = synth_for(spec, fixed_native)
+    synth.prepare("synthetic-character")
+    backend = backends[0]
+    if normal:
+        synth.close()
+    else:
+        with pytest.raises(TtsWorkerError, match="^audio_worker_timeout$"):
+            synth.close()
+    assert peer._backend is backend and len(backends) == 1
+    assert peer.returned and backend.normal_exit is normal
+    assert peer.historical_close_failure is (not normal)
+    assert_physical_return(backend)
+    evidence = spec.root / "evidence"
+    records = [json.loads(path.read_text(encoding="utf-8"))
+               for path in evidence.glob("child-finalization-*.json")]
+    records.sort(key=lambda row: row["sequence"])
+    assert [row["phase"] for row in records] == [
+        "thread_shutdown_entered", "atexit_entered", "atexit_tail"][:marker_count]
+    assert [row["sequence"] for row in records] == list(range(1, marker_count + 1))
+    assert not list(evidence.glob("*.pending"))
+    session = SimpleNamespace(plan=SimpleNamespace(root=str(spec.root), fingerprint="a" * 64))
+    if marker_count == 3:
+        verify_finalization(session)
+    else:
+        with pytest.raises(ValueError):
+            verify_finalization(session)
+    synth.close()
+    assert peer.historical_close_failure is (not normal)
 
 
 def test_s11_s24_operator_nonlive_uses_actual_native_fake(qapp, tmp_path, fixed_native):

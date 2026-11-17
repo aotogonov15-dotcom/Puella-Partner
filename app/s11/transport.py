@@ -6,6 +6,7 @@ from app.normal.irodori_launch import canonical, validate_launch_layout
 from app.normal.native_peer import NativePeer, Win32Backend
 from app.normal.tts_worker import TtsWorkerError
 from .gate import require_live, refused, write_once
+from .finalization import verify_finalization
 
 
 class TrialSpec:
@@ -41,6 +42,7 @@ class RestrictedPeer:
     def __init__(self, session, inner):
         self.session, self.inner = session, inner
         self._closed = False
+        self._finalization_checked = False
 
     @property
     def returned(self):
@@ -72,11 +74,14 @@ class RestrictedPeer:
         return self.inner.abort_and_wait()
 
     def close(self):
+        normal = False
         try:
             if not self._closed:
                 self._closed = True
                 self.session.phase(dict(type="shutdown", id="parent-close"))
-            return self.inner.close()
+            result = self.inner.close()
+            normal = True
+            return result
         except BaseException:
             self.session.fail("s11_close_failed")
             raise
@@ -86,6 +91,15 @@ class RestrictedPeer:
                 # Native close has already returned/raised; evidence failure
                 # cannot cancel a shutdown request that is still in progress.
                 self.session.fail("s11_evidence_failed")
+            if (normal and self.session.live and self.session.failure is None
+                    and not self._finalization_checked and self.inner.returned
+                    and not self.inner.historical_close_failure):
+                self._finalization_checked = True
+                try:
+                    verify_finalization(self.session)
+                except BaseException:
+                    self.session.close_evidence_failed = True
+                    self.session.fail("s11_evidence_failed")
 
 
 def _close_observer(session):

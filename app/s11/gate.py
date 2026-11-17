@@ -214,7 +214,7 @@ class TrialPlan:
             *(str(Path(self.launch.silentcipher_root) / n) for n in
                 ("hparams.yaml", "enc_c.ckpt", "dec_c.ckpt", "dec_m_0.ckpt")),
             *(str(Path(__file__).with_name(name).absolute()) for name in
-                ("gate.py", "entry.py", "transport.py", "operator.py")),
+                ("gate.py", "entry.py", "transport.py", "operator.py", "finalization.py")),
             *(str(Path(__file__).parents[1] / "normal" / name) for name in
                 ("irodori_entry.py", "irodori_launch.py", "native_peer.py", "tts_worker.py"))}
         if not required.issubset({pin.path for pin in self.pins}):

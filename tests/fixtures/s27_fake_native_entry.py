@@ -5,11 +5,15 @@ import json
 import runpy
 import sys
 from threading import Event, Thread
+from time import monotonic
+from types import SimpleNamespace
 
 
 BOOTSTRAP = b'{"schema":"puella-s27-fixed-fake-v1"}\n'
 FINALIZATION_FAULTS = {"shutdown_non_daemon_wait", "shutdown_atexit_wait"}
-FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"} | FINALIZATION_FAULTS
+OBSERVED_FAULTS = {"finalization_normal", "finalization_thread_wait",
+                   "finalization_atexit_wait", "finalization_tail_wait"}
+FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"} | FINALIZATION_FAULTS | OBSERVED_FAULTS
 
 
 def record_phase(phase):
@@ -35,10 +39,24 @@ def main():
             raise RuntimeError("s27_child_model_refused")
     sys.addaudithook(audit)
     source = Path(__file__).resolve().parents[2] / "app/normal/fake_tts_worker.py"
+    arm_late = child_observer = None
+    if sys.argv[1] in OBSERVED_FAULTS:
+        sys.path.insert(0, str(source.parents[2]))
+        from app.s11.entry import _child_close_observer
+        from app.s11.finalization import register_finalization
+        session = SimpleNamespace(plan=SimpleNamespace(root=str(Path.cwd()), fingerprint="a" * 64),
+                                  clock=monotonic)
+        Path("evidence").mkdir()
+        if sys.argv[1] == "finalization_tail_wait":
+            # An earlier callback runs AFTER our tail. All markers still do
+            # not prove all Python callbacks, native finalization or OS exit.
+            atexit.register(lambda: Event().wait())
+        arm_late = register_finalization(session)
+        child_observer = _child_close_observer(session)
     stop = Event()
     threads = []
     fault = sys.argv[1]
-    if fault in FINALIZATION_FAULTS:
+    if fault in FINALIZATION_FAULTS | OBSERVED_FAULTS:
         fault = "none"
     try:
         if fault == "shutdown_thread_burst":
@@ -53,7 +71,7 @@ def main():
         stop.set()
         for thread in threads:
             thread.join()
-    if sys.argv[1] == "shutdown_non_daemon_wait":
+    if sys.argv[1] in {"shutdown_non_daemon_wait", "finalization_thread_wait"}:
         ready = Event()
         def held_thread():
             record_phase("thread_waiting")
@@ -61,11 +79,15 @@ def main():
             Event().wait()
         Thread(target=held_thread, daemon=False).start()
         ready.wait()
-    elif sys.argv[1] == "shutdown_atexit_wait":
+    elif sys.argv[1] in {"shutdown_atexit_wait", "finalization_atexit_wait"}:
         def held_atexit():
             record_phase("atexit_waiting")
             Event().wait()
         atexit.register(held_atexit)
+    if arm_late is not None:
+        for phase in ("worker_returned", "dependencies_released", "runtime_released", "entry_returned"):
+            child_observer(phase)
+        arm_late()
 
 
 if __name__ == "__main__":

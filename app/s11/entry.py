@@ -17,6 +17,7 @@ from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
 from app.s11.gate import (MAX_PLAN, TrialPlan, TrialSession, ApprovedTrial, decode,
                    read_bounded, refused, safe_path, write_once)
+from app.s11.finalization import register_finalization
 
 
 def child_session(stream, *, clock=monotonic, today=None):
@@ -143,6 +144,7 @@ def _child_close_observer(session):
 
 def main():
     session = child_session(sys.stdin.buffer)
+    arm_finalization = register_finalization(session)
     bindings = TrialBindings((sys.stdin, sys.stdout, sys.stderr), session)
     observer = _child_close_observer(session)
     result = assemble_entry(session.plan.launch, bindings=bindings, close_observer=observer)
@@ -150,6 +152,7 @@ def main():
         # Assembly and its final observer have returned; this marker's own I/O
         # and the caller/interpreter/OS return are still separate obligations.
         observer("entry_returned")
+        arm_finalization()
     except BaseException:
         raise RuntimeError("irodori_close_evidence_failed") from None
     return result

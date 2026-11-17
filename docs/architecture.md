@@ -38,6 +38,8 @@
 
 [S27 assembly帰還後のオフライン調査](s27-shutdown-offline-analysis.md)は、固定依存の終了hook・thread/process所有権とNative回収を対応付けた。実遅延原因は未確定。別途Fakeで再現したshutdown帰還pollとbootstrap送信後の期限判定漏れを修正し、遅れた完了を成功扱いしない。main帰還後のthread/atexit待ちもstdlib Fakeで検証し、過去UNKNOWNとexact帰還責任を維持する。
 
+[S27 Python終了phase診断計画](s27-finalization-plan.md)は、threading終了開始・通常atexit開始・早期登録atexit到達の3点を追加し、終了待ちの区間を絞る。観測後にもPython/native最終化や親側回収が残り得るため、exact物理帰還を代替しない。観測故障は正常帰還後もUNKNOWNとし、過去の判定・所有権・期限を維持する。実行は固定計画への別承認を必要とする。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
