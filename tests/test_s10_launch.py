@@ -80,7 +80,7 @@ def test_program_files_is_explicit_bootstrap_input_without_ambient_or_asset_read
         decoded = LaunchSpec.from_bootstrap_frame(configured.bootstrap_frame)
         actual_environment = dict(decoded.environment)
         record = decoded.record()
-    assert record["schema"] == "puella-normal-irodori-launch-v2"
+    assert record["schema"] == "puella-normal-irodori-launch-v3"
     assert record["program_files"] == actual_environment["ProgramFiles"] == explicit
     assert configured.revision != spec.revision
     assert production_synthesizer_factory(configured).revision != production_synthesizer_factory(spec).revision
@@ -90,12 +90,14 @@ def test_program_files_is_explicit_bootstrap_input_without_ambient_or_asset_read
     assert explicit not in configured.required_directories
 
 
-@pytest.mark.parametrize("case", ["old-schema", "missing-program-files", "extra-field"])
-def test_launch_v2_rejects_stale_or_incomplete_wire_configuration(spec, case):
+@pytest.mark.parametrize("case", ["v1-schema", "v2-schema", "missing-program-files", "extra-field"])
+def test_launch_v3_rejects_stale_or_incomplete_wire_configuration(spec, case):
     record = spec.record()
-    if case == "old-schema":
+    if case == "v1-schema":
         record["schema"] = "puella-normal-irodori-launch-v1"
         del record["program_files"]
+    elif case == "v2-schema":
+        record["schema"] = "puella-normal-irodori-launch-v2"
     elif case == "missing-program-files":
         del record["program_files"]
     else:
@@ -133,6 +135,30 @@ def test_child_environment_correlates_explicit_program_files(spec, case):
     else:
         environment = {key.upper(): value for key, value in environment.items()}
     assert entry._matches_environment(environment, spec.environment) is (case == "windows-case")
+
+
+def test_inductor_cache_uses_owned_layout_without_username_inheritance(spec):
+    cache = str(Path(spec.work_root) / "cache/inductor")
+    assert spec.environment["TORCHINDUCTOR_CACHE_DIR"] == cache
+    assert cache in spec.required_directories
+    assert not {"USERNAME", "USER", "LOGNAME"} & set(spec.environment)
+    # Refuse admission until the separately prepared owned cache exists.
+    with pytest.raises(ValueError, match="^irodori_layout_unavailable$"):
+        validate_launch_layout(spec, is_directory=lambda path: path != cache)
+    assert validate_launch_layout(spec, is_directory=lambda path: True) is spec
+    moved = replace(spec, work_root=str(Path(spec.work_root).with_name("other-scratch")))
+    assert moved.environment["TORCHINDUCTOR_CACHE_DIR"] == str(Path(moved.work_root) / "cache/inductor")
+    assert moved.environment["TORCHINDUCTOR_CACHE_DIR"] != cache and moved.revision != spec.revision
+
+
+@pytest.mark.parametrize("case", ["missing", "changed"])
+def test_child_environment_rejects_unbound_inductor_cache(spec, case):
+    environment = dict(spec.environment)
+    if case == "missing":
+        del environment["TORCHINDUCTOR_CACHE_DIR"]
+    else:
+        environment["TORCHINDUCTOR_CACHE_DIR"] = str(Path(spec.output_root).parent / "ambient-cache")
+    assert not entry._matches_environment(environment, spec.environment)
 
 
 @pytest.mark.parametrize("value", [0, -1, True, float("inf"), float("nan"), 3601])

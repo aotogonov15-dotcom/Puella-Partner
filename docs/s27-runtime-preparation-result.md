@@ -1,5 +1,7 @@
 # S27 専用環境の導入・検証結果 — 2026-11-17
 
+本書はSmart App Control OFF前の停止記録。後続の本人操作・CPU/CUDA成功・wire v3・最終試験計画は[準備完了メモ](s27-runtime-ready.md)を参照する。以下の「現在」「未完了」は停止時点を表す。
+
 HERNEWWINGSで[準備A](s27-runtime-preparation.md)の本人承認後、専用環境の導入と10資産の複製・照合を完了した。
 **Windows Smart App ControlによるTorch DLL拒否でCPU検証が止まり、CUDA/BF16・実生成計画の最終確定は未完了。**
 実モデルロード・TTS・再生・外部生成APIは未実行。SilentCipher許諾UNKNOWN／RealTTS NO-GOを維持する。

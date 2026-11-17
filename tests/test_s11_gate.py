@@ -66,10 +66,12 @@ def test_plan_canonical_snapshot_and_mutations(plan):
         TrialPlan.from_record(record)
 
 
-def test_old_launch_plan_is_not_silently_migrated_to_new_child_environment(plan):
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_old_launch_plan_is_not_silently_migrated_to_new_child_environment(plan, version):
     record = plan.record()
-    record["launch"]["schema"] = "puella-normal-irodori-launch-v1"
-    del record["launch"]["program_files"]
+    record["launch"]["schema"] = "puella-normal-irodori-launch-" + version
+    if version == "v1":
+        del record["launch"]["program_files"]
     with pytest.raises(TtsWorkerError, match="^s11_record_refused$"):
         TrialPlan.from_record(record)
 

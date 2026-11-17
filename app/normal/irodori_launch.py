@@ -14,7 +14,7 @@ from types import MappingProxyType
 from app.services.irodori_worker_settings import normalize_payload, normalize_settings
 
 MAX_BOOTSTRAP_BYTES = 65536
-_SCHEMA = "puella-normal-irodori-launch-v2"
+_SCHEMA = "puella-normal-irodori-launch-v3"
 
 
 def canonical(value):
@@ -152,6 +152,7 @@ class LaunchSpec:
             LOCALAPPDATA=str(root / "local"), APPDATA=str(root / "roaming"),
             TEMP=str(root / "tmp"), TMP=str(root / "tmp"), HF_HOME=str(root / "cache/hf"),
             TORCH_HOME=str(root / "cache/torch"), NUMBA_CACHE_DIR=str(root / "cache/numba"),
+            TORCHINDUCTOR_CACHE_DIR=str(root / "cache/inductor"),
             HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
             HF_HUB_DISABLE_IMPLICIT_TOKEN="1", CUDA_VISIBLE_DEVICES="0")
         return MappingProxyType(result)
@@ -162,7 +163,7 @@ class LaunchSpec:
         # repairs an environment while being configured in the normal GUI.
         environment = self.environment
         names = ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP",
-                 "HF_HOME", "TORCH_HOME", "NUMBA_CACHE_DIR")
+                 "HF_HOME", "TORCH_HOME", "NUMBA_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR")
         return tuple(dict.fromkeys((self.work_root, self.cwd, self.output_root,
                                      *(environment[name] for name in names))))
 

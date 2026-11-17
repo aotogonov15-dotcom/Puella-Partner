@@ -1,6 +1,7 @@
 # S27 実TTS環境準備 — 2026-11-17
 
 本書は準備Aの承認前に固定した構成案。承認後の導入・検証結果とWindows実行制限は[実施結果](s27-runtime-preparation-result.md)を参照する。
+最新は[CPU/CUDA準備完了・最終試験計画](s27-runtime-ready.md)。本書のv2・未導入という記述は構成案作成時の記録であり、現契約はv3。
 
 HERNEWWINGSでGPU情報の取得と子process環境の互換修正まで完了した。
 実TTSはNO-GO、SilentCipher checkpoint許諾はUNKNOWN。依存導入・モデル複製・CUDA初期化・モデルロードはまだ行っていない。
