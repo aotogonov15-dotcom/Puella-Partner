@@ -47,10 +47,12 @@ def no_live_io(monkeypatch):
 @pytest.fixture
 def trial(tmp_path):
     sessions = []
-    def make(clock=monotonic):
+    def make(clock=monotonic, *, shutdown_timeout=None):
         root = tmp_path / ("trial-" + str(len(sessions)))
         launch = replace(synthetic_launch_spec(output_root=root / "chat" / "audio"),
                          work_root=str(root / "runtime"))
+        if shutdown_timeout is not None:
+            launch = replace(launch, timeouts=replace(launch.timeouts, shutdown=shutdown_timeout))
         plan = TrialPlan(launch, str(root), (),
             dict(name="synthetic GPU", uuid="synthetic-uuid", pci_bus_id="synthetic-pci"))
         session = TrialSession(plan, live=False, clock=clock)
@@ -172,15 +174,25 @@ def test_deadline_during_preload_closes_same_owner_without_turn(qapp, trial):
     assert rows(session) == []
 
 
-def test_unknown_shutdown_records_failure_and_keeps_db_until_same_peer_returns(qapp, trial, monkeypatch):
-    session = trial()
+@pytest.mark.parametrize("notification", ["controller", "audio"])
+@pytest.mark.parametrize("expire", [False, True])
+def test_shutdown_wait_notification_keeps_owner_until_return_or_actual_failure(
+        qapp, trial, monkeypatch, notification, expire):
+    from pathlib import Path
+    clock = [0.0]
+    session = trial(lambda: clock[0])
     controllers = []
     release, entered = Event(), Event()
     original = operator.SyntheticController
     class Captured(original):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, close_timeout=.02, **kwargs)
+            super().__init__(*args, close_timeout=.02 if notification == "controller" else 100, **kwargs)
             controllers.append(self)
+        def begin_close(self):
+            super().begin_close()
+            if notification == "audio":
+                # Advance only the notification clock; no Native budget changes.
+                self.audio._wait_started = monotonic() - 3
     monkeypatch.setattr(operator, "SyntheticController", Captured)
     peers = []
     def factory(spec):
@@ -200,14 +212,19 @@ def test_unknown_shutdown_records_failure_and_keeps_db_until_same_peer_returns(q
         if not controllers or not entered.is_set():
             return
         c = controllers[0]
-        if not c.shutdown_unconfirmed:
+        evidence = Path(session.plan.root) / "evidence"
+        if not (evidence / "close-wait.json").exists():
             return
-        observation.update(state=c.state, db_closed=c.storage.physically_closed,
-            peer_returned=peers[0].returned)
-        # UNKNOWN must be persisted while the exact resource owner is retained.
-        if session.failure is None:
-            return
-        observation["record"] = load_evidence(session, "result.json")
+        if not observation:
+            observation.update(state=c.state, db_closed=c.storage.physically_closed,
+                peer_returned=peers[0].returned, failure=session.failure,
+                result_exists=(evidence / "result.json").exists(),
+                wait=load_evidence(session, "close-wait.json"))
+        if expire:
+            clock[0] = 601
+            if not (evidence / "result.json").exists():
+                return
+            observation["record"] = load_evidence(session, "result.json")
         release.set()
         timer.stop()
     timer.timeout.connect(check)
@@ -219,13 +236,21 @@ def test_unknown_shutdown_records_failure_and_keeps_db_until_same_peer_returns(q
         timer.stop()
     assert observation["state"] != "closed"
     assert not observation["db_closed"] and not observation["peer_returned"]
-    assert observation["record"]["state"] == "UNKNOWN"
-    assert observation["record"]["owner_retained"] is True
-    assert result["state"] == "UNKNOWN" and not result["normal_exit"]
+    assert observation["failure"] is None and not observation["result_exists"]
+    assert observation["wait"]["observation"] == "WAITING"
+    assert observation["wait"]["final_verdict"] is False
+    assert result["state"] == ("UNKNOWN" if expire else "PASS")
+    assert result["normal_exit"] is not expire
+    assert result["close_wait_observed"] and result["closure"]["close_wait_observed"]
+    if expire:
+        assert observation["record"]["state"] == "UNKNOWN"
+        assert observation["record"]["owner_retained"] is True
+        assert load_evidence(session, "result.json") == observation["record"]
+        assert result["failure"] == "s11_deadline"
     assert result["closure"]["controller_closed"] and peers[0].returned
     assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
-    assert result["closure"]["state"] == "UNKNOWN"
-    assert session.counts["generate"] == 1
+    assert result["closure"]["state"] == result["state"]
+    assert session.counts["generate"] == session.counts["shutdown"] == 1
 
 
 @pytest.mark.parametrize("fault", ["shutdown_failed", "shutdown_crash_after_ack"])
@@ -405,12 +430,13 @@ def test_ack_wait_keeps_native_owner_without_queueing_recheck(qapp, trial, monke
     timer.setInterval(5)
     def check():
         evidence = Path(session.plan.root) / 'evidence'
-        if not entered.is_set() or not (evidence / 'result.json').exists():
+        if not entered.is_set() or not (evidence / 'close-wait.json').exists():
             return
         c = controllers[0]
         observation.update(db_closed=c.storage.physically_closed,
             audio_closed=c.audio.physically_closed, queued=c.audio._worker.commands.qsize(),
             close_calls=len(closes), failure=c.audio.last_close_failure,
+            result_exists=(evidence / 'result.json').exists(),
             wait=load_evidence(session, 'native-close-return_wait.json'),
             recheck_recorded=(evidence / 'audio-close-recheck.json').exists())
         release.set()
@@ -426,10 +452,401 @@ def test_ack_wait_keeps_native_owner_without_queueing_recheck(qapp, trial, monke
     assert observation['close_calls'] == 1 and observation['queued'] == 0
     assert observation['failure'] is None and not observation['recheck_recorded']
     assert observation['wait']['shutdown_attempted'] and not observation['wait']['returned']
-    assert result['state'] == result['closure']['state'] == 'UNKNOWN'
+    assert not observation['result_exists']
+    assert result['state'] == result['closure']['state'] == 'PASS'
     assert peers[0].returned and len(closes) == 1
     assert result['closure']['audio_closed'] and result['closure']['storage_closed']
     assert result['counts']['shutdown'] == result['counts']['generate'] == 1
+
+
+@pytest.mark.parametrize("fault", ["player", "controller-observer"])
+def test_actual_audio_fault_before_notification_stays_unknown(qapp, trial, monkeypatch, fault):
+    session = trial()
+    controllers, peers = [], []
+    entered, release = Event(), Event()
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=100, **kwargs)
+            controllers.append(self)
+        def begin_close(self):
+            super().begin_close()
+            if fault == "player":
+                self.audio._player_unknown = True
+            else:
+                self._audio_fault = "synthetic observer failure"
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        close = peer.close
+        def held():
+            entered.set()
+            release.wait(4)
+            return close()
+        peer.close = held
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if not entered.is_set() or session.failure is None:
+            return
+        c = controllers[0]
+        observation.update(record=load_evidence(session, "result.json"),
+            db_closed=c.storage.physically_closed, peer_returned=peers[0].returned,
+            faulted=c.audio_cleanup_faulted, elapsed_notice=c.shutdown_unconfirmed)
+        # Test-only resolution after proving that actual faults were latched.
+        c.audio._player_unknown = False
+        c._audio_fault = ""
+        release.set()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert observation["faulted"] and not observation["elapsed_notice"]
+    assert not observation["db_closed"] and not observation["peer_returned"]
+    assert observation["record"]["failure"] == "s11_owner_unconfirmed"
+    assert observation["record"]["owner_retained"]
+    assert load_evidence(session, "result.json") == observation["record"]
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert not result["close_wait_observed"] and peers[0].returned
+
+
+@pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])
+def test_close_wait_write_interruption_latches_unknown_and_keeps_owner(qapp, trial, monkeypatch, interruption):
+    session = trial()
+    controllers, peers, attempts = [], [], []
+    entered, release = Event(), Event()
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=.02, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    write = operator.write_once
+    def unavailable(path, record):
+        if path.name == "close-wait.json":
+            attempts.append(1)
+            raise interruption("private diagnostic text")
+        return write(path, record)
+    monkeypatch.setattr(operator, "write_once", unavailable)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        close = peer.close
+        def held():
+            entered.set()
+            release.wait(4)
+            return close()
+        peer.close = held
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if not entered.is_set() or not session.failure:
+            return
+        from pathlib import Path
+        if not (Path(session.plan.root) / "evidence/result.json").exists():
+            return
+        c = controllers[0]
+        observation.update(record=load_evidence(session, "result.json"),
+            db_closed=c.storage.physically_closed, peer_returned=peers[0].returned)
+        release.set()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert attempts == [1]
+    assert not observation["db_closed"] and not observation["peer_returned"]
+    assert observation["record"]["failure"] == "s11_evidence_failed"
+    assert load_evidence(session, "result.json") == observation["record"]
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["closure"]["evidence_failed"] and result["close_wait_observed"]
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert session.counts["shutdown"] == session.counts["generate"] == 1
+
+
+@pytest.mark.parametrize("fault", ["last-close-failure", "audio-observer", "session", "evidence", "deadline"])
+def test_closed_observation_cannot_hide_actual_failure(qapp, trial, monkeypatch, fault):
+    clock = [0.0]
+    session = trial(lambda: clock[0])
+    original = operator.SyntheticController
+    class FaultAtClose(original):
+        def _announce(self, state, message):
+            super()._announce(state, message)
+            if state == "closed":
+                if fault == "last-close-failure":
+                    self.audio.last_close_failure = "audio_worker_close_failed"
+                elif fault == "audio-observer":
+                    self._audio_fault = "synthetic observer failure"
+                elif fault == "session":
+                    session.fail("s11_close_failed")
+                elif fault == "evidence":
+                    session.close_evidence_failed = True
+                else:
+                    clock[0] = 601
+    monkeypatch.setattr(operator, "SyntheticController", FaultAtClose)
+    result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    expected = {"last-close-failure": "s11_owner_unconfirmed", "audio-observer": "s11_owner_unconfirmed",
+        "session": "s11_close_failed", "evidence": "s11_evidence_failed", "deadline": "s11_deadline"}
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["failure"] == expected[fault] and not result["normal_exit"]
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert load_evidence(session, "result.json")["state"] == "UNKNOWN"
+
+
+def test_storage_close_unconfirmed_stays_unknown_after_same_worker_retry(qapp, trial, monkeypatch):
+    from app.normal.storage import NormalStore
+    session = trial()
+    controllers, close_lanes = [], []
+    close = NormalStore.close
+    def unconfirmed_once(store):
+        close_lanes.append(get_ident())
+        return False if len(close_lanes) == 1 else close(store)
+    monkeypatch.setattr(NormalStore, "close", unconfirmed_once)
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if not controllers or not session.failure:
+            return
+        c = controllers[0]
+        if c.state != "closing_unconfirmed":
+            return
+        observation.update(record=load_evidence(session, "result.json"),
+            db_closed=c.storage.physically_closed, audio_closed=c.audio.physically_closed)
+        c.retry()  # Explicit test-only retry on the same StorageWorker.
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    finally:
+        timer.stop()
+    assert len(close_lanes) == 2 and len(set(close_lanes)) == 1
+    assert not observation["db_closed"] and observation["audio_closed"]
+    assert observation["record"]["owner_retained"]
+    assert load_evidence(session, "result.json") == observation["record"]
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["failure"] == "s11_owner_unconfirmed" and result["closure"]["storage_closed"]
+
+
+def test_waiting_return_tick_audio_poll_failure_is_latched_before_gui_resolves_it(qapp, trial, monkeypatch):
+    from pathlib import Path
+    from app.normal.audio import AudioPipeline
+    session = trial()
+    controllers, peers, injected, retained = [], [], [], []
+    entered, release = Event(), Event()
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=.02, **kwargs)
+            self.in_storage_close = False
+            controllers.append(self)
+        def _begin_storage_close(self):
+            self.in_storage_close = True
+            try:
+                return super()._begin_storage_close()
+            finally:
+                self.in_storage_close = False
+        def _audio_call(self, method, *args):
+            result = super()._audio_call(method, *args)
+            if injected and self.in_storage_close and self._audio_fault:
+                retained.append(self.audio_observer_failed)
+            return result
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    poll = AudioPipeline.poll
+    def fail_once_after_return(audio):
+        value = poll(audio)
+        if (release.is_set() and controllers[0].in_storage_close
+                and audio.physically_closed and not injected):
+            injected.append(1)
+            raise RuntimeError("private observer exception")
+        return value
+    monkeypatch.setattr(AudioPipeline, "poll", fail_once_after_return)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        close = peer.close
+        def held():
+            entered.set()
+            release.wait(4)
+            return close()
+        peer.close = held
+        peers.append(peer)
+        return peer
+    wait_seen = []
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if entered.is_set() and (Path(session.plan.root) / "evidence/close-wait.json").exists():
+            wait_seen.append(1)
+            release.set()
+            timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert wait_seen == injected == [1] and retained and all(retained)
+    assert controllers[0].audio_observer_failed and not controllers[0]._audio_fault
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["failure"] == "s11_owner_unconfirmed" and result["close_wait_observed"]
+    assert load_evidence(session, "result.json")["state"] == "UNKNOWN"
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert peers[0].returned and session.counts["shutdown"] == session.counts["generate"] == 1
+
+
+def test_storage_close_exception_cannot_be_hidden_by_same_poll_retry(qapp, trial, monkeypatch):
+    from pathlib import Path
+    from app.normal.storage import NormalStore
+    session = trial()
+    controllers, close_lanes, states = [], [], []
+    entered, release = Event(), Event()
+    close = NormalStore.close
+    def interrupted_once(store):
+        close_lanes.append(get_ident())
+        if len(close_lanes) == 1:
+            raise RuntimeError("private storage close exception")
+        return close(store)
+    monkeypatch.setattr(NormalStore, "close", interrupted_once)
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=.02, **kwargs)
+            controllers.append(self)
+        def _announce(self, state, message):
+            states.append(state)
+            super()._announce(state, message)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        close_peer = peer.close
+        def held():
+            entered.set()
+            release.wait(4)
+            return close_peer()
+        peer.close = held
+        return peer
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if entered.is_set() and (Path(session.plan.root) / "evidence/close-wait.json").exists():
+            release.set()
+            timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert len(close_lanes) == 2 and len(set(close_lanes)) == 1
+    assert "failed" in states and states[-1] == "closed"
+    assert controllers[0].owner_failure_observed
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["failure"] == "s11_owner_unconfirmed" and result["close_wait_observed"]
+    assert load_evidence(session, "result.json")["state"] == "UNKNOWN"
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+
+
+@pytest.mark.parametrize("interruption", [None, OSError, KeyboardInterrupt, SystemExit])
+def test_native_timeout_latches_unknown_during_held_abort_even_if_observation_write_fails(
+        qapp, trial, monkeypatch, interruption):
+    from pathlib import Path
+    from app.normal.native_peer import ModelledBackend
+    import app.s11.transport as transport
+    session = trial(shutdown_timeout=.04)
+    controllers, peers, close_lanes, write_attempts = [], [], [], []
+    stop_entered, release = Event(), Event()
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=.01, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    class HeldAbort(ModelledBackend):
+        def _reply(self, frame):
+            value = super()._reply(frame)
+            if frame["type"] == "shutdown":
+                self._exit_pending = False
+            return value
+        def stop(self):
+            stop_entered.set()
+            if release.is_set():
+                return super().stop()
+    write = transport.write_once
+    def unavailable(path, record):
+        if path.name == "native-close-abort_wait.json":
+            write_attempts.append(record)
+            if interruption is not None:
+                raise interruption("private timeout observation")
+        return write(path, record)
+    monkeypatch.setattr(transport, "write_once", unavailable)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        peer.inner._factory = HeldAbort
+        close = peer.close
+        def observed():
+            close_lanes.append(get_ident())
+            return close()
+        peer.close = observed
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        evidence = Path(session.plan.root) / "evidence"
+        if not stop_entered.is_set() or not (evidence / "result.json").exists():
+            return
+        c = controllers[0]
+        if not observation:
+            observation.update(at=monotonic(), record=load_evidence(session, "result.json"),
+                peer_returned=peers[0].returned, db_closed=c.storage.physically_closed)
+        if monotonic() - observation["at"] < .05:
+            return
+        observation.update(still_retained=not peers[0].returned and not c.storage.physically_closed,
+            record_unchanged=load_evidence(session, "result.json") == observation["record"])
+        release.set()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert len(write_attempts) == 1
+    assert write_attempts[0]["failure"] == "audio_worker_timeout" and not write_attempts[0]["returned"]
+    assert not observation["peer_returned"] and not observation["db_closed"]
+    assert observation["still_retained"] and observation["record_unchanged"]
+    assert observation["record"]["state"] == "UNKNOWN"
+    assert observation["record"]["failure"] == "s11_close_failed"
+    assert observation["record"]["owner_retained"] and not observation["record"]["deadline_exceeded"]
+    assert load_evidence(session, "result.json") == observation["record"]
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert result["closure"]["evidence_failed"] is (interruption is not None)
+    assert len(close_lanes) == 2 and len(set(close_lanes)) == 1
+    assert session.counts["shutdown"] == session.counts["generate"] == 1
 
 
 def test_safe_sink_refuses_invalid_wav_without_creating_hardware(tmp_path):

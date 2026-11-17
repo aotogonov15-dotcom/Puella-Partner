@@ -22,6 +22,8 @@
 
 [S10 Irodori接続](s10-irodori-offline.md)はimmutable launch/voice spec、遅延bootstrap、単一creatorのNativePeer/Win32BackendをS8/S9へ接続する。下位Job/process/pipe/releaseを選択再利用し、実launch/entryはCLOSEDのまま、同assemblyを依存注入と模擬Nativeで検証する。8MiBの有限WAV容量と既存clip枠を使用し、実モデル/GPU/Native帰還の検証・旧READY保留の解除は含まない。
 
+[S27 終了判定と再生計画](s27-closure-verdict-and-playback-plan.md)は、新規S11試験の正常close中の時間通知を非最終WAITINGへ分離する。保存・資源・証拠の実故障や期限はUNKNOWNとし、過去のUNKNOWNを変更しない。Nativeの待機budgetと全ownerのphysical closure条件は維持する。限定GUI実再生は計画段階で、通常RealTTSのCLOSEDを開放しない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

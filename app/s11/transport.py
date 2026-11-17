@@ -90,6 +90,10 @@ class RestrictedPeer:
 
 def _close_observer(session):
     def observe(record):
+        if record["phase"] == "abort_wait" and record["failure"] is not None:
+            # The Native budget/fault is already known on its creator. Latch
+            # before I/O while exact physical return still retains the owner.
+            session.fail("s11_close_failed")
         try:
             write_once(Path(session.plan.root) / "evidence" /
                 ("native-close-" + record["phase"] + ".json"),

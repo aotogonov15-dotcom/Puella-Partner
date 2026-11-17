@@ -22,6 +22,10 @@ from app.services.trial_wav import inspect_wave
 from .gate import safe_path, write_once
 
 
+_OWNER_FAILURE_STATES = frozenset(("failed", "pending", "conversation_pending", "unsaved",
+    "cleanup_unconfirmed", "closing_unconfirmed", "conversation_closing_unconfirmed"))
+
+
 class SyntheticCatalog:
     """実Characterファイルや既定catalogを読まない固定の合成profile。"""
     def __init__(self, plan):
@@ -61,7 +65,24 @@ class SyntheticController(NormalController):
         self.plan = plan
         self.generation_count = 0
         self.send_count = 0
+        self.audio_observer_failed = False
+        self.owner_failure_observed = False
         super().__init__(target, mode="fake", catalog=SyntheticCatalog(plan), **kwargs)
+
+    def _announce(self, state, message):
+        self.owner_failure_observed |= state in _OWNER_FAILURE_STATES
+        super()._announce(state, message)
+
+    def _audio_call(self, method, *args):
+        result = super()._audio_call(method, *args)
+        # The normal GUI may resolve its current fault at physical close in
+        # this same call stack. A trial must retain that observed failure.
+        self.audio_observer_failed |= bool(self._audio_fault)
+        return result
+
+    @property
+    def audio_cleanup_faulted(self):
+        return self.audio_observer_failed or super().audio_cleanup_faulted
 
     def send(self, text):
         if text != self.plan.user or self.send_count:
@@ -153,6 +174,7 @@ class _Operator:
         self.closure = None
         self.evidence_failed = False
         self.close_failure_recorded = self.close_recheck_used = False
+        self.close_wait_observed = self.saved_before_close = False
         self.timer = QTimer()
         self.timer.setInterval(10)
         self.timer.timeout.connect(self.poll)
@@ -165,6 +187,7 @@ class _Operator:
             counts=dict(self.session.counts), synthetic_generation_count=c.generation_count,
             accepted_turns=c.send_count, sink_receipts=len(self.sink.receipts),
             wav_metadata=list(self.sink.receipts), real_playback=0,
+            close_wait_observed=self.close_wait_observed,
             normal_exit=state == "PASS", owner_retained=c.state != "closed")
 
     def write_result(self):
@@ -217,6 +240,7 @@ class _Operator:
             controller_closed=True, storage_closed=c.storage.physically_closed,
             audio_closed=c.audio.physically_closed, counts=dict(self.session.counts),
             state=self.record["state"], failure=self.session.failure,
+            close_wait_observed=self.close_wait_observed,
             evidence_failed=self.evidence_failed, deadline_exceeded=self.session.expired)
         try:
             write_once(Path(self.plan.root) / "evidence" / "closure.json", self.closure)
@@ -247,12 +271,16 @@ class _Operator:
     def write_close_observation(self, phase, failure):
         c = self.controller
         try:
-            write_once(Path(self.plan.root) / "evidence" / (phase + ".json"),
-                dict(schema="puella-s11-audio-close-v1", plan=self.plan.fingerprint,
+            record = dict(schema="puella-s11-audio-close-v1", plan=self.plan.fingerprint,
                     phase=phase, failure=failure, controller_state=c.state,
                     storage_closed=c.storage.physically_closed,
                     audio_closed=c.audio.physically_closed,
-                    cleanup_recheck_used=self.close_recheck_used))
+                    cleanup_recheck_used=self.close_recheck_used)
+            if phase == "close-wait":
+                record.update(schema="puella-s11-close-wait-v1", observation="WAITING", final_verdict=False,
+                    shutdown_unconfirmed=c.shutdown_unconfirmed,
+                    audio_cleanup_unconfirmed=c.audio_cleanup_unconfirmed)
+            write_once(Path(self.plan.root) / "evidence" / (phase + ".json"), record)
         except BaseException:
             # A diagnostic interruption must not consume the sole recheck
             # without queueing cleanup on the existing audio owner.
@@ -264,17 +292,29 @@ class _Operator:
         if c is None:
             return
         try:
-            if c.state == "closed":
-                self.finished()
-                return
+            if getattr(self.session, "close_evidence_failed", False):
+                self.evidence_failed = True
+                self.session.fail("s11_evidence_failed")
             if self.session.expired:
                 self.fail("s11_deadline")
             elif self.session.failure:
                 self.fail(self.session.failure)
-            elif (c.state in ("failed", "pending", "conversation_pending", "unsaved", "cleanup_unconfirmed",
-                              "closing_unconfirmed")
-                    or c.shutdown_unconfirmed or c.audio_cleanup_unconfirmed):
+            elif (c.owner_failure_observed or c.state in _OWNER_FAILURE_STATES
+                    or c.audio_cleanup_faulted or c.audio.last_close_failure is not None):
                 self.fail("s11_owner_unconfirmed")
+            if c.state == "closed":
+                self.finished()
+                return
+            if c.shutdown_unconfirmed or c.audio_cleanup_unconfirmed:
+                if (self.phase == "closing" and self.saved_before_close and c.closing
+                        and c.state in ("audio_closing", "closing") and self.session.failure is None):
+                    # The normal two-second UI notification is not a Native
+                    # deadline or a final verdict. Keep the same owners waiting.
+                    if not self.close_wait_observed:
+                        self.close_wait_observed = True
+                        self.write_close_observation("close-wait", None)
+                else:
+                    self.fail("s11_owner_unconfirmed")
             if c.closing:
                 self.recheck_audio_close()
                 return

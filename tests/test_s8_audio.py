@@ -403,10 +403,39 @@ def test_worker_close_failure_is_unknown_and_retry_owns_same_worker(audio):
     p.begin_close()
     wait(p, lambda: p.cleanup_unconfirmed)
     assert not p.physically_closed and p.can_retry_cleanup
+    assert p.cleanup_faulted
     assert p._worker is worker and not p.enable("a")
     synth.close_fail = False
     p.retry_cleanup()
     wait(p, lambda: p.physically_closed)
+    assert not p.cleanup_faulted
+
+
+def test_elapsed_cleanup_notification_is_separate_from_fault(audio):
+    p, synth, player = start(audio)
+    synth.close_release.clear()
+    p.begin_close()
+    p._wait_started = monotonic() - 3
+    assert p.cleanup_unconfirmed and not p.cleanup_faulted
+    assert not p.physically_closed and not p.can_retry_cleanup
+    synth.close_release.set()
+    wait(p, lambda: p.physically_closed)
+    assert not p.cleanup_unconfirmed and not p.cleanup_faulted
+
+
+def test_player_observation_exception_is_faulted_on_first_read(audio):
+    p, synth, player = start(audio)
+    class Interrupted(Player):
+        @property
+        def cleanup_unconfirmed(self):
+            raise OSError("private player observation")
+    player.__class__ = Interrupted
+    try:
+        assert not p._player_unknown
+        assert p.cleanup_faulted and p._player_unknown
+    finally:
+        player.__class__ = Player
+    p.retry_cleanup()
 
 
 def test_player_release_failure_does_not_claim_closed_or_allow_next_audio(audio):

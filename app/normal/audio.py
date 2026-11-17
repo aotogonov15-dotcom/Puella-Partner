@@ -402,9 +402,14 @@ class AudioPipeline:
         return self._message + suffix
 
     @property
+    def cleanup_faulted(self):
+        # Read the player first so a failed observation is included immediately.
+        player_unconfirmed = self._player_flag("cleanup_unconfirmed")
+        return bool(self._worker_cleanup or self._player_unknown or player_unconfirmed)
+
+    @property
     def cleanup_unconfirmed(self):
-        return bool(self._worker_cleanup or self._player_unknown or
-                    self._player_flag("cleanup_unconfirmed") or
+        return bool(self.cleanup_faulted or
                     (self._wait_started is not None and monotonic() - self._wait_started >= 2
                      and (self._job or self._worker_closing or self._playing
                           or self._cancelled_preparation_pending())))

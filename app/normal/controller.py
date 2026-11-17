@@ -132,6 +132,10 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         return bool(self._audio_fault or (self.audio is not None and self.audio.cleanup_unconfirmed))
 
     @property
+    def audio_cleanup_faulted(self):
+        return bool(self._audio_fault or (self.audio is not None and self.audio.cleanup_faulted))
+
+    @property
     def can_retry_audio_cleanup(self):
         return bool(self.audio is not None and (self.audio.can_retry_cleanup or
             (self._audio_fault and self.audio.physically_closed)))
