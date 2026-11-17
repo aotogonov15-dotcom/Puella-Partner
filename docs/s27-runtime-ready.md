@@ -40,7 +40,7 @@ builderはlive入口を呼ばず、既存S11の形式・size上限・個別hash�
 
 | 成果 | 内容 |
 | --- | --- |
-| `frozen-runtime.json` | 専用venv・FFmpeg・3固定source・base Python・親アプリvenv・worktree appの完全file-set/bytes/SHA256。OS/driverはこのinventory外の信頼範囲 |
+| `frozen-runtime.json` | v2。専用venv・FFmpeg・3固定source・base Python・親アプリvenv・worktree appの完全file-set/bytes/SHA256/link数。OS/driverはこのinventory外の信頼範囲 |
 | `trial-plan.json` | 外側`puella-s11-trial-v1`／内側launch v3。10資産、主要code/DLL、manifest/operator、CPU04/CUDA02の結果とconfig、probe codeをpin |
 | `approval-unapproved.json` | 具体的SHA/hashを持つが、5個の承認decisionはすべてFalse。生成日の雛形であり本人承認ではない |
 | `operator_candidate.py` | 外部から渡す既存ApprovedTrialを検証→個別pin→完全inventory→承認再検証→既存S11/S24 operator。CLI起動だけでは実試験を開始しない |
@@ -50,6 +50,14 @@ CPU04/CUDA02はmode/PASS/モデル0/全帰還に加え、probe・configの実フ
 pin数256件・plan/proof各65,536 bytesの既存上限を維持する。
 実行時も`-B`、`-O/-OO`なしを使い、親は既存のアプリvenv、子は専用TTS venvとする。
 実trial root `outputs/s27-real-tts-20261117-once` は準備では作成しない。
+
+最初のbuilderは追加inventoryの一律singlelink条件で停止し、計画・manifest・実trialを作成しなかった。
+既存の保護対象main `.venv` 内に6,158件の複数hardlink（6,132件が3、26件が2）を実測したためである。
+代表`py.py`はuv cache・過去の復元環境・main `.venv`の3パスを共有していた。全件の由来を推定で断定しない。
+原記録はPの`trial-builder-01-multiple-links.json`。原本の変更・リンク解除・環境複製は行わない。
+追加inventoryはこの固定main `.venv`だけ既存link数を記録し、実行前に同じ数・regular file・安全なpath・bytes/hashを照合する。
+他rootと全direct FilePinのsinglelink契約は維持する。共有aliasからの変更余地があり、照合は検査時点の一致であって実行中の不変性保証ではない。
+独立レビューで承認前候補の局所修正と確認し、このv2 manifest/operatorを新plan hashへ固定する。
 
 限定試験は既存S11/S24に沿い、1 worker・preload1・base/no_ref claim1・生成1・shutdownとする。
 固定合成キャラクターとS11既定短文、16 steps／seed1234／候補1、参照音声・LoRA・captionなし。
