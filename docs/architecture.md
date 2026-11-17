@@ -34,6 +34,8 @@
 
 [S27 再生なしshutdown診断結果](s27-shutdown-diagnostic-result.md)では、承認された単回生成後もACK後10秒でUNKNOWNとなり、既存Job停止後の全物理回収を確認した。遅延を全context復元後の区間へ絞ったが、具体的な最終化処理の原因は未確定。実行後の観測補強はオフライン検証と区別し、過去の判定・期限・終了保証を維持する。
 
+[S27 追加観測の単回診断結果](s27-shutdown-diagnostic2-result.md)では、assembly正常帰還を通過し、ACK後の最後の成功pumpから期限超過まで5.125秒の区間を確認した。今回も正式UNKNOWN、既存Job停止後の物理回収は完了。具体的原因とこの区間のpoll状況は未確定で、timeoutや安全契約は変更していない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
