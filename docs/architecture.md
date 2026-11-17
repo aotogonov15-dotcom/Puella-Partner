@@ -26,6 +26,8 @@
 
 [S27 限定GUI接続](s27-gui-playback-preparation.md)は、通常画面と単一の会話・保存・音声担当を再利用し、固定MAIN・短文1件を無音Fakeで検証する。GUI再生用の明示計画を従来S11の再生なし計画と分け、出力device・音量・最大1再生を固定する。実行承認と実モデル・実再生の検証は別であり、通常入口と旧source/issuerのCLOSEDは維持する。
 
+[S27 AW920H BT計画補遺](s27-aw920h-playback-plan.md)は、今回の実再生先をMi MonitorからAW920H BTへ変更する。出力IDと計画の結合を更新し、その他の回数・音量・保存・終了条件を維持する。旧計画と証拠を保持し、更新後の本人確認まで実行を保留する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
