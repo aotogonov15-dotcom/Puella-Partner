@@ -242,7 +242,7 @@ def test_child_close_observation_contains_only_fixed_phase_and_timing(plan):
     import json
     s = session(plan, clock=lambda: 12.5)
     observer = _child_close_observer(s)
-    for phase in ("worker_returned", "dependencies_released", "runtime_released"):
+    for phase in ("worker_returned", "dependencies_released", "runtime_released", "entry_returned"):
         observer(phase)
         record = json.loads((Path(plan.root) / "evidence" /
             ("child-close-" + phase + ".json")).read_text(encoding="utf-8"))
@@ -258,6 +258,7 @@ def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch)
     from app.s11 import entry
     s = session(plan)
     expected_bindings = object()
+    outcome = object()
     monkeypatch.setattr(entry, "child_session", lambda stream: s)
     def make_bindings(streams, child):
         assert child is s
@@ -267,10 +268,51 @@ def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch)
         assert launch is plan.launch and bindings is expected_bindings
         for phase in ("worker_returned", "dependencies_released", "runtime_released"):
             close_observer(phase)
+        return outcome
     monkeypatch.setattr(entry, "assemble_entry", assemble)
-    entry.main()
-    assert len(list((Path(plan.root) / "evidence").glob("child-close-*.json"))) == 3
+    assert entry.main() is outcome
+    assert len(list((Path(plan.root) / "evidence").glob("child-close-*.json"))) == 4
     assert not s.closed and s.failure is None
+
+
+def test_child_assembly_exception_keeps_identity_without_entry_return_marker(plan, monkeypatch):
+    from app.s11 import entry
+    s = session(plan)
+    original = ValueError("synthetic assembly failure")
+    monkeypatch.setattr(entry, "child_session", lambda stream: s)
+    monkeypatch.setattr(entry, "TrialBindings", lambda streams, child: object())
+    def assemble(*args, close_observer, **kwargs):
+        close_observer("runtime_released")
+        raise original
+    monkeypatch.setattr(entry, "assemble_entry", assemble)
+    with pytest.raises(ValueError) as caught:
+        entry.main()
+    assert caught.value is original
+    assert not (Path(plan.root) / "evidence/child-close-entry_returned.json").exists()
+
+
+@pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])
+def test_child_entry_return_observation_failure_surfaces_fixed_error_only(plan, monkeypatch, interruption):
+    import traceback
+    from app.s11 import entry
+    s = session(plan)
+    monkeypatch.setattr(entry, "child_session", lambda stream: s)
+    monkeypatch.setattr(entry, "TrialBindings", lambda streams, child: object())
+    def assemble(*args, close_observer, **kwargs):
+        for phase in ("worker_returned", "dependencies_released", "runtime_released"):
+            close_observer(phase)
+    monkeypatch.setattr(entry, "assemble_entry", assemble)
+    original_write = entry.write_once
+    def unavailable(path, record):
+        if path.name == "child-close-entry_returned.json":
+            raise interruption("private observation detail")
+        original_write(path, record)
+    monkeypatch.setattr(entry, "write_once", unavailable)
+    with pytest.raises(RuntimeError, match="^irodori_close_evidence_failed$") as caught:
+        entry.main()
+    assert "private observation detail" not in "".join(traceback.format_exception(caught.value))
+    assert len(list((Path(plan.root) / "evidence").glob("child-close-*.json"))) == 3
+    assert not s.closed
 
 
 @pytest.mark.parametrize("issue", ["count", "uuid", "name", "capability", "bf16"])

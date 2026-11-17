@@ -455,6 +455,46 @@ def test_close_progress_observation_does_not_query_or_claim_physical_return(tmp_
     assert peer.returned
 
 
+def test_last_debug_event_time_is_cached_only_after_successful_pump(tmp_path, monkeypatch):
+    from app.normal import native_peer
+    clock = [10.0]
+    monkeypatch.setattr(native_peer, 'monotonic', lambda: clock[0])
+    model = PrimitiveModel()
+    backend = model.backend(spec(tmp_path))
+    backend.start()
+    original_pump = backend.job.pump
+    ready = [False]
+    backend.job.pump = lambda timeout: ready[0]
+    observations = []
+    peer = NativePeer(backend.spec, close_observer=observations.append)
+    peer._backend = backend
+    backend.poll()
+    peer._observe_close('started')
+    assert observations[-1]['native']['debug_events_pumped'] == 0
+    assert observations[-1]['native']['last_debug_event_pumped_at'] is None
+    clock[0], ready[0] = 20.0, True
+    backend.poll()
+    clock[0], ready[0] = 30.0, False
+    backend.poll()
+    before = list(model.log)
+    peer._observe_close('return_wait')
+    assert model.log == before and not peer.returned
+    assert observations[-1]['observed_at'] == 30.0
+    assert observations[-1]['native']['debug_events_pumped'] == 1
+    assert observations[-1]['native']['last_debug_event_pumped_at'] == 20.0
+    def failed_pump(timeout):
+        raise RuntimeError('synthetic continuation failure')
+    backend.job.pump = failed_pump
+    with pytest.raises(RuntimeError):
+        backend.poll()
+    peer._observe_close('abort_wait')
+    assert observations[-1]['native']['last_debug_event_pumped_at'] == 20.0
+    assert observations[-1]['native']['debug_events_pumped'] == 1
+    backend.job.pump = original_pump
+    model.complete(backend)
+    assert peer.returned
+
+
 @pytest.mark.parametrize('resumed', [0, 2, 0xffffffff])
 def test_unexpected_resume_keeps_same_exact_root_for_cleanup(tmp_path, resumed):
     model = PrimitiveModel(); model.control['resume'] = resumed

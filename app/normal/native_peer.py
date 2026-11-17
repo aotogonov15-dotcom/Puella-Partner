@@ -75,6 +75,7 @@ class Win32Backend:
         self._attempted = self._started = self._stopping = self._cleaned = False
         self._tree_returned = self._direct_returned = False
         self._debug_events_pumped = 0
+        self._last_debug_event_pumped_at = None
         self._evidence = None
         self._input = b""
         self._cancelled = set()
@@ -256,6 +257,7 @@ class Win32Backend:
         if self.job is not None and getattr(self.job, "handle", None) and not self._tree_returned:
             if self.job.pump(0):
                 self._debug_events_pumped += 1
+                self._last_debug_event_pumped_at = monotonic()
         events = []
         # Independent streams must still progress after one stream fails.
         failure = None
@@ -341,6 +343,7 @@ class NativePeer:
                 record["native"] = dict(direct_returned=backend._direct_returned,
                     tree_returned=backend._tree_returned,
                     debug_events_pumped=backend._debug_events_pumped,
+                    last_debug_event_pumped_at=backend._last_debug_event_pumped_at,
                     last_job_accounting=None if accounting is None else dict(
                         zip(("total", "active", "terminated"), accounting)),
                     observed_members=[dict(pid=member.pid, identity_known=member.identity_known,

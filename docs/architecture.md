@@ -32,6 +32,8 @@
 
 [S27 shutdown帰還遅延調査](s27-shutdown-return-investigation.md)は、ACK後のworker帰還・scope復元とNative回収の観測不足を補う。固定marker、単調時刻、既存debug eventとprocess記録のsnapshotは診断専用で、exact physical returnを代替しない。実runtimeの10秒超過原因は未確定で、timeout・停止・所有権・保存・UNKNOWNの契約は維持する。
 
+[S27 再生なしshutdown診断結果](s27-shutdown-diagnostic-result.md)では、承認された単回生成後もACK後10秒でUNKNOWNとなり、既存Job停止後の全物理回収を確認した。遅延を全context復元後の区間へ絞ったが、具体的な最終化処理の原因は未確定。実行後の観測補強はオフライン検証と区別し、過去の判定・期限・終了保証を維持する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

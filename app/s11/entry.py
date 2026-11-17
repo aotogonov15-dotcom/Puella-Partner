@@ -144,8 +144,15 @@ def _child_close_observer(session):
 def main():
     session = child_session(sys.stdin.buffer)
     bindings = TrialBindings((sys.stdin, sys.stdout, sys.stderr), session)
-    return assemble_entry(session.plan.launch, bindings=bindings,
-                          close_observer=_child_close_observer(session))
+    observer = _child_close_observer(session)
+    result = assemble_entry(session.plan.launch, bindings=bindings, close_observer=observer)
+    try:
+        # Assembly and its final observer have returned; this marker's own I/O
+        # and the caller/interpreter/OS return are still separate obligations.
+        observer("entry_returned")
+    except BaseException:
+        raise RuntimeError("irodori_close_evidence_failed") from None
+    return result
 
 
 if __name__ == "__main__":
