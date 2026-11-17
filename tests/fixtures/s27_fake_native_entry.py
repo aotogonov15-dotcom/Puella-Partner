@@ -1,12 +1,20 @@
 """S27固定stdlib子。モデルentryを経由せず、bootstrap一行だけを消費する。"""
 from pathlib import Path
+import atexit
+import json
 import runpy
 import sys
 from threading import Event, Thread
 
 
 BOOTSTRAP = b'{"schema":"puella-s27-fixed-fake-v1"}\n'
-FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"}
+FINALIZATION_FAULTS = {"shutdown_non_daemon_wait", "shutdown_atexit_wait"}
+FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"} | FINALIZATION_FAULTS
+
+
+def record_phase(phase):
+    with Path("synthetic-finalization.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(dict(phase=phase)) + "\n")
 
 
 def main():
@@ -30,6 +38,8 @@ def main():
     stop = Event()
     threads = []
     fault = sys.argv[1]
+    if fault in FINALIZATION_FAULTS:
+        fault = "none"
     try:
         if fault == "shutdown_thread_burst":
             for _ in range(256):
@@ -43,7 +53,24 @@ def main():
         stop.set()
         for thread in threads:
             thread.join()
+    if sys.argv[1] == "shutdown_non_daemon_wait":
+        ready = Event()
+        def held_thread():
+            record_phase("thread_waiting")
+            ready.set()
+            Event().wait()
+        Thread(target=held_thread, daemon=False).start()
+        ready.wait()
+    elif sys.argv[1] == "shutdown_atexit_wait":
+        def held_atexit():
+            record_phase("atexit_waiting")
+            Event().wait()
+        atexit.register(held_atexit)
 
 
 if __name__ == "__main__":
     main()
+    if sys.argv[1] in FINALIZATION_FAULTS:
+        # This is after the actual main frame returned. The existing Native
+        # owner's bounded shutdown will stop and exactly collect this child.
+        record_phase("main_returned")

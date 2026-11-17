@@ -35,7 +35,8 @@ class FixedFakeSpec:
     model_id: str = "synthetic-a"
 
     def __post_init__(self):
-        if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"}:
+        if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst",
+                              "shutdown_non_daemon_wait", "shutdown_atexit_wait"}:
             raise ValueError("s27_fixed_fault_refused")
         if self.model_id != "synthetic-a":
             raise ValueError("s27_fixed_model_refused")
@@ -256,6 +257,43 @@ def test_shutdown_ack_does_not_hide_abnormal_exit(tmp_path, fixed_native):
     assert backends[0].exit_code == 9 and not backends[0].normal_exit
     assert_physical_return(backends[0])
     synth.close()
+    assert peer.historical_close_failure
+
+
+@pytest.mark.parametrize("fault,phases", [
+    ("shutdown_non_daemon_wait", ["thread_waiting", "main_returned"]),
+    ("shutdown_atexit_wait", ["main_returned", "atexit_waiting"]),
+])
+def test_main_return_does_not_replace_interpreter_and_exact_native_return(tmp_path, fixed_native, fault, phases):
+    spec = FixedFakeSpec(tmp_path / "native", fault=fault,
+        timeouts=TtsTimeouts(start=10, preload=10, prepare=5, generate=5, shutdown=.5))
+    synth, peer, backends = synth_for(spec, fixed_native)
+    observations, requests = [], []
+    peer._close_observer = observations.append
+    original_request = peer.request
+    def requested(frame, cancel_event=None):
+        requests.append(frame["type"])
+        return original_request(frame, cancel_event)
+    peer.request = requested
+    synth.prepare("synthetic-character")
+    backend = backends[0]
+    owned = backend.job, backend.process, tuple(backend.pipes.values())
+    with pytest.raises(TtsWorkerError, match="^audio_worker_timeout$"):
+        synth.close()
+    assert peer._backend is backend and len(backends) == 1
+    assert owned == (backend.job, backend.process, tuple(backend.pipes.values()))
+    assert peer.returned and peer.historical_close_failure and synth.historical_close_failure
+    assert backend.exit_code == 124 and not backend.normal_exit
+    assert [record["phase"] for record in observations] == [
+        "started", "shutdown_ack", "return_wait", "abort_wait", "returned"]
+    assert not observations[-2]["returned"] and observations[-2]["failure"] == "audio_worker_timeout"
+    trace = spec.root / "synthetic-finalization.jsonl"
+    assert [json.loads(line)["phase"] for line in trace.read_text(encoding="utf-8").splitlines()] == phases
+    assert_physical_return(backend)
+    before = list(requests), list(observations), backend._debug_events_pumped
+    synth.close()
+    assert requests.count("shutdown") == 1
+    assert before == (requests, observations, backend._debug_events_pumped)
     assert peer.historical_close_failure
 
 

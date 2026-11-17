@@ -749,6 +749,89 @@ def test_operation_deadline_uses_clock_without_promoting_late_completion(tmp_pat
     synth.close()
 
 
+@pytest.mark.parametrize('return_after_ack', [.999, 1.0, 1.001])
+def test_shutdown_return_poll_cannot_promote_late_physical_return(tmp_path, monkeypatch, return_after_ack):
+    import app.normal.native_peer as native
+    value = spec(tmp_path, timeout=1)
+    clock, observations, shutdowns = [10.0], [], []
+    monkeypatch.setattr(native, 'monotonic', lambda: clock[0])
+    # A post-return sleep must not turn an already timely receipt into timeout.
+    def sleep(_):
+        if peer.returned:
+            clock[0] += 2
+    monkeypatch.setattr(native, 'sleep', sleep)
+    class DelayedReturn(ModelledBackend):
+        ack_sent = False
+        def _reply(self, frame):
+            reply = super()._reply(frame)
+            if frame['type'] == 'shutdown':
+                shutdowns.append(frame['id'])
+                self.ack_sent = True
+                self._exit_pending = False
+            return reply
+        def poll(self):
+            if self.ack_sent and not self.returned:
+                self._exit_pending = True
+                clock[0] += return_after_ack
+            return super().poll()
+    peer = NativePeer(value, backend_factory=DelayedReturn, close_observer=observations.append)
+    synth = WorkerSynthesizer(peer_factory=lambda _: peer, model_id=value.model_id,
+                              output_dir=value.output_root)
+    synth.prepare('c')
+    backend = peer._backend
+    if return_after_ack >= 1:
+        with pytest.raises(TtsWorkerError, match='^audio_worker_timeout$'):
+            synth.close()
+    else:
+        synth.close()
+    assert peer.returned and backend.normal_exit
+    assert backend.stdout_eof and backend.stderr_eof and backend.writer_complete
+    assert peer.historical_close_failure is (return_after_ack >= 1)
+    assert synth.historical_close_failure is (return_after_ack >= 1)
+    assert [row['phase'] for row in observations] == [
+        'started', 'shutdown_ack', 'return_wait', 'returned']
+    assert observations[-1]['failure'] == ('audio_worker_timeout' if return_after_ack >= 1 else None)
+    assert 'stop' not in backend.events  # Late observation needs no stop of an already returned tree.
+    before = list(backend.events)
+    synth.close()
+    assert peer._backend is backend and len(shutdowns) == 1 and backend.events == before
+    assert peer.historical_close_failure is (return_after_ack >= 1)
+
+
+@pytest.mark.parametrize('bootstrap_duration', [.999, 1.0, 1.001])
+def test_bootstrap_completion_cannot_reset_an_expired_start_budget(tmp_path, monkeypatch, bootstrap_duration):
+    import app.normal.native_peer as native
+    value = spec(tmp_path, timeout=1)
+    clock, requests = [10.0], []
+    monkeypatch.setattr(native, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(native, 'sleep', lambda _: None)
+    class DelayedBootstrap(ModelledBackend):
+        def poll(self):
+            was_bootstrapped = self._bootstrap
+            result = super().poll()
+            if self._bootstrap and not was_bootstrapped:
+                clock[0] += bootstrap_duration
+            return result
+        def _reply(self, frame):
+            requests.append(frame['type'])
+            return super()._reply(frame)
+    peer = NativePeer(value, backend_factory=DelayedBootstrap)
+    synth = WorkerSynthesizer(peer_factory=lambda _: peer, model_id=value.model_id,
+                              output_dir=value.output_root)
+    if bootstrap_duration >= 1:
+        with pytest.raises(TtsWorkerError, match='^audio_worker_timeout$'):
+            synth.prepare('c')
+        assert not requests and peer.returned and not synth.ready
+        assert peer._backend.events.count('stop') == 1
+    else:
+        synth.prepare('c')
+        assert synth.ready and requests == ['preload', 'claim_character']
+    backend = peer._backend
+    synth.close()
+    assert peer._backend is backend and peer.returned
+    assert requests == ([] if bootstrap_duration >= 1 else ['preload', 'claim_character', 'shutdown'])
+
+
 def test_spontaneous_exit_and_eof_without_shutdown_ack_is_close_failure(tmp_path):
     value = spec(tmp_path)
     synth, peers = model_synth(value)

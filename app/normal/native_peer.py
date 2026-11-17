@@ -420,6 +420,7 @@ class NativePeer:
         self._backend.start()
         self._check(deadline, cancel_event)
         self._send(self.spec.bootstrap_frame, deadline, cancel_event)
+        self._check(deadline, cancel_event)
         if self._lines or self._pending:
             raise TtsWorkerError("audio_protocol_error")
 
@@ -520,7 +521,11 @@ class NativePeer:
                 while not backend.returned:
                     self._check(deadline, None)
                     self._poll()
-                    sleep(.001)
+                    # A poll may finish exact cleanup only after the deadline.
+                    # Retain that failure even though no further stop is needed.
+                    self._check(deadline, None)
+                    if not backend.returned:
+                        sleep(.001)
                 if (backend.exit_code != 0 or not backend.normal_exit
                         or not backend.stdout_eof or not backend.stderr_eof
                         or not backend.writer_complete or self._lines or self._pending):
