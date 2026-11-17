@@ -308,7 +308,7 @@ class TrialSession:
         self.counts["start"] = 1
         if self.live:
             from uuid import uuid4
-            self.proof = dict(schema="puella-s11-proof-v1", plan=self.plan.record(),
+            self.proof = dict(schema=getattr(self.plan, "proof_schema", "puella-s11-proof-v1"), plan=self.plan.record(),
                 approval=approval.record(), deadline=self.deadline, nonce=uuid4().hex)
             write_once(root / "evidence" / "authority.json", self.proof)
 

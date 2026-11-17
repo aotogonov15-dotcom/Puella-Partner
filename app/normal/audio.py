@@ -213,8 +213,9 @@ class _Clip:
 
 class _QtPlayer:
     """Lazy AudioPlayer adapter. Qt objects never belong to the Python worker."""
-    def __init__(self, *, parent=None):
+    def __init__(self, *, parent=None, output_factory=None):
         self.parent = parent
+        self.output_factory = output_factory
         self.player = None
         self.events = deque()
         self._shutdown = False
@@ -231,7 +232,7 @@ class _QtPlayer:
         parent = self.parent or QCoreApplication.instance()
         if parent is None:
             raise RuntimeError("audio_gui_required")
-        output = QAudioOutput()
+        output = self.output_factory() if self.output_factory is not None else QAudioOutput()
         output.setVolume(0.05)
         self.player = AudioPlayer(audio_output=output, parent=parent)
         output.setParent(self.player)

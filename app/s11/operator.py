@@ -163,6 +163,8 @@ class SafeSink:
 
 
 class _Operator:
+    result_schema = "puella-s11-result-v1"
+    closure_schema = "puella-s11-closure-v1"
     def __init__(self, session, peer_factory):
         self.session, self.plan = session, session.plan
         self.peer_factory = peer_factory
@@ -181,7 +183,7 @@ class _Operator:
 
     def result(self, state):
         c = self.controller
-        return dict(schema="puella-s11-result-v1", plan=self.plan.fingerprint,
+        return dict(schema=self.result_schema, plan=self.plan.fingerprint,
             live=self.session.live, state=state, failure=self.session.failure,
             deadline_exceeded=self.session.expired,
             counts=dict(self.session.counts), synthetic_generation_count=c.generation_count,
@@ -226,22 +228,19 @@ class _Operator:
             self.session.fail("s11_evidence_failed")
         if self.session.expired:
             self.session.fail("s11_deadline")
-        complete = (self.saved_before_close and len(self.sink.receipts) == 1
-            and c.generation_count == c.send_count == 1
-            and self.session.counts == dict(start=1, worker=1, preload=1,
-                claim_character=1, generate=1, shutdown=1)
-            and c.storage.physically_closed and c.audio.physically_closed)
+        complete = self.complete()
         if not complete and self.session.failure is None:
             self.session.fail("s11_result_unconfirmed")
         if self.record is None:
             self.record = self.result("PASS" if complete and not self.session.failure else "UNKNOWN")
             self.write_result()
-        self.closure = dict(schema="puella-s11-closure-v1", plan=self.plan.fingerprint,
+        self.closure = dict(schema=self.closure_schema, plan=self.plan.fingerprint,
             controller_closed=True, storage_closed=c.storage.physically_closed,
             audio_closed=c.audio.physically_closed, counts=dict(self.session.counts),
             state=self.record["state"], failure=self.session.failure,
             close_wait_observed=self.close_wait_observed,
-            evidence_failed=self.evidence_failed, deadline_exceeded=self.session.expired)
+            evidence_failed=self.evidence_failed, deadline_exceeded=self.session.expired,
+            **self.closure_details())
         try:
             write_once(Path(self.plan.root) / "evidence" / "closure.json", self.closure)
         except Exception:
@@ -252,6 +251,17 @@ class _Operator:
             self.closure.update(state="UNKNOWN", failure=self.session.failure)
         self.closure["evidence_failed"] = self.evidence_failed
         self.loop.quit()
+
+    def complete(self):
+        c = self.controller
+        return (self.saved_before_close and len(self.sink.receipts) == 1
+            and c.generation_count == c.send_count == 1
+            and self.session.counts == dict(start=1, worker=1, preload=1,
+                claim_character=1, generate=1, shutdown=1)
+            and c.storage.physically_closed and c.audio.physically_closed)
+
+    def closure_details(self):
+        return {}
 
     def recheck_audio_close(self):
         c = self.controller

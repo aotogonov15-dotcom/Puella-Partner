@@ -26,17 +26,24 @@ def child_session(stream, *, clock=monotonic, today=None):
     proof = decode(raw)
     if (type(proof) is not dict or set(proof) !=
             {"schema", "plan", "approval", "deadline", "nonce"}
-            or proof["schema"] != "puella-s11-proof-v1"
+            or proof["schema"] not in ("puella-s11-proof-v1", "puella-s27-gui-proof-v1")
             or type(proof["deadline"]) not in (int, float)
             or not 0 < proof["deadline"] - clock() <= 600
             or type(proof["nonce"]) is not str or len(proof["nonce"]) != 32):
         refused()
-    plan = TrialPlan.from_record(proof["plan"])
+    plan_type, approval_type = TrialPlan, ApprovedTrial
+    if proof["schema"] == "puella-s27-gui-proof-v1":
+        from app.s11.gui_gate import GuiPlaybackPlan, ApprovedGuiPlayback
+        plan_type, approval_type = GuiPlaybackPlan, ApprovedGuiPlayback
+    plan = plan_type.from_record(proof["plan"])
     values = dict(proof["approval"])
     try:
         values["approved_on"] = date.fromisoformat(values["approved_on"])
-        approval = ApprovedTrial(**values)
+        approval = approval_type(**values)
     except (ValueError, TypeError, KeyError):
+        refused()
+    if proof["schema"] == "puella-s27-gui-proof-v1" and (
+            approval.real_playback_approved is not True or approval.output_device_confirmed is not True):
         refused()
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
     # inventory and the parent's single-use durable handoff.
