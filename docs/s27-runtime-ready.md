@@ -1,5 +1,7 @@
 # S27 CPU／CUDA準備完了と限定試験計画 — 2026-11-17
 
+本書は実モデル使用前の準備記録。後続の本人承認による[単回実TTS結果と終了処理の修正](s27-real-tts-result.md)では、生成到達・終了UNKNOWNを区別して記録している。
+
 HERNEWWINGSで本人がSmart App ControlをOFFにした後、モデルを使わないCPU／CUDA検証まで完了した。
 **実モデルロード・実TTS・再生・外部生成APIは0回。SilentCipher checkpoint許諾UNKNOWN、RealTTS NO-GO、通常入口CLOSEDを維持する。**
 今回の結果は、[導入時の停止記録](s27-runtime-preparation-result.md)の続報である。

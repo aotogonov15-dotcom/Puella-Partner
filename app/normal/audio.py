@@ -33,6 +33,7 @@ import wave
 
 from app.services.streaming_text_chunker import StreamingTextChunker
 from app.services.trial_wav import inspect_wave
+from .tts_worker import close_failure_code
 
 MAX_TEXT_BYTES = 32768
 # 30 s of 44.1 kHz mono FLOAT32 is about 5.3 MB. Keep realistic
@@ -158,8 +159,8 @@ class _Worker:
             elif kind == "close":
                 try:
                     synth.close()
-                except Exception:
-                    self.events.put(("close_failed", None))
+                except Exception as error:
+                    self.events.put(("close_failed", close_failure_code(error)))
                 else:
                     self.resources_closed = True
                     self.events.put(("closed", None))
@@ -323,6 +324,7 @@ class AudioPipeline:
         self._prepare_jobs = {}
         self._worker_closing = self._closing = False
         self._worker_cleanup = self._retry_pending = False
+        self.last_close_failure = None
         self._player_unknown = False
         self._format_warning = ""
         self._wait_started = None
@@ -744,6 +746,7 @@ class AudioPipeline:
                         self._cancel_operation(operation)
                         self._touch("Fake音声の生成・検査に失敗しました。テキスト会話は維持します。")
             elif kind == "close_failed":
+                self.last_close_failure = value
                 self._worker_cleanup = True
                 self._retry_pending = False
                 self._touch("音声生成資源の終了を確認できません。")

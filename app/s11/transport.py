@@ -72,15 +72,33 @@ class RestrictedPeer:
         return self.inner.abort_and_wait()
 
     def close(self):
-        if self._closed:
-            return self.inner.close()
-        self._closed = True
         try:
-            self.session.phase(dict(type="shutdown", id="parent-close"))
+            if not self._closed:
+                self._closed = True
+                self.session.phase(dict(type="shutdown", id="parent-close"))
             return self.inner.close()
         except BaseException:
             self.session.fail("s11_close_failed")
             raise
+        finally:
+            if getattr(self.inner, "close_observation_failed", False):
+                self.session.close_evidence_failed = True
+                # Native close has already returned/raised; evidence failure
+                # cannot cancel a shutdown request that is still in progress.
+                self.session.fail("s11_evidence_failed")
+
+
+def _close_observer(session):
+    def observe(record):
+        try:
+            write_once(Path(session.plan.root) / "evidence" /
+                ("native-close-" + record["phase"] + ".json"),
+                dict(schema="puella-s11-native-close-v1", plan=session.plan.fingerprint,
+                     **record))
+        except BaseException:
+            session.close_evidence_failed = True
+            raise
+    return observe
 
 
 def _allocate(session):
@@ -89,6 +107,7 @@ def _allocate(session):
         if getattr(session, "_peer_allocated", False):
             refused("s11_trial_consumed")
         session._peer_allocated = True
+        session.close_evidence_failed = False
         write_once(Path(session.plan.root) / "evidence" / "worker.json",
                    dict(plan=session.plan.fingerprint, consumed=True))
         session.counts["worker"] = 1
@@ -114,7 +133,8 @@ def trial_peer_factory(session, spec):
         from app.normal.native_peer import _load_win32_primitives
         return Win32Backend(wrapped, primitives=_load_win32_primitives(),
                             admission_check=admitted)
-    return RestrictedPeer(session, NativePeer(wrapped, backend_factory=backend_factory))
+    return RestrictedPeer(session, NativePeer(wrapped, backend_factory=backend_factory,
+        close_observer=_close_observer(session)))
 
 
 def modelled_peer_factory(session, spec):
@@ -125,4 +145,5 @@ def modelled_peer_factory(session, spec):
         refused("s11_plan_mismatch")
     _allocate(session)
     from app.normal.native_peer import ModelledBackend
-    return RestrictedPeer(session, NativePeer(spec, backend_factory=ModelledBackend))
+    return RestrictedPeer(session, NativePeer(spec, backend_factory=ModelledBackend,
+        close_observer=_close_observer(session)))

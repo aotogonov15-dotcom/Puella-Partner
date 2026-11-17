@@ -5,7 +5,7 @@ import json
 import socket
 import sqlite3
 import subprocess
-from threading import Event
+from threading import Event, get_ident
 from time import monotonic, sleep
 
 from PySide6.QtCore import QTimer
@@ -228,6 +228,210 @@ def test_unknown_shutdown_records_failure_and_keeps_db_until_same_peer_returns(q
     assert session.counts["generate"] == 1
 
 
+@pytest.mark.parametrize("fault", ["shutdown_failed", "shutdown_crash_after_ack"])
+@pytest.mark.parametrize("evidence_failure,interruption", [(None, None),
+    ("native", OSError), ("native", KeyboardInterrupt), ("native", SystemExit),
+    ("audio", OSError), ("audio", KeyboardInterrupt), ("audio", SystemExit)])
+def test_failed_close_rechecks_same_worker_once_preserving_unknown(
+        qapp, trial, monkeypatch, fault, evidence_failure, interruption):
+    from app.normal.native_peer import ModelledBackend
+    import app.s11.transport as transport
+    session = trial()
+    peers, calls, requests, retained = [], [], [], []
+    original = operator.SyntheticController
+    class Captured(original):
+        def retry_audio_cleanup(self):
+            retained.append(dict(worker=self.audio._worker,
+                db_closed=self.storage.physically_closed, audio_closed=self.audio.physically_closed,
+                state=self.state, result=load_evidence(session, "result.json"),
+                failure=self.audio.last_close_failure))
+            return super().retry_audio_cleanup()
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        def backend(candidate):
+            value = ModelledBackend(candidate, fault=fault)
+            reply = value._reply
+            def observed(frame):
+                requests.append(frame["type"])
+                return reply(frame)
+            value._reply = observed
+            return value
+        peer.inner._factory = backend
+        close = peer.close
+        def observed_close():
+            calls.append(get_ident())
+            return close()
+        peer.close = observed_close
+        peers.append(peer)
+        return peer
+    if evidence_failure:
+        source = transport if evidence_failure == "native" else operator
+        write = source.write_once
+        failed_writes = []
+        def unavailable(path, record):
+            if path.name.startswith(evidence_failure + "-close-"):
+                failed_writes.append(path.name)
+                raise interruption("private exception text must never be recorded")
+            return write(path, record)
+        monkeypatch.setattr(source, "write_once", unavailable)
+    result = operator._run(session, factory)
+    assert len(peers) == 1 and len(retained) == 1 and len(calls) == 2
+    assert calls == [retained[0]["worker"].thread.ident] * 2
+    assert retained[0]["state"] != "closed"
+    assert not retained[0]["db_closed"] and not retained[0]["audio_closed"]
+    assert retained[0]["failure"] == "audio_worker_close_failed"
+    first = retained[0]["result"]
+    assert first["state"] == "UNKNOWN" and first["owner_retained"] is True
+    assert load_evidence(session, "result.json") == first
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert not result["normal_exit"] and peers[0].returned
+    assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
+    assert result["closure"]["evidence_failed"] is bool(evidence_failure)
+    if evidence_failure == "audio":
+        assert "audio-close-recheck.json" in failed_writes
+    assert requests == ["preload", "claim_character", "generate", "shutdown"]
+    assert result["counts"] == dict(start=1, worker=1, preload=1, claim_character=1,
+        generate=1, shutdown=1)
+    assert len(rows(session)) == result["sink_receipts"] == 1
+    if evidence_failure != "native":
+        returned = load_evidence(session, "native-close-returned.json")
+        assert returned["returned"] and returned["historical_close_failure"]
+        assert returned["failure"] == "audio_worker_close_failed"
+        assert returned["native"] is None  # A model is not an exact Win32 receipt.
+    if evidence_failure != "audio":
+        assert load_evidence(session, "audio-close-failed.json")["failure"] == "audio_worker_close_failed"
+        recheck = load_evidence(session, "audio-close-recheck.json")
+        assert recheck["cleanup_recheck_used"] and not recheck["storage_closed"]
+    from pathlib import Path
+    evidence = Path(session.plan.root) / "evidence"
+    assert len(list(evidence.glob("native-close-*.json"))) <= 5
+    assert "private exception text" not in "".join(p.read_text(encoding="utf-8") for p in evidence.glob("*.json"))
+
+
+def test_repeated_close_failure_retains_owner_without_unbounded_rechecks(qapp, trial, monkeypatch):
+    session = trial()
+    peers, controllers, calls = [], [], []
+    blocked = [True]
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        close = peer.inner.close
+        def fail_after_return():
+            calls.append(get_ident())
+            close()
+            if blocked[0]:
+                raise TtsWorkerError("private untrusted code")
+        peer.inner.close = fail_after_return
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        if len(calls) < 2:
+            return
+        c = controllers[0]
+        if "at" not in observation:
+            observation["at"] = monotonic()
+        if monotonic() - observation["at"] < .1:
+            return
+        observation.update(calls=len(calls), state=c.state,
+            db_closed=c.storage.physically_closed, audio_closed=c.audio.physically_closed,
+            last_failure=c.audio.last_close_failure, result=load_evidence(session, "result.json"))
+        # Test teardown releases the existing worker explicitly after proving
+        # that ordinary operator polling has spent its sole automatic recheck.
+        blocked[0] = False
+        c.retry_audio_cleanup()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        blocked[0] = False
+        timer.stop()
+    assert observation["calls"] == 2 and len(calls) == 3
+    assert len(set(calls)) == 1 and observation["state"] != "closed"
+    assert not observation["db_closed"] and not observation["audio_closed"]
+    assert observation["last_failure"] == "audio_close_exception"
+    assert observation["result"]["state"] == "UNKNOWN"
+    assert observation["result"]["owner_retained"] is True
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert peers[0].returned and result["closure"]["storage_closed"]
+    assert result["counts"]["generate"] == result["counts"]["preload"] == result["counts"]["shutdown"] == 1
+
+
+def test_ack_wait_keeps_native_owner_without_queueing_recheck(qapp, trial, monkeypatch):
+    from pathlib import Path
+    from app.normal.native_peer import ModelledBackend
+    session = trial()
+    controllers, peers, closes = [], [], []
+    entered, release = Event(), Event()
+    original = operator.SyntheticController
+    class Captured(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, close_timeout=.02, **kwargs)
+            controllers.append(self)
+    monkeypatch.setattr(operator, "SyntheticController", Captured)
+    class HeldReturn(ModelledBackend):
+        def _reply(self, frame):
+            reply = super()._reply(frame)
+            if frame['type'] == 'shutdown':
+                self._exit_pending = False
+                entered.set()
+            return reply
+        def poll(self):
+            if entered.is_set() and release.is_set():
+                self._exit_pending = True
+            return super().poll()
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        peer.inner._factory = HeldReturn
+        close = peer.close
+        def observed_close():
+            closes.append(get_ident())
+            return close()
+        peer.close = observed_close
+        peers.append(peer)
+        return peer
+    observation = {}
+    timer = QTimer()
+    timer.setInterval(5)
+    def check():
+        evidence = Path(session.plan.root) / 'evidence'
+        if not entered.is_set() or not (evidence / 'result.json').exists():
+            return
+        c = controllers[0]
+        observation.update(db_closed=c.storage.physically_closed,
+            audio_closed=c.audio.physically_closed, queued=c.audio._worker.commands.qsize(),
+            close_calls=len(closes), failure=c.audio.last_close_failure,
+            wait=load_evidence(session, 'native-close-return_wait.json'),
+            recheck_recorded=(evidence / 'audio-close-recheck.json').exists())
+        release.set()
+        timer.stop()
+    timer.timeout.connect(check)
+    timer.start()
+    try:
+        result = operator._run(session, factory)
+    finally:
+        release.set()
+        timer.stop()
+    assert not observation['db_closed'] and not observation['audio_closed']
+    assert observation['close_calls'] == 1 and observation['queued'] == 0
+    assert observation['failure'] is None and not observation['recheck_recorded']
+    assert observation['wait']['shutdown_attempted'] and not observation['wait']['returned']
+    assert result['state'] == result['closure']['state'] == 'UNKNOWN'
+    assert peers[0].returned and len(closes) == 1
+    assert result['closure']['audio_closed'] and result['closure']['storage_closed']
+    assert result['counts']['shutdown'] == result['counts']['generate'] == 1
+
+
 def test_safe_sink_refuses_invalid_wav_without_creating_hardware(tmp_path):
     path = tmp_path / "invalid.wav"
     path.write_bytes(b"x" * 44)
@@ -261,6 +465,31 @@ def test_result_write_failure_still_waits_for_normal_owners(qapp, trial, monkeyp
     assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
     assert result["closure"]["evidence_failed"] is True
     assert load_evidence(session, "closure.json") == result["closure"]
+
+
+@pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])
+def test_native_observation_write_failure_keeps_normal_return_but_result_unknown(
+        qapp, trial, monkeypatch, interruption):
+    import app.s11.transport as transport
+    session = trial()
+    peers = []
+    write = transport.write_once
+    def unavailable(path, record):
+        if path.name.startswith("native-close-"):
+            raise interruption("private diagnostic exception")
+        return write(path, record)
+    monkeypatch.setattr(transport, "write_once", unavailable)
+    def factory(spec):
+        peer = modelled_peer_factory(session, spec)
+        peers.append(peer)
+        return peer
+    result = operator._run(session, factory)
+    assert result["state"] == result["closure"]["state"] == "UNKNOWN"
+    assert result["failure"] == "s11_evidence_failed" and not result["normal_exit"]
+    assert result["closure"]["evidence_failed"] and result["closure"]["audio_closed"]
+    assert result["closure"]["storage_closed"] and peers[0].returned
+    assert not peers[0].historical_close_failure and peers[0].inner._backend.exit_code == 0
+    assert result["counts"]["generate"] == result["counts"]["shutdown"] == 1
 
 
 def test_nested_event_loop_exit_cannot_return_with_live_controller(qapp, trial, monkeypatch):

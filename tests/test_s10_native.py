@@ -4,7 +4,7 @@ from ctypes import wintypes as w
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, get_ident
 from types import SimpleNamespace as NS
 import wave
 
@@ -138,6 +138,59 @@ def test_shutdown_failure_history_survives_same_peer_cleanup_retry(tmp_path, fau
     before = list(peer._backend.events)
     synth.close()
     assert peer.historical_close_failure and before == peer._backend.events
+
+
+@pytest.mark.parametrize('interruption', [OSError, KeyboardInterrupt, SystemExit])
+def test_close_observer_failure_keeps_creator_and_normal_shutdown(tmp_path, interruption):
+    value = spec(tmp_path)
+    observations, lanes = [], []
+    def unavailable(record):
+        observations.append(record)
+        lanes.append(get_ident())
+        raise interruption("private diagnostic exception")
+    peer = NativePeer(value, backend_factory=ModelledBackend, close_observer=unavailable)
+    synth = WorkerSynthesizer(peer_factory=lambda _: peer, model_id=value.model_id,
+                              output_dir=value.output_root)
+    synth.prepare('c')
+    synth.close()
+    before = list(peer._backend.events)
+    peer.close()
+    assert peer.returned and peer.close_observation_failed
+    assert not peer.historical_close_failure and peer._backend.exit_code == 0
+    assert [record['phase'] for record in observations] == ['started', 'shutdown_ack', 'return_wait', 'returned']
+    assert lanes == [get_ident()] * 4 and before == peer._backend.events
+    assert observations[-1]['returned'] and observations[-1]['failure'] is None
+    assert all(record['native'] is None for record in observations)
+
+
+@pytest.mark.parametrize('interruption', [None, KeyboardInterrupt, SystemExit])
+def test_shutdown_ack_does_not_hide_timeout_or_abort_return_observations(tmp_path, interruption):
+    value = spec(tmp_path, timeout=.02)
+    class HeldUntilAbort(ModelledBackend):
+        def _reply(self, frame):
+            reply = super()._reply(frame)
+            if frame['type'] == 'shutdown':
+                self._exit_pending = False
+            return reply
+    observations = []
+    def observe(record):
+        observations.append(record)
+        if record['phase'] == 'abort_wait' and interruption is not None:
+            raise interruption("private diagnostic interruption")
+    peer = NativePeer(value, backend_factory=HeldUntilAbort, close_observer=observe)
+    synth = WorkerSynthesizer(peer_factory=lambda _: peer, model_id=value.model_id,
+                              output_dir=value.output_root)
+    synth.prepare('c')
+    with pytest.raises(TtsWorkerError, match='^audio_worker_timeout$'):
+        synth.close()
+    assert [r['phase'] for r in observations] == ['started', 'shutdown_ack', 'return_wait', 'abort_wait', 'returned']
+    assert not observations[-2]['returned']
+    assert observations[-2]['failure'] == 'audio_worker_timeout'
+    assert observations[-1]['returned'] and observations[-1]['historical_close_failure']
+    assert observations[-1]['failure'] == 'audio_worker_timeout'
+    assert peer.close_observation_failed is (interruption is not None)
+    synth.close()
+    assert len(observations) == 5 and peer.returned
 
 
 def test_stderr_flood_is_drained_without_body_retention(tmp_path):
@@ -314,6 +367,40 @@ class PrimitiveModel:
             backend.poll()
             if backend.returned: return
         pytest.fail('modelled primitives did not settle')
+
+
+@pytest.mark.parametrize('available', [False, True])
+def test_close_observation_bounds_exact_snapshot_and_marks_unavailable(tmp_path, available):
+    import json
+    model = PrimitiveModel()
+    value = spec(tmp_path)
+    backend = model.backend(value)
+    backend.start()
+    model.complete(backend)
+    if available:
+        # Synthetic cached receipt exercises publication only, never a Win32 call.
+        backend.job.return_snapshot = dict(job_total=20, job_active=0, direct_pid=7,
+            direct_wait=0, private_image='private path must be omitted', members=[
+                dict(pid=i + 7, creation=i + 99, exit_event=0, wait=0,
+                     private_image='private path must be omitted') for i in range(20)])
+    observations = []
+    peer = NativePeer(value, close_observer=observations.append)
+    peer._backend = backend
+    before = list(model.log)
+    with pytest.raises(TtsWorkerError, match='^audio_worker_close_failed$'):
+        peer.close()  # Cached exit without a shutdown ACK stays a failure.
+    assert peer.returned and peer.historical_close_failure and before == model.log
+    record = observations[-1]['native']
+    assert record['direct_returned'] and record['tree_returned']
+    assert record['exception_evidence_known'] and record['exception_count'] == 0
+    assert record['exact_return_available'] is available
+    if available:
+        assert len(record['exact_return']['members']) == 16
+        assert record['exact_return']['members_omitted'] == 4
+        assert record['exact_return']['job_total'] == 20
+    else:
+        assert record['exact_return'] is None
+    assert 'private path' not in json.dumps(observations)
 
 
 def test_production_resource_algorithm_registers_slots_and_assigns_before_resume(tmp_path):

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 import wave
 
-from app.normal.tts_worker import MAX_WIRE_BYTES, TtsWorkerError, _unique_object
+from app.normal.tts_worker import MAX_WIRE_BYTES, TtsWorkerError, _unique_object, close_failure_code
 
 
 _STREAMS = ("stdin", "stdout", "stderr")
@@ -298,7 +298,7 @@ class Win32Backend:
 
 class NativePeer:
     """S9 peer contract; return/raise never outruns native resource return."""
-    def __init__(self, spec, *, backend_factory=None):
+    def __init__(self, spec, *, backend_factory=None, close_observer=None):
         self.spec = spec
         self._factory = backend_factory if backend_factory is not None else _closed_backend_factory
         self._backend = None
@@ -309,6 +309,44 @@ class NativePeer:
         self._fault = None
         self._shutdown_attempted = self._close_reported = False
         self.historical_close_failure = False
+        self._close_observer = close_observer
+        self._close_observations = set()
+        self.close_observation_failed = False
+
+    def _observe_close(self, phase, failure=None):
+        # Existing creator only: no poll/query, ownership change or extra thread.
+        # A fixed phase is attempted once, including failed evidence writes.
+        if self._close_observer is None or phase in self._close_observations:
+            return
+        self._close_observations.add(phase)
+        try:
+            backend = self._backend
+            record = dict(phase=phase, backend_allocated=backend is not None,
+                returned=self.returned, shutdown_attempted=self._shutdown_attempted,
+                historical_close_failure=self.historical_close_failure,
+                native=None,
+                failure=None if failure is None else close_failure_code(TtsWorkerError(failure)))
+            if backend is not None:
+                record.update(exit_code=backend.exit_code, stdout_eof=backend.stdout_eof,
+                    stderr_eof=backend.stderr_eof, writer_complete=backend.writer_complete)
+            if isinstance(backend, Win32Backend):
+                exact = getattr(backend.job, "return_snapshot", None)
+                members = exact["members"] if exact is not None else []
+                record["native"] = dict(direct_returned=backend._direct_returned,
+                    tree_returned=backend._tree_returned,
+                    exception_evidence_known=backend._evidence is not None,
+                    exception_count=None if backend._evidence is None else len(backend._evidence),
+                    exact_return_available=exact is not None,
+                    exact_return=None if exact is None else {
+                        **{key: exact[key] for key in ("job_total", "job_active", "direct_pid", "direct_wait")},
+                        "members": [{key: member[key] for key in ("pid", "creation", "exit_event", "wait")}
+                                    for member in members[:16]],
+                        "members_omitted": max(0, len(members) - 16)})
+            self._close_observer(record)
+        except BaseException:
+            # Even an interrupted diagnostic cannot bypass exact resource
+            # return on this lane; its failure is reported after cleanup.
+            self.close_observation_failed = True
 
     def _lane(self):
         if self._owner is None:
@@ -421,6 +459,8 @@ class NativePeer:
             return
         if not backend.returned:
             self._aborted = True
+            if "started" in self._close_observations:
+                self._observe_close("abort_wait", self._fault)
         # Cancellation/deadline is not a physical return receipt. Keep this
         # same creator frame and exact backend until all cleanup has returned.
         while not backend.returned:
@@ -442,8 +482,10 @@ class NativePeer:
 
     def close(self):
         self._lane()
+        self._observe_close("started")
         backend = self._backend
         if backend is None:
+            self._observe_close("returned")
             return
         failure = None
         if (backend.returned and not self._shutdown_attempted and not self._aborted
@@ -457,6 +499,8 @@ class NativePeer:
                 if reply != dict(id=request_id, ok=True):
                     raise TtsWorkerError("audio_worker_close_failed")
                 deadline = monotonic() + self.spec.timeouts.shutdown
+                self._observe_close("shutdown_ack")
+                self._observe_close("return_wait")
                 while not backend.returned:
                     self._check(deadline, None)
                     self._poll()
@@ -467,9 +511,13 @@ class NativePeer:
                     raise TtsWorkerError("audio_worker_close_failed")
             except BaseException as error:
                 failure = error.code if isinstance(error, TtsWorkerError) else "audio_worker_close_failed"
+        if failure is not None and not backend.returned:
+            self._observe_close("abort_wait", failure)
         self.abort_and_wait()
         if failure is not None:
             self.historical_close_failure = True
+        self._observe_close("returned", failure)
+        if failure is not None:
             if not self._close_reported:
                 self._close_reported = True
                 raise TtsWorkerError(failure) from None

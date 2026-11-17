@@ -37,6 +37,17 @@ class TtsWorkerError(RuntimeError):
         super().__init__(code)
 
 
+def close_failure_code(error):
+    """Keep cleanup evidence finite and independent of exception text."""
+    codes = {"audio_worker_close_failed", "audio_worker_timeout", "audio_worker_eof",
+        "audio_worker_unavailable", "audio_worker_return_unknown", "audio_protocol_error",
+        "audio_native_pending", "audio_native_cleanup_pending", "audio_native_write_refused",
+        "audio_native_stdin_closed", "audio_cancelled", "audio_worker_lane"}
+    if isinstance(error, TtsWorkerError) and type(error.code) is str and error.code in codes:
+        return error.code
+    return "audio_close_exception"
+
+
 def real_peer_factory(model_id):
     """No environment, configuration or argument can open real execution."""
     raise TtsWorkerError("real_tts_closed")

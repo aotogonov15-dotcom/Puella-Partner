@@ -152,6 +152,7 @@ class _Operator:
         self.record = None
         self.closure = None
         self.evidence_failed = False
+        self.close_failure_recorded = self.close_recheck_used = False
         self.timer = QTimer()
         self.timer.setInterval(10)
         self.timer.timeout.connect(self.poll)
@@ -197,6 +198,9 @@ class _Operator:
     def finished(self):
         c = self.controller
         self.timer.stop()
+        if getattr(self.session, "close_evidence_failed", False):
+            self.evidence_failed = True
+            self.session.fail("s11_evidence_failed")
         if self.session.expired:
             self.session.fail("s11_deadline")
         complete = (self.saved_before_close and len(self.sink.receipts) == 1
@@ -225,6 +229,36 @@ class _Operator:
         self.closure["evidence_failed"] = self.evidence_failed
         self.loop.quit()
 
+    def recheck_audio_close(self):
+        c = self.controller
+        failure = c.audio.last_close_failure
+        if failure is None:
+            return  # A live Native wait is never given a second close command.
+        if not self.close_failure_recorded:
+            self.close_failure_recorded = True
+            self.write_close_observation("audio-close-failed", failure)
+        if not self.close_recheck_used and c.can_retry_audio_cleanup:
+            # Spend before evidence I/O/queueing. The same worker is rechecked
+            # once; neither preparation nor generation is admitted again.
+            self.close_recheck_used = True
+            self.write_close_observation("audio-close-recheck", failure)
+            c.retry_audio_cleanup()
+
+    def write_close_observation(self, phase, failure):
+        c = self.controller
+        try:
+            write_once(Path(self.plan.root) / "evidence" / (phase + ".json"),
+                dict(schema="puella-s11-audio-close-v1", plan=self.plan.fingerprint,
+                    phase=phase, failure=failure, controller_state=c.state,
+                    storage_closed=c.storage.physically_closed,
+                    audio_closed=c.audio.physically_closed,
+                    cleanup_recheck_used=self.close_recheck_used))
+        except BaseException:
+            # A diagnostic interruption must not consume the sole recheck
+            # without queueing cleanup on the existing audio owner.
+            self.evidence_failed = True
+            self.session.fail("s11_evidence_failed")
+
     def poll(self):
         c = self.controller
         if c is None:
@@ -242,6 +276,7 @@ class _Operator:
                     or c.shutdown_unconfirmed or c.audio_cleanup_unconfirmed):
                 self.fail("s11_owner_unconfirmed")
             if c.closing:
+                self.recheck_audio_close()
                 return
             if self.phase == "startup" and c.idle_boundary():
                 # Current normal stores require an explicit MAIN. Use the GUI's
