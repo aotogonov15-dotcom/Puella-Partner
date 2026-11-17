@@ -28,6 +28,8 @@
 
 [S27 AW920H BT計画補遺](s27-aw920h-playback-plan.md)は、今回の実再生先をMi MonitorからAW920H BTへ変更する。出力IDと計画の結合を更新し、その他の回数・音量・保存・終了条件を維持する。旧計画と証拠を保持し、更新後の本人確認まで実行を保留する。
 
+[S27 AW920H BT実再生結果](s27-aw920h-playback-result.md)では、限定GUIからの実生成1件・実再生1回・保存・source解放を確認した。shutdown ACK後の帰還期限超過で正式UNKNOWNとなり、既存Job停止後の全担当の物理回収を確認した。正常終了PASSや通常RealTTSの開放とは扱わない。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

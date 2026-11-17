@@ -289,8 +289,11 @@ class _GuiController(SyntheticController):
 
     @property
     def audio_message(self):
+        message = super().audio_message
+        if self.session.live and message == "Fake確認音：READY（実TTSではありません）。":
+            return "S27限定音声：READY。"
         label = "S27限定音声" if self.session.live else "無音Fake"
-        return super().audio_message.replace("Fake確認音", label).replace("Fake音声", label)
+        return message.replace("Fake確認音", label).replace("Fake音声", label)
 
     def stop(self, reason="user_cancelled"):
         if not self.closing:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QTimer, QObject, Signal
@@ -120,6 +121,36 @@ def test_normal_window_one_main_one_send_native_and_recorded_playback(qapp, tria
     assert player.physically_closed and not list(Path(session.plan.root).rglob("*.wav"))
     assert not op.controller.send(session.plan.user)
     assert not op.controller.enable_audio() and not op.controller.create_main()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_ready_audio_wording_renders_fake_and_mocked_live_modes(qapp, trial, monkeypatch, live):
+    from app.normal.controller import NormalController
+    observed = []
+    def action(op, stage):
+        c, w = op.controller, op.window
+        if stage[0] == 2 and c.audio_ready and not observed:
+            original = "Fake確認音：READY（実TTSではありません）。"
+            assert NormalController.audio_message.fget(c) == original
+            # Only the presentation sees a live-shaped session. The actual
+            # trial, peer and player remain synthetic and never gain admission.
+            with monkeypatch.context() as view:
+                view.setattr(c, "session", SimpleNamespace(live=live, failure="", expired=False))
+                view.setattr(c, "irodori_status", "限定試験表示" if live else c.irodori_status)
+                w.render()
+                expected = ("S27限定音声：READY。" if live else
+                            "無音Fake：READY（実TTSではありません）。")
+                assert c.audio_message == expected
+                assert expected in w.audio_status.text()
+                assert ("S27限定音声" if live else "無音Fake") + "：有効／READY" in w.audio_status.text()
+                if live:
+                    assert "実TTSではありません" not in w.audio_status.text()
+                    assert "Fake" not in w.audio_status.text()
+            assert NormalController.audio_message.fget(c) == original
+            observed.append(True)
+        return False
+    result, _, _ = drive(qapp, trial(), action=action)
+    assert result["state"] == "PASS" and observed
 
 
 def test_controller_and_normal_controls_seal_provider_settings_characters_and_extra_turns(qapp, trial):
