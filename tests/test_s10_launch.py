@@ -411,6 +411,61 @@ def test_same_entry_assembly_binds_all_local_runtime_components(spec):
     assert spec.checkpoint in bindings.files and spec.codec in bindings.files
 
 
+def test_entry_close_markers_observe_scope_return_on_same_lane(spec):
+    from threading import get_ident
+    bindings = SyntheticBindings(spec)
+    tokenizer = bindings.modules["irodori_tts.tokenizer"].PretrainedTextTokenizer
+    original_tokenizer = tokenizer.__dict__["from_pretrained"]
+    original_hub = bindings.modules["huggingface_hub"].snapshot_download
+    observations = []
+    def observe(phase):
+        observations.append((phase, get_ident(),
+            tokenizer.__dict__["from_pretrained"] is original_tokenizer,
+            bindings.modules["huggingface_hub"].snapshot_download is original_hub,
+            bindings.events[-1]))
+    entry.assemble_entry(spec, bindings=bindings, close_observer=observe)
+    assert observations == [
+        ("worker_returned", get_ident(), False, False, "engine_close"),
+        ("dependencies_released", get_ident(), True, False, "engine_close"),
+        ("runtime_released", get_ident(), True, True, "scope_exit"),
+    ]
+
+
+@pytest.mark.parametrize("phase", ["worker_returned", "dependencies_released", "runtime_released"])
+@pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])
+def test_entry_close_observation_failure_restores_all_scopes_before_raising(spec, phase, interruption):
+    bindings = SyntheticBindings(spec)
+    original_hub = bindings.modules["huggingface_hub"].snapshot_download
+    tokenizer = bindings.modules["irodori_tts.tokenizer"].PretrainedTextTokenizer
+    original_tokenizer = tokenizer.__dict__["from_pretrained"]
+    observed = []
+    def observe(current):
+        observed.append(current)
+        if current == phase:
+            raise interruption("private diagnostic exception")
+    with pytest.raises(RuntimeError, match="^irodori_close_evidence_failed$"):
+        entry.assemble_entry(spec, bindings=bindings, close_observer=observe)
+    assert observed == ["worker_returned", "dependencies_released", "runtime_released"]
+    assert bindings.events[-2:] == ["engine_close", "scope_exit"]
+    assert bindings.modules["huggingface_hub"].snapshot_download is original_hub
+    assert tokenizer.__dict__["from_pretrained"] is original_tokenizer
+
+
+def test_entry_observation_failure_does_not_replace_runtime_scope_failure(spec):
+    class FailedScope(SyntheticBindings):
+        @contextmanager
+        def runtime_scope(self, spec):
+            with super().runtime_scope(spec):
+                yield
+            raise ValueError("synthetic scope return failure")
+    bindings = FailedScope(spec)
+    def unavailable(phase):
+        raise KeyboardInterrupt("private diagnostic exception")
+    with pytest.raises(ValueError, match="^synthetic scope return failure$"):
+        entry.assemble_entry(spec, bindings=bindings, close_observer=unavailable)
+    assert bindings.events[-2:] == ["engine_close", "scope_exit"]
+
+
 @pytest.mark.parametrize("options,error", [({"fail_watermark": True}, "watermark_unavailable"),
                                            ({"absent": "weights.pth"}, "missing_asset"),
                                            ({"absent": "enc_c.ckpt"}, "missing_asset")])

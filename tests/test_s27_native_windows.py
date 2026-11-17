@@ -35,7 +35,7 @@ class FixedFakeSpec:
     model_id: str = "synthetic-a"
 
     def __post_init__(self):
-        if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack"}:
+        if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"}:
             raise ValueError("s27_fixed_fault_refused")
         if self.model_id != "synthetic-a":
             raise ValueError("s27_fixed_model_refused")
@@ -194,6 +194,29 @@ def test_fixed_fake_native_roundtrip_and_exact_shutdown(tmp_path, fixed_native):
     assert len(backends) == 1 and peer.returned and not peer.historical_close_failure
     assert backends[0].normal_exit
     assert_physical_return(backends[0])
+
+
+def test_thread_exit_progress_is_observed_before_exact_native_return(tmp_path, fixed_native):
+    spec = FixedFakeSpec(tmp_path / "native", fault="shutdown_thread_burst")
+    synth, peer, backends = synth_for(spec, fixed_native)
+    observations = []
+    peer._close_observer = observations.append
+    try:
+        synth.prepare("synthetic-character")
+    finally:
+        synth.close()
+    assert [record["phase"] for record in observations] == [
+        "started", "shutdown_ack", "return_wait", "returned"]
+    start, ack, waiting, returned = observations
+    assert all(record["returned"] is False for record in (start, ack, waiting))
+    assert returned["returned"] and not returned["historical_close_failure"]
+    assert returned["native"]["debug_events_pumped"] >= start["native"]["debug_events_pumped"] + 256
+    assert start["observed_at"] <= ack["observed_at"] <= returned["observed_at"]
+    assert returned["native"]["last_job_accounting"]["active"] == 0
+    assert all(member["exit_seen"] for member in returned["native"]["observed_members"])
+    assert_physical_return(backends[0])
+    (spec.root / "native-close-observations.json").write_text(
+        json.dumps(observations, indent=2), encoding="utf-8")
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])

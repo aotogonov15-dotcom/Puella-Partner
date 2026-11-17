@@ -217,13 +217,23 @@ def configured_engine_factory(spec, voice_engine, runtime, *, require_file, wate
     return ConfiguredEngine
 
 
-def assemble_entry(spec, *, bindings=None):
+def assemble_entry(spec, *, bindings=None, close_observer=None):
     """No production binding is selected implicitly. Fake importers use this path."""
     if bindings is None:
         _closed()
     from app.normal.irodori_launch import LaunchSpec
     if type(spec) is not LaunchSpec:
         raise ValueError("irodori_launch_refused")
+    observation_failed = False
+    def observe(phase):
+        nonlocal observation_failed
+        if close_observer is not None:
+            try:
+                close_observer(phase)
+            except BaseException:
+                # Diagnostics cannot interrupt the existing scope cleanup. A
+                # later real worker/scope failure keeps its original exception.
+                observation_failed = True
     with bindings.runtime_scope(spec):
         # Apply deny-download before importing the upstream modules that capture
         # these functions. This is a dependency guard, not an OS network fence.
@@ -239,6 +249,13 @@ def assemble_entry(spec, *, bindings=None):
                     require_file=bindings.require_file, watermark_completions=completions)
                 worker._configure_standard_streams(*bindings.streams)
                 worker.run_worker(*bindings.streams, engine_factory=factory)
+                observe("worker_returned")
+            observe("dependencies_released")
+    observe("runtime_released")
+    if observation_failed:
+        # S11 surfaces this as a nonzero child exit after all scopes return.
+        # These markers never stand in for the parent's exact Native return.
+        raise RuntimeError("irodori_close_evidence_failed")
 
 
 def _matches_environment(environ, expected):

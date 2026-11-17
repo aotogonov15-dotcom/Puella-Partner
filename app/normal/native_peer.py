@@ -8,6 +8,7 @@ from collections import deque
 import ctypes
 from ctypes import wintypes as w
 import hashlib
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -73,6 +74,7 @@ class Win32Backend:
         self._owner = None
         self._attempted = self._started = self._stopping = self._cleaned = False
         self._tree_returned = self._direct_returned = False
+        self._debug_events_pumped = 0
         self._evidence = None
         self._input = b""
         self._cancelled = set()
@@ -252,7 +254,8 @@ class Win32Backend:
         if self._cleaned:
             return ()
         if self.job is not None and getattr(self.job, "handle", None) and not self._tree_returned:
-            self.job.pump(0)
+            if self.job.pump(0):
+                self._debug_events_pumped += 1
         events = []
         # Independent streams must still progress after one stream fails.
         failure = None
@@ -321,7 +324,7 @@ class NativePeer:
         self._close_observations.add(phase)
         try:
             backend = self._backend
-            record = dict(phase=phase, backend_allocated=backend is not None,
+            record = dict(phase=phase, observed_at=monotonic(), backend_allocated=backend is not None,
                 returned=self.returned, shutdown_attempted=self._shutdown_attempted,
                 historical_close_failure=self.historical_close_failure,
                 native=None,
@@ -332,8 +335,18 @@ class NativePeer:
             if isinstance(backend, Win32Backend):
                 exact = getattr(backend.job, "return_snapshot", None)
                 members = exact["members"] if exact is not None else []
+                observed_records = getattr(backend.job, "records", {})
+                observed = list(islice(observed_records.values(), 16))
+                accounting = getattr(backend.job, "last_accounting", None)
                 record["native"] = dict(direct_returned=backend._direct_returned,
                     tree_returned=backend._tree_returned,
+                    debug_events_pumped=backend._debug_events_pumped,
+                    last_job_accounting=None if accounting is None else dict(
+                        zip(("total", "active", "terminated"), accounting)),
+                    observed_members=[dict(pid=member.pid, identity_known=member.identity_known,
+                        creation=(member.created.dwHighDateTime << 32) | member.created.dwLowDateTime,
+                        exit_seen=member.exit_seen, exit_code=member.exit_code) for member in observed],
+                    observed_members_omitted=max(0, len(observed_records) - len(observed)),
                     exception_evidence_known=backend._evidence is not None,
                     exception_count=None if backend._evidence is None else len(backend._evidence),
                     exact_return_available=exact is not None,

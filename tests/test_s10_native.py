@@ -415,6 +415,46 @@ def test_production_resource_algorithm_registers_slots_and_assigns_before_resume
     assert backend.returned and backend.writer_complete
 
 
+def test_close_progress_observation_does_not_query_or_claim_physical_return(tmp_path):
+    import json
+    model = PrimitiveModel()
+    value = spec(tmp_path)
+    backend = model.backend(value)
+    backend.start()
+    backend.job.last_accounting = (20, 20, 0)
+    backend.job.records = {
+        pid: NS(pid=pid, identity_known=True, created=w.FILETIME(pid + 90, 0),
+                exit_seen=False, exit_code=None) for pid in range(7, 27)
+    }
+    def event_ready(timeout):
+        model.log.append('pump')
+        return True
+    backend.job.pump = event_ready
+    backend.poll()
+    observations = []
+    peer = NativePeer(value, close_observer=observations.append)
+    peer._backend = backend
+    before = list(model.log)
+    peer._observe_close('return_wait')
+    assert model.log == before
+    observed = observations[0]
+    assert isinstance(observed['observed_at'], float)
+    assert not peer.returned and not observed['returned']
+    native = observed['native']
+    assert native['debug_events_pumped'] == 1
+    assert native['last_job_accounting'] == dict(total=20, active=20, terminated=0)
+    assert not native['exact_return_available'] and native['exact_return'] is None
+    assert len(native['observed_members']) == 16 and native['observed_members_omitted'] == 4
+    assert all(member['exit_seen'] is False for member in native['observed_members'])
+    assert set(native['observed_members'][0]) == {'pid', 'creation', 'identity_known', 'exit_seen', 'exit_code'}
+    assert 'private' not in json.dumps(observations)
+    # Observing live state does not settle anything; the existing owner remains.
+    backend.job.records = {7: NS(pid=7, identity_known=True, created=w.FILETIME(99, 0),
+                                exit_seen=False, exit_code=None)}
+    model.complete(backend)
+    assert peer.returned
+
+
 @pytest.mark.parametrize('resumed', [0, 2, 0xffffffff])
 def test_unexpected_resume_keeps_same_exact_root_for_cleanup(tmp_path, resumed):
     model = PrimitiveModel(); model.control['resume'] = resumed

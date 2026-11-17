@@ -30,6 +30,8 @@
 
 [S27 AW920H BT実再生結果](s27-aw920h-playback-result.md)では、限定GUIからの実生成1件・実再生1回・保存・source解放を確認した。shutdown ACK後の帰還期限超過で正式UNKNOWNとなり、既存Job停止後の全担当の物理回収を確認した。正常終了PASSや通常RealTTSの開放とは扱わない。
 
+[S27 shutdown帰還遅延調査](s27-shutdown-return-investigation.md)は、ACK後のworker帰還・scope復元とNative回収の観測不足を補う。固定marker、単調時刻、既存debug eventとprocess記録のsnapshotは診断専用で、exact physical returnを代替しない。実runtimeの10秒超過原因は未確定で、timeout・停止・所有権・保存・UNKNOWNの契約は維持する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

@@ -133,10 +133,19 @@ class TrialBindings(_LocalRuntimeBindings):
             _configure_standard_streams=module._configure_standard_streams)
 
 
+def _child_close_observer(session):
+    def observe(phase):
+        write_once(Path(session.plan.root) / "evidence" / ("child-close-" + phase + ".json"),
+            dict(schema="puella-s11-child-close-v1", plan=session.plan.fingerprint,
+                 phase=phase, observed_at=session.clock()))
+    return observe
+
+
 def main():
     session = child_session(sys.stdin.buffer)
     bindings = TrialBindings((sys.stdin, sys.stdout, sys.stderr), session)
-    return assemble_entry(session.plan.launch, bindings=bindings)
+    return assemble_entry(session.plan.launch, bindings=bindings,
+                          close_observer=_child_close_observer(session))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from app.normal.irodori_launch import synthetic_launch_spec, canonical
 from app.normal.tts_worker import TtsWorkerError
 from app.s11.gate import (TrialPlan, TrialSession, ApprovedTrial, FilePin, SETTINGS,
     validate_approval, write_once)
-from app.s11.entry import child_session, LimitedInput, check_cuda
+from app.s11.entry import child_session, LimitedInput, check_cuda, _child_close_observer
 from app.s11.transport import trial_peer_factory, modelled_peer_factory
 
 
@@ -236,6 +236,41 @@ def test_child_input_limits_same_sequence_without_runtime(plan):
     assert len(list(LimitedInput(stream, s))) == 4
     with pytest.raises(TtsWorkerError):
         next(LimitedInput(io.StringIO(canonical(frame(plan, "generate")).decode()+"\n"), s))
+
+
+def test_child_close_observation_contains_only_fixed_phase_and_timing(plan):
+    import json
+    s = session(plan, clock=lambda: 12.5)
+    observer = _child_close_observer(s)
+    for phase in ("worker_returned", "dependencies_released", "runtime_released"):
+        observer(phase)
+        record = json.loads((Path(plan.root) / "evidence" /
+            ("child-close-" + phase + ".json")).read_text(encoding="utf-8"))
+        assert record == dict(schema="puella-s11-child-close-v1", plan=plan.fingerprint,
+                              phase=phase, observed_at=12.5)
+    assert not s.closed and s.failure is None
+    assert not (Path(plan.root) / "evidence/result.json").exists()
+    with pytest.raises(FileExistsError):
+        observer("worker_returned")
+
+
+def test_child_main_wires_close_observations_to_same_assembly(plan, monkeypatch):
+    from app.s11 import entry
+    s = session(plan)
+    expected_bindings = object()
+    monkeypatch.setattr(entry, "child_session", lambda stream: s)
+    def make_bindings(streams, child):
+        assert child is s
+        return expected_bindings
+    monkeypatch.setattr(entry, "TrialBindings", make_bindings)
+    def assemble(launch, *, bindings, close_observer):
+        assert launch is plan.launch and bindings is expected_bindings
+        for phase in ("worker_returned", "dependencies_released", "runtime_released"):
+            close_observer(phase)
+    monkeypatch.setattr(entry, "assemble_entry", assemble)
+    entry.main()
+    assert len(list((Path(plan.root) / "evidence").glob("child-close-*.json"))) == 3
+    assert not s.closed and s.failure is None
 
 
 @pytest.mark.parametrize("issue", ["count", "uuid", "name", "capability", "bf16"])
