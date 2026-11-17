@@ -66,6 +66,14 @@ def test_plan_canonical_snapshot_and_mutations(plan):
         TrialPlan.from_record(record)
 
 
+def test_old_launch_plan_is_not_silently_migrated_to_new_child_environment(plan):
+    record = plan.record()
+    record["launch"]["schema"] = "puella-normal-irodori-launch-v1"
+    del record["launch"]["program_files"]
+    with pytest.raises(TtsWorkerError, match="^s11_record_refused$"):
+        TrialPlan.from_record(record)
+
+
 @pytest.mark.parametrize("change", [
     dict(sony_personal_risk_accepted=False), dict(gpu_metadata_confirmed=False),
     dict(runtime_inventory_reviewed=False), dict(local_runtime_network_trust_accepted=False),

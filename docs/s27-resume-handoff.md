@@ -1,5 +1,7 @@
 # S27再開メモ — HERNEWWINGS / 2026-11-17
 
+続報：[実TTS環境準備](s27-runtime-preparation.md)に、後続の実GPU情報照会、ProgramFiles互換修正、wire v2と導入承認案を記録した。本メモの実測は最初の非GPU準備時点である。
+
 基準は `599adb3d9e8de2ba62f82fd95a99501a55325e69`。新PCのmainを保持し、
 `codex/s27-native-prep` の専用worktreeで非GPU準備を行う。
 実測・過去の記録・コードからの判断・未確認を以下で区別する。

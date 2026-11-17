@@ -14,7 +14,7 @@ from types import MappingProxyType
 from app.services.irodori_worker_settings import normalize_payload, normalize_settings
 
 MAX_BOOTSTRAP_BYTES = 65536
-_SCHEMA = "puella-normal-irodori-launch-v1"
+_SCHEMA = "puella-normal-irodori-launch-v2"
 
 
 def canonical(value):
@@ -77,6 +77,7 @@ class LaunchSpec:
     output_root: str
     work_root: str
     system_root: str
+    program_files: str
     dll_directories: tuple[str, ...] = ()
     tokenizer_repo: str = "llm-jp/llm-jp-3-150m"
     caption_tokenizer: str | None = None
@@ -90,7 +91,8 @@ class LaunchSpec:
     def __post_init__(self):
         opaque_id(self.model_id)
         for name in ("interpreter", "source_root", "site_packages", "checkpoint", "codec",
-                     "tokenizer", "silentcipher_root", "output_root", "work_root", "system_root"):
+                     "tokenizer", "silentcipher_root", "output_root", "work_root", "system_root",
+                     "program_files"):
             object.__setattr__(self, name, absolute_path(getattr(self, name)))
         if type(self.dll_directories) not in (tuple, list) or len(self.dll_directories) > 16:
             raise ValueError("irodori_dll_roots_refused")
@@ -116,9 +118,10 @@ class LaunchSpec:
             object.__setattr__(self, "caption_tokenizer", absolute_path(self.caption_tokenizer))
             if self.caption_tokenizer_repo == self.tokenizer_repo and self.caption_tokenizer != self.tokenizer:
                 raise ValueError("irodori_tokenizer_refused")
-        # Native output and scratch cannot overwrite source/model/tokenizer assets.
+        # Native output/scratch cannot overlap assets or the OS shared programs root.
         assets = (self.interpreter, self.source_root, self.site_packages, self.checkpoint,
-                  self.codec, self.tokenizer, self.silentcipher_root, *self.dll_directories)
+                  self.codec, self.tokenizer, self.silentcipher_root, self.program_files,
+                  *self.dll_directories)
         if self.caption_tokenizer is not None:
             assets += (self.caption_tokenizer,)
         for root in (self.output_root, self.work_root):
@@ -141,7 +144,10 @@ class LaunchSpec:
     @property
     def environment(self):
         root, system = Path(self.work_root), Path(self.system_root)
+        # OS shared root is an explicit bootstrap input, never ambient inheritance
+        # or an inference from the Windows/system drive.
         result = dict(SystemRoot=str(system), WINDIR=str(system), PATH=str(system / "System32"),
+            ProgramFiles=self.program_files,
             HOME=str(root / "home"), USERPROFILE=str(root / "home"),
             LOCALAPPDATA=str(root / "local"), APPDATA=str(root / "roaming"),
             TEMP=str(root / "tmp"), TMP=str(root / "tmp"), HF_HOME=str(root / "cache/hf"),
@@ -318,4 +324,5 @@ def synthetic_launch_spec(model_id="synthetic-a", *, output_root):
         source_root=str(inputs / "source"), site_packages=str(inputs / "site"),
         checkpoint=str(inputs / "model.safetensors"), codec=str(inputs / "weights.pth"),
         tokenizer=str(inputs / "tokenizer"), silentcipher_root=str(inputs / "silentcipher"),
-        output_root=str(output), work_root=str(base / "scratch"), system_root=str(Path(output.anchor) / "Windows"))
+        output_root=str(output), work_root=str(base / "scratch"), system_root=str(Path(output.anchor) / "Windows"),
+        program_files=str(inputs / "program-files"))

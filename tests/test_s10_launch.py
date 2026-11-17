@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,6 +64,75 @@ def test_spec_voice_and_timeout_immutable_canonical_roundtrip(spec):
     changed = replace(spec, timeouts=replace(spec.timeouts, preload=181))
     assert changed.revision != spec.revision
     assert production_synthesizer_factory(spec, voices={"a": voice}).revision != production_synthesizer_factory(spec).revision
+
+
+def test_program_files_is_explicit_bootstrap_input_without_ambient_or_asset_reads(spec, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("launch composition must not inspect the environment or filesystem")
+    class NoEnvironment:
+        __iter__ = __getitem__ = get = forbidden
+    explicit = str(Path(spec.output_root).parent / "explicit-program-files")
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "environ", NoEnvironment())
+        for name in ("open", "stat", "resolve"):
+            guard.setattr(Path, name, forbidden)
+        configured = replace(spec, program_files=explicit)
+        decoded = LaunchSpec.from_bootstrap_frame(configured.bootstrap_frame)
+        actual_environment = dict(decoded.environment)
+        record = decoded.record()
+    assert record["schema"] == "puella-normal-irodori-launch-v2"
+    assert record["program_files"] == actual_environment["ProgramFiles"] == explicit
+    assert configured.revision != spec.revision
+    assert production_synthesizer_factory(configured).revision != production_synthesizer_factory(spec).revision
+    assert actual_environment.keys() == spec.environment.keys()
+    assert {k: v for k, v in actual_environment.items() if k != "ProgramFiles"} == {
+        k: v for k, v in spec.environment.items() if k != "ProgramFiles"}
+    assert explicit not in configured.required_directories
+
+
+@pytest.mark.parametrize("case", ["old-schema", "missing-program-files", "extra-field"])
+def test_launch_v2_rejects_stale_or_incomplete_wire_configuration(spec, case):
+    record = spec.record()
+    if case == "old-schema":
+        record["schema"] = "puella-normal-irodori-launch-v1"
+        del record["program_files"]
+    elif case == "missing-program-files":
+        del record["program_files"]
+    else:
+        record["ambient_environment"] = {}
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    with pytest.raises(ValueError, match="^irodori_config_refused$"):
+        LaunchSpec.from_bootstrap_frame(raw)
+
+
+@pytest.mark.parametrize("value", [None, "", "relative", "C:relative", "https://example/program-files"])
+def test_program_files_requires_explicit_absolute_local_path(spec, value):
+    with pytest.raises(ValueError, match="^irodori_path_refused$"):
+        replace(spec, program_files=value)
+
+
+@pytest.mark.parametrize("root", ["output_root", "work_root"])
+@pytest.mark.parametrize("relation", ["same", "inside", "contains"])
+def test_program_files_shared_root_cannot_overlap_writable_roots(spec, root, relation):
+    writable = Path(getattr(spec, root))
+    program_files = writable if relation == "same" else (
+        writable / "shared-programs" if relation == "inside" else writable.parent)
+    with pytest.raises(ValueError, match="^irodori_root_collision$"):
+        replace(spec, program_files=str(program_files))
+
+
+@pytest.mark.parametrize("case", ["missing", "changed", "duplicate-case", "windows-case"])
+def test_child_environment_correlates_explicit_program_files(spec, case):
+    environment = dict(spec.environment)
+    if case == "missing":
+        del environment["ProgramFiles"]
+    elif case == "changed":
+        environment["ProgramFiles"] = str(Path(spec.program_files).with_name("different-programs"))
+    elif case == "duplicate-case":
+        environment["PROGRAMFILES"] = environment["ProgramFiles"]
+    else:
+        environment = {key.upper(): value for key, value in environment.items()}
+    assert entry._matches_environment(environment, spec.environment) is (case == "windows-case")
 
 
 @pytest.mark.parametrize("value", [0, -1, True, float("inf"), float("nan"), 3601])
