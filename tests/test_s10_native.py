@@ -140,6 +140,36 @@ def test_shutdown_failure_history_survives_same_peer_cleanup_retry(tmp_path, fau
     assert peer.historical_close_failure and before == peer._backend.events
 
 
+@pytest.mark.parametrize('number', [1, 1.0])
+def test_numeric_shutdown_reply_does_not_ack_or_release_early(tmp_path, number):
+    value = spec(tmp_path)
+
+    class NumericAck(ModelledBackend):
+        def _reply(self, frame):
+            reply = super()._reply(frame)
+            if frame['type'] == 'shutdown':
+                reply['ok'] = number
+                self._exit_pending = False
+            return reply
+
+    observations = []
+    peer = NativePeer(value, backend_factory=NumericAck, close_observer=observations.append)
+    synth = WorkerSynthesizer(peer_factory=lambda _: peer, model_id=value.model_id,
+                              output_dir=value.output_root)
+    synth.prepare('c')
+    with pytest.raises(TtsWorkerError, match='^audio_worker_close_failed$'):
+        synth.close()
+    assert [record['phase'] for record in observations] == ['started', 'abort_wait', 'returned']
+    assert not observations[1]['returned']
+    assert observations[2]['returned'] and observations[2]['historical_close_failure']
+    assert observations[2]['failure'] == 'audio_worker_close_failed'
+    events = peer._backend.events
+    assert events.index('stop') < events.index('exact_tree_return') < events.index('release_receipts')
+    assert synth.historical_close_failure
+    synth.close()
+    assert peer.historical_close_failure
+
+
 @pytest.mark.parametrize('interruption', [OSError, KeyboardInterrupt, SystemExit])
 def test_close_observer_failure_keeps_creator_and_normal_shutdown(tmp_path, interruption):
     value = spec(tmp_path)

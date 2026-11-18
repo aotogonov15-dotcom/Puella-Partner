@@ -229,6 +229,24 @@ def test_failed_close_retains_peer_and_retry_never_resends_shutdown(make_synth, 
     assert synth._peer is None and synth.historical_close_failure
 
 
+def test_offline_peer_requires_boolean_shutdown_ack(make_synth, monkeypatch):
+    synth, peers = make_synth()
+    synth.prepare("character-a")
+    peer = peers[0]
+    request = peer.request
+
+    def numeric_ack(frame, cancel_event=None):
+        reply = request(frame, cancel_event)
+        if frame["type"] == "shutdown":
+            reply["ok"] = 1
+        return reply
+
+    monkeypatch.setattr(peer, "request", numeric_ack)
+    with pytest.raises(TtsWorkerError, match="^audio_worker_close_failed$"):
+        synth.close()
+    assert peer.returned and peer.historical_close_failure and synth.historical_close_failure
+
+
 def test_outside_output_namespace_and_input_limit_are_refused_before_write(make_synth, tmp_path):
     synth, peers = make_synth()
     synth.prepare("character-a")

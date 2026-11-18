@@ -37,7 +37,8 @@ class FixedFakeSpec:
     def __post_init__(self):
         if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst",
                               "shutdown_non_daemon_wait", "shutdown_atexit_wait", "finalization_normal",
-                              "finalization_thread_wait", "finalization_atexit_wait", "finalization_tail_wait"}:
+                              "finalization_thread_wait", "finalization_atexit_wait", "finalization_tail_wait",
+                              "finalization_tail_cpu"}:
             raise ValueError("s27_fixed_fault_refused")
         if self.model_id != "synthetic-a":
             raise ValueError("s27_fixed_model_refused")
@@ -107,7 +108,7 @@ def fixed_native(monkeypatch):
         assert len(kwargs["stdio_handles"]) == 3
         return original_start(process, command, cwd, environment, **kwargs)
     monkeypatch.setattr(_DiagnosticProcess, "start", fixed_start)
-    def make(spec):
+    def make(spec, *, close_observer=None):
         assert type(spec) is FixedFakeSpec
         allowed.append(spec)
         def backend_factory(candidate):
@@ -134,7 +135,7 @@ def fixed_native(monkeypatch):
             backend.test_creator = get_ident()
             backends.append(backend)
             return backend
-        return NativePeer(spec, backend_factory=backend_factory)
+        return NativePeer(spec, backend_factory=backend_factory, close_observer=close_observer)
     yield make, backends
     # No teardown replacement owner, forced timeout, or success inference.
     assert all(backend.returned for backend in backends)
@@ -338,10 +339,12 @@ def test_finalization_markers_bound_waits_without_replacing_native_return(tmp_pa
     assert peer.historical_close_failure is (not normal)
 
 
-def test_s11_s24_operator_nonlive_uses_actual_native_fake(qapp, tmp_path, fixed_native):
+@pytest.mark.parametrize("fault,verdict", [("finalization_normal", "PASS"), ("finalization_tail_cpu", "UNKNOWN")])
+def test_s11_s24_operator_nonlive_uses_actual_native_fake(qapp, tmp_path, fixed_native, fault, verdict):
+    from app.s11.finalization import verify_finalization
     from app.s11.gate import TrialPlan, TrialSession
     from app.s11.operator import _run
-    from app.s11.transport import RestrictedPeer, _allocate
+    from app.s11.transport import RestrictedPeer, _allocate, _close_observer
     root = tmp_path / "trial"
     launch = replace(synthetic_launch_spec(output_root=root / "chat/audio"), work_root=str(root / "runtime"))
     plan = TrialPlan(launch, str(root), (),
@@ -352,23 +355,37 @@ def test_s11_s24_operator_nonlive_uses_actual_native_fake(qapp, tmp_path, fixed_
     def factory(spec):
         assert spec == launch and not session.live
         _allocate(session)
-        inner = fixed_native[0](FixedFakeSpec(root / "native"))
+        spec = FixedFakeSpec(root / "native", fault=fault,
+            timeouts=TtsTimeouts(start=10, preload=10, prepare=5, generate=5, shutdown=1))
+        inner = fixed_native[0](spec, close_observer=_close_observer(session))
         peer = RestrictedPeer(session, inner)
         peers.append(peer)
         return peer
     result = _run(session, factory)
-    assert result["state"] == "PASS" and result["normal_exit"]
+    assert result["state"] == verdict and result["normal_exit"] == (verdict == "PASS")
     assert result["accepted_turns"] == result["synthetic_generation_count"] == 1
     assert result["sink_receipts"] == 1 and result["real_playback"] == 0
     assert result["counts"] == dict(start=1, worker=1, preload=1, claim_character=1, generate=1, shutdown=1)
     assert all(result["closure"][key] for key in ("controller_closed", "storage_closed", "audio_closed"))
     assert len(peers) == len(fixed_native[1]) == 1 and peers[0].returned
-    assert fixed_native[1][0].test_creator != get_ident()
-    assert_physical_return(fixed_native[1][0])
+    backend = fixed_native[1][0]
+    assert backend.test_creator != get_ident()
+    assert_physical_return(backend)
+    evidence_session = SimpleNamespace(plan=SimpleNamespace(root=backend.spec.cwd, fingerprint="a" * 64))
+    verify_finalization(evidence_session)
+    if fault == "finalization_tail_cpu":
+        assert json.loads((backend.spec.root / "synthetic-finalization.jsonl").read_text(encoding="utf-8")) == {
+            "phase": "atexit_cpu_active"}
+        abort = json.loads((root / "evidence/native-close-abort_wait.json").read_text(encoding="utf-8"))
+        returned = json.loads((root / "evidence/native-close-returned.json").read_text(encoding="utf-8"))
+        assert abort["failure"] == returned["failure"] == "audio_worker_timeout"
+        assert not abort["returned"] and returned["returned"] and returned["historical_close_failure"]
+        assert peers[0].historical_close_failure and not backend.normal_exit
+        assert result["failure"] == "s11_close_failed"
     db = root / "chat/conversations/conversations.sqlite3"
     with sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True) as connection:
         assert connection.execute("SELECT status,user_text,assistant_text FROM turns").fetchall() == [
             ("SUCCEEDED", plan.user, plan.assistant)]
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-    assert json.loads((root / "evidence/result.json").read_text(encoding="utf-8"))["state"] == "PASS"
+    assert json.loads((root / "evidence/result.json").read_text(encoding="utf-8"))["state"] == verdict
     assert json.loads((root / "evidence/closure.json").read_text(encoding="utf-8")) == result["closure"]

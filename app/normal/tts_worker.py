@@ -281,7 +281,7 @@ class _FixedFakePeer:
             request_id = uuid4().hex
             try:
                 reply = self.request(dict(id=request_id, type="shutdown"))
-                if reply != dict(id=request_id, ok=True):
+                if reply.get("ok") is not True or reply != dict(id=request_id, ok=True):
                     raise TtsWorkerError("audio_worker_close_failed")
                 deadline = monotonic() + self.shutdown_timeout
                 while self.process.poll() is None and monotonic() < deadline:

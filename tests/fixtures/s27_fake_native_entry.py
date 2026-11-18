@@ -5,14 +5,14 @@ import json
 import runpy
 import sys
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, thread_time
 from types import SimpleNamespace
 
 
 BOOTSTRAP = b'{"schema":"puella-s27-fixed-fake-v1"}\n'
 FINALIZATION_FAULTS = {"shutdown_non_daemon_wait", "shutdown_atexit_wait"}
 OBSERVED_FAULTS = {"finalization_normal", "finalization_thread_wait",
-                   "finalization_atexit_wait", "finalization_tail_wait"}
+                   "finalization_atexit_wait", "finalization_tail_wait", "finalization_tail_cpu"}
 FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"} | FINALIZATION_FAULTS | OBSERVED_FAULTS
 
 
@@ -51,6 +51,17 @@ def main():
             # An earlier callback runs AFTER our tail. All markers still do
             # not prove all Python callbacks, native finalization or OS exit.
             atexit.register(lambda: Event().wait())
+        elif sys.argv[1] == "finalization_tail_cpu":
+            def busy_atexit():
+                until = monotonic() + 3
+                active_at = thread_time() + .030
+                while monotonic() < until and thread_time() < active_at:
+                    pass
+                if thread_time() >= active_at:
+                    record_phase("atexit_cpu_active")
+                while monotonic() < until:
+                    pass
+            atexit.register(busy_atexit)
         arm_late = register_finalization(session)
         child_observer = _child_close_observer(session)
     stop = Event()
