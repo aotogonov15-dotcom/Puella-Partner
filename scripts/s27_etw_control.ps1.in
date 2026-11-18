@@ -1,0 +1,172 @@
+# For a new reviewed, explicitly authorized plan. Inline the pinned capture-window functions.
+#@CAPTURE_WINDOW_FUNCTIONS@
+$ErrorActionPreference = 'Stop'
+$trace = 'TRACE_ROOT'
+$trial = 'TRIAL_ROOT'
+$prep = 'PREP_ROOT'
+$instance = 'INSTANCE_NAME'
+$profileSha = 'PROFILE_SHA'
+$plan = 'PLAN_SHA256'
+$execution = 'EXECUTION_SHA'
+$wpr = 'C:\Windows\System32\wpr.exe'
+$launch = $null
+$start = [pscustomobject]@{state='UNCONFIRMED'; code=$null}
+$captureClock = $null
+$record = [ordered]@{ instance=$instance; plan=$plan; start_exit=$null; stop_exit=$null
+    cancel_exit=$null; start_state='NOT_STARTED'; capture_status='NOT_STARTED'; armed_at=$null }
+
+function Get-Receipt([string]$Path) {
+    try {
+        $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($file.PSIsContainer -or $file.Length -lt 2 -or $file.Length -gt 65536 -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        return [IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $null }
+}
+
+function Invoke-Wpr([string[]]$WprArguments) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& $wpr @WprArguments 2>&1)
+    return [pscustomobject]@{code=$LASTEXITCODE; lines=$lines}
+}
+
+function Test-EmptyWpr([string]$Name) {
+    if ($Name) { $response = Invoke-Wpr @('-status','-instancename',$Name) }
+    else { $response = Invoke-Wpr @('-status') }
+    return $response.code -eq 0 -and ($response.lines -join ' ') -match 'WPR is not recording'
+}
+
+function Test-Returned {
+    $ret = Get-Receipt "$trial/evidence/native-close-returned.json"
+    if ($ret.plan -ceq $plan -and $ret.phase -ceq 'returned' -and $ret.returned -eq $true -and
+        $ret.schema -ceq 'puella-s11-native-close-v1') { return $true }
+    $closure = Get-Receipt "$trial/evidence/closure.json"
+    if ($closure.plan -ceq $plan -and $closure.controller_closed -eq $true -and
+        $closure.audio_closed -eq $true -and $closure.storage_closed -eq $true) { return $true }
+    $done = Get-Receipt "$trace/operator-complete.json"
+    return ($done.plan -ceq $plan -and $done.state -in @('PASS','UNKNOWN'))
+}
+
+function Test-Marker($marker, [string]$kind) {
+    return $null -ne $marker -and @($marker.PSObject.Properties).Count -eq 2 -and
+        $marker.plan -ceq $plan -and $marker.kind -ceq $kind
+}
+
+function Test-Authority {
+    $authority = Get-Receipt "$trial/evidence/authority.json"
+    $start = Get-Receipt "$trial/evidence/start.json"
+    if ($authority.schema -cne 'puella-s11-proof-v1' -or $authority.plan.root -cne $trial -or
+        $authority.approval.plan_sha256 -cne $plan -or $authority.approval.execution_sha -cne $execution -or
+        $authority.approval.approved_on -cne 'APPROVAL_DAY' -or $start.plan -cne $plan -or
+        $start.live -ne $true -or $start.deadline -ne $authority.deadline) { return $false }
+    foreach ($key in @('sony_personal_risk_accepted','gpu_metadata_confirmed','runtime_inventory_reviewed',
+        'local_runtime_network_trust_accepted','independent_review_passed')) {
+        if ($authority.approval.$key -isnot [bool] -or -not $authority.approval.$key) { return $false }
+    }
+    return $true
+}
+
+if ($plan -cnotmatch '^[0-9a-f]{64}$' -or $execution -cnotmatch '^[0-9a-f]{40}$' -or
+    (Get-Date -Format 'yyyy-MM-dd') -cne 'APPROVAL_DAY' -or (Test-Path -LiteralPath $trial)) {
+    throw 'Unrendered, stale, or consumed ETW plan'
+}
+foreach ($name in @('armed.json','wpr-complete.json','shutdown.etl','wpr-start.out.log','wpr-start.err.log')) {
+    if (Test-Path -LiteralPath (Join-Path $trace $name)) { throw 'Capture root already used' }
+}
+
+try {
+    if ($instance -cnotmatch '^PuellaS27-[0-9a-f]{12}$') { throw 'Invalid fixed WPR instance' }
+    $receipt = Get-Receipt "$trace/preflight-ready.json"
+    if ($receipt.plan -cne $plan -or $receipt.execution_sha -cne $execution -or $receipt.inventory_files -ne 57456) { throw 'Preflight absent' }
+    if (-not (Test-EmptyWpr '') -or -not (Test-EmptyWpr $instance)) { throw 'Other or unknown WPR recording' }
+    if ((Get-FileHash -LiteralPath "$prep/native-shutdown.wprp").Hash -ine $profileSha) { throw 'WPRP mismatch' }
+    $record.armed_at = Get-Date -Format o
+    @{plan=$plan; instance=$instance; state='ARMED_NO_RECORDING'; at=$record.armed_at} |
+        ConvertTo-Json -Compress | Out-File -LiteralPath "$trace/armed.json" -Encoding ascii -NoClobber
+    $warm = [Diagnostics.Stopwatch]::StartNew()
+    $go = $null
+    while ($warm.ElapsedMilliseconds -lt 155000 -and -not $go) {
+        if (Test-Path -LiteralPath "$prep/approved-invocation-error.json") { break }
+        $candidate = Get-Receipt "$trace/operator-go.json"
+        if ($candidate.plan -ceq $plan -and $candidate.instance -ceq $instance) { $go = $candidate; break }
+        Start-Sleep -Milliseconds 35
+    }
+    if (-not $go) { $record.capture_status = 'OPERATOR_NOT_ADMITTED'; return }
+    $issued = [DateTimeOffset]::Parse($go.at)
+    $entry = $false
+    $authorityValid = $false
+    while (([DateTimeOffset]::Now - $issued).TotalSeconds -lt 610) {
+        if ((Test-Returned) -or (Test-Path -LiteralPath "$prep/approved-invocation-error.json")) { break }
+        if (-not $authorityValid) { $authorityValid = Test-Authority }
+        if ($authorityValid -and (Test-Marker (Get-Receipt "$trial/evidence/parent-generate.json") 'generate') -and
+            (Test-Marker (Get-Receipt "$trial/evidence/parent-shutdown.json") 'shutdown')) { $entry = $true; break }
+        Start-Sleep -Milliseconds 30
+    }
+    if (-not $entry -or (Test-Returned)) { $record.capture_status = 'NO_ELIGIBLE_OPEN_CLOSE_WINDOW'; return }
+    if (-not (Test-EmptyWpr '') -or -not (Test-EmptyWpr $instance)) { throw 'New or unknown WPR recording; no start' }
+    if (Test-Returned) { $record.capture_status = 'CLOSE_ALREADY_RETURNED'; return }
+    if ((Get-FileHash -LiteralPath "$prep/native-shutdown.wprp").Hash -ine $profileSha) { throw 'WPRP mismatch' }
+    $record.start_requested = Get-Date -Format o
+    $captureClock = [Diagnostics.Stopwatch]::StartNew()
+    $profile = "$prep/native-shutdown.wprp!PuellaS27Shutdown.Verbose"
+    $arguments = '-start "{0}" -recordtempto "{1}" -instancename {2}' -f $profile,$trace,$instance
+    $launch = Start-S27CaptureCommand $wpr $arguments
+    $record.capture_status = 'START_REQUESTED'
+    $window = Wait-S27CaptureWindow $launch.Process $captureClock ${function:Test-Returned}
+    $start = $window.start
+    $record.return_seen_before_stop = $window.return_seen
+} catch {
+    $record.error = $_.Exception.Message
+} finally {
+    if ($null -ne $launch) {
+        try {
+            if ($start.state -eq 'UNCONFIRMED') { $start = Get-S27CaptureCommandExit $launch.Process }
+            if ($start.state -ne 'FAILED_NONZERO') {
+                $record.start_state_at_stop_request = $start.state
+                $record.stop_requested = Get-Date -Format o
+                $record.stop_requested_after_start_ms = $captureClock.ElapsedMilliseconds
+                $stop = Invoke-Wpr @('-stop',"$trace/shutdown.etl",'S27 shutdown only, single approved diagnostic','-skipPdbGen','-instancename',$instance)
+                $record.stop_exit = $stop.code
+                $stop.lines | Out-File -LiteralPath "$trace/wpr-stop.log"
+                if ($start.state -eq 'UNCONFIRMED') {
+                    [void]$launch.Process.WaitForExit(2000)
+                    $start = Get-S27CaptureCommandExit $launch.Process
+                }
+            }
+            $same = Invoke-Wpr @('-status','-instancename',$instance)
+            if ($null -ne $record.stop_requested -and $record.stop_exit -ne 0 -and $start.state -eq 'SUCCEEDED' -and
+                $same.code -eq 0 -and ($same.lines -join ' ') -match 'WPR recording is in progress') {
+                $cancel = Invoke-Wpr @('-cancel','-instancename',$instance)
+                $record.cancel_exit = $cancel.code
+                $cancel.lines | Out-File -LiteralPath "$trace/wpr-own-cancel.log"
+                $same = Invoke-Wpr @('-status','-instancename',$instance)
+            }
+            $same.lines | Out-File -LiteralPath "$trace/wpr-own-after.log"
+            $record.own_status_idle = $same.code -eq 0 -and ($same.lines -join ' ') -match 'WPR is not recording'
+        } catch {
+            $record.stop_or_status_error = $_.Exception.Message
+        } finally {
+            $record.start_state = $start.state
+            $record.start_exit = $start.code
+            $record.etl_created = Test-Path -LiteralPath "$trace/shutdown.etl"
+            $record.capture_status = Get-S27CaptureDisposition $start $record.stop_exit ([bool]$record.own_status_idle) $record.etl_created
+            try {
+                if ($launch.Stdout -and $launch.Stdout.IsCompleted -and -not $launch.Stdout.IsFaulted -and -not $launch.Stdout.IsCanceled) {
+                    [IO.File]::WriteAllText("$trace/wpr-start.out.log", $launch.Stdout.Result)
+                }
+                if ($launch.Stderr -and $launch.Stderr.IsCompleted -and -not $launch.Stderr.IsFaulted -and -not $launch.Stderr.IsCanceled) {
+                    [IO.File]::WriteAllText("$trace/wpr-start.err.log", $launch.Stderr.Result)
+                }
+            } catch { $record.start_log_error = $_.Exception.Message }
+            finally { $launch.Process.Dispose() }
+        }
+    }
+    $record.etl_created = Test-Path -LiteralPath "$trace/shutdown.etl"
+    $record.completed_at = Get-Date -Format o
+    $file = [IO.File]::Open("$trace/wpr-complete.json", 'CreateNew', 'Write', 'Read')
+    try {
+        $writer = [IO.StreamWriter]::new($file)
+        $writer.WriteLine(($record | ConvertTo-Json -Depth 4))
+        $writer.Flush()
+    } finally { $file.Dispose() }
+}
