@@ -395,9 +395,10 @@ class _GuiOperator(_Operator):
         self.sink = _BoundPlayer(session, player_factory(self.binding), self.binding)
         self.window = None
 
-    def result(self, state):
-        result = super().result(state)
-        result.update(**self.closure_details(), playback_observation="first_verdict_snapshot",
+    def result(self, state, *, deadline_exceeded, closure_details=None):
+        result = super().result(state, deadline_exceeded=deadline_exceeded)
+        details = self.closure_details() if closure_details is None else closure_details
+        result.update(**details, playback_observation="first_verdict_snapshot",
             device_id_hex=self.plan.device_id_hex, gain=self.plan.gain,
             main_count=self.controller.main_count, subjective_hearing="UNCONFIRMED")
         return result

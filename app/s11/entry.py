@@ -3,6 +3,7 @@
 Default normal entry stays permanently CLOSED. This entry is selected only by
 the explicitly approved S11 operator, not by a GUI/setting/environment switch.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -27,14 +28,17 @@ def child_session(stream, *, clock=monotonic, today=None):
     proof = decode(raw)
     if (type(proof) is not dict or set(proof) !=
             {"schema", "plan", "approval", "deadline", "nonce"}
-            or proof["schema"] not in ("puella-s11-proof-v1", "puella-s27-gui-proof-v1")
+            or type(proof["schema"]) is not str
             or type(proof["deadline"]) not in (int, float)
             or not 0 < proof["deadline"] - clock() <= 600
             or type(proof["nonce"]) is not str or len(proof["nonce"]) != 32):
         refused()
     plan_type, approval_type = TrialPlan, ApprovedTrial
-    if proof["schema"] == "puella-s27-gui-proof-v1":
-        from app.s11.gui_gate import GuiPlaybackPlan, ApprovedGuiPlayback
+    gui = proof["schema"] != "puella-s11-proof-v1"
+    if gui:
+        from app.s11.gui_gate import GUI_PROOF_SCHEMAS, GuiPlaybackPlan, ApprovedGuiPlayback
+        if proof["schema"] not in GUI_PROOF_SCHEMAS:
+            refused()
         plan_type, approval_type = GuiPlaybackPlan, ApprovedGuiPlayback
     plan = plan_type.from_record(proof["plan"])
     values = dict(proof["approval"])
@@ -43,8 +47,9 @@ def child_session(stream, *, clock=monotonic, today=None):
         approval = approval_type(**values)
     except (ValueError, TypeError, KeyError):
         refused()
-    if proof["schema"] == "puella-s27-gui-proof-v1" and (
-            approval.real_playback_approved is not True or approval.output_device_confirmed is not True):
+    if gui and (proof["schema"] != plan.proof_schema
+            or approval.real_playback_approved is not True or approval.output_device_confirmed is not True
+            or approval.debug_heap_diagnostics_risk_accepted is not plan.disable_debug_heap):
         refused()
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
     # inventory and the parent's single-use durable handoff.
@@ -55,10 +60,10 @@ def child_session(stream, *, clock=monotonic, today=None):
                 approval.local_runtime_network_trust_accepted, approval.independent_review_passed))):
         refused()
     root = safe_path(plan.root, exists=True)
-    if decode(read_bounded(root / "evidence" / "authority.json")) != proof:
+    if canonical(decode(read_bounded(root / "evidence" / "authority.json"))) != canonical(proof):
         refused("s11_plan_mismatch")
     start = decode(read_bounded(root / "evidence" / "start.json"))
-    if start != dict(plan=plan.fingerprint, live=True, deadline=proof["deadline"]):
+    if canonical(start) != canonical(dict(plan=plan.fingerprint, live=True, deadline=proof["deadline"])):
         refused()
     write_once(root / "evidence" / "child-start.json",
                dict(plan=plan.fingerprint, nonce=proof["nonce"]))
@@ -105,10 +110,48 @@ def check_cuda(spec, expected, *, importer, record):
     # VRAM fit/peak and CUDA preemption remain unproven.
 
 
+def _check_worker_debug_heap(system_root):
+    if sys.platform != "win32":
+        refused("s27_debug_heap_unconfirmed")
+    import ctypes
+    from ctypes import wintypes
+
+    system = Path(system_root) / "System32"
+    try:
+        kernel = ctypes.WinDLL(str(system / "kernel32.dll"))
+        query_debugger = kernel.IsDebuggerPresent
+        query_debugger.argtypes = []
+        query_debugger.restype = wintypes.BOOL
+        query_flags = ctypes.WinDLL(str(system / "ntdll.dll")).RtlGetNtGlobalFlags
+        query_flags.argtypes = []
+        query_flags.restype = wintypes.ULONG
+        debugger, flags = bool(query_debugger()), query_flags()
+        current_process = kernel.GetCurrentProcess
+        current_process.argtypes = []
+        current_process.restype = wintypes.HANDLE
+        process_times = kernel.GetProcessTimes
+        process_times.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
+        process_times.restype = wintypes.BOOL
+        times = [wintypes.FILETIME() for _ in range(4)]
+        identity_known = process_times(current_process(), *(ctypes.byref(time) for time in times))
+    except (AttributeError, OSError):
+        refused("s27_debug_heap_unconfirmed")
+    # Require the debugger and the three NT debug-heap bits at the fixed worker.
+    # Additional unrelated NT global flags may differ across Windows builds.
+    created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    if not debugger or flags & 0x70 or not identity_known or not created:
+        refused("s27_debug_heap_unconfirmed")
+    return dict(worker_pid=os.getpid(), worker_creation=created,
+                debugger_present=True, nt_global_flags=flags)
+
+
 class TrialBindings(_LocalRuntimeBindings):
     def __init__(self, streams, session):
         super().__init__(streams)
         self.session = session
+
+    def _expected_environment(self, spec):
+        return self.session.plan.environment
 
     def runtime_scope(self, spec):
         from contextlib import contextmanager
@@ -116,7 +159,13 @@ class TrialBindings(_LocalRuntimeBindings):
         def scope():
             with super(TrialBindings, self).runtime_scope(spec):
                 self.session.check()
-                check_cuda(spec, self.session.plan.gpu_record,
+                plan = self.session.plan
+                if getattr(plan, "disable_debug_heap", False):
+                    heap = _check_worker_debug_heap(spec.system_root)
+                    write_once(Path(plan.root) / "evidence" / "worker-debug-heap.json",
+                        dict(schema="puella-s27-worker-debug-heap-v1", plan=plan.fingerprint, **heap))
+                    self.session.check()
+                check_cuda(spec, plan.gpu_record,
                     importer=super(TrialBindings, self).import_module,
                     record=lambda value: write_once(Path(self.session.plan.root) /
                         "evidence" / "cuda.json", value))

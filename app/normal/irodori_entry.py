@@ -288,12 +288,15 @@ class _LocalRuntimeBindings:
         if not Path(value).is_file():
             raise RuntimeError("irodori_local_asset_unavailable")
 
+    def _expected_environment(self, spec):
+        return spec.environment
+
     @contextmanager
     def runtime_scope(self, spec):
         if (tuple(sys.argv[1:]) or not sys.flags.isolated or not sys.flags.no_site
                 or not sys.dont_write_bytecode or Path.cwd() != Path(spec.cwd)
                 or Path(sys.executable) != Path(spec.interpreter)
-                or not _matches_environment(os.environ, spec.environment)):
+                or not _matches_environment(os.environ, self._expected_environment(spec))):
             raise RuntimeError("irodori_process_context_refused")
         before = sys.path[:]
         try:

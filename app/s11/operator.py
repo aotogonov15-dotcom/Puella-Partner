@@ -5,6 +5,7 @@
 """
 from collections import deque
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 
@@ -19,7 +20,8 @@ from app.normal.storage import NormalTarget
 from app.s1.fake import GenerationEvent
 from app.services.trial_wav import inspect_wave
 
-from .gate import safe_path, write_once
+from .evidence import prepared_record, publish_record, record_bytes
+from .gate import read_bounded, safe_path, write_once
 
 
 _OWNER_FAILURE_STATES = frozenset(("failed", "pending", "conversation_pending", "unsaved",
@@ -181,34 +183,36 @@ class _Operator:
         self.timer.setInterval(10)
         self.timer.timeout.connect(self.poll)
 
-    def result(self, state):
+    def result(self, state, *, deadline_exceeded, closure_details=None):
         c = self.controller
         return dict(schema=self.result_schema, plan=self.plan.fingerprint,
             live=self.session.live, state=state, failure=self.session.failure,
-            deadline_exceeded=self.session.expired,
+            deadline_exceeded=deadline_exceeded,
             counts=dict(self.session.counts), synthetic_generation_count=c.generation_count,
             accepted_turns=c.send_count, sink_receipts=len(self.sink.receipts),
             wav_metadata=list(self.sink.receipts), real_playback=0,
             close_wait_observed=self.close_wait_observed,
             normal_exit=state == "PASS", owner_retained=c.state != "closed")
 
-    def write_result(self):
-        try:
-            self.session.write_result(self.record)
-        except Exception:
-            # Evidence I/O cannot release or abandon a live owner.
-            self.evidence_failed = True
-            self.session.fail("s11_evidence_failed")
-            self.record.update(state="UNKNOWN", normal_exit=False,
-                               failure=self.session.failure)
+    @property
+    def evidence_root(self):
+        return Path(self.plan.root) / "evidence"
+
+    def evidence_failure(self):
+        self.evidence_failed = True
+        self.session.fail("s11_evidence_failed")
 
     def fail(self, code):
         self.session.fail(code)
         if self.record is None:
             # UNKNOWN is durable before waiting. Its observation is never
             # replaced by a later successful physical-close witness.
-            self.record = self.result("UNKNOWN")
-            self.write_result()
+            self.record = self.result("UNKNOWN", deadline_exceeded=self.session.expired)
+            try:
+                publish_record(self.evidence_root / "result.json", self.record)
+            except BaseException:
+                # Evidence I/O cannot release or abandon a live owner.
+                self.evidence_failure()
         if not self.controller.closing:
             self.controller.begin_close()
 
@@ -221,36 +225,93 @@ class _Operator:
             and c.snapshot.turns[0].assistant == self.plan.assistant)
 
     def finished(self):
-        c = self.controller
         self.timer.stop()
-        if getattr(self.session, "close_evidence_failed", False):
-            self.evidence_failed = True
-            self.session.fail("s11_evidence_failed")
-        if self.session.expired:
+        try:
+            self.finish_evidence()
+        finally:
+            self.loop.quit()
+
+    def check_final_deadline(self):
+        expired = self.session.expired
+        if expired:
             self.session.fail("s11_deadline")
-        complete = self.complete()
-        if not complete and self.session.failure is None:
-            self.session.fail("s11_result_unconfirmed")
-        if self.record is None:
-            self.record = self.result("PASS" if complete and not self.session.failure else "UNKNOWN")
-            self.write_result()
-        self.closure = dict(schema=self.closure_schema, plan=self.plan.fingerprint,
+        return expired
+
+    def closed_snapshot(self, state, expired, details):
+        c = self.controller
+        return dict(schema=self.closure_schema, plan=self.plan.fingerprint,
             controller_closed=True, storage_closed=c.storage.physically_closed,
             audio_closed=c.audio.physically_closed, counts=dict(self.session.counts),
-            state=self.record["state"], failure=self.session.failure,
+            state=state, failure=self.session.failure,
             close_wait_observed=self.close_wait_observed,
-            evidence_failed=self.evidence_failed, deadline_exceeded=self.session.expired,
-            **self.closure_details())
+            evidence_failed=self.evidence_failed, deadline_exceeded=expired, **details)
+
+    def can_publish_pass(self):
+        # Admission to the atomic final publication is sampled after both files
+        # are ready. Once invoked, a successful move commits that decision.
+        self.check_final_deadline()
+        return self.session.failure is None
+
+    def finish_evidence(self):
+        if self.evidence_failed or getattr(self.session, "close_evidence_failed", False):
+            self.evidence_failure()
+        expired = self.check_final_deadline()
+        if not self.complete() and self.session.failure is None:
+            self.session.fail("s11_result_unconfirmed")
+        details = self.closure_details()
+        closure_path = self.evidence_root / "closure.json"
+        result_path = self.evidence_root / "result.json"
+        if self.record is not None:
+            self.closure = self.closed_snapshot("UNKNOWN", expired, details)
+            try:
+                publish_record(closure_path, self.closure)
+            except BaseException:
+                self.evidence_failure()
+                self.closure = self.closed_snapshot("UNKNOWN", expired, details)
+            return
+
+        candidate = self.session.failure is None
+        state = "PASS" if candidate else "UNKNOWN"
+        record = self.result(state, deadline_exceeded=expired, closure_details=details)
+        closure = self.closed_snapshot(state, expired, details)
+        closure_published = False
         try:
-            write_once(Path(self.plan.root) / "evidence" / "closure.json", self.closure)
-        except Exception:
-            self.evidence_failed = True
-            self.session.fail("s11_evidence_failed")
-            self.record.update(state="UNKNOWN", normal_exit=False,
-                               failure=self.session.failure)
-            self.closure.update(state="UNKNOWN", failure=self.session.failure)
-        self.closure["evidence_failed"] = self.evidence_failed
-        self.loop.quit()
+            if candidate:
+                if any(self.evidence_root.glob("*.pending")):
+                    raise OSError("s11_final_evidence_unconfirmed")
+                closure_raw = record_bytes(closure)
+                record["closure_sha256"] = sha256(closure_raw).hexdigest()
+            with (prepared_record(closure_path, closure) as publish_closure,
+                  prepared_record(result_path, record) as publish_result):
+                if not candidate or self.can_publish_pass():
+                    publish_closure()
+                    if candidate and read_bounded(closure_path) != closure_raw:
+                        raise OSError("s11_final_evidence_unconfirmed")
+                    closure_published = True
+                    if not candidate or self.can_publish_pass():
+                        publish_result()
+                        self.record, self.closure = record, closure
+                        return
+        except BaseException:
+            self.evidence_failure()
+
+        expired = self.check_final_deadline()
+        self.record = self.result("UNKNOWN", deadline_exceeded=expired, closure_details=details)
+        # A visible closure is immutable, even if its matching result could
+        # not be committed. The pair is never considered a PASS in that case.
+        self.closure = closure if closure_published else self.closed_snapshot("UNKNOWN", expired, details)
+        if not self.evidence_failed:
+            # A deadline crossed during staging or publication. Discard the
+            # staged PASS and publish UNKNOWN without replacing any witness.
+            try:
+                if not closure_published:
+                    publish_record(closure_path, self.closure)
+                    closure_published = True
+                publish_record(result_path, self.record)
+            except BaseException:
+                self.evidence_failure()
+                if not closure_published:
+                    self.closure = self.closed_snapshot("UNKNOWN", expired, details)
 
     def complete(self):
         c = self.controller

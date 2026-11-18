@@ -97,6 +97,7 @@ class _FixedFakePeer:
         self._fault = Event()
         self._stdout_done, self._stderr_done = Event(), Event()
         self._readers, self._writers = [], []
+        self._aborted = False
         self._shutdown_attempted = False
         self._close_reported = False
         self.historical_close_failure = False
@@ -199,9 +200,13 @@ class _FixedFakePeer:
             and all(s.closed for s in (process.stdin, process.stdout, process.stderr)))
 
     def abort_and_wait(self):
-        process = self.process
-        if process is None:
+        if self.process is None:
             return
+        self._aborted = True
+        self._stop_and_wait()
+
+    def _stop_and_wait(self):
+        process = self.process
         if process.poll() is None:
             try:
                 process.terminate()
@@ -290,8 +295,12 @@ class _FixedFakePeer:
                     raise TtsWorkerError("audio_worker_close_timeout")
             except TtsWorkerError as error:
                 failure = error
-                self.historical_close_failure = True
-        self.abort_and_wait()
+        elif not self._shutdown_attempted and not self._aborted and not self._close_reported:
+            # The child exited before acknowledging any shutdown request.
+            failure = TtsWorkerError("audio_worker_close_failed")
+        if failure is not None:
+            self.historical_close_failure = True
+        self._stop_and_wait()
         if failure is None and not self._close_reported and self._shutdown_attempted:
             if self.process.returncode != 0 or self._fault.is_set():
                 self.historical_close_failure = True

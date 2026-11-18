@@ -56,6 +56,9 @@ def test_constructor_and_both_factories_allocate_nothing_and_real_stays_closed(m
         synth.prepare("character-a")
     assert not calls and not synth.ready and synth._peer is None
     synth.close()
+    unstarted = _FixedFakePeer("synthetic-a")
+    unstarted.close()
+    assert not calls and unstarted.returned and not unstarted.historical_close_failure
     with pytest.raises(TtsWorkerError, match="audio_model_refused"):
         offline_synthesizer_factory("C:/private/model.safetensors")
 
@@ -145,6 +148,7 @@ def test_fault_never_leaves_ready_or_a_live_writer(make_synth, tmp_path, fault):
     assert not synth.ready and peers[0].returned
     assert all(not t.is_alive() for t in peers[0]._readers + peers[0]._writers)
     synth.close()
+    assert not peers[0].historical_close_failure and not synth.historical_close_failure
 
 
 @pytest.mark.parametrize("fault", ["stderr_flood", "split_utf8"])
@@ -227,6 +231,48 @@ def test_failed_close_retains_peer_and_retry_never_resends_shutdown(make_synth, 
     synth.close()
     assert calls == ["shutdown"] and len(peers) == 1
     assert synth._peer is None and synth.historical_close_failure
+
+
+@pytest.mark.parametrize("clean_exit", [True, False], ids=["exit-zero", "abnormal-exit"])
+def test_exit_before_shutdown_ack_fails_after_exact_peer_returns(make_synth, monkeypatch, clean_exit):
+    synth, peers = make_synth()
+    synth.prepare("character-a")
+    peer = peers[0]
+    process = peer.process
+    if clean_exit:
+        process.stdin.close()
+    else:
+        process.kill()
+    assert (process.wait(timeout=4) == 0) is clean_exit
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("shutdown must not be sent to the exited process")
+
+    monkeypatch.setattr(peer, "request", unexpected_request)
+    with pytest.raises(TtsWorkerError, match="^audio_worker_close_failed$"):
+        synth.close()
+    assert synth._peer is peer and peer.process is process and peer.returned
+    assert peer.historical_close_failure and synth.historical_close_failure
+
+    synth.close()
+    assert synth._peer is None and len(peers) == 1
+    assert peer.historical_close_failure and synth.historical_close_failure
+
+
+def test_intentionally_aborted_peer_closes_without_shutdown_or_failure(make_synth, monkeypatch):
+    synth, peers = make_synth()
+    synth.prepare("character-a")
+    peer = peers[0]
+    peer.abort_and_wait()
+    assert peer.returned
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("shutdown must not be sent to the aborted process")
+
+    monkeypatch.setattr(peer, "request", unexpected_request)
+    synth.close()
+    assert synth._peer is None
+    assert not peer.historical_close_failure and not synth.historical_close_failure
 
 
 def test_offline_peer_requires_boolean_shutdown_ack(make_synth, monkeypatch):

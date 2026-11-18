@@ -10,6 +10,9 @@ from app.normal.irodori_launch import canonical
 from . import gate
 
 
+GUI_PROOF_SCHEMAS = ("puella-s27-gui-proof-v1", "puella-s27-gui-proof-v2")
+
+
 @dataclass(frozen=True, repr=False)
 class GuiPlaybackPlan:
     # This is a delegated TTS-only descriptor, never the GUI execution plan.
@@ -17,13 +20,14 @@ class GuiPlaybackPlan:
     tts: gate.TrialPlan
     device_id_hex: str
     gain: float = 0.05
-    proof_schema = "puella-s27-gui-proof-v1"
+    disable_debug_heap: bool = False
 
     def __post_init__(self):
         if (type(self.tts) is not gate.TrialPlan
                 or type(self.device_id_hex) is not str
                 or re.fullmatch(r"(?:[0-9a-f]{2}){1,1024}", self.device_id_hex) is None
-                or type(self.gain) is not float or self.gain != 0.05):
+                or type(self.gain) is not float or self.gain != 0.05
+                or type(self.disable_debug_heap) is not bool):
             gate.refused("s27_gui_plan_refused")
         if len(self.raw) > gate.MAX_PLAN:
             gate.refused("s11_record_refused")
@@ -34,14 +38,27 @@ class GuiPlaybackPlan:
             return getattr(self.tts, name)
         raise AttributeError(name)
 
+    @property
+    def proof_schema(self):
+        return GUI_PROOF_SCHEMAS[1] if self.disable_debug_heap else GUI_PROOF_SCHEMAS[0]
+
+    @property
+    def environment(self):
+        if not self.disable_debug_heap:
+            return self.tts.environment
+        return {**self.tts.environment, "_NO_DEBUG_HEAP": "1"}
+
     def record(self):
-        return dict(schema="puella-s27-gui-playback-v1",
+        record = dict(schema="puella-s27-gui-playback-v1",
             tts_only_descriptor=self.tts.record(),
             output=dict(device_id_hex=self.device_id_hex, gain=self.gain,
                         require_same_default=True, automatic_fallback=False),
             limits=dict(main=1, send=1, worker=1, preload=1, claim_character=1,
                 generate=1, playback=1, real_playback=1, shutdown=1,
                 overall_seconds=600, retries=0))
+        if self.disable_debug_heap:
+            record.update(schema="puella-s27-gui-playback-v2", child_debug_heap="disabled")
+        return record
 
     @property
     def raw(self):
@@ -55,8 +72,9 @@ class GuiPlaybackPlan:
     def from_record(cls, value):
         try:
             plan = cls(gate.TrialPlan.from_record(value["tts_only_descriptor"]),
-                       value["output"]["device_id_hex"], value["output"]["gain"])
-            if plan.record() != value:
+                       value["output"]["device_id_hex"], value["output"]["gain"],
+                       disable_debug_heap=value["schema"] == "puella-s27-gui-playback-v2")
+            if canonical(plan.record()) != canonical(value):
                 gate.refused("s27_gui_plan_refused")
             return plan
         except (KeyError, TypeError, ValueError):
@@ -77,6 +95,13 @@ class GuiPlaybackPlan:
 class ApprovedGuiPlayback(gate.ApprovedTrial):
     real_playback_approved: bool
     output_device_confirmed: bool
+    debug_heap_diagnostics_risk_accepted: bool = False
+
+    def record(self):
+        record = super().record()
+        if self.debug_heap_diagnostics_risk_accepted is False:
+            del record["debug_heap_diagnostics_risk_accepted"]
+        return record
 
 
 def validate_gui_approval(plan, approval, *, state_reader=gate.repository_state, today=None):
@@ -87,6 +112,7 @@ def validate_gui_approval(plan, approval, *, state_reader=gate.repository_state,
             or type(approval.execution_sha) is not str
             or re.fullmatch("[0-9a-f]{40}", approval.execution_sha) is None
             or approval.plan_sha256 != plan.fingerprint
+            or approval.debug_heap_diagnostics_risk_accepted is not plan.disable_debug_heap
             or any(v is not True for v in (
                 approval.sony_personal_risk_accepted, approval.gpu_metadata_confirmed,
                 approval.runtime_inventory_reviewed, approval.local_runtime_network_trust_accepted,

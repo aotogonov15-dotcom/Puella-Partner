@@ -157,6 +157,10 @@ class TrialPlan:
         return dict(self.gpu)
 
     @property
+    def environment(self):
+        return self.launch.environment
+
+    @property
     def character_id(self):
         return CHARACTER
 
@@ -199,7 +203,7 @@ class TrialPlan:
             spec = LaunchSpec.from_bootstrap_frame(canonical(value["launch"]) + b"\n")
             plan = cls(spec, value["root"],
                 tuple(FilePin(**row) for row in value["pins"]), value["gpu"])
-            if plan.record() != value:
+            if canonical(plan.record()) != canonical(value):
                 refused()
             return plan
         except (KeyError, TypeError, ValueError):
@@ -214,7 +218,7 @@ class TrialPlan:
             *(str(Path(self.launch.silentcipher_root) / n) for n in
                 ("hparams.yaml", "enc_c.ckpt", "dec_c.ckpt", "dec_m_0.ckpt")),
             *(str(Path(__file__).with_name(name).absolute()) for name in
-                ("gate.py", "entry.py", "transport.py", "operator.py", "finalization.py")),
+                ("gate.py", "entry.py", "transport.py", "operator.py", "finalization.py", "evidence.py")),
             *(str(Path(__file__).parents[1] / "normal" / name) for name in
                 ("irodori_entry.py", "irodori_launch.py", "native_peer.py", "tts_worker.py"))}
         if not required.issubset({pin.path for pin in self.pins}):

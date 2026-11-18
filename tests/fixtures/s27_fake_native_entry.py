@@ -2,6 +2,7 @@
 from pathlib import Path
 import atexit
 import json
+import os
 import runpy
 import sys
 from threading import Event, Thread
@@ -13,7 +14,8 @@ BOOTSTRAP = b'{"schema":"puella-s27-fixed-fake-v1"}\n'
 FINALIZATION_FAULTS = {"shutdown_non_daemon_wait", "shutdown_atexit_wait"}
 OBSERVED_FAULTS = {"finalization_normal", "finalization_thread_wait",
                    "finalization_atexit_wait", "finalization_tail_wait", "finalization_tail_cpu"}
-FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst"} | FINALIZATION_FAULTS | OBSERVED_FAULTS
+FAULTS = {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst",
+          "debug_heap_disabled"} | FINALIZATION_FAULTS | OBSERVED_FAULTS
 
 
 def record_phase(phase):
@@ -28,7 +30,19 @@ def main():
     if sys.stdin.buffer.readline(65537) != BOOTSTRAP:
         raise SystemExit(3)
 
+    heap_probe = sys.argv[1] == "debug_heap_disabled"
+    if heap_probe:
+        import ctypes  # stdlib initialization precedes the tightly scoped probe.
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        allowed_symbols = {str(system / "kernel32.dll"): {"IsDebuggerPresent", "GetCurrentProcess", "GetProcessTimes"},
+                           str(system / "ntdll.dll"): {"RtlGetNtGlobalFlags"}}
+
     def audit(event, args):
+        if heap_probe and event == "ctypes.dlopen" and args[0] in allowed_symbols:
+            return
+        if (heap_probe and event == "ctypes.dlsym"
+                and args[1] in allowed_symbols.get(args[0]._name, ())):
+            return
         if (event.startswith("winreg.") or event.startswith("socket.")
                 or event.startswith("ctypes.") or event == "subprocess.Popen"
                 or event in {"os.system", "os.startfile", "os.spawn", "os.exec"}):
@@ -39,6 +53,12 @@ def main():
             raise RuntimeError("s27_child_model_refused")
     sys.addaudithook(audit)
     source = Path(__file__).resolve().parents[2] / "app/normal/fake_tts_worker.py"
+    if heap_probe:
+        sys.path.insert(0, str(source.parents[2]))
+        from app.s11.entry import _check_worker_debug_heap
+        assert os.environ.get("_NO_DEBUG_HEAP") == "1"
+        heap = _check_worker_debug_heap(os.environ["SystemRoot"])
+        Path("worker-debug-heap-fake.json").write_text(json.dumps(heap), encoding="utf-8")
     arm_late = child_observer = None
     if sys.argv[1] in OBSERVED_FAULTS:
         sys.path.insert(0, str(source.parents[2]))
@@ -67,7 +87,7 @@ def main():
     stop = Event()
     threads = []
     fault = sys.argv[1]
-    if fault in FINALIZATION_FAULTS | OBSERVED_FAULTS:
+    if heap_probe or fault in FINALIZATION_FAULTS | OBSERVED_FAULTS:
         fault = "none"
     try:
         if fault == "shutdown_thread_burst":

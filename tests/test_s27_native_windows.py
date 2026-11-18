@@ -38,7 +38,7 @@ class FixedFakeSpec:
         if self.fault not in {"none", "hang_generate", "shutdown_crash_after_ack", "shutdown_thread_burst",
                               "shutdown_non_daemon_wait", "shutdown_atexit_wait", "finalization_normal",
                               "finalization_thread_wait", "finalization_atexit_wait", "finalization_tail_wait",
-                              "finalization_tail_cpu"}:
+                              "finalization_tail_cpu", "debug_heap_disabled"}:
             raise ValueError("s27_fixed_fault_refused")
         if self.model_id != "synthetic-a":
             raise ValueError("s27_fixed_model_refused")
@@ -59,6 +59,15 @@ class FixedFakeSpec:
 
     @property
     def environment(self):
+        if self.fault == "debug_heap_disabled":
+            from app.s11.gate import TrialPlan, TrialSession
+            from app.s11.gui_gate import GuiPlaybackPlan
+            from app.s11.transport import TrialSpec
+            spec = replace(synthetic_launch_spec(output_root=self.root / "chat/audio"),
+                           work_root=str(self.root / "runtime"))
+            tts = TrialPlan(spec, str(self.root), (), dict(name="fake", uuid="fake", pci_bus_id="fake"))
+            plan = GuiPlaybackPlan(tts, "01", disable_debug_heap=True)
+            return TrialSpec(TrialSession(plan)).environment
         # Never enumerate or copy the ambient credential-bearing environment.
         values = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
         if "SystemRoot" in values:
@@ -260,6 +269,26 @@ def test_shutdown_ack_does_not_hide_abnormal_exit(tmp_path, fixed_native):
     assert_physical_return(backends[0])
     synth.close()
     assert peer.historical_close_failure
+
+
+def test_fixed_venv_fake_inherits_gui_debug_heap_policy_and_returns_exactly(tmp_path, fixed_native):
+    spec = FixedFakeSpec(tmp_path / "heap-native", fault="debug_heap_disabled")
+    synth, peer, backends = synth_for(spec, fixed_native)
+    parent_setting = os.environ.get("_NO_DEBUG_HEAP")
+    try:
+        synth.prepare("synthetic-character")
+    finally:
+        synth.close()
+    assert os.environ.get("_NO_DEBUG_HEAP") == parent_setting
+    backend = backends[0]
+    assert peer.returned and backend.normal_exit and not peer.historical_close_failure
+    assert_physical_return(backend)
+    receipt = json.loads((spec.root / "worker-debug-heap-fake.json").read_text(encoding="utf-8"))
+    assert receipt["debugger_present"] is True and receipt["nt_global_flags"] & 0x70 == 0
+    assert any(row["pid"] == receipt["worker_pid"] and row["creation"] == receipt["worker_creation"]
+               for row in backend.job.return_snapshot["members"])
+    image = backend.job.process_images[receipt["worker_pid"]]
+    assert Path(image).resolve() == Path(sys._base_executable).resolve()
 
 
 @pytest.mark.parametrize("fault,phases", [

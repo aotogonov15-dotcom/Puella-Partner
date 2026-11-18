@@ -1,7 +1,10 @@
 """S11 operatorの同一compositionを非live・模擬Nativeだけで検証する。"""
+from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
 import builtins
 import json
+from pathlib import Path
 import socket
 import sqlite3
 import subprocess
@@ -14,6 +17,7 @@ import pytest
 
 from app.normal.irodori_launch import synthetic_launch_spec
 from app.normal.tts_worker import TtsWorkerError
+from app.s11 import evidence
 from app.s11.gate import TrialPlan, TrialSession
 import app.s11.operator as operator
 from app.s11.transport import modelled_peer_factory
@@ -73,12 +77,20 @@ def rows(session):
 
 
 def load_evidence(session, name):
-    from pathlib import Path
     return json.loads((Path(session.plan.root) / "evidence" / name).read_text(encoding="utf-8"))
 
 
-def test_one_synthetic_turn_uses_normal_worker_native_and_no_speaker(qapp, trial):
+def test_one_synthetic_turn_uses_normal_worker_native_and_no_speaker(qapp, trial, monkeypatch):
     session = trial()
+    published = []
+    publish = evidence._publish
+    def observed_publish(staging, path):
+        assert not path.exists()
+        assert json.loads(staging.read_bytes())["state"] == "PASS"
+        assert (path.parent / "closure.json").exists() is (path.name == "result.json")
+        publish(staging, path)
+        published.append(path.name)
+    monkeypatch.setattr(evidence, "_publish", observed_publish)
     peers = []
     frames = []
     def factory(spec):
@@ -109,8 +121,12 @@ def test_one_synthetic_turn_uses_normal_worker_native_and_no_speaker(qapp, trial
     metadata = result["wav_metadata"][0]
     assert metadata["frames"] > 0 and metadata["file_bytes"] > 44
     assert metadata["sample_rate"] >= 8000 and len(metadata["sha256"]) == 64
-    assert load_evidence(session, "result.json")["state"] == "PASS"
-    assert load_evidence(session, "closure.json") == result["closure"]
+    committed, closure = evidence.verify_pass_evidence(session.plan, result)
+    assert committed["state"] == "PASS" and closure == result["closure"]
+    path = Path(session.plan.root) / "evidence" / "closure.json"
+    assert committed["closure_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert published == ["closure.json", "result.json"]
+    assert not list(path.parent.glob("*.pending"))
 
 
 def test_catalog_and_producer_reject_other_character_or_second_turn(qapp, trial, monkeypatch):
@@ -225,6 +241,7 @@ def test_shutdown_wait_notification_keeps_owner_until_return_or_actual_failure(
             if not (evidence / "result.json").exists():
                 return
             observation["record"] = load_evidence(session, "result.json")
+            observation["result_bytes"] = (evidence / "result.json").read_bytes()
         release.set()
         timer.stop()
     timer.timeout.connect(check)
@@ -243,9 +260,11 @@ def test_shutdown_wait_notification_keeps_owner_until_return_or_actual_failure(
     assert result["normal_exit"] is not expire
     assert result["close_wait_observed"] and result["closure"]["close_wait_observed"]
     if expire:
-        assert observation["record"]["state"] == "UNKNOWN"
-        assert observation["record"]["owner_retained"] is True
-        assert load_evidence(session, "result.json") == observation["record"]
+        first = observation["record"]
+        assert first["schema"] == "puella-s11-result-v1" and first["state"] == "UNKNOWN"
+        assert first["owner_retained"] is True and "closure_sha256" not in first
+        assert (Path(session.plan.root) / "evidence/result.json").read_bytes() == observation["result_bytes"]
+        assert {key: value for key, value in result.items() if key != "closure"} == first
         assert result["failure"] == "s11_deadline"
     assert result["closure"]["controller_closed"] and peers[0].returned
     assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
@@ -870,18 +889,181 @@ def test_preparation_never_calls_live_operator(qapp, trial, monkeypatch):
     assert result["state"] == "PASS" and result["live"] is False
 
 
-def test_result_write_failure_still_waits_for_normal_owners(qapp, trial, monkeypatch):
+@pytest.mark.parametrize("name", ["closure.json", "result.json"])
+@pytest.mark.parametrize("boundary", ["fsync", "publish"])
+def test_final_evidence_io_failure_cannot_commit_pass(qapp, trial, monkeypatch, name, boundary):
     session = trial()
-    def unavailable(_result):
-        raise OSError("synthetic evidence failure")
-    monkeypatch.setattr(session, "write_result", unavailable)
+    root = Path(session.plan.root) / "evidence"
+    failed = []
+    if boundary == "fsync":
+        prepare = operator.prepared_record
+        @contextmanager
+        def inject_fsync(path, value):
+            if path.name != name:
+                with prepare(path, value) as publish:
+                    yield publish
+                return
+            def fail_fsync(_fd):
+                # Bytes may already be visible in staging, but no JSON target
+                # can have been installed until both preparations succeed.
+                assert json.loads(path.with_suffix(".pending").read_bytes())["state"] == "PASS"
+                assert not (root / "closure.json").exists() and not (root / "result.json").exists()
+                failed.append(path.name)
+                raise OSError("synthetic fsync failure")
+            with monkeypatch.context() as mp:
+                mp.setattr(evidence.os, "fsync", fail_fsync)
+                with prepare(path, value) as publish:
+                    yield publish
+        monkeypatch.setattr(operator, "prepared_record", inject_fsync)
+    else:
+        publish = evidence._publish
+        def inject_publication(staging, path):
+            if path.name == name:
+                failed.append(path.name)
+                raise KeyboardInterrupt("synthetic publication interruption")
+            publish(staging, path)
+        monkeypatch.setattr(evidence, "_publish", inject_publication)
+
     result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    assert failed == [name]
     assert result["state"] == "UNKNOWN" and not result["normal_exit"]
     assert result["failure"] == "s11_evidence_failed"
     assert result["closure"]["controller_closed"]
     assert result["closure"]["storage_closed"] and result["closure"]["audio_closed"]
-    assert result["closure"]["evidence_failed"] is True
-    assert load_evidence(session, "closure.json") == result["closure"]
+    assert rows(session) == [("SUCCEEDED", session.plan.user, session.plan.assistant)]
+    assert not (root / "result.json").exists() and not list(root.glob("*.pending"))
+    if name == "result.json" and boundary == "publish":
+        assert load_evidence(session, "closure.json") == result["closure"]
+        assert result["closure"]["state"] == "PASS"  # Only a provisional witness.
+    else:
+        assert not (root / "closure.json").exists() and result["closure"]["evidence_failed"]
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, result)
+
+
+@pytest.mark.parametrize("boundary", ["result-fsync", "closure-publish"])
+def test_deadline_crossing_during_final_evidence_does_not_publish_pass(
+        qapp, trial, monkeypatch, boundary):
+    now = [0.0]
+    session = trial(lambda: now[0])
+    root = Path(session.plan.root) / "evidence"
+    moved = []
+    if boundary == "result-fsync":
+        prepare = operator.prepared_record
+        fsync = evidence.os.fsync
+        @contextmanager
+        def slow_result(path, value):
+            if path.name != "result.json" or value["state"] != "PASS":
+                with prepare(path, value) as publish:
+                    yield publish
+                return
+            def slow_fsync(fd):
+                fsync(fd)
+                now[0] = 600.0
+                moved.append(True)
+            with monkeypatch.context() as mp:
+                mp.setattr(evidence.os, "fsync", slow_fsync)
+                with prepare(path, value) as publish:
+                    yield publish
+        monkeypatch.setattr(operator, "prepared_record", slow_result)
+    else:
+        publish = evidence._publish
+        def slow_closure(staging, path):
+            publish(staging, path)
+            if path.name == "closure.json":
+                now[0] = 600.0
+                moved.append(True)
+        monkeypatch.setattr(evidence, "_publish", slow_closure)
+    result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    assert moved and result["state"] == "UNKNOWN" and result["deadline_exceeded"]
+    assert result["failure"] == "s11_deadline" and not result["normal_exit"]
+    assert load_evidence(session, "result.json") == {key: value for key, value in result.items() if key != "closure"}
+    closure = load_evidence(session, "closure.json")
+    assert result["closure"] == closure
+    assert closure["deadline_exceeded"] is (boundary == "result-fsync")
+    assert closure["state"] == ("UNKNOWN" if boundary == "result-fsync" else "PASS")
+    assert "closure_sha256" not in result and not list(root.glob("*.pending"))
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, result)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_authoritative_publication_is_the_commit_point(qapp, trial, monkeypatch, interrupted):
+    now = [0.0]
+    session = trial(lambda: now[0])
+    publish = evidence._publish
+    def complete_then_advance_clock(staging, path):
+        publish(staging, path)
+        if path.name == "result.json":
+            now[0] = 600.0
+            if interrupted:
+                raise OSError("synthetic move reporting interruption")
+    monkeypatch.setattr(evidence, "_publish", complete_then_advance_clock)
+
+    result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    assert session.expired and session.failure is None
+    committed, closure = evidence.verify_pass_evidence(session.plan, result)
+    assert committed["state"] == closure["state"] == "PASS"
+    assert committed["deadline_exceeded"] is closure["deadline_exceeded"] is False
+
+
+@pytest.mark.parametrize("fault", ["missing", "malformed", "unbound-legacy", "foreign-plan", "pending",
+                                  "wrong-hash", "wrong-deadline", "return-mismatch"])
+def test_final_pair_verifier_rejects_incomplete_or_mismatched_pass(qapp, trial, fault):
+    session = trial()
+    output = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    result, closure = evidence.verify_pass_evidence(session.plan, output)
+    root = Path(session.plan.root) / "evidence"
+    if fault == "missing":
+        (root / "closure.json").unlink()
+    elif fault == "malformed":
+        (root / "result.json").write_bytes(b'{"state":"PASS"')
+    elif fault == "pending":
+        (root / "result.pending").write_bytes(b'{"state":"PASS"')
+    elif fault == "return-mismatch":
+        output["accepted_turns"] = 0
+    else:
+        if fault == "unbound-legacy":
+            del result["closure_sha256"]
+        elif fault == "foreign-plan":
+            result["plan"] = closure["plan"] = "f" * 64
+            (root / "closure.json").write_bytes(evidence.record_bytes(closure))
+            result["closure_sha256"] = sha256(evidence.record_bytes(closure)).hexdigest()
+        elif fault == "wrong-hash":
+            result["closure_sha256"] = "f" * 64
+        elif fault == "wrong-deadline":
+            closure["deadline_exceeded"] = True
+            (root / "closure.json").write_bytes(evidence.record_bytes(closure))
+            result["closure_sha256"] = sha256(evidence.record_bytes(closure)).hexdigest()
+        (root / "result.json").write_bytes(evidence.record_bytes(result))
+        output = dict(result, closure=closure)
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, output)
+
+
+@pytest.mark.parametrize("already_present", ["result.json", "result.pending"])
+def test_exclusive_evidence_never_overwrites_existing_file(tmp_path, already_present):
+    occupied = tmp_path / already_present
+    occupied.write_bytes(b"original")
+    with pytest.raises(OSError):
+        evidence.publish_record(tmp_path / "result.json", {"state": "UNKNOWN"})
+    assert occupied.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [occupied]
+
+
+def test_unconfirmed_published_closure_never_gets_a_result(qapp, trial, monkeypatch):
+    session = trial()
+    root = Path(session.plan.root) / "evidence"
+    publish = evidence._publish
+    def corrupt_closure(staging, path):
+        publish(staging, path)
+        if path.name == "closure.json":
+            path.write_bytes(b'{"state":"PASS"')
+    monkeypatch.setattr(evidence, "_publish", corrupt_closure)
+    result = operator._run(session, lambda spec: modelled_peer_factory(session, spec))
+    assert result["state"] == "UNKNOWN" and result["failure"] == "s11_evidence_failed"
+    assert result["closure"]["evidence_failed"] and result["closure"]["controller_closed"]
+    assert not (root / "result.json").exists() and not list(root.glob("*.pending"))
 
 
 @pytest.mark.parametrize("interruption", [OSError, KeyboardInterrupt, SystemExit])

@@ -13,7 +13,7 @@ from PySide6.QtCore import QTimer, QObject, Signal
 
 from app.normal.irodori_launch import synthetic_launch_spec, canonical
 from app.normal.tts_worker import TtsWorkerError
-from app.s11 import gate, gui_gate, gui_operator as gui
+from app.s11 import evidence, gate, gui_gate, gui_operator as gui
 from app.s11.entry import child_session
 from app.s11.transport import modelled_peer_factory
 from test_s11_operator import no_live_io, rows
@@ -112,6 +112,8 @@ def test_normal_window_one_main_one_send_native_and_recorded_playback(qapp, tria
     assert result["real_playback"] == 0 and result["subjective_hearing"] == "UNCONFIRMED"
     assert result["schema"] == "puella-s27-gui-result-v1"
     assert result["closure"]["schema"] == "puella-s27-gui-closure-v1"
+    committed, closure = evidence.verify_pass_evidence(session.plan, result)
+    assert committed["playback_events"] == closure["playback_events"] == result["playback_events"]
     assert result["counts"] == dict(start=1, worker=1, preload=1, claim_character=1,
                                     generate=1, playback=1, shutdown=1)
     assert result["main_count"] == result["accepted_turns"] == result["sink_receipts"] == 1
@@ -240,6 +242,8 @@ class HeldPlayer(gui.RecordingPlayer):
 
 
 def test_playing_stop_retains_source_and_db_until_late_release(qapp, trial):
+    session = trial()
+    result_path = Path(session.plan.root) / "evidence" / "result.json"
     player = HeldPlayer()
     observed = []
     def action(op, stage):
@@ -249,13 +253,25 @@ def test_playing_stop_retains_source_and_db_until_late_release(qapp, trial):
             assert not op.controller.storage.physically_closed
             assert op.controller.audio._player is op.sink
             assert not op.sink.receipts
+            if not result_path.exists():
+                return True
+            assert not (result_path.parent / "closure.json").exists()
+            observed.append(result_path.read_bytes())
             player.release = True
-            observed.append(True)
         return False
-    result, op, _ = drive(qapp, trial(), player=player, action=action)
+    result, op, _ = drive(qapp, session, player=player, action=action)
     assert observed and result["state"] == "UNKNOWN"
     assert result["failure"] == "s27_operator_stopped"
     assert result["sink_receipts"] == 0 and op.controller.storage.physically_closed
+    assert result_path.read_bytes() == observed[0]
+    first = json.loads(observed[0])
+    assert first["schema"] == "puella-s27-gui-result-v1" and first["owner_retained"]
+    assert "closure_sha256" not in first and first["state"] == "UNKNOWN"
+    assert all(event["kind"] != "released" for event in first["playback_events"])
+    closure = json.loads((result_path.parent / "closure.json").read_bytes())
+    assert closure == result["closure"] and closure["playback_events"][-1]["kind"] == "released"
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, result)
 
 
 def test_evidence_io_failure_does_not_drop_same_player_or_db(qapp, trial, monkeypatch):
@@ -270,6 +286,27 @@ def test_evidence_io_failure_does_not_drop_same_player_or_db(qapp, trial, monkey
     assert op.controller.storage.physically_closed and player.physically_closed
     assert result["counts"]["generate"] == result["counts"]["playback"] == 1
     assert result["closure"]["evidence_failed"]
+
+
+def test_gui_final_result_publication_failure_leaves_only_provisional_closure(
+        qapp, trial, monkeypatch):
+    session = trial()
+    root = Path(session.plan.root) / "evidence"
+    publish = evidence._publish
+    def fail_final_result(staging, path):
+        if path.name == "result.json":
+            assert (root / "closure.json").is_file() and not path.exists()
+            raise OSError("synthetic final result publication failure")
+        publish(staging, path)
+    monkeypatch.setattr(evidence, "_publish", fail_final_result)
+    result, op, player = drive(qapp, session)
+    assert result["state"] == "UNKNOWN" and result["failure"] == "s11_evidence_failed"
+    assert op.controller.storage.physically_closed and player.physically_closed
+    assert result["closure"] == json.loads((root / "closure.json").read_bytes())
+    assert not (root / "result.json").exists() and not list(root.glob("*.pending"))
+    assert rows(session) == [("SUCCEEDED", session.plan.user, session.plan.assistant)]
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, result)
 
 
 @pytest.mark.parametrize("fault", ["false", "exception"])

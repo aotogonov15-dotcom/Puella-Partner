@@ -18,6 +18,10 @@ class TrialSpec:
         return getattr(self.launch, name)
 
     @property
+    def environment(self):
+        return self.session.plan.environment
+
+    @property
     def command(self):
         entry = str(Path(__file__).with_name("entry.py").absolute())
         return (self.launch.interpreter, "-I", "-S", "-B", "-u", entry)
