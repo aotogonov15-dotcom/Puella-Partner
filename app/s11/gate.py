@@ -242,6 +242,39 @@ class ApprovedTrial:
         return {**self.__dict__, "approved_on": self.approved_on.isoformat()}
 
 
+@dataclass(frozen=True, repr=False)
+class TailDiagnosticPlan(TrialPlan):
+    """Fixed S27 numeric-only, no-playback diagnostic, separate from S11 and GUI."""
+    proof_schema = "puella-s27-audio-tail-proof-v1"
+    disable_debug_heap = True
+
+    @property
+    def environment(self):
+        return {**super().environment, "_NO_DEBUG_HEAP": "1"}
+
+    def record(self):
+        return dict(super().record(), schema="puella-s27-audio-tail-diagnostic-v1",
+            audio_tail=dict(windows_ms=[50, 100, 200], quiet_threshold_dbfs=-60,
+                stages=["decoded", "trimmed", "watermarked", "wav"],
+                retain_unwatermarked_audio=False, child_debug_heap="disabled"))
+
+    def verify_pins(self):
+        upstream = Path(self.launch.source_root) / "irodori_tts"
+        required = {str(Path(__file__).with_name(name).absolute()) for name in (
+            "audio_tail.py", "audio_tail_metrics.py")}
+        required.update(str(upstream / name) for name in (
+            "inference_runtime.py", "voice_engine.py", "watermark.py", "local_worker.py", "codec.py"))
+        if not required.issubset({pin.path for pin in self.pins}):
+            refused("s11_inventory_incomplete")
+        super().verify_pins()
+
+
+@dataclass(frozen=True)
+class ApprovedTailDiagnostic(ApprovedTrial):
+    numeric_audio_tail_approved: bool
+    debug_heap_diagnostics_risk_accepted: bool
+
+
 def repository_state():
     root = Path(__file__).absolute().parents[2]
     executable = shutil.which("git")
@@ -260,8 +293,14 @@ def repository_state():
 
 def validate_approval(plan, approval, *, state_reader=repository_state, today=None):
     current = date.today() if today is None else today
-    if (type(plan) is not TrialPlan or type(approval) is not ApprovedTrial
-            or type(current) is not date or type(approval.approved_on) is not date
+    if type(plan) is TailDiagnosticPlan:
+        if (type(approval) is not ApprovedTailDiagnostic
+                or approval.numeric_audio_tail_approved is not True
+                or approval.debug_heap_diagnostics_risk_accepted is not True):
+            refused()
+    elif type(plan) is not TrialPlan or type(approval) is not ApprovedTrial:
+        refused()
+    if (type(current) is not date or type(approval.approved_on) is not date
             or approval.approved_on != current
             or type(approval.execution_sha) is not str
             or re.fullmatch("[0-9a-f]{40}", approval.execution_sha) is None

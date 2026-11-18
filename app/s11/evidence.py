@@ -8,7 +8,7 @@ import re
 from app.normal.irodori_launch import canonical
 from app.normal.tts_worker import TtsWorkerError
 
-from .gate import MAX_PLAN, TrialPlan, decode, read_bounded, refused, safe_path
+from .gate import MAX_PLAN, TailDiagnosticPlan, TrialPlan, decode, read_bounded, refused, safe_path
 
 
 if os.name == "nt":
@@ -93,7 +93,7 @@ def verify_pass_evidence(plan, operator_result):
     from .gui_gate import GuiPlaybackPlan
 
     code = "s11_final_evidence_unconfirmed"
-    if type(plan) not in (TrialPlan, GuiPlaybackPlan):
+    if type(plan) not in (TrialPlan, TailDiagnosticPlan, GuiPlaybackPlan):
         refused(code)
     gui = type(plan) is GuiPlaybackPlan
     prefix = "puella-s27-gui" if gui else "puella-s11"
@@ -146,6 +146,12 @@ def verify_pass_evidence(plan, operator_result):
                 or receipt["file_bytes"] <= 44 or type(receipt["sha256"]) is not str
                 or re.fullmatch("[0-9a-f]{64}", receipt["sha256"]) is None):
             refused(code)
+        if type(plan) is TailDiagnosticPlan:
+            from .audio_tail import verify_tail_evidence
+            tail_sha256 = closure["audio_tail_sha256"]
+            if type(tail_sha256) is not str or re.fullmatch("[0-9a-f]{64}", tail_sha256) is None:
+                refused(code)
+            verify_tail_evidence(plan, receipt, expected_sha256=tail_sha256)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, TtsWorkerError):
         refused(code)
     return result, closure

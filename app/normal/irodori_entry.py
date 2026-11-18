@@ -3,7 +3,7 @@
 assemble_bootstrap/assemble_entryは注入依存で同じ構成をオフライン検証する。
 通信をOSで遮断するsandboxではない。既存trialのissuer/sourceは変更しない。
 """
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from contextvars import ContextVar
 import importlib
 import math
@@ -245,11 +245,14 @@ def assemble_entry(spec, *, bindings=None, close_observer=None):
                 engine = bindings.import_module("irodori_tts.voice_engine")
                 runtime = bindings.import_module("irodori_tts.inference_runtime")
                 worker = bindings.import_module("irodori_tts.local_worker")
-                factory = configured_engine_factory(spec, engine, runtime,
-                    require_file=bindings.require_file, watermark_completions=completions)
-                worker._configure_standard_streams(*bindings.streams)
-                worker.run_worker(*bindings.streams, engine_factory=factory)
-                observe("worker_returned")
+                tail = getattr(bindings, "tail_observer", None)
+                observation = nullcontext() if tail is None else tail.bind(runtime, engine, watermark)
+                with observation:
+                    factory = configured_engine_factory(spec, engine, runtime,
+                        require_file=bindings.require_file, watermark_completions=completions)
+                    worker._configure_standard_streams(*bindings.streams)
+                    worker.run_worker(*bindings.streams, engine_factory=factory)
+                    observe("worker_returned")
             observe("dependencies_released")
     observe("runtime_released")
     if observation_failed:

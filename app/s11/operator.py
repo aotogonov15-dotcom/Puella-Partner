@@ -176,6 +176,7 @@ class _Operator:
         self.phase = "startup"
         self.record = None
         self.closure = None
+        self._audio_tail_sha256 = None
         self.evidence_failed = False
         self.close_failure_recorded = self.close_recheck_used = False
         self.close_wait_observed = self.saved_before_close = False
@@ -315,14 +316,27 @@ class _Operator:
 
     def complete(self):
         c = self.controller
-        return (self.saved_before_close and len(self.sink.receipts) == 1
+        complete = (self.saved_before_close and len(self.sink.receipts) == 1
             and c.generation_count == c.send_count == 1
             and self.session.counts == dict(start=1, worker=1, preload=1,
                 claim_character=1, generate=1, shutdown=1)
             and c.storage.physically_closed and c.audio.physically_closed)
+        from .gate import TailDiagnosticPlan
+        if complete and type(self.plan) is TailDiagnosticPlan:
+            from .audio_tail import verify_tail_evidence
+            from app.normal.tts_worker import TtsWorkerError
+            try:
+                tail = verify_tail_evidence(self.plan, self.sink.receipts[0])
+                self._audio_tail_sha256 = sha256(record_bytes(tail)).hexdigest()
+            except TtsWorkerError as error:
+                self.session.fail(error.code)
+                return False
+        return complete
 
     def closure_details(self):
-        return {}
+        if self._audio_tail_sha256 is None:
+            return {}
+        return dict(audio_tail_sha256=self._audio_tail_sha256)
 
     def recheck_audio_close(self):
         c = self.controller

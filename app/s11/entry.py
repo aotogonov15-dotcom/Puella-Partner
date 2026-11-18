@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, TrialPlan, TrialSession, ApprovedTrial, decode,
+from app.s11.gate import (MAX_PLAN, TrialPlan, TrialSession, ApprovedTrial, TailDiagnosticPlan,
+                   ApprovedTailDiagnostic, decode,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
 
@@ -34,8 +35,11 @@ def child_session(stream, *, clock=monotonic, today=None):
             or type(proof["nonce"]) is not str or len(proof["nonce"]) != 32):
         refused()
     plan_type, approval_type = TrialPlan, ApprovedTrial
-    gui = proof["schema"] != "puella-s11-proof-v1"
-    if gui:
+    tail = proof["schema"] == TailDiagnosticPlan.proof_schema
+    gui = not tail and proof["schema"] != "puella-s11-proof-v1"
+    if tail:
+        plan_type, approval_type = TailDiagnosticPlan, ApprovedTailDiagnostic
+    elif gui:
         from app.s11.gui_gate import GUI_PROOF_SCHEMAS, GuiPlaybackPlan, ApprovedGuiPlayback
         if proof["schema"] not in GUI_PROOF_SCHEMAS:
             refused()
@@ -50,6 +54,9 @@ def child_session(stream, *, clock=monotonic, today=None):
     if gui and (proof["schema"] != plan.proof_schema
             or approval.real_playback_approved is not True or approval.output_device_confirmed is not True
             or approval.debug_heap_diagnostics_risk_accepted is not plan.disable_debug_heap):
+        refused()
+    if tail and (approval.numeric_audio_tail_approved is not True
+                 or approval.debug_heap_diagnostics_risk_accepted is not True):
         refused()
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
     # inventory and the parent's single-use durable handoff.
@@ -75,8 +82,9 @@ def child_session(stream, *, clock=monotonic, today=None):
 
 
 class LimitedInput:
-    def __init__(self, stream, session):
+    def __init__(self, stream, session, *, tail_observer=None):
         self.stream, self.session = stream, session
+        self.tail_observer = tail_observer
 
     def __iter__(self):
         return self
@@ -87,7 +95,10 @@ class LimitedInput:
             raise StopIteration
         if not line.endswith("\n") or len(line.encode("utf-8")) > MAX_PLAN:
             refused("s11_request_refused")
-        self.session.phase(decode(line), side="child")
+        frame = decode(line)
+        self.session.phase(frame, side="child")
+        if self.tail_observer is not None and frame["type"] == "generate":
+            self.tail_observer.generation_path(frame["output_path"])
         return line
 
 
@@ -149,6 +160,10 @@ class TrialBindings(_LocalRuntimeBindings):
     def __init__(self, streams, session):
         super().__init__(streams)
         self.session = session
+        self.tail_observer = None
+        if type(session.plan) is TailDiagnosticPlan:
+            from app.s11.audio_tail import TailDiagnostic
+            self.tail_observer = TailDiagnostic(session)
 
     def _expected_environment(self, spec):
         return self.session.plan.environment
@@ -177,7 +192,8 @@ class TrialBindings(_LocalRuntimeBindings):
         if name != "irodori_tts.local_worker":
             return module
         def run_worker(input_stream, output_stream, error_stream, *, engine_factory):
-            return module.run_worker(LimitedInput(input_stream, self.session),
+            limited = LimitedInput(input_stream, self.session, tail_observer=self.tail_observer)
+            return module.run_worker(limited,
                 output_stream, error_stream, engine_factory=engine_factory)
         return SimpleNamespace(run_worker=run_worker,
             _configure_standard_streams=module._configure_standard_streams)
