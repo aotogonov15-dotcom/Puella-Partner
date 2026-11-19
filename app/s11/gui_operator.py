@@ -13,6 +13,7 @@ from app.normal.audio import AudioPipeline, _QtPlayer, _inspect
 from app.normal.irodori_launch import VoiceSnapshot, synthetic_launch_spec
 from app.normal.storage import NormalTarget
 from app.normal.window import NormalWindow
+from .evidence import PLAYBACK_COMPLETION
 from .gate import TrialPlan, TrialSession, require_live, refused, write_once
 from .gui_gate import GuiPlaybackPlan
 from .operator import SyntheticController, _Operator, _OWNER_FAILURE_STATES
@@ -197,12 +198,12 @@ class _BoundPlayer:
         events = self.inner.poll()
         if self.shutdown_requested and self.inner.physically_closed:
             self.binding.retire_outputs()
+        expected = list(PLAYBACK_COMPLETION)
         for kind, playback_id, outcome in events:
             if playback_id != self.playback_id:
                 continue  # old/foreign callbacks never establish this receipt
             self._write(kind, playback_id, outcome)
             self.sequence.append((kind, outcome))
-            expected = [("started", ""), ("terminal", "completed"), ("released", "")]
             if self.sequence != expected[:len(self.sequence)]:
                 self.session.fail("s27_playback_unconfirmed")
             if self.sequence == expected and not self.receipts:

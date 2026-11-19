@@ -11,6 +11,9 @@ from app.normal.tts_worker import TtsWorkerError
 from .gate import MAX_PLAN, TailDiagnosticPlan, TrialPlan, decode, read_bounded, refused, safe_path
 
 
+PLAYBACK_COMPLETION = (("started", ""), ("terminal", "completed"), ("released", ""))
+
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes
@@ -125,7 +128,16 @@ def verify_pass_evidence(plan, operator_result):
                                 controller_closed=True, storage_closed=True, audio_closed=True)
         if gui:
             events = result["playback_events"]
-            if type(events) is not list or len(events) != 4:
+            if type(events) is not list or not events:
+                refused(code)
+            playback_id = events[0]["playback_id"]
+            if type(playback_id) is not str or not playback_id:
+                refused(code)
+            expected_events = [
+                dict(kind=kind, playback_id=playback_id, outcome=outcome)
+                for kind, outcome in (("admitted", ""), *PLAYBACK_COMPLETION)
+            ]
+            if events != expected_events:
                 refused(code)
             playback = dict(real_playback=expected_result["real_playback"],
                             simulated_playback_started=int(not result["live"]),

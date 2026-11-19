@@ -1,6 +1,7 @@
 """S27の実NormalWindow操作を、模擬Native＋無音playerだけで検証する。"""
 from dataclasses import replace
 from datetime import date
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -123,6 +124,32 @@ def test_normal_window_one_main_one_send_native_and_recorded_playback(qapp, tria
     assert player.physically_closed and not list(Path(session.plan.root).rglob("*.wav"))
     assert not op.controller.send(session.plan.user)
     assert not op.controller.enable_audio() and not op.controller.create_main()
+
+
+@pytest.mark.parametrize("index, changes", [
+    (2, {"outcome": "error"}),
+    (3, {"playback_id": "foreign-playback"}),
+    (1, {"kind": "released"}),
+    (0, {"playback_id": ""}),
+    (1, {"extra": True}),
+])
+def test_pass_evidence_rejects_consistent_invalid_playback_snapshot(qapp, trial, index, changes):
+    session = trial()
+    produced, _, _ = drive(qapp, session)
+    assert produced["state"] == "PASS"
+
+    events = [event.copy() for event in produced["playback_events"]]
+    events[index].update(changes)
+    closure = dict(produced["closure"], playback_events=events)
+    closure_raw = evidence.record_bytes(closure)
+    forged = {key: value for key, value in produced.items() if key != "closure"}
+    forged.update(playback_events=events, closure_sha256=sha256(closure_raw).hexdigest())
+    root = Path(session.plan.root) / "evidence"
+    (root / "closure.json").write_bytes(closure_raw)
+    (root / "result.json").write_bytes(evidence.record_bytes(forged))
+
+    with pytest.raises(TtsWorkerError, match="s11_final_evidence_unconfirmed"):
+        evidence.verify_pass_evidence(session.plan, dict(forged, closure=closure))
 
 
 @pytest.mark.parametrize("live", [False, True])

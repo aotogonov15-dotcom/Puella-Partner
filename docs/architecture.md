@@ -22,7 +22,7 @@
 
 [S10 Irodori接続](s10-irodori-offline.md)はimmutable launch/voice spec、遅延bootstrap、単一creatorのNativePeer/Win32BackendをS8/S9へ接続する。下位Job/process/pipe/releaseを選択再利用し、実launch/entryはCLOSEDのまま、同assemblyを依存注入と模擬Nativeで検証する。8MiBの有限WAV容量と既存clip枠を使用し、実モデル/GPU/Native帰還の検証・旧READY保留の解除は含まない。
 
-[S27 終了判定と再生計画](s27-closure-verdict-and-playback-plan.md)は、新規S11試験の正常close中の時間通知を非最終WAITINGへ分離する。保存・資源・証拠の実故障や期限はUNKNOWNとし、過去のUNKNOWNを変更しない。Nativeの待機budgetと全ownerのphysical closure条件は維持する。限定GUI実再生は計画段階で、通常RealTTSのCLOSEDを開放しない。
+[S27 終了判定と再生計画](s27-closure-verdict-and-playback-plan.md)は、新規S11試験の正常close中の時間通知を非最終WAITINGへ分離する。保存・資源・証拠の実故障や期限はUNKNOWNとし、過去のUNKNOWNを変更しない。Nativeの待機budgetと全ownerのphysical closure条件は維持する。この段階で限定GUI実再生を計画した。
 
 [S27 限定GUI接続](s27-gui-playback-preparation.md)は、通常画面と単一の会話・保存・音声担当を再利用し、固定MAIN・短文1件を無音Fakeで検証する。GUI再生用の明示計画を従来S11の再生なし計画と分け、出力device・音量・最大1再生を固定する。実行承認と実モデル・実再生の検証は別であり、通常入口と旧source/issuerのCLOSEDは維持する。
 
@@ -39,6 +39,10 @@
 [S27 assembly帰還後のオフライン調査](s27-shutdown-offline-analysis.md)は、固定依存の終了hook・thread/process所有権とNative回収を対応付けた。実遅延原因は未確定。別途Fakeで再現したshutdown帰還pollとbootstrap送信後の期限判定漏れを修正し、遅れた完了を成功扱いしない。main帰還後のthread/atexit待ちもstdlib Fakeで検証し、過去UNKNOWNとexact帰還責任を維持する。
 
 [S27 Python終了phase診断計画](s27-finalization-plan.md)は、threading終了開始・通常atexit開始・早期登録atexit到達の3点を追加し、終了待ちの区間を絞る。観測後にもPython/native最終化や親側回収が残り得るため、exact物理帰還を代替しない。観測故障は正常帰還後もUNKNOWNとし、過去の判定・所有権・期限を維持する。実行は固定計画への別承認を必要とする。
+
+[S27 完了引継ぎ](s27-completion-handoff.md)に最終判断と証拠の所在を記録した。承認済みの固定GUI受入では固定短文1件を透かし付きで生成し、AW920H BTで1回再生して、保存と期限内の自然終了・全担当の物理帰還を確認した。先行8件の正式UNKNOWNを維持する。再生なしの単回診断は音声末尾の数値を残した。発話末尾の自然さとデバイスへの末尾の出音は未確定。
+
+S27の終了証拠は、同じcreatorによるJob・プロセスハンドル・パイプの物理帰還を照合し、終了記録のハッシュを正式判定に結び付ける。Windowsの診断用ヒープ設定は承認されたS27試験の子起動ツリーに限定する。終了マーカー、ETW制御、音声末尾計測は限定試験・診断から明示的に利用する。通常RealTTSはNO-GO、SilentCipherの正式許諾はUNKNOWN。限定試験も新しい固定計画と別承認を要する。
 
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、

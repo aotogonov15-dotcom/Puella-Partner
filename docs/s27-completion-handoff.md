@@ -27,5 +27,5 @@
 ## 判定と資産の保護
 
 - **過去8件の正式UNKNOWN、SilentCipherの正式許諾UNKNOWN、通常RealTTSのNO-GOを維持する。** 許可済みの単回ローカル実験では透かし必須。通常経路の開放には別の製品判断と承認が必要。保存、物理終了、所有権の契約は引き継ぐ。 [GUI完了時の保持記録](../outputs/s27-gui-acceptance-preparation-20261119/live-task-completion.json) · [診断完了時の保持記録](../outputs/s27-audio-tail-diagnostic-20261119-r1-preparation/live-task-completion.json)
-- `outputs/` のリンク先はHERNEWWINGSの `codex/s27-shutdown-return` worktreeにあるローカル証拠。Gitで引き継ぐのは本書と実装・計画の履歴で、試験の原証拠・ETL、モデル資産、試験DB、実ユーザーDBは保護対象とする。移行資料・モデルの所在は[再開時の引継ぎ](s27-resume-handoff.md)を参照する。
+- `outputs/` のリンク先はHERNEWWINGSの `codex/s27-shutdown-return` worktreeにあるローカル証拠。統合先のcheckoutから参照するときは、実行したworktreeで同じ相対パスを開く。Gitで引き継ぐのは本書と実装・計画の履歴で、試験の原証拠・ETL、モデル資産、試験DB、実ユーザーDBは保護対象とする。移行資料・モデルの所在は[再開時の引継ぎ](s27-resume-handoff.md)を参照する。
 - 本書作成時に両計画のSHA-256、最終判定と終了証拠の結び付き、GUI原証拠31件・単回診断の原証拠28件・両試験の専用DBのハッシュ、過去8件の正式判定を読み取り確認した。
