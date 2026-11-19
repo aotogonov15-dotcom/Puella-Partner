@@ -24,6 +24,7 @@ from app.normal.irodori_launch import LaunchSpec, absolute_path, canonical
 from app.normal.tts_worker import TtsWorkerError
 
 MAX_PLAN = 65536
+S28_PROOF_SCHEMA = "puella-s28-audio-session-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -447,7 +448,12 @@ def approved_run(plan, approval):
 
 
 def require_live(session):
+    if type(session) is not TrialSession:
+        from .session_gate import AudioSession
+
+        if type(session) is not AudioSession:
+            refused()
     with _lock:
-        if type(session) is not TrialSession or session is not _active or not session.live:
+        if session is not _active or not session.live:
             refused()
     session.check()

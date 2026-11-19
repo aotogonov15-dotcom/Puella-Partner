@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, TrialPlan, TrialSession, ApprovedTrial, TailDiagnosticPlan,
+from app.s11.gate import (MAX_PLAN, S28_PROOF_SCHEMA, TrialPlan, TrialSession, ApprovedTrial, TailDiagnosticPlan,
                    ApprovedTailDiagnostic, decode,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -34,10 +34,15 @@ def child_session(stream, *, clock=monotonic, today=None):
             or not 0 < proof["deadline"] - clock() <= 600
             or type(proof["nonce"]) is not str or len(proof["nonce"]) != 32):
         refused()
-    plan_type, approval_type = TrialPlan, ApprovedTrial
+    plan_type, approval_type, session_type = TrialPlan, ApprovedTrial, TrialSession
     tail = proof["schema"] == TailDiagnosticPlan.proof_schema
-    gui = not tail and proof["schema"] != "puella-s11-proof-v1"
-    if tail:
+    multi = proof["schema"] == S28_PROOF_SCHEMA
+    gui = not (tail or multi) and proof["schema"] != "puella-s11-proof-v1"
+    if multi:
+        from app.s11.session_gate import (ApprovedAudioSession, AudioSession,
+                                          AudioSessionPlan, check_approval_fields)
+        plan_type, approval_type, session_type = AudioSessionPlan, ApprovedAudioSession, AudioSession
+    elif tail:
         plan_type, approval_type = TailDiagnosticPlan, ApprovedTailDiagnostic
     elif gui:
         from app.s11.gui_gate import GUI_PROOF_SCHEMAS, GuiPlaybackPlan, ApprovedGuiPlayback
@@ -58,6 +63,8 @@ def child_session(stream, *, clock=monotonic, today=None):
     if tail and (approval.numeric_audio_tail_approved is not True
                  or approval.debug_heap_diagnostics_risk_accepted is not True):
         refused()
+    if multi:
+        check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
     # inventory and the parent's single-use durable handoff.
     if (approval.plan_sha256 != plan.fingerprint
@@ -75,7 +82,7 @@ def child_session(stream, *, clock=monotonic, today=None):
     write_once(root / "evidence" / "child-start.json",
                dict(plan=plan.fingerprint, nonce=proof["nonce"]))
     plan.verify_pins()
-    session = TrialSession(plan, live=True, clock=clock)
+    session = session_type(plan, live=True, clock=clock)
     session.deadline = proof["deadline"]
     session.counts["start"] = 1
     return session
