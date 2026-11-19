@@ -11,7 +11,7 @@ from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaD
 
 from app.normal.audio import MAX_WAV_BYTES, _inspect
 from app.services.audio_player import AudioPlayer
-from app.services.pcm_playback import make_pcm_playback
+from app.services.pcm_playback import PcmPlayback, make_pcm_playback
 
 from .gate import refused, safe_path
 from .quality_gate import CLEANUP_SECONDS, GAIN, REFERENCE_IDLE_SECONDS, ROUTES, SAMPLE_RATE
@@ -210,17 +210,35 @@ class _Reference:
         return not self.pending
 
 
+class _SelectionObservedPlayer(AudioPlayer):
+    """Observe the normal selector without substituting its backend factory."""
+
+    def __init__(self, observe_backend, **kwargs):
+        super().__init__(**kwargs)
+        self._observe_backend = observe_backend
+
+    def _new_backend(self, path):
+        media = super()._new_backend(path)
+        self._observe_backend(media)
+        return media
+
+
 class _Gui:
     """Use the production AudioPlayer state and release contracts."""
-    def __init__(self, owner, watch, events, playback_id, *, pcm_path=None):
+    def __init__(self, owner, watch, events, playback_id, *, pcm_path=None, normal_selection=False):
         self.events, self.playback_id = events, playback_id
         self.watch = watch
         self.pcm_path = pcm_path
         self.output = QAudioOutput(watch.device(), owner)
         self.output.setVolume(GAIN)
         self.output.deviceChanged.connect(watch.invalidate)
-        self.player = AudioPlayer(audio_output=self.output, parent=owner,
-                                  media_player_factory=self._media_player)
+        self.selected_pcm = None
+        if normal_selection:
+            self.player = _SelectionObservedPlayer(
+                self._observe_selection, audio_output=self.output, parent=owner)
+        else:
+            self.player = AudioPlayer(audio_output=self.output, parent=owner,
+                                      media_player_factory=self._media_player)
         self.output.setParent(self.player)
         self.player.playback_attempt_started.connect(lambda event: self._observe("started", event))
         self.player.playback_terminal.connect(lambda event: self._observe("terminal", event, event.outcome))
@@ -230,6 +248,12 @@ class _Gui:
         self.player.destroyed.connect(lambda *_: self.pending.discard("player"))
         self.output.destroyed.connect(lambda *_: self.pending.discard("output"))
         self.destruction_requested = False
+
+    def _observe_selection(self, media):
+        self.selected_pcm = isinstance(media, PcmPlayback)
+        if self.selected_pcm:
+            media.outputIdle.connect(self._pcm_idle)
+            media.positionChanged.connect(self.events.position)
 
     def _media_player(self):
         if self.pcm_path is None:
@@ -260,6 +284,8 @@ class _Gui:
         def authorize_device():
             if bytes(self.output.device().id()).hex() != self.watch.wanted:
                 self.watch.invalidate()
+                return False
+            if self.selected_pcm is False:
                 return False
             return authorized()
         return self.player.play(path, playback_id=playback_id, start_authorized=authorize_device)
@@ -310,9 +336,11 @@ def _wait(predicate, deadline, clock):
     return reached
 
 
-def play_once(route, path, *, playback_id, device_id_hex, allowed, deadline, clock=monotonic, pcm_comparison=False):
+def play_once(route, path, *, playback_id, device_id_hex, allowed, deadline, clock=monotonic,
+              pcm_comparison=False, normal_selection=False):
     """Internal leaf for the bounded quality runner on the owning Qt thread."""
-    if route not in ROUTES or type(playback_id) is not str or not playback_id:
+    if (route not in ROUTES or type(playback_id) is not str or not playback_id
+            or normal_selection and (route != "gui" or not pcm_comparison)):
         refused("s29_player_route_refused")
     app = QCoreApplication.instance()
     if app is None or QThread.currentThread() != app.thread():
@@ -325,13 +353,15 @@ def play_once(route, path, *, playback_id, device_id_hex, allowed, deadline, clo
     except (OSError, ValueError):
         refused("s29_player_source_lease_refused")
     try:
-        return _play_leased(app, lease, route, path, playback_id, device_id_hex, allowed, deadline, clock, pcm_comparison=pcm_comparison)
+        return _play_leased(app, lease, route, path, playback_id, device_id_hex, allowed, deadline, clock,
+                            pcm_comparison=pcm_comparison, normal_selection=normal_selection)
     finally:
         if not lease.retained:
             lease.close()
 
 
-def _play_leased(app, lease, route, path, playback_id, device_id_hex, allowed, deadline, clock, *, pcm_comparison):
+def _play_leased(app, lease, route, path, playback_id, device_id_hex, allowed, deadline, clock,
+                 *, pcm_comparison, normal_selection):
     # Verify the exact retained artifact after acquiring the lease, then keep
     # it through Qt's actual ownership return and the final proof check.
     try:
@@ -376,7 +406,8 @@ def _play_leased(app, lease, route, path, playback_id, device_id_hex, allowed, d
         if route == "reference":
             player = _Reference(owner, watch, events, pcm, join_stream=pcm_comparison)
         else:
-            player = _Gui(owner, watch, events, playback_id, pcm_path=path if pcm_comparison else None)
+            player = _Gui(owner, watch, events, playback_id, pcm_path=path if pcm_comparison else None,
+                          normal_selection=normal_selection)
         if player.start(path, playback_id, authorized) is not True:
             refused("s29_player_start_refused")
         if not _wait(completed, deadline, clock) or events.failed:
