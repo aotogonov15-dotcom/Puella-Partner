@@ -33,7 +33,7 @@ PREPARATION = REPO / "outputs/s29-audio-tail-quality-preparation-r3"
 EVIDENCE_ROOT = REPO / "outputs" / PCM_COMPARISON_ROOT
 
 
-def pin(path):
+def stamp(path):
     path = safe_path(path, exists=True)
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
@@ -42,7 +42,11 @@ def pin(path):
             raise RuntimeError("File changed during fingerprinting")
     if _file_identity(info) != _file_identity(path.lstat()):
         raise RuntimeError("File changed during fingerprinting")
-    return FilePin(str(path), info.st_size, digest)
+    return dict(path=str(path), bytes=info.st_size, sha256=digest)
+
+
+def pin(path):
+    return FilePin(**stamp(path))
 
 
 def repository_ready(execution):
@@ -80,7 +84,7 @@ def freeze(execution):
     if {path for path in app.rglob("*") if path.is_file()} != tracked:
         raise RuntimeError("Application file set differs from Git")
     files = [row for row in old["files"] if not Path(row["path"]).is_relative_to(app)]
-    files.extend(dict(pin(path).record(), links=1) for path in sorted(tracked))
+    files.extend(dict(stamp(path), links=1) for path in sorted(tracked))
     inventory = dict(old, execution_sha=execution, files=sorted(files, key=lambda row: row["path"]),
                      source_runtime_manifest=baseline.inventory.record())
 
