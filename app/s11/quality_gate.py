@@ -1,6 +1,7 @@
 """Fixed S28 turn-one tail diagnosis. Generation and playback need separate approvals."""
 from dataclasses import dataclass, field
 from datetime import date
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,8 @@ from .session_gate import HOST, TURNS
 
 ROOT_NAME = "s29-audio-tail-quality-live-once"
 PLAN_SCHEMA = "puella-audio-tail-quality-v1"
+RECOMPARISON_SCHEMA = "puella-audio-tail-quality-recomparison-v2"
+RECOMPARISON_ROOT = "s29-audio-tail-quality-recomparison-r2"
 RETAINED_WAV = "watermarked-comparison.wav"
 ROUTES = ("reference", "gui")
 ROUTE_SECONDS = 30
@@ -93,6 +96,73 @@ class QualityTailPlan(TailDiagnosticPlan):
             refused("s11_inventory_incomplete")
         self.inventory.verify()
         super().verify_pins()
+
+
+@dataclass(frozen=True, repr=False)
+class QualityRecomparisonPlan:
+    """Playback-only plan using a historical generation, with a fresh ledger."""
+    root: str
+    source: QualityTailPlan
+    source_execution_sha: str
+    inventory: FilePin
+    generation_result_sha256: str
+    first_reference_start_sha256: str
+    first_reference_result_sha256: str
+
+    def __post_init__(self):
+        if (type(self.source) is not QualityTailPlan or type(self.inventory) is not FilePin
+                or not _hex(self.source_execution_sha, 40)
+                or any(not _hex(digest, 64) for digest in (
+                    self.generation_result_sha256, self.first_reference_start_sha256,
+                    self.first_reference_result_sha256))):
+            refused("s29_plan_refused")
+        object.__setattr__(self, "root", absolute_path(self.root))
+
+    @property
+    def parent_python(self):
+        return self.source.parent_python
+
+    @property
+    def launch(self):
+        return self.source.launch
+
+    @property
+    def device_id_hex(self):
+        return self.source.device_id_hex
+
+    @property
+    def retained_wav(self):
+        return self.source.retained_wav
+
+    def record(self):
+        return dict(schema=RECOMPARISON_SCHEMA, root=self.root, source=self.source.record(),
+            source_execution_sha=self.source_execution_sha, inventory=self.inventory.record(),
+            generation_result_sha256=self.generation_result_sha256,
+            first_reference_start_sha256=self.first_reference_start_sha256,
+            first_reference_result_sha256=self.first_reference_result_sha256,
+            wav_sha256=HISTORICAL_WAV_SHA, generate=0,
+            comparison=dict(self.source.record()["comparison"], reference_observation="owner_thread_poll"))
+
+    @property
+    def fingerprint(self):
+        return sha256(canonical(self.record())).hexdigest()
+
+    @classmethod
+    def from_record(cls, value):
+        try:
+            plan = cls(value["root"], QualityTailPlan.from_record(value["source"]),
+                       value["source_execution_sha"], FilePin(**value["inventory"]),
+                       value["generation_result_sha256"], value["first_reference_start_sha256"],
+                       value["first_reference_result_sha256"])
+            if canonical(plan.record()) != canonical(value):
+                refused("s29_plan_refused")
+            return plan
+        except (KeyError, TypeError, ValueError):
+            refused("s29_plan_refused")
+
+
+def _hex(value, size):
+    return type(value) is str and re.fullmatch(f"[0-9a-f]{{{size}}}", value) is not None
 
 
 @dataclass(frozen=True)

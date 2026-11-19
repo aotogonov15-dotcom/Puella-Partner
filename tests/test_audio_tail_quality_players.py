@@ -25,7 +25,7 @@ def clip(tmp_path):
 @pytest.fixture
 def no_live_io(monkeypatch):
     data = dict(starts=[], stops=[], outputs=[], monitors=[], opened=[], reported_id=b"trial-device",
-                supported=True, lose_endpoint=False, sink_delete=True, media_delete_delay=0,
+                supported=True, lose_endpoint=False, sink_delete=True, media_delete_delay=0, raw_mode=None,
                 on_source=lambda path: None)
 
     class Device:
@@ -65,7 +65,9 @@ def no_live_io(monkeypatch):
             return self._device
 
     class RawSink(QObject):
-        stateChanged = Signal(object)
+        @property
+        def stateChanged(self):
+            raise TypeError("QAudio::State signal argument cannot be converted")
 
         def __init__(self, device, fmt, owner):
             super().__init__(owner)
@@ -81,18 +83,35 @@ def no_live_io(monkeypatch):
 
         def _set_state(self, state):
             self._state = state
-            self.stateChanged.emit(state)
 
         def start(self, buffer):
             data["starts"].append("reference")
+            if data["raw_mode"] == "idle_without_start":
+                self._finish(buffer)
+                return
+            if data["raw_mode"] == "delayed_active":
+                QTimer.singleShot(0, lambda: self._begin(buffer, 60))
+                return
+            self._begin(buffer, 0)
+
+        def _begin(self, buffer, delay):
             self._set_state(QtAudio.State.ActiveState)
-            data["opened"].append(bytes(buffer.readAll()))
+            QTimer.singleShot(delay, lambda: self._finish(buffer))
+
+        def _finish(self, buffer):
+            if data["raw_mode"] != "early_idle":
+                data["opened"].append(bytes(buffer.readAll()))
             self._progress = 100_000
-            self._set_state(QtAudio.State.IdleState)
+            self._set_state(QtAudio.State.StoppedState if data["raw_mode"] == "stopped"
+                            else QtAudio.State.IdleState)
             if data["lose_endpoint"]:
                 data["monitors"][-1].audioOutputsChanged.emit()
+            if data["raw_mode"] == "restarted":
+                QTimer.singleShot(100, lambda: self._set_state(QtAudio.State.ActiveState))
 
         def error(self):
+            if data["raw_mode"] == "error" and self._state == QtAudio.State.IdleState:
+                return QtAudio.Error.IOError
             return QtAudio.Error.NoError
 
         def processedUSecs(self):
@@ -191,6 +210,44 @@ def test_reference_refuses_unsupported_exact_format_and_does_not_fallback(qapp, 
     with pytest.raises(TtsWorkerError, match="format_unsupported"):
         play("reference", clip[0])
     assert not no_live_io["starts"] and not no_live_io["outputs"]
+
+
+def test_reference_allows_asynchronous_start_observed_by_getter(qapp, no_live_io, clip):
+    no_live_io["raw_mode"] = "delayed_active"
+    result = play("reference", clip[0])
+    assert result["owner_returned"] is True
+
+
+@pytest.mark.parametrize("mode", ["idle_without_start", "early_idle", "stopped", "error", "restarted"])
+def test_reference_requires_active_eof_and_idle_without_error(qapp, no_live_io, clip, mode):
+    no_live_io["raw_mode"] = mode
+    with pytest.raises(TtsWorkerError, match="terminal_unconfirmed"):
+        play("reference", clip[0])
+    assert no_live_io["starts"] == no_live_io["stops"] == ["reference"]
+
+
+@pytest.mark.parametrize("late_change", ["active", "error"])
+def test_reference_rechecks_state_before_intentional_stop(qapp, no_live_io, clip, monkeypatch, late_change):
+    complete = quality_players._Reference.complete
+
+    def invalidate():
+        if late_change == "active":
+            no_live_io["raw"]._set_state(QtAudio.State.ActiveState)
+        else:
+            no_live_io["raw_mode"] = "error"
+
+    def complete_with_late_change(player, now):
+        finished = complete(player, now)
+        if finished:
+            QTimer.singleShot(0, invalidate)
+        return finished
+
+    monkeypatch.setattr(quality_players._Reference, "complete", complete_with_late_change)
+    with pytest.raises(TtsWorkerError, match="evidence_unconfirmed"):
+        play("reference", clip[0])
+    assert no_live_io["starts"] == no_live_io["stops"] == ["reference"]
+    with clip[0].open("r+b"):
+        pass
 
 
 @pytest.mark.parametrize("route", ["reference", "gui"])

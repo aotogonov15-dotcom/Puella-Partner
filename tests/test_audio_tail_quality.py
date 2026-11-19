@@ -16,7 +16,7 @@ from app.s11.gate import FilePin, SPEECH, TailDiagnosticPlan, TrialSession, deco
 from app.s11.operator import SafeSink
 from app.s11.quality_compare import _run_route
 from app.s11.quality_gate import (QualityGenerationApproval, QualityPlaybackApproval, QualityTailPlan,
-                                  check_generation_scope)
+                                  QualityRecomparisonPlan, RECOMPARISON_ROOT, check_generation_scope)
 from app.s11.session_gate import TURNS
 from test_s27_audio_tail import fake_modules
 
@@ -173,3 +173,101 @@ def test_generation_tail_snapshot_cannot_be_replaced_after_pass_check(plan, capt
     with pytest.raises(TtsWorkerError, match="s29_generation_unconfirmed"):
         quality_compare._generation(plan, trial_sha)
     assert not (Path(plan.root) / "comparison").exists()
+
+
+@pytest.mark.parametrize("fault", [None, "first_changed", "reference_unconfirmed"])
+def test_recomparison_binds_archives_and_spends_only_new_routes(plan, capture, tmp_path, qapp, monkeypatch, fault):
+    from app.s11 import quality_compare, quality_players
+
+    tail, metadata = capture
+    old_sha, new_sha, generated = "a" * 40, "b" * 40, "c" * 64
+    original = Path(plan.root) / "comparison"
+    original.mkdir()
+    first = dict(plan=plan.fingerprint, route="reference", wav_sha256=metadata["sha256"],
+                 generation_result_sha256=generated)
+    start_file, result_file = original / "reference-start.json", original / "reference-result.json"
+    write_once(start_file, first)
+    write_once(result_file, dict(first, state="UNKNOWN", failure="s29_player_terminal_unconfirmed"))
+    old_start, old_result = start_file.read_bytes(), result_file.read_bytes()
+
+    manifest = tmp_path / "manifest-r2.json"
+    manifest.write_bytes(b"inventory")
+    r2_root = tmp_path / "outputs" / RECOMPARISON_ROOT
+    r2_root.parent.mkdir()
+    r2 = QualityRecomparisonPlan(str(r2_root), plan, old_sha,
+        FilePin(str(manifest), 9, sha256(b"inventory").hexdigest()), generated,
+        sha256(old_start).hexdigest(), sha256(old_result).hexdigest())
+    assert QualityRecomparisonPlan.from_record(r2.record()).fingerprint == r2.fingerprint
+    changed = dict(r2.record(), generate=1)
+    with pytest.raises(TtsWorkerError):
+        QualityRecomparisonPlan.from_record(changed)
+
+    monkeypatch.setattr(quality_compare, "__file__", str(tmp_path / "app/s11/quality_compare.py"))
+    monkeypatch.setattr(quality_compare, "check_root", lambda source: None)
+    monkeypatch.setattr(quality_compare, "check_host", lambda target: None)
+    monkeypatch.setattr(quality_compare, "repository_state", lambda: (new_sha, True))
+    monkeypatch.setattr(quality_compare, "HISTORICAL_WAV_SHA", metadata["sha256"])
+    verified = []
+
+    def inventory(bound, execution):
+        assert bound is r2 and execution == new_sha
+        verified.append("inventory")
+
+    def archive(source, execution):
+        assert source is plan and execution == old_sha
+        verified.append("archive")
+        return tail, generated
+
+    seen = []
+
+    def play(route, path, *, playback_id, device_id_hex, allowed, deadline, clock):
+        assert allowed() and path == plan.retained_wav
+        seen.append(route)
+        if fault == "reference_unconfirmed":
+            raise TtsWorkerError("s29_player_terminal_unconfirmed")
+        now = clock()
+        return dict(events=[dict(kind="started", at=now, outcome=""),
+                            dict(kind="terminal", at=now, outcome="completed"),
+                            dict(kind="released", at=now + 0.5, outcome="")],
+                    duration_ms=125, position_ms=125, owner_returned=True)
+
+    # Exercise the live entry's admission but run the route with deterministic fake time.
+    run_route = quality_compare._run_route
+    monkeypatch.setattr(quality_compare, "_verify_inventory", inventory)
+    monkeypatch.setattr(quality_compare, "_generation", archive)
+    monkeypatch.setattr(quality_players, "play_once", play)
+
+    def run_fake(target, approval, route, tail, digest, backend):
+        assert backend is play
+        return run_route(target, approval, route, tail, digest, backend,
+                         clock=lambda: 20.0 if route == "gui" else 10.0)
+
+    monkeypatch.setattr(quality_compare, "_run_route", run_fake)
+    permit = QualityPlaybackApproval(new_sha, r2.fingerprint, date.today(), True, True)
+    wrong = replace(permit, plan_sha256=plan.fingerprint)
+    with pytest.raises(TtsWorkerError, match="s29_not_authorized"):
+        quality_compare.run_approved_quality_playback(r2, wrong, "reference")
+    assert not r2_root.exists() and not verified
+    if fault == "first_changed":
+        result_file.write_bytes(old_result.replace(b"UNKNOWN", b"PASS"))
+        with pytest.raises(TtsWorkerError, match="s29_recomparison_source_unconfirmed"):
+            quality_compare.run_approved_quality_playback(r2, permit, "reference")
+        assert not seen and not r2_root.exists()
+        return
+    if fault == "reference_unconfirmed":
+        with pytest.raises(TtsWorkerError, match="s29_player_terminal_unconfirmed"):
+            quality_compare.run_approved_quality_playback(r2, permit, "reference")
+        with pytest.raises(TtsWorkerError, match="s29_reference_unconfirmed"):
+            quality_compare.run_approved_quality_playback(r2, permit, "gui")
+        assert not (r2_root / "comparison/gui-start.json").exists()
+    else:
+        with pytest.raises(TtsWorkerError):
+            quality_compare.run_approved_quality_playback(r2, permit, "gui")
+        assert not seen and not r2_root.exists()
+        for route in ("reference", "gui"):
+            result = quality_compare.run_approved_quality_playback(r2, permit, route)
+            assert result["state"] == "PASS" and result["plan"] == r2.fingerprint
+            with pytest.raises((OSError, TtsWorkerError)):
+                quality_compare.run_approved_quality_playback(r2, permit, route)
+    assert seen == (["reference"] if fault else ["reference", "gui"])
+    assert start_file.read_bytes() == old_start and result_file.read_bytes() == old_result

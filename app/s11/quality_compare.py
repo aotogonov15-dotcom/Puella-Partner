@@ -13,8 +13,9 @@ from app.normal.tts_worker import TtsWorkerError
 from .audio_tail import verify_retained_wav
 from .evidence import PLAYBACK_COMPLETION, publish_record, record_bytes, verify_pass_evidence
 from .gate import decode, read_bounded, refused, repository_state, safe_path, write_once
-from .quality_gate import (REFERENCE_IDLE_SECONDS, ROUTE_SECONDS, ROUTES, QualityGenerationApproval,
-    QualityPlaybackApproval, check_generation_scope, check_host, check_root)
+from .quality_gate import (HISTORICAL_WAV_SHA, RECOMPARISON_ROOT, REFERENCE_IDLE_SECONDS, ROUTE_SECONDS,
+    ROUTES, QualityGenerationApproval, QualityPlaybackApproval, QualityRecomparisonPlan,
+    check_generation_scope, check_host, check_root)
 from .session_gate import _verify_inventory
 from .session_verify import _closed_record
 
@@ -60,6 +61,26 @@ def _generation(plan, execution_sha):
         return tail, sha256(record_bytes(final)).hexdigest()
     except (OSError, KeyError, ValueError, TypeError, OverflowError, TtsWorkerError):
         refused("s29_generation_unconfirmed")
+
+
+def _recomparison_source(plan):
+    tail, generation_sha = _generation(plan.source, plan.source_execution_sha)
+    original = Path(plan.source.root) / "comparison"
+    try:
+        start = _record(original / "reference-start.json")
+        result = _record(original / "reference-result.json")
+        if (generation_sha != plan.generation_result_sha256
+                or tail["wav"]["sha256"] != HISTORICAL_WAV_SHA
+                or sha256(record_bytes(start)).hexdigest() != plan.first_reference_start_sha256
+                or sha256(record_bytes(result)).hexdigest() != plan.first_reference_result_sha256
+                or start["plan"] != plan.source.fingerprint or start["route"] != "reference"
+                or start["generation_result_sha256"] != generation_sha or start["wav_sha256"] != HISTORICAL_WAV_SHA
+                or result != dict(start, state="UNKNOWN", failure="s29_player_terminal_unconfirmed")
+                or (original / "gui-start.json").exists() or (original / "gui-result.json").exists()):
+            refused("s29_recomparison_source_unconfirmed")
+        return tail, generation_sha
+    except (OSError, KeyError, ValueError, TypeError, TtsWorkerError):
+        refused("s29_recomparison_source_unconfirmed")
 
 
 def _validate_observation(observation, start):
@@ -149,7 +170,13 @@ def _run_route(plan, approval, route, tail, generation_sha, play, *, clock=monot
 
 def run_approved_quality_playback(plan, approval, route):
     """Trusted caller only, after the exact plan and the output check are approved."""
-    check_root(plan)
+    recomparison = type(plan) is QualityRecomparisonPlan
+    if recomparison:
+        check_root(plan.source)
+        if Path(plan.root) != Path(__file__).absolute().parents[2] / "outputs" / RECOMPARISON_ROOT:
+            refused("s29_not_authorized")
+    else:
+        check_root(plan)
     check_host(plan)
     if (type(approval) is not QualityPlaybackApproval or route not in ROUTES
             or type(approval.approved_on) is not date or approval.approved_on != date.today()
@@ -160,14 +187,24 @@ def run_approved_quality_playback(plan, approval, route):
             or approval.endpoint_and_low_volume_confirmed is not True
             or repository_state() != (approval.execution_sha, True)):
         refused("s29_not_authorized")
-    plan.verify_pins()
+    if recomparison:
+        plan.inventory.verify()
+    else:
+        plan.verify_pins()
     _verify_inventory(plan, approval.execution_sha)
     if approval.approved_on != date.today() or repository_state() != (approval.execution_sha, True):
         refused("s29_not_authorized")
-    tail, generation_sha = _generation(plan, approval.execution_sha)
+    if recomparison:
+        tail, generation_sha = _recomparison_source(plan)
+    else:
+        tail, generation_sha = _generation(plan, approval.execution_sha)
     from PySide6.QtCore import QCoreApplication, QThread
     app = QCoreApplication.instance()
     if app is None or QThread.currentThread() != app.thread():
         refused("s29_player_owner_refused")
     from .quality_players import play_once
+    if recomparison:
+        root = safe_path(plan.root, exists=route == "gui")
+        if route == "reference":
+            root.mkdir(exist_ok=False)
     return _run_route(plan, approval, route, tail, generation_sha, play_once)

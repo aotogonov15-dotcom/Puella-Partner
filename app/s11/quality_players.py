@@ -140,46 +140,56 @@ class _Reference:
         self.buffer.setData(pcm)
         if not self.buffer.open(QIODevice.OpenModeFlag.ReadOnly):
             refused("s29_player_source_refused")
-        self.closing = False
         self.pending = {"sink", "buffer"}
-        self.sink.stateChanged.connect(self._state)
         self.sink.destroyed.connect(lambda *_: self._released("sink"))
         self.buffer.destroyed.connect(lambda *_: self._released("buffer"))
 
-    def _state(self, state):
-        if self.closing or self.events.failed:
+    def _observe_state(self, state):
+        if self.events.failed:
             return
-        try:
-            self.events.position(self.sink.processedUSecs() // 1000)
-            if self.sink.error() != QtAudio.Error.NoError:
+        self.events.position(self.sink.processedUSecs() // 1000)
+        count = len(self.events.rows)
+        if self.sink.error() != QtAudio.Error.NoError:
+            self.events.failed = True
+        elif state == QtAudio.State.ActiveState:
+            if count == 0:
+                self.events.observe("started")
+            elif count > 1:
                 self.events.failed = True
-            elif state == QtAudio.State.ActiveState:
-                if not self.events.rows:
-                    self.events.observe("started")
-                elif len(self.events.rows) > 1:
-                    self.events.failed = True
-            elif state == QtAudio.State.IdleState:
-                if self.buffer.atEnd() and len(self.events.rows) == 1:
-                    self.events.observe("terminal", "completed")
-                elif len(self.events.rows) == 1 or not self.events.rows and self.buffer.atEnd():
-                    self.events.failed = True
-            elif state in (QtAudio.State.StoppedState, QtAudio.State.SuspendedState):
+        elif state == QtAudio.State.IdleState:
+            if self.buffer.atEnd() and count == 1:
+                self.events.observe("terminal", "completed")
+            elif count == 1 or count == 0 and self.buffer.atEnd():
                 self.events.failed = True
-        except Exception:
+        elif state != QtAudio.State.StoppedState or count:
             self.events.failed = True
 
     def start(self, path, playback_id, authorized):
         if not authorized():
             return False
         self.sink.start(self.buffer)
+        self._observe_state(self.sink.state())
         return True
 
     def complete(self, now):
-        return (len(self.events.rows) >= 2 and self.sink.state() == QtAudio.State.IdleState
+        # PySide6 6.11.1 fails to marshal QAudio::State in stateChanged.
+        # The direct getter returns QtAudio.State on this same Qt owner.
+        state = self.sink.state()
+        self._observe_state(state)
+        return (len(self.events.rows) >= 2 and state == QtAudio.State.IdleState
                 and now >= self.events.rows[1]["at"] + REFERENCE_IDLE_SECONDS)
 
     def close(self):
-        self.closing = True
+        if len(self.events.rows) == 2 and not self.events.failed:
+            # Shutdown is pumped by a new Qt loop. A restart or error can
+            # arrive between the final playback poll and intentional Stop.
+            try:
+                state = self.sink.state()
+                self._observe_state(state)
+                if state != QtAudio.State.IdleState or not self.buffer.atEnd():
+                    self.events.failed = True
+            except Exception:
+                self.events.failed = True
         self.sink.stop()
         self.sink.deleteLater()
 
