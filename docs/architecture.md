@@ -44,6 +44,8 @@
 
 S27の終了証拠は、同じcreatorによるJob・プロセスハンドル・パイプの物理帰還を照合し、終了記録のハッシュを正式判定に結び付ける。Windowsの診断用ヒープ設定は承認されたS27試験の子起動ツリーに限定する。終了マーカー、ETW制御、音声末尾計測は限定試験・診断から明示的に利用する。通常RealTTSはNO-GO、SilentCipherの正式許諾はUNKNOWN。限定試験も新しい固定計画と別承認を要する。
 
+[S28 完了引継ぎ](s28-completion-handoff.md)に、同一MAIN・同一workerでの限定実機再受入PASSと、初回の正式UNKNOWNを記録した。予約停止はS28専用GUIで2件目の送信時に明示し、保存確定と再生開始の遅い方から1秒後以降に既存の音声停止を呼ぶ。該当clipの取消と参照解放が揃ってから3件目を受け付け、終了後は別プロセスで同じMAINと履歴を照合する。限定経路は固定計画・当日承認・専用保存先を要する。通常RealTTSのNO-GOを維持し、発話末尾の聴感は[品質課題](audio-tail-quality-followup.md)として追跡する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
