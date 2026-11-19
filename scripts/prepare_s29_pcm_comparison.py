@@ -21,7 +21,7 @@ from app.s11.quality_compare import _recomparison_source, _verify_baseline
 from app.s11.quality_gate import (
     PCM_COMPARISON_ROOT, QualityPcmComparisonPlan, QualityRecomparisonPlan, check_host,
 )
-from app.s11.session_gate import _read_inventory, _verify_inventory
+from app.s11.session_gate import _file_identity, _read_inventory, _verify_inventory
 
 
 BASELINE_FILE = REPO / "outputs/s29-audio-tail-quality-preparation-r2/trial-plan.json"
@@ -38,8 +38,10 @@ def pin(path):
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         digest = file_digest(stream, "sha256").hexdigest()
-        if info != os.fstat(stream.fileno()) or info.st_nlink != 1:
+        if info.st_nlink != 1 or _file_identity(info) != _file_identity(os.fstat(stream.fileno())):
             raise RuntimeError("File changed during fingerprinting")
+    if _file_identity(info) != _file_identity(path.lstat()):
+        raise RuntimeError("File changed during fingerprinting")
     return FilePin(str(path), info.st_size, digest)
 
 
