@@ -25,6 +25,7 @@ from app.normal.tts_worker import TtsWorkerError
 
 MAX_PLAN = 65536
 S28_PROOF_SCHEMA = "puella-s28-audio-session-proof-v1"
+QUALITY_TAIL_PROOF_SCHEMA = "puella-audio-tail-quality-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -184,8 +185,8 @@ class TrialPlan:
     def record(self):
         return dict(schema="puella-s11-trial-v1", root=self.root,
             launch=self.launch.record(), pins=[pin.record() for pin in self.pins],
-            gpu=self.gpu_record, character=CHARACTER, user=USER, assistant=ASSISTANT,
-            speech=SPEECH, settings=self.settings,
+            gpu=self.gpu_record, character=self.character_id, user=self.user, assistant=self.assistant,
+            speech=self.speech, settings=self.settings,
             limits=dict(worker=1, preload=1, claim_character=1, generate=1,
                 shutdown=1, overall_seconds=600, real_playback=0,
                 retries=0, model_fallback=0, reference=None, lora=None))
@@ -276,6 +277,14 @@ class ApprovedTailDiagnostic(ApprovedTrial):
     debug_heap_diagnostics_risk_accepted: bool
 
 
+def is_tail_plan(plan):
+    if type(plan) is TailDiagnosticPlan:
+        return True
+    from .quality_gate import QualityTailPlan
+
+    return type(plan) is QualityTailPlan
+
+
 def repository_state():
     root = Path(__file__).absolute().parents[2]
     executable = shutil.which("git")
@@ -294,9 +303,15 @@ def repository_state():
 
 def validate_approval(plan, approval, *, state_reader=repository_state, today=None):
     current = date.today() if today is None else today
-    if type(plan) is TailDiagnosticPlan:
-        if (type(approval) is not ApprovedTailDiagnostic
-                or approval.numeric_audio_tail_approved is not True
+    if is_tail_plan(plan):
+        if type(plan) is TailDiagnosticPlan:
+            if type(approval) is not ApprovedTailDiagnostic:
+                refused()
+        else:
+            from .quality_gate import check_generation_scope, check_host
+            check_generation_scope(plan, approval)
+            check_host(plan)
+        if (approval.numeric_audio_tail_approved is not True
                 or approval.debug_heap_diagnostics_risk_accepted is not True):
             refused()
     elif type(plan) is not TrialPlan or type(approval) is not ApprovedTrial:
@@ -408,7 +423,7 @@ class TrialSession:
             if (set(f) != common | {"runtime_generation", "character_session_id", "text",
                     "output_path", "settings", "no_ref"}
                     or f["runtime_generation"] != self._runtime
-                    or f["character_session_id"] != CHARACTER or f["text"] != SPEECH
+                    or f["character_session_id"] != CHARACTER or f["text"] != self.plan.speech
                     or canonical(f["settings"]) != canonical(self.plan.settings)
                     or f["no_ref"] is not True):
                 refused("s11_request_refused")
@@ -431,6 +446,10 @@ def approved_run(plan, approval):
     """
     global _active, _spent
     validate_approval(plan, approval)
+    if type(plan) is not TrialPlan and type(plan) is not TailDiagnosticPlan:
+        from .session_gate import _verify_inventory
+        _verify_inventory(plan, approval.execution_sha)
+        validate_approval(plan, approval)
     with _lock:
         if _spent or _active is not None:
             refused("s11_trial_consumed")

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from hashlib import sha256
 import math
+import os
 from pathlib import Path
 import re
 from sys import _getframe
@@ -10,7 +11,8 @@ from app.normal.tts_worker import TtsWorkerError
 
 from .audio_tail_metrics import WINDOWS_MS, QUIET_THRESHOLD_DBFS, measure_tensor, measure_wav
 from .evidence import publish_record, record_bytes
-from .gate import TailDiagnosticPlan, decode, read_bounded, refused, safe_path
+from .gate import decode, is_tail_plan, read_bounded, refused, safe_path
+from .quality_gate import SAMPLE_RATE, QualityTailPlan
 
 
 _SCHEMA = "puella-s27-audio-tail-evidence-v1"
@@ -31,7 +33,7 @@ def _trim_sample_limit(trim):
 class TailDiagnostic:
     """Track a single admitted generation without retaining any waveform."""
     def __init__(self, session):
-        if type(session.plan) is not TailDiagnosticPlan:
+        if not is_tail_plan(session.plan):
             refused(_FAILURE)
         self.session = session
         self._path = None
@@ -111,6 +113,9 @@ class TailDiagnostic:
                 trim=self._trim, stages=self._stages, wav=dict(sha256=sha256, file_bytes=size))
             _verify_record(record, self.session.plan)
             self.session.check()
+            if type(self.session.plan) is QualityTailPlan:
+                _retain_watermarked(self.session.plan, saved, record["wav"])
+                self.session.check()
             publish_record(Path(self.session.plan.root) / "evidence/audio-tail.json", record)
             return saved
 
@@ -188,9 +193,33 @@ def _verify_record(record, plan):
         refused(_FAILURE)
 
 
+def _retain_watermarked(plan, source, metadata):
+    with safe_path(source, exists=True).open("rb") as stream:
+        data = stream.read(metadata["file_bytes"] + 1)
+    if len(data) != metadata["file_bytes"] or sha256(data).hexdigest() != metadata["sha256"]:
+        refused("s29_wav_changed")
+    with safe_path(plan.retained_wav).open("xb") as stream:
+        if stream.write(data) != len(data):
+            refused("s29_wav_changed")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def verify_retained_wav(plan, tail):
+    try:
+        path = safe_path(plan.retained_wav, exists=True)
+        facts, fingerprint, size = measure_wav(path)
+        if (facts["sample_rate"] == SAMPLE_RATE and facts == tail["stages"]["wav"]
+                and tail["wav"] == dict(sha256=fingerprint, file_bytes=size)):
+            return path
+    except (OSError, TypeError, ValueError, KeyError):
+        pass
+    refused("s29_wav_changed")
+
+
 def verify_tail_evidence(plan, wav_metadata, *, expected_sha256=None):
     """Match the four numeric stages to the fingerprint kept by SafeSink."""
-    if type(plan) is not TailDiagnosticPlan:
+    if not is_tail_plan(plan):
         refused(_FAILURE)
     try:
         raw = read_bounded(Path(plan.root) / "evidence/audio-tail.json")
@@ -205,6 +234,8 @@ def verify_tail_evidence(plan, wav_metadata, *, expected_sha256=None):
                 or any(type(wav_metadata[key]) is not type(value) or wav_metadata[key] != value
                        for key, value in expected.items())):
             refused(_FAILURE)
+        if type(plan) is QualityTailPlan:
+            verify_retained_wav(plan, record)
     except (OSError, TypeError, ValueError, OverflowError, KeyError, RecursionError, TtsWorkerError):
         refused(_FAILURE)
     return record

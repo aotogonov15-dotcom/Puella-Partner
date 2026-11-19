@@ -321,8 +321,8 @@ class _Operator:
             and self.session.counts == dict(start=1, worker=1, preload=1,
                 claim_character=1, generate=1, shutdown=1)
             and c.storage.physically_closed and c.audio.physically_closed)
-        from .gate import TailDiagnosticPlan
-        if complete and type(self.plan) is TailDiagnosticPlan:
+        from .gate import is_tail_plan
+        if complete and is_tail_plan(self.plan):
             from .audio_tail import verify_tail_evidence
             from app.normal.tts_worker import TtsWorkerError
             try:

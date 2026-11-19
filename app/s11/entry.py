@@ -16,8 +16,8 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, S28_PROOF_SCHEMA, TrialPlan, TrialSession, ApprovedTrial, TailDiagnosticPlan,
-                   ApprovedTailDiagnostic, decode,
+from app.s11.gate import (MAX_PLAN, QUALITY_TAIL_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+                   TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
 
@@ -36,12 +36,16 @@ def child_session(stream, *, clock=monotonic, today=None):
         refused()
     plan_type, approval_type, session_type = TrialPlan, ApprovedTrial, TrialSession
     tail = proof["schema"] == TailDiagnosticPlan.proof_schema
+    quality = proof["schema"] == QUALITY_TAIL_PROOF_SCHEMA
     multi = proof["schema"] == S28_PROOF_SCHEMA
-    gui = not (tail or multi) and proof["schema"] != "puella-s11-proof-v1"
+    gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
     if multi:
         from app.s11.session_gate import (ApprovedAudioSession, AudioSession,
                                           AudioSessionPlan, check_approval_fields)
         plan_type, approval_type, session_type = AudioSessionPlan, ApprovedAudioSession, AudioSession
+    elif quality:
+        from app.s11.quality_gate import QualityGenerationApproval, QualityTailPlan, check_generation_scope
+        plan_type, approval_type = QualityTailPlan, QualityGenerationApproval
     elif tail:
         plan_type, approval_type = TailDiagnosticPlan, ApprovedTailDiagnostic
     elif gui:
@@ -60,9 +64,11 @@ def child_session(stream, *, clock=monotonic, today=None):
             or approval.real_playback_approved is not True or approval.output_device_confirmed is not True
             or approval.debug_heap_diagnostics_risk_accepted is not plan.disable_debug_heap):
         refused()
-    if tail and (approval.numeric_audio_tail_approved is not True
+    if (tail or quality) and (approval.numeric_audio_tail_approved is not True
                  or approval.debug_heap_diagnostics_risk_accepted is not True):
         refused()
+    if quality:
+        check_generation_scope(plan, approval)
     if multi:
         check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
@@ -168,7 +174,7 @@ class TrialBindings(_LocalRuntimeBindings):
         super().__init__(streams)
         self.session = session
         self.tail_observer = None
-        if type(session.plan) is TailDiagnosticPlan:
+        if is_tail_plan(session.plan):
             from app.s11.audio_tail import TailDiagnostic
             self.tail_observer = TailDiagnostic(session)
 
