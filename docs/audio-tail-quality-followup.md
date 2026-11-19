@@ -1,6 +1,6 @@
 # 発話末尾が途切れて聞こえる品質課題
 
-S27とS28でAW920H BTの発話末尾が不自然に途切れて聞こえた。原因は未確定。[S27の技術PASS](s27-completion-handoff.md)と[S28の正式判定](s28-completion-handoff.md)は維持する。S28再受入の2件目は意図的な途中停止で、自然な発話末尾を評価する対象は完了したクリップに限る。
+S27とS28でAW920H BTの発話末尾が不自然に途切れて聞こえた。S29 r3では同じ透かし済みWAVを使った固定比較の技術PASSと聴感改善を確認し、S29を完了した。他の音声・端末での聴感は未検証。S28再受入の2件目は意図的な途中停止で、自然な発話末尾の評価は完了したクリップを対象とする。 [S29の完了引継ぎ](s29-completion-handoff.md) · [S27の技術PASS](s27-completion-handoff.md) · [S28の正式判定](s28-completion-handoff.md)
 
 ## 既存証拠で確認できる範囲
 
@@ -8,11 +8,11 @@ S27とS28でAW920H BTの発話末尾が不自然に途切れて聞こえた。�
 | --- | --- |
 | S27固定GUIと再生なし診断 | 同じバイト列の透かし済みWAVに対応する数値証拠がある。decode直後、trim後、透かし後、WAV保存後は全て48 kHz・170,880フレーム・3.560秒で、trim短縮は0。保存WAVの末尾50msのRMSは−72.70 dBFS、最後の約61msは−60 dBFS以下。強い信号がファイル境界で急に切れる形跡はない。語尾の音素が生成されていたか、自然に聞こえるか、実出音の末尾まで到達したかは数値から確定できない。 [数値と照合元](s27-completion-handoff.md#音声終端とwavの現存確認) |
 | S28初回と再受入 | 初回は両件で末尾の途切れが報告された。再受入も末尾に違和感があり、どの完了クリップかは未特定。両回の1件目は249,678バイトでWAVのSHA-256が一致した。これは同一WAVを再生成できた証拠で、同じ発話で同じ聴感が再現したかは未確定。両回の試験先にWAV本体は残っていない。 [初回の再生](../outputs/s28-audio-session-live-once/evidence/playback-1.json) · [再受入の再生](../outputs/s28-audio-session-live-once-r2/evidence/playback-1.json) · [再受入の聴感](../outputs/s28-audio-session-preparation-r2/live-task-completion.json) |
-| playerと出力経路 | Qtの `EndOfMedia` を `completed` として扱い、既存経路で停止・ソース切り離し・参照解放を行う。受入記録の時刻はイベントの観測時刻で、Windows・Bluetooth・ヘッドホンへの最終サンプル到達を直接観測していない。S28再受入では3件目の参照解放から約6.844秒後に、親側がworkerの終了処理開始を観測した。 [player実装](../app/services/audio_player.py) · [3件目の再生](../outputs/s28-audio-session-live-once-r2/evidence/playback-3.json) · [worker終了処理の証拠](../outputs/s28-audio-session-live-once-r2/evidence/native-close-started.json) |
+| S27・S28時点のplayerと出力経路 | 当時のQt経路は `EndOfMedia` を `completed` として扱い、既存経路で停止・ソース切り離し・参照解放を行う。受入記録の時刻はイベントの観測時刻で、Windows・Bluetooth・ヘッドホンへの最終サンプル到達を直接観測していない。S28再受入では3件目の参照解放から約6.844秒後に、親側がworkerの終了処理開始を観測した。 [player実装](../app/services/audio_player.py) · [3件目の再生](../outputs/s28-audio-session-live-once-r2/evidence/playback-3.json) · [worker終了処理の証拠](../outputs/s28-audio-session-live-once-r2/evidence/native-close-started.json) |
 
-## 次の診断で切り分けること
+## S29で使った切り分け方針
 
-成果は、**同じ透かし済みWAVで、発話末尾がファイル自体にあるか、playerまたは出力経路で変わるかを判定できる比較記録**とする。初回と再受入でWAVハッシュが一致したS28の1件目を候補に、固定文・設定・seed、試験先、承認上限と音量を事前に固定する。初回ハッシュを比較に使い、一致しない場合も新規生成した同一のファイルを全経路で使う。
+比較の目標は、**同じ透かし済みWAVで、発話末尾がファイル自体にあるか、playerまたは出力経路で変わるかを判定できる比較記録**とする。初回と再受入でWAVハッシュが一致したS28の1件目を候補に、固定文・設定・seed、試験先、承認上限と音量を事前に固定する。初回ハッシュを比較に使い、一致しない場合も新規生成した同一のファイルを全経路で使う。
 
 1. **ファイルを確定する。** 読める原本がなければ、新しい固定計画と専用出力先の別承認で1件を再生なしで生成する。既存の[数値計測](../app/s11/audio_tail_metrics.py)を再利用し、decode直後・trim直後・透かし直後・保存PCMで、サンプルレート、フレーム数、末尾50/100/200msのピーク・RMS、末尾低振幅区間と切断点を照合する。未透かし波形は保存しない。所有者が参照を持つ間に承認範囲内で最終の透かし済みWAVを1点だけ専用ローカル領域へ複製し、元とコピーのSHA-256を照合する。通常の参照解放・削除は既存ownerに任せる。
 2. **同じWAVで経路を比較する。** 追加実TTSを伴わないファイル再生用の隔離経路を用意し、同じAW920H BTでローカル参照playerとPuellaのGUI playerを各1回比較する。出力先で差を説明できるか確認が必要な場合のみ、事前承認した有線系で同じGUI playerを1回使う。ファイルハッシュ、出力ID、同程度の聞き取れる音量、最後に聞き取れた音節、位置・duration・`EndOfMedia`・解放時刻を記録する。既定出力の変更と再生は承認済みの組み合わせに限る。任意の出力記録を使う場合は採取点と保護条件を別途固定し、ソフトウェアの出力記録とヘッドホンでの実聴感を区別する。
@@ -20,4 +20,4 @@ S27とS28でAW920H BTの発話末尾が不自然に途切れて聞こえた。�
 
 この比較に必要な実GPU・実生成・ファイル保管・再生は、証拠保管先と回数を含む別の限定承認を得る。原因と影響を切り分けるまではtrim・fade・padding、透かし、通常RealTTSの運用に変更を加えない。
 
-S29では同一WAV・同一のAW920H BTで、参照playerは最後まで聞こえ、旧GUI playerだけで語尾の途切れが報告された。技術記録は両経路とも完了・解放を確認した。Qtの終端処理の確認、製品PCM出力の変更と固定再比較の条件は[S29 r3の調査と計画](s29-audio-tail-pcm-comparison-r3.md)を参照。
+S29 r2では同一WAV・同一のAW920H BTで、参照playerは最後まで聞こえ、旧GUI playerだけで語尾の途切れが報告された。r3では両経路とも完了・解放・プロセス終了を記録し、本人は両方とも最後まで聞こえたと報告した。Qtの終端処理の確認とPCM出力の変更は[S29 r3の調査](s29-audio-tail-pcm-comparison-r3.md)を参照。端末を替えた比較など追加試験には、新しい固定計画と別の承認が必要。
