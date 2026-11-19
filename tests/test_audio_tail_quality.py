@@ -271,3 +271,102 @@ def test_recomparison_binds_archives_and_spends_only_new_routes(plan, capture, t
                 quality_compare.run_approved_quality_playback(r2, permit, route)
     assert seen == (["reference"] if fault else ["reference", "gui"])
     assert start_file.read_bytes() == old_start and result_file.read_bytes() == old_result
+
+
+@pytest.mark.parametrize("fault", [None, "tampered_baseline", "short_idle"])
+def test_pcm_comparison_requires_prior_passes_and_observed_idle(
+        plan, capture, tmp_path, qapp, monkeypatch, fault):
+    from app.s11 import quality_compare, quality_players
+    from app.s11.quality_gate import PCM_COMPARISON_ROOT, QualityPcmComparisonPlan
+
+    tail, metadata = capture
+    outputs = tmp_path / "outputs"
+    old_sha, baseline_sha, execution, generation = "a" * 40, "b" * 40, "c" * 40, "d" * 64
+    manifest = tmp_path / "inventory"
+    manifest.write_bytes(b"fixture")
+    manifest_pin = FilePin(str(manifest), 7, sha256(b"fixture").hexdigest())
+    first_root = Path(plan.root) / "comparison"
+    first_root.mkdir()
+    first_start = dict(plan=plan.fingerprint, route="reference", wav_sha256=metadata["sha256"],
+                       generation_result_sha256=generation)
+    write_once(first_root / "reference-start.json", first_start)
+    write_once(first_root / "reference-result.json", dict(
+        first_start, state="UNKNOWN", failure="s29_player_terminal_unconfirmed"))
+
+    def digest(path):
+        return sha256(path.read_bytes()).hexdigest()
+
+    outputs.mkdir(exist_ok=True)
+    root = outputs / RECOMPARISON_ROOT
+    root.mkdir()
+    r2 = QualityRecomparisonPlan(str(root), plan, old_sha, manifest_pin, generation,
+        digest(first_root / "reference-start.json"), digest(first_root / "reference-result.json"))
+    baseline_path = tmp_path / "baseline.json"
+    write_once(baseline_path, r2.record())
+    baseline_pin = FilePin(str(baseline_path), baseline_path.stat().st_size, digest(baseline_path))
+    played = []
+
+    def play(route, path, *, playback_id, device_id_hex, allowed, deadline, clock, pcm_comparison=False):
+        assert path == plan.retained_wav and allowed()
+        played.append((route, pcm_comparison))
+        now = clock()
+        result = dict(events=[dict(kind="started", at=now, outcome=""),
+                              dict(kind="terminal", at=now + 1.0, outcome="completed"),
+                              dict(kind="released", at=now + 1.5, outcome="")],
+                      duration_ms=125, position_ms=125, owner_returned=True)
+        if route == "gui" and pcm_comparison:
+            result["pcm_idle_at"] = now + (0.75 if fault == "short_idle" else 0.5)
+        return result
+
+    permit = QualityPlaybackApproval(baseline_sha, r2.fingerprint, date.today(), True, True)
+    for route, at in (("reference", 8), ("gui", 10)):
+        quality_compare._run_route(r2, permit, route, tail, generation, play, clock=lambda: at)
+    old_reference, old_gui = (root / "comparison" / f"{route}-result.json" for route in ("reference", "gui"))
+    old_reference_sha, old_gui_sha = digest(old_reference), digest(old_gui)
+
+    r3_root = outputs / PCM_COMPARISON_ROOT
+    r3 = QualityPcmComparisonPlan(str(r3_root), plan, old_sha, manifest_pin, generation,
+        r2.first_reference_start_sha256, r2.first_reference_result_sha256,
+        baseline_pin, baseline_sha, r2.fingerprint, old_reference_sha, old_gui_sha)
+    assert QualityPcmComparisonPlan.from_record(r3.record()).fingerprint == r3.fingerprint
+    wrong = r3.record()
+    wrong["comparison"]["gui_idle_seconds"] = 0
+    with pytest.raises(TtsWorkerError):
+        QualityPcmComparisonPlan.from_record(wrong)
+
+    monkeypatch.setattr(quality_compare, "__file__", str(tmp_path / "app/s11/quality_compare.py"))
+    monkeypatch.setattr(quality_compare, "check_root", lambda source: None)
+    monkeypatch.setattr(quality_compare, "check_host", lambda candidate: None)
+    monkeypatch.setattr(quality_compare, "repository_state", lambda: (execution, True))
+    monkeypatch.setattr(quality_compare, "_verify_inventory", lambda bound, sha: None)
+    monkeypatch.setattr(quality_compare, "HISTORICAL_WAV_SHA", metadata["sha256"])
+    monkeypatch.setattr(quality_compare, "_generation", lambda source, sha: (tail, generation))
+    monkeypatch.setattr(quality_players, "play_once", play)
+    run_route = quality_compare._run_route
+
+    def run_fake(candidate, approval, route, tail, digest, backend):
+        return run_route(candidate, approval, route, tail, digest, backend,
+                         clock=lambda: 20 if route == "reference" else 22)
+
+    monkeypatch.setattr(quality_compare, "_run_route", run_fake)
+    approve = QualityPlaybackApproval(execution, r3.fingerprint, date.today(), True, True)
+    if fault == "tampered_baseline":
+        old_gui.write_bytes(old_gui.read_bytes().replace(b'"position_ms":125', b'"position_ms":126'))
+        with pytest.raises(TtsWorkerError, match="s29_baseline_unconfirmed"):
+            quality_compare.run_approved_quality_playback(r3, approve, "reference")
+        assert not r3_root.exists()
+        assert played == [("reference", False), ("gui", False)]
+        return
+
+    with pytest.raises((OSError, TtsWorkerError)):
+        quality_compare.run_approved_quality_playback(r3, approve, "gui")
+    assert quality_compare.run_approved_quality_playback(r3, approve, "reference")["state"] == "PASS"
+    if fault == "short_idle":
+        with pytest.raises(TtsWorkerError, match="s29_playback_unconfirmed"):
+            quality_compare.run_approved_quality_playback(r3, approve, "gui")
+        assert quality_compare._record(r3_root / "comparison/gui-result.json")["state"] == "UNKNOWN"
+    else:
+        result = quality_compare.run_approved_quality_playback(r3, approve, "gui")
+        assert result["state"] == "PASS" and result["observation"]["pcm_idle_at"] == 22.5
+    assert played == [("reference", False), ("gui", False), ("reference", True), ("gui", True)]
+    assert digest(old_reference) == old_reference_sha and digest(old_gui) == old_gui_sha

@@ -9,6 +9,8 @@ from PySide6.QtMultimedia import QMediaPlayer, QtAudio
 
 from app.normal.tts_worker import TtsWorkerError
 from app.s11 import quality_players
+from app.services import pcm_playback
+from app.services.audio_player import AudioPlayer
 from test_audio_player import FakeMediaPlayer
 
 
@@ -26,11 +28,14 @@ def clip(tmp_path):
 def no_live_io(monkeypatch):
     data = dict(starts=[], stops=[], outputs=[], monitors=[], opened=[], reported_id=b"trial-device",
                 supported=True, lose_endpoint=False, sink_delete=True, media_delete_delay=0, raw_mode=None,
-                on_source=lambda path: None)
+                on_source=lambda path: None, pcm_mode=False, reset_fails=False)
 
     class Device:
         def id(self):
             return data["reported_id"]
+
+        def __eq__(self, other):
+            return isinstance(other, Device) and self.id() == other.id()
 
         def isFormatSupported(self, fmt):
             data["format"] = fmt.sampleRate(), fmt.channelCount(), fmt.bytesPerSample()
@@ -53,13 +58,29 @@ def no_live_io(monkeypatch):
 
     class Output(QObject):
         deviceChanged = Signal()
+        volumeChanged = Signal(float)
+        mutedChanged = Signal(bool)
 
         def __init__(self, device, owner):
             super().__init__(owner)
             self._device = device
+            self._volume = 1.0
+            self._muted = False
+
+        def volume(self):
+            return self._volume
+
+        def isMuted(self):
+            return self._muted
+
+        def setMuted(self, muted):
+            self._muted = muted
+            self.mutedChanged.emit(muted)
 
         def setVolume(self, gain):
             data["outputs"].append(gain)
+            self._volume = gain
+            self.volumeChanged.emit(gain)
 
         def device(self):
             return self._device
@@ -85,7 +106,11 @@ def no_live_io(monkeypatch):
             self._state = state
 
         def start(self, buffer):
-            data["starts"].append("reference")
+            data["starts"].append("pcm" if data["pcm_mode"] else "reference")
+            self.buffer = buffer
+            if data["raw_mode"] == "held_active":
+                self._set_state(QtAudio.State.ActiveState)
+                return
             if data["raw_mode"] == "idle_without_start":
                 self._finish(buffer)
                 return
@@ -101,7 +126,7 @@ def no_live_io(monkeypatch):
         def _finish(self, buffer):
             if data["raw_mode"] != "early_idle":
                 data["opened"].append(bytes(buffer.readAll()))
-            self._progress = 100_000
+            self._progress = {"missing_frame": 99_979, "extra_frame": 100_020}.get(data["raw_mode"], 100_000)
             self._set_state(QtAudio.State.StoppedState if data["raw_mode"] == "stopped"
                             else QtAudio.State.IdleState)
             if data["lose_endpoint"]:
@@ -119,6 +144,13 @@ def no_live_io(monkeypatch):
 
         def stop(self):
             data["stops"].append("reference")
+            self._set_state(QtAudio.State.StoppedState)
+
+        def reset(self):
+            data["stops"].append("pcm" if data["pcm_mode"] else "reference_reset")
+            assert self.buffer.isOpen()
+            if data["reset_fails"]:
+                raise RuntimeError("reset failed")
             self._set_state(QtAudio.State.StoppedState)
 
         def deleteLater(self):
@@ -161,6 +193,8 @@ def no_live_io(monkeypatch):
     monkeypatch.setattr(quality_players, "QMediaDevices", Devices)
     monkeypatch.setattr(quality_players, "QAudioOutput", Output)
     monkeypatch.setattr(quality_players, "QAudioSink", RawSink)
+    monkeypatch.setattr(pcm_playback, "QAudioSink", RawSink)
+    data["make_output"] = lambda owner: Output(Device(), owner)
     monkeypatch.setattr(quality_players, "QMediaPlayer", Media)
     if os.name != "nt":
         class FakeLease:
@@ -353,3 +387,104 @@ def test_owner_returns_when_route_starts_inside_running_qt_loop(qapp, no_live_io
     loop.exec()
     assert len(result) == 1 and isinstance(result[0], dict), result
     assert result[0]["owner_returned"] is True
+
+
+def test_pcm_gui_uses_exact_frames_and_releases_after_idle(qapp, no_live_io, clip):
+    path, pcm = clip
+    no_live_io["pcm_mode"] = True
+    result = quality_players.play_once(
+        "gui", path, playback_id="sample", device_id_hex=b"trial-device".hex(),
+        allowed=lambda: True, deadline=monotonic() + 2, pcm_comparison=True)
+    assert no_live_io["starts"] == no_live_io["stops"] == ["pcm"]
+    assert no_live_io["opened"] == [pcm]
+    started, terminal, released = result["events"]
+    assert started["at"] <= result["pcm_idle_at"]
+    assert result["pcm_idle_at"] + pcm_playback.PCM_SETTLE_SECONDS <= terminal["at"] <= released["at"]
+    assert result["owner_returned"] and result["position_ms"] == result["duration_ms"] == 100
+
+
+@pytest.mark.parametrize("mode", ["missing_frame", "extra_frame", "early_idle", "error", "restarted", "stopped"])
+def test_pcm_gui_refuses_early_or_unstable_finish(qapp, no_live_io, clip, mode):
+    no_live_io.update(pcm_mode=True, raw_mode=mode)
+    with pytest.raises(TtsWorkerError, match="s29_player_terminal_unconfirmed"):
+        quality_players.play_once(
+            "gui", clip[0], playback_id="sample", device_id_hex=b"trial-device".hex(),
+            allowed=lambda: True, deadline=monotonic() + 2, pcm_comparison=True)
+    assert no_live_io["starts"] == no_live_io["stops"] == ["pcm"]
+
+
+def test_pcm_gui_no_fallback_for_unsupported_output(qapp, no_live_io, clip):
+    no_live_io["supported"] = False
+    with pytest.raises(TtsWorkerError, match="s29_player_start_refused"):
+        quality_players.play_once(
+            "gui", clip[0], playback_id="sample", device_id_hex=b"trial-device".hex(),
+            allowed=lambda: True, deadline=monotonic() + 2, pcm_comparison=True)
+    assert no_live_io["starts"] == []
+
+
+@pytest.mark.parametrize("failed_reset", [False, True])
+def test_normal_pcm_stop_during_settle_preserves_release_ownership(qapp, no_live_io, clip, monkeypatch, failed_reset):
+    from app.services import audio_player
+
+    monkeypatch.setattr(audio_player, "sys", type("Windows", (), {"platform": "win32"}))
+    no_live_io.update(pcm_mode=True, raw_mode="held_active", reset_fails=failed_reset)
+    output = no_live_io["make_output"](qapp)
+    player = AudioPlayer(audio_output=output)
+    output.setParent(player)
+    terminal = []
+    releases = []
+    player.playback_terminal.connect(terminal.append)
+    player.source_released.connect(releases.append)
+
+    assert player.play(clip[0], playback_id="saying")
+    no_live_io["raw"]._finish(no_live_io["raw"].buffer)
+    player._current.backend._poll()
+    assert player._current.backend._idle_at is not None
+    assert not terminal and not releases
+    output.setVolume(0.07)
+    output.setMuted(True)
+    assert no_live_io["outputs"][-2:] == [0.07, 0.0]
+
+    player.stop(playback_id="saying")
+    assert [row.outcome for row in terminal] == ["cancelled"]
+    assert not releases and player.owns_playback_responsibility("saying")
+    if failed_reset:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not releases and player.has_retryable_release()
+        no_live_io["reset_fails"] = False
+        player.retry_pending_releases()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert [row.playback_id for row in releases] == ["saying"]
+    assert player.is_quiescent()
+
+
+def test_pcm_rejects_nonaligned_header_for_fallback(qapp, no_live_io, clip):
+    path, _ = clip
+    raw = bytearray(path.read_bytes())
+    raw[34] = 15
+    path.write_bytes(raw)
+    assert pcm_playback.make_pcm_playback(path, no_live_io["make_output"](qapp), qapp) is None
+    assert "raw" not in no_live_io
+
+
+def test_pcm_idle_settle_does_not_trip_short_progress_watchdog(qapp, no_live_io, clip, monkeypatch):
+    from app.services import audio_player
+
+    monkeypatch.setattr(audio_player, "sys", type("Windows", (), {"platform": "win32"}))
+    no_live_io["pcm_mode"] = True
+    player = AudioPlayer(audio_output=no_live_io["make_output"](qapp), progress_watchdog_ms=140)
+    outcomes = []
+    player.playback_terminal.connect(lambda record: outcomes.append(record.outcome))
+    assert player.play(clip[0], playback_id="settle")
+    assert quality_players._wait(player.is_quiescent, monotonic() + 1.5, monotonic)
+    assert outcomes == ["completed"]
+    assert no_live_io["stops"] == ["pcm"]
+
+
+def test_r3_reference_joins_stream_before_releasing(qapp, no_live_io, clip):
+    result = quality_players.play_once(
+        "reference", clip[0], playback_id="sample", device_id_hex=b"trial-device".hex(),
+        allowed=lambda: True, deadline=monotonic() + 2, pcm_comparison=True)
+    assert no_live_io["starts"] == ["reference"]
+    assert no_live_io["stops"] == ["reference_reset"]
+    assert result["owner_returned"] and result["events"][-1]["kind"] == "released"

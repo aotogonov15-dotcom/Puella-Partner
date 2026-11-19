@@ -9,12 +9,14 @@ from pathlib import Path
 from time import perf_counter
 from typing import Callable
 from uuid import uuid4
+import sys
 import weakref
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 import shiboken6
 
+from app.services.pcm_playback import PcmPlayback, make_pcm_playback
 from app.services.quiescence import QuiescenceTracker, tracks_quiescence
 
 
@@ -65,7 +67,7 @@ class _Attempt:
     path: Path
     operation_generation: int
     start_authorized: Callable[[], bool] | None = field(default=None, repr=False)
-    backend: QMediaPlayer | None = None
+    backend: QMediaPlayer | PcmPlayback | None = None
     start_watchdog: QTimer | None = None
     progress_watchdog: QTimer | None = None
     lifecycle: _AttemptLifecycle = _AttemptLifecycle.ACCEPTED
@@ -146,9 +148,9 @@ class AudioPlayer(QObject):
         self,
         *,
         media_player: QMediaPlayer | None = None,
-        media_player_factory: Callable[[], QMediaPlayer] | None = None,
+        media_player_factory: Callable[[], QMediaPlayer | PcmPlayback] | None = None,
         backend_destroyed_connector: (
-            Callable[[QMediaPlayer, Callable[..., None]], None] | None
+            Callable[[QMediaPlayer | PcmPlayback, Callable[..., None]], None] | None
         ) = None,
         audio_output: QAudioOutput | None = None,
         start_watchdog_ms: int = DEFAULT_START_WATCHDOG_MS,
@@ -437,7 +439,7 @@ class AudioPlayer(QObject):
             return
 
         try:
-            backend = self._new_backend()
+            backend = self._new_backend(operation.path)
         except Exception as exc:
             self._finish_unstarted(
                 attempt,
@@ -656,6 +658,10 @@ class AudioPlayer(QObject):
         backend.positionChanged.connect(
             lambda position, owned=attempt: self._on_position_changed(owned, position)
         )
+        if isinstance(backend, PcmPlayback):
+            backend.outputIdle.connect(
+                lambda _at, owned=attempt: self._on_pcm_output_idle(owned)
+            )
         owner = weakref.ref(self)
         destroyed_callback = (
             lambda *_args, owned=attempt, owner_ref=owner: (
@@ -729,6 +735,11 @@ class AudioPlayer(QObject):
         attempt.last_position = position
         if attempt.progress_watchdog is not None:
             attempt.progress_watchdog.start(self._progress_watchdog_ms)
+
+    def _on_pcm_output_idle(self, attempt: _Attempt) -> None:
+        if self._attempt_is_current(attempt) and attempt.progress_watchdog is not None:
+            # The PCM backend has verified full progress and now owns settle.
+            attempt.progress_watchdog.stop()
 
     @tracks_quiescence
     def _on_media_status_changed(
@@ -940,14 +951,16 @@ class AudioPlayer(QObject):
         self._operations = retained
         return cancelled
 
-    def _new_backend(self) -> QMediaPlayer:
+    def _new_backend(self, path: Path) -> QMediaPlayer | PcmPlayback:
         if self._provided_backend is not None and not self._provided_backend_used:
             self._provided_backend_used = True
             backend = self._provided_backend
         elif self._media_player_factory is not None:
             backend = self._media_player_factory()
         else:
-            backend = QMediaPlayer(self)
+            pcm = (make_pcm_playback(path, self._audio_output, self)
+                   if sys.platform == "win32" else None)
+            backend = pcm if pcm is not None else QMediaPlayer(self)
         return backend
 
     def _make_watchdog(self) -> QTimer:

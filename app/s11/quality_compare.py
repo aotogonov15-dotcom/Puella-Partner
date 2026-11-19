@@ -1,5 +1,6 @@
 """Consume a verified watermarked WAV for two separately witnessed playback routes."""
 from datetime import date
+from functools import partial
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
@@ -13,8 +14,9 @@ from app.normal.tts_worker import TtsWorkerError
 from .audio_tail import verify_retained_wav
 from .evidence import PLAYBACK_COMPLETION, publish_record, record_bytes, verify_pass_evidence
 from .gate import decode, read_bounded, refused, repository_state, safe_path, write_once
-from .quality_gate import (HISTORICAL_WAV_SHA, RECOMPARISON_ROOT, REFERENCE_IDLE_SECONDS, ROUTE_SECONDS,
-    ROUTES, QualityGenerationApproval, QualityPlaybackApproval, QualityRecomparisonPlan,
+from .quality_gate import (HISTORICAL_WAV_SHA, PCM_COMPARISON_ROOT, RECOMPARISON_ROOT,
+    REFERENCE_IDLE_SECONDS, ROUTE_SECONDS, ROUTES, QualityGenerationApproval,
+    QualityPcmComparisonPlan, QualityPlaybackApproval, QualityRecomparisonPlan,
     check_generation_scope, check_host, check_root)
 from .session_gate import _verify_inventory
 from .session_verify import _closed_record
@@ -83,9 +85,50 @@ def _recomparison_source(plan):
         refused("s29_recomparison_source_unconfirmed")
 
 
+def _comparison_binding(plan, execution, approval_date, tail, generation_sha):
+    wav = tail["stages"]["wav"]
+    binding = dict(plan=plan.fingerprint, execution_sha=execution,
+                   approved_on=approval_date, device_id_hex=plan.device_id_hex,
+                   wav_sha256=tail["wav"]["sha256"], generation_result_sha256=generation_sha,
+                   expected_duration_ms=wav["frames"] * 1000 // wav["sample_rate"])
+    if type(plan) is QualityPcmComparisonPlan:
+        binding["gui_idle_seconds"] = plan.record()["comparison"]["gui_idle_seconds"]
+    return binding
+
+
+def _verify_baseline(plan, tail, generation_sha):
+    try:
+        plan.baseline_plan.verify()
+        baseline = QualityRecomparisonPlan.from_record(decode(read_bounded(plan.baseline_plan.path)))
+        expected = Path(__file__).absolute().parents[2] / "outputs" / RECOMPARISON_ROOT
+        if (Path(baseline.root) != expected or baseline.fingerprint != plan.baseline_plan_sha256
+                or baseline.source.fingerprint != plan.source.fingerprint
+                or baseline.source_execution_sha != plan.source_execution_sha
+                or baseline.generation_result_sha256 != generation_sha
+                or baseline.first_reference_start_sha256 != plan.first_reference_start_sha256
+                or baseline.first_reference_result_sha256 != plan.first_reference_result_sha256):
+            refused("s29_baseline_unconfirmed")
+        root = expected / "comparison"
+        approved_on = _record(root / "reference-start.json")["approved_on"]
+        if date.fromisoformat(approved_on).isoformat() != approved_on:
+            refused("s29_baseline_unconfirmed")
+        binding = _comparison_binding(baseline, plan.baseline_execution_sha, approved_on, tail, generation_sha)
+        reference, gui = (_completed(root, binding, route) for route in ROUTES)
+        if (sha256(record_bytes(reference)).hexdigest() != plan.baseline_reference_result_sha256
+                or sha256(record_bytes(gui)).hexdigest() != plan.baseline_gui_result_sha256
+                or gui["observed_at"] < reference["observation"]["events"][-1]["at"]):
+            refused("s29_baseline_unconfirmed")
+    except (OSError, KeyError, TypeError, ValueError, TtsWorkerError):
+        refused("s29_baseline_unconfirmed")
+
+
 def _validate_observation(observation, start):
     events = observation["events"]
-    if (set(observation) != {"events", "duration_ms", "position_ms", "owner_returned"}
+    pcm_gui = start["route"] == "gui" and "gui_idle_seconds" in start
+    fields = {"events", "duration_ms", "position_ms", "owner_returned"}
+    if pcm_gui:
+        fields.add("pcm_idle_at")
+    if (set(observation) != fields
             or observation["owner_returned"] is not True
             or type(observation["duration_ms"]) is not int
             or observation["duration_ms"] != start["expected_duration_ms"]
@@ -101,6 +144,13 @@ def _validate_observation(observation, start):
                 or not previous <= at < start["deadline"]):
             refused("s29_playback_unconfirmed")
         previous = at
+    if pcm_gui:
+        idle = observation["pcm_idle_at"]
+        if (type(idle) not in (int, float) or not isfinite(idle)
+                or observation["position_ms"] != start["expected_duration_ms"]
+                or not events[0]["at"] <= idle
+                or events[1]["at"] < idle + start["gui_idle_seconds"]):
+            refused("s29_playback_unconfirmed")
     if start["route"] == "reference" and events[-1]["at"] < events[-2]["at"] + REFERENCE_IDLE_SECONDS:
         refused("s29_playback_unconfirmed")
 
@@ -125,11 +175,8 @@ def _run_route(plan, approval, route, tail, generation_sha, play, *, clock=monot
         refused("s29_not_authorized")
     root = safe_path(Path(plan.root) / "comparison")
     root.mkdir(exist_ok=True)
-    wav = tail["stages"]["wav"]
-    binding = dict(plan=plan.fingerprint, execution_sha=approval.execution_sha,
-                   approved_on=approval.approved_on.isoformat(), device_id_hex=plan.device_id_hex,
-                   wav_sha256=tail["wav"]["sha256"], generation_result_sha256=generation_sha,
-                   expected_duration_ms=wav["frames"] * 1000 // wav["sample_rate"])
+    binding = _comparison_binding(plan, approval.execution_sha, approval.approved_on.isoformat(),
+                                  tail, generation_sha)
     if route == "gui":
         try:
             reference = _completed(root, binding, "reference")
@@ -170,10 +217,12 @@ def _run_route(plan, approval, route, tail, generation_sha, play, *, clock=monot
 
 def run_approved_quality_playback(plan, approval, route):
     """Trusted caller only, after the exact plan and the output check are approved."""
-    recomparison = type(plan) is QualityRecomparisonPlan
+    pcm_comparison = type(plan) is QualityPcmComparisonPlan
+    recomparison = pcm_comparison or type(plan) is QualityRecomparisonPlan
     if recomparison:
         check_root(plan.source)
-        if Path(plan.root) != Path(__file__).absolute().parents[2] / "outputs" / RECOMPARISON_ROOT:
+        name = PCM_COMPARISON_ROOT if pcm_comparison else RECOMPARISON_ROOT
+        if Path(plan.root) != Path(__file__).absolute().parents[2] / "outputs" / name:
             refused("s29_not_authorized")
     else:
         check_root(plan)
@@ -196,6 +245,8 @@ def run_approved_quality_playback(plan, approval, route):
         refused("s29_not_authorized")
     if recomparison:
         tail, generation_sha = _recomparison_source(plan)
+        if pcm_comparison:
+            _verify_baseline(plan, tail, generation_sha)
     else:
         tail, generation_sha = _generation(plan, approval.execution_sha)
     from PySide6.QtCore import QCoreApplication, QThread
@@ -207,4 +258,5 @@ def run_approved_quality_playback(plan, approval, route):
         root = safe_path(plan.root, exists=route == "gui")
         if route == "reference":
             root.mkdir(exist_ok=False)
-    return _run_route(plan, approval, route, tail, generation_sha, play_once)
+    play = partial(play_once, pcm_comparison=True) if pcm_comparison else play_once
+    return _run_route(plan, approval, route, tail, generation_sha, play)

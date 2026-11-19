@@ -18,6 +18,8 @@ ROOT_NAME = "s29-audio-tail-quality-live-once"
 PLAN_SCHEMA = "puella-audio-tail-quality-v1"
 RECOMPARISON_SCHEMA = "puella-audio-tail-quality-recomparison-v2"
 RECOMPARISON_ROOT = "s29-audio-tail-quality-recomparison-r2"
+PCM_COMPARISON_SCHEMA = "puella-audio-tail-quality-pcm-comparison-v3"
+PCM_COMPARISON_ROOT = "s29-audio-tail-quality-recomparison-r3"
 RETAINED_WAV = "watermarked-comparison.wav"
 ROUTES = ("reference", "gui")
 ROUTE_SECONDS = 30
@@ -154,6 +156,51 @@ class QualityRecomparisonPlan:
                        value["source_execution_sha"], FilePin(**value["inventory"]),
                        value["generation_result_sha256"], value["first_reference_start_sha256"],
                        value["first_reference_result_sha256"])
+            if canonical(plan.record()) != canonical(value):
+                refused("s29_plan_refused")
+            return plan
+        except (KeyError, TypeError, ValueError):
+            refused("s29_plan_refused")
+
+
+@dataclass(frozen=True, repr=False)
+class QualityPcmComparisonPlan(QualityRecomparisonPlan):
+    baseline_plan: FilePin
+    baseline_execution_sha: str
+    baseline_plan_sha256: str
+    baseline_reference_result_sha256: str
+    baseline_gui_result_sha256: str
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (type(self.baseline_plan) is not FilePin or not _hex(self.baseline_execution_sha, 40)
+                or any(not _hex(digest, 64) for digest in (
+                    self.baseline_plan_sha256, self.baseline_reference_result_sha256,
+                    self.baseline_gui_result_sha256))):
+            refused("s29_plan_refused")
+
+    def record(self):
+        from app.services.pcm_playback import PCM_SETTLE_SECONDS
+
+        record = super().record()
+        return dict(record, schema=PCM_COMPARISON_SCHEMA, baseline=dict(
+            plan=self.baseline_plan.record(), plan_sha256=self.baseline_plan_sha256,
+            execution_sha=self.baseline_execution_sha,
+            reference_result_sha256=self.baseline_reference_result_sha256,
+            gui_result_sha256=self.baseline_gui_result_sha256),
+            comparison=dict(record["comparison"], gui_backend="Puella AudioPlayer / Qt QAudioSink PCM16",
+                            gui_idle_seconds=PCM_SETTLE_SECONDS, reference_release="synchronous_reset"))
+
+    @classmethod
+    def from_record(cls, value):
+        try:
+            baseline = value["baseline"]
+            plan = cls(value["root"], QualityTailPlan.from_record(value["source"]),
+                       value["source_execution_sha"], FilePin(**value["inventory"]),
+                       value["generation_result_sha256"], value["first_reference_start_sha256"],
+                       value["first_reference_result_sha256"], FilePin(**baseline["plan"]),
+                       baseline["execution_sha"], baseline["plan_sha256"],
+                       baseline["reference_result_sha256"], baseline["gui_result_sha256"])
             if canonical(plan.record()) != canonical(value):
                 refused("s29_plan_refused")
             return plan
