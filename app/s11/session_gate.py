@@ -22,6 +22,8 @@ TURNS = (
 TERMINALS = ("completed", "cancelled", "completed")
 HOST = "HERNEWWINGS"
 INVOCATION = "s28-audio-session-live-once"
+ARMED_INVOCATION = "s28-audio-session-live-once-r2"
+STOP_DELAY_SECONDS = 1.0
 PROOF_SCHEMA = gate.S28_PROOF_SCHEMA
 PLAN_SCHEMA = "puella-s28-audio-session-v1"
 INVENTORY_SCHEMA = "s28-frozen-runtime-v1"
@@ -33,8 +35,11 @@ class AudioSessionPlan(GuiPlaybackPlan):
     disable_debug_heap: bool = True
     inventory: gate.FilePin | None = field(default=None, kw_only=True)
     parent_python: str | None = field(default=None, kw_only=True)
+    armed_stop: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
+        if type(self.armed_stop) is not bool:
+            gate.refused("s28_plan_refused")
         if ((self.inventory is None) != (self.parent_python is None)
                 or (self.inventory is not None and type(self.inventory) is not gate.FilePin)):
             gate.refused("s28_inventory_refused")
@@ -55,7 +60,7 @@ class AudioSessionPlan(GuiPlaybackPlan):
         return self.turns[0][0]
 
     def record(self):
-        return dict(schema=PLAN_SCHEMA, tts_only_descriptor=self.tts.record(),
+        record = dict(schema=PLAN_SCHEMA, tts_only_descriptor=self.tts.record(),
             output=dict(device_id_hex=self.device_id_hex, gain=self.gain, windows_volume_percent=10,
                 require_same_default=True, automatic_fallback=False),
             limits=dict(main=1, send=3, worker=1, preload=1, claim_character=1, generate=3,
@@ -66,6 +71,9 @@ class AudioSessionPlan(GuiPlaybackPlan):
             disable_debug_heap=self.disable_debug_heap,
             inventory=None if self.inventory is None else self.inventory.record(),
             parent_python=self.parent_python)
+        if self.armed_stop:
+            record["second_turn_stop"] = dict(arm="second_send", delay_ms=int(STOP_DELAY_SECONDS * 1000))
+        return record
 
     @classmethod
     def from_record(cls, value):
@@ -75,7 +83,7 @@ class AudioSessionPlan(GuiPlaybackPlan):
                 value["output"]["device_id_hex"], value["output"]["gain"],
                 disable_debug_heap=value["disable_debug_heap"],
                 inventory=None if inventory is None else gate.FilePin(**inventory),
-                parent_python=value["parent_python"])
+                parent_python=value["parent_python"], armed_stop="second_turn_stop" in value)
             if canonical(plan.record()) != canonical(value):
                 gate.refused("s28_plan_refused")
             return plan
@@ -120,7 +128,8 @@ def check_approval_fields(plan, approval, *, today):
                 approval.reopen_approved, approval.windows_volume_confirmed))):
         gate.refused("s28_not_authorized")
     repo = Path(__file__).absolute().parents[2]
-    if (Path(plan.root) != repo / "outputs" / INVOCATION
+    invocation = ARMED_INVOCATION if plan.armed_stop else INVOCATION
+    if (Path(plan.root) != repo / "outputs" / invocation
             or os.name != "nt"):
         gate.refused("s28_not_authorized")
 

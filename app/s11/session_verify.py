@@ -21,7 +21,7 @@ from app.normal.tts_worker import TtsWorkerError
 from app.s11.evidence import publish_record, record_bytes
 from app.s11.finalization import _OLD_PHASES, _PHASES, verify_finalization
 from app.s11.gate import decode, read_bounded, safe_path
-from app.s11.session_gate import TERMINALS, TURNS
+from app.s11.session_gate import STOP_DELAY_SECONDS, TERMINALS, TURNS
 RESULT_SCHEMA = "puella-s28-gui-result-v1"
 CLOSURE_SCHEMA = "puella-s28-gui-closure-v1"
 CODE = "s28_acceptance_evidence_unconfirmed"
@@ -212,6 +212,7 @@ def _run_evidence(plan, live):
 
     saved = _db_state(plan.root, plan.character_id)
     stop = read("stop")
+    armed = read("stop-armed") if plan.armed_stop else None
     wav_metadata, events, ids, paths, requests = [], [], set(), set(), set()
     previous = deadline - 600
     for index, (turn_id, seq) in enumerate(saved["turns"], 1):
@@ -247,8 +248,17 @@ def _run_evidence(plan, live):
                  and times == sorted(times) and previous <= times[0] <= times[-1] <= returned_at)
         if index == 2:
             when = stop["observed_at"]
-            _require(stop == dict(plan=fingerprint, index=2, playback_id=playback_id,
-                                  turn_id=turn_id, observed_at=when)
+            expected_stop = dict(plan=fingerprint, index=2, playback_id=playback_id,
+                                 turn_id=turn_id, observed_at=when)
+            if armed is not None:
+                armed_at = armed["observed_at"]
+                due_at = max(saved_at, times[1]) + STOP_DELAY_SECONDS
+                _require(armed == dict(plan=fingerprint, index=2, observed_at=armed_at)
+                         and type(armed["index"]) is int and _when(armed_at)
+                         and previous <= armed_at <= min(saved_at, times[0])
+                         and _when(when) and due_at <= when)
+                expected_stop["due_at"] = due_at
+            _require(stop == expected_stop
                      and type(stop["index"]) is int and _when(when)
                      and max(saved_at, times[1]) <= when <= times[2])
         ids.add(playback_id)

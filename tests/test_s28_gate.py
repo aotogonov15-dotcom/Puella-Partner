@@ -74,6 +74,28 @@ def test_s28_plan_roundtrip_rejects_drift_and_other_approval(plan):
         validate_gui_approval(plan, approval(plan), state_reader=lambda: ("a" * 40, True))
 
 
+def test_armed_stop_is_bound_to_the_plan_and_a_separate_live_root(parent):
+    previous = parent.plan
+    armed = replace(previous, armed_stop=True)
+    assert armed.fingerprint != previous.fingerprint
+    record = armed.record()
+    assert session_gate.AudioSessionPlan.from_record(record).armed_stop is True
+    record["second_turn_stop"]["delay_ms"] = 0
+    with pytest.raises(TtsWorkerError, match="s28_plan_refused"):
+        session_gate.AudioSessionPlan.from_record(record)
+    with pytest.raises(TtsWorkerError, match="s28_not_authorized"):
+        session_gate.check_approval_fields(armed, approval(armed), today=date.today())
+
+    root = Path(previous.root).with_name(session_gate.ARMED_INVOCATION)
+    next_plan = make_plan(root, inventory=previous.inventory, parent_python=previous.parent_python, armed_stop=True)
+    session_gate.check_approval_fields(next_plan, approval(next_plan), today=date.today())
+    with pytest.raises(TtsWorkerError, match="s28_not_authorized"):
+        session_gate.check_approval_fields(next_plan, approval(previous), today=date.today())
+    unscheduled = replace(next_plan, armed_stop=False)
+    with pytest.raises(TtsWorkerError, match="s28_not_authorized"):
+        session_gate.check_approval_fields(unscheduled, approval(unscheduled), today=date.today())
+
+
 @pytest.mark.parametrize("fault", ["not_sent", "unreleased", "out_of_order", "same_output", "expired"])
 def test_parent_spends_only_admitted_ordered_turns_latches_fault_and_keeps_shutdown(plan, fault):
     session, frames = start(plan)

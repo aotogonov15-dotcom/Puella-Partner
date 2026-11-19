@@ -13,7 +13,7 @@ from app.normal.window import NormalWindow
 from .gate import decode, read_bounded, safe_path, write_once
 from .gui_operator import _BoundPlayer, _DeviceBinding, _GuiController, _physical_player, _qt_device_snapshot
 from .operator import _ImmediateGeneration, _Operator, _OWNER_FAILURE_STATES
-from .session_gate import TERMINALS, approved_audio_session
+from .session_gate import STOP_DELAY_SECONDS, TERMINALS, approved_audio_session
 from .session_verify import CLOSURE_SCHEMA, RESULT_SCHEMA
 from .transport import trial_peer_factory
 
@@ -109,6 +109,7 @@ class _SessionController(_GuiController):
     def __init__(self, target, session, peer_factory, sink, **kwargs):
         self.sink = sink
         self.saved_count = 0
+        self.stop_armed_at = self.second_saved_at = None
         super().__init__(target, session, peer_factory, **kwargs)
         # Fixed synthetic replies do not need the deferred memory send path.
         self.memory_enabled = False
@@ -121,6 +122,14 @@ class _SessionController(_GuiController):
     def send(self, text):
         if not self.can_send or text != self.plan.turns[self.send_count][0]:
             return False
+        if self.plan.armed_stop and self.send_count == 1:
+            try:
+                armed_at = self.session.clock()
+                _witness(self.session, "stop-armed", index=2, observed_at=armed_at)
+                self.stop_armed_at = armed_at
+            except Exception:
+                self.session.fail("s11_evidence_failed")
+                return False
         if not NormalController.send(self, text):
             self.session.fail("s28_send_refused")
             return False
@@ -151,31 +160,64 @@ class _SessionController(_GuiController):
             self.session.fail("s28_save_unconfirmed")
             return
         turn = turns[-1]
+        observed_at = self.session.clock()
         _witness(self.session, f"saved-{self.send_count}", index=self.send_count, main_id=conversation.id,
-                 turn_id=turn.id, seq=turn.seq, observed_at=self.session.clock())
+                 turn_id=turn.id, seq=turn.seq, observed_at=observed_at)
         self.saved_count = self.send_count
+        if self.saved_count == 2:
+            self.second_saved_at = observed_at
+
+    def _can_stop_second(self):
+        return (self._admitted() and self.send_count == self.saved_count == 2
+                and self.active is None and self.session.released == 1 and self.sink.stop_id is None
+                and self.session.counts.get("playback") == 2 and self.sink.sequence == [("started", "")]
+                and self.audio._job is None and self.audio._playing is not None
+                and self.audio._playing.id == self.sink.playback_id)
+
+    def _accept_second_stop(self, **timing):
+        # An already-observed end wins even if Stop was due before this poll.
+        self.audio.poll()
+        self.observe_saved()
+        if not self._can_stop_second():
+            self.session.fail("s28_unplanned_stop")
+            return False
+        identity = self.sink.playback_id
+        _witness(self.session, "stop", index=2, playback_id=identity,
+                 turn_id=self.snapshot.turns[1].id, observed_at=self.session.clock(), **timing)
+        self.sink.stop_id = identity
+        return True
+
+    def poll_armed_stop(self):
+        if self.stop_armed_at is None or not self._can_stop_second():
+            return
+        # The second clip still owns its reference. Use the same GUI owner and
+        # stop path, after both durable text and actual playback start.
+        due_at = max(self.second_saved_at, self.sink.event_times[1]) + STOP_DELAY_SECONDS
+        if self.session.clock() < due_at:
+            return
+        try:
+            if self._accept_second_stop(due_at=due_at):
+                NormalController.stop(self)
+        except Exception:
+            self.session.fail("s11_evidence_failed")
 
     def stop(self, reason="user_cancelled"):
         try:
             if self._admitted():
-                # Drain already-observed terminal/release before deciding whether
-                # Stop can be attributed to a started, still playing second clip.
-                self.audio.poll()
-                self.observe_saved()
-                if (self._admitted() and self.send_count == self.saved_count == 2
-                        and self.active is None and self.session.released == 1 and self.sink.stop_id is None
-                        and self.session.counts.get("playback") == 2 and self.sink.sequence == [("started", "")]
-                        and self.audio._job is None and self.audio._playing is not None
-                        and self.audio._playing.id == self.sink.playback_id):
-                    identity = self.sink.playback_id
-                    _witness(self.session, "stop", index=2, playback_id=identity,
-                             turn_id=self.snapshot.turns[1].id, observed_at=self.session.clock())
-                    self.sink.stop_id = identity
+                if self.plan.armed_stop:
+                    self.session.fail("s28_operator_aborted")
                 else:
-                    self.session.fail("s28_unplanned_stop")
+                    self._accept_second_stop()
         except BaseException:
             self.session.fail("s11_evidence_failed")
         NormalController.stop(self, reason)
+
+    def enable_audio(self):
+        enabled = super().enable_audio()
+        if enabled and self.session.live:
+            self.irodori_status = "S28当日承認済み・この試験の固定3件まで。"
+            self.changed.emit()
+        return enabled
 
     @property
     def audio_message(self):
@@ -204,6 +246,9 @@ class _SessionWindow(NormalWindow):
             self.editor.setPlainText(upcoming)
         self.main_button.setEnabled(c._admitted() and not c.main_count and c.can_manage_conversations)
         self.send_button.setEnabled(c.can_send)
+        if c.plan.armed_stop:
+            self.send_button.setText("2件目を送信・音声停止を予約" if c.send_count == 1 else "送信")
+            self.stop_button.setText("試験を中断")
         self.audio_toggle_button.setEnabled(not c.closing and (c.audio.enabled or
             (c._admitted() and not c.prepare_count and c.main_count == 1 and c.idle_boundary())))
         self.audio_toggle_button.setText("音声を無効化" if c.audio.enabled else "限定音声を準備（1回）")
@@ -214,8 +259,9 @@ class _SessionWindow(NormalWindow):
             self.status.setText("試験 UNKNOWN / " + c.session.failure)
         elif c.completed_before_close:
             self.status.setText("3件の保存と再生参照解放を確認しました。終了してください。")
-        elif c.send_count == 2 and c.saved_count == 2 and c.sink.sequence == [("started", "")]:
-            self.status.setText("2件目は保存済みです。再生中に「停止」を1回押してください。")
+        elif c._can_stop_second():
+            self.status.setText("2件目は保存済みです。音声停止を予約済みです。" if c.plan.armed_stop
+                                else "2件目は保存済みです。再生中に「停止」を1回押してください。")
 
     def _confirm_exit_drafts(self):
         return True  # The editor contains only fixed synthetic input.
@@ -294,6 +340,10 @@ class _SessionOperator(_Operator):
                 super().poll()  # Same-owner cleanup and immutable early UNKNOWN.
                 return
             c.observe_saved()
+            c.poll_armed_stop()
+            if self.session.failure:
+                self.fail(self.session.failure)
+                return
             if c.saved_count == self.session.released == 3:
                 self.saved_before_close = c.completed_before_close = True
             elif c.send_count > self.session.released and c.idle_boundary() and not c.audio.busy:
