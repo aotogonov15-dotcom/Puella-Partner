@@ -1,5 +1,6 @@
 """Rehearse the fixed single-shot trial via the normal GUI without credentials or sockets."""
 from contextlib import ExitStack
+from dataclasses import replace
 from hashlib import sha256
 import json
 
@@ -14,7 +15,7 @@ from app.normal.session_runtime import SessionRuntime
 from scripts import s31_structured_sub_trial as runner
 from test_normal_window import gui, no_live_io
 from test_s1_gui import wait
-from test_s31_dialogue_gui import SplitBackend, send
+from test_s31_dialogue_gui import SplitBackend, select, send
 from test_s31_structured_reply_probe import envelope
 
 
@@ -49,8 +50,8 @@ def synthetic_runtime(monkeypatch, raw=GOOD, *, input_tokens=900, model="gpt-5.4
                     content.append({**content[0], "text": ""})
             yield event
 
-    def fake_backend(*_):
-        backend = SplitBackend(raw)
+    def fake_backend(request, _):
+        backend = SplitBackend(raw(request) if callable(raw) else raw)
         backends.append(backend)
         return backend
 
@@ -61,8 +62,8 @@ def synthetic_runtime(monkeypatch, raw=GOOD, *, input_tokens=900, model="gpt-5.4
 @pytest.fixture
 def armed_gui(qapp, gui, tmp_path, monkeypatch):
     with ExitStack() as stack:
-        def start(raw=GOOD, *, clock=None, **kwargs):
-            fixture = runner.seed(tmp_path / "synthetic-only")
+        def start(raw=GOOD, *, clock=None, plan_path=runner.PLAN, **kwargs):
+            fixture = runner.seed(tmp_path / "synthetic-only", plan_path=plan_path)
             _, target, _, _ = fixture
             runtime, reads, backends = synthetic_runtime(monkeypatch, raw, **kwargs)
             c, w = gui(mode="openai", target=target, empty=True, runtime=runtime)
@@ -71,7 +72,7 @@ def armed_gui(qapp, gui, tmp_path, monkeypatch):
             w.show()
             w.audio_toggle_button.click()
             wait(qapp, lambda: c.audio.ready)
-            assert c.selected_conversation.role == "SUB" and not c.api_enabled
+            assert c.selected_conversation.role == trial.step["role"] and not c.api_enabled
             assert runner.db_rows(target) == [] and not reads and not backends
             w.editor.setPlainText(trial.step["input"])
             trial.arm()
@@ -273,3 +274,79 @@ def test_close_start_and_physical_return_have_distinct_deadlines(qapp, armed_gui
     closure = read(trial.evidence, "closure.json")
     assert closure["owner_return"] and closure["close_started_seconds"] == close_start
     assert closure["within_deadline"] is (verdict == "PASS")
+
+
+@pytest.mark.parametrize("case", ["pass", "other_choice", "sub_fail", "recall_fail", "leaked_history", "early_close"])
+def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(qapp, armed_gui, case):
+    plan, _ = runner.load_plan(runner.SEQUENCE_PLAN)
+    steps = plan["steps"]
+    chosen, unchosen = steps[0]["choose"]
+    if case == "other_choice":
+        chosen, unchosen = unchosen, chosen
+    first = envelope(("speech", "北門広場ですね。"), ("narration", "地図を開く。"),
+                     ("speech", chosen + "を用意しましょう。"))
+    sub = (envelope(("speech", SPEECH + QUOTE), ("narration", PROSE), ("quote", QUOTE))
+           if case == "sub_fail" else GOOD)
+    recalled = unchosen if case == "recall_fail" else chosen
+    final = envelope(("narration", PROSE),
+                     ("speech", f"北門広場ですね。{recalled}と温かいほうじ茶を用意します。合言葉は分かりません。"))
+    replies = dict(zip((step["input"] for step in steps), (first, sub, final)))
+    c, w, trial, reads, backends = armed_gui(lambda request: replies[request.user], plan_path=runner.SEQUENCE_PLAN)
+
+    for index, step in enumerate(steps):
+        if index:
+            select(qapp, c, w, plan["conversations"][step["role"]]["id"])
+            w.editor.setPlainText(step["input"])
+            trial.arm()
+            w.api_consent.setChecked(True)
+            w.api_button.click()
+        if case == "leaked_history" and index == 2:
+            admit = trial._admit
+            trial._admit = lambda request: admit(replace(request, history=((trial.rows[1][3], trial.rows[1][4]),)))
+        send(w, step["input"])
+        settled(qapp, c, w)
+        if case == "leaked_history" and index == 2:
+            assert trial.failed == "request_scope"
+            assert len(trial.rows) == len(reads) == len(backends) == 2
+            w.editor.clear()  # Rejected input remains a draft; no evidence to save for it.
+            break
+        result = trial.assess(semantic_ok=True)
+        if case == "early_close" and index == 0:
+            assert result["outcome"] == "PASS"
+            break
+        if result["outcome"] != "PASS":
+            assert result["format"] == result["technical"] == "PASS"
+            assert result["code"] == ("quote_role_or_duplication" if case == "sub_fail"
+                                      else "main_choice_not_recalled")
+            with pytest.raises(runner.TrialError, match="step_sequence"):
+                trial.arm()
+            break
+
+    stages = {
+        "pass": ["PASS", "PASS", "PASS"], "other_choice": ["PASS", "PASS", "PASS"],
+        "sub_fail": ["PASS", "FAIL", "NOT_RUN"], "recall_fail": ["PASS", "PASS", "FAIL"],
+        "leaked_history": ["PASS", "PASS", "NOT_RUN"], "early_close": ["PASS", "NOT_RUN", "NOT_RUN"],
+    }[case]
+    count = sum(result != "NOT_RUN" for result in stages)
+    assert len(reads) == len(backends) == count
+    assert all(len(b.streams) == 1 and b.streams[0].closed for b in backends)
+    for index, b in enumerate(backends):
+        body = b"".join(b.streams[0].writes).split(b"\r\n\r\n", 1)[1]
+        assert sha256(body).hexdigest() == read(trial.evidence, f"{index + 1}-post-dispatch.json")["body_sha256"]
+        payload = json.loads(body)
+        assert payload["text"] == text_format() and payload["max_output_tokens"] == 512
+        expected = []
+        if index == 2:
+            expected = [{"role": "user", "content": trial.rows[0][3]},
+                        {"role": "assistant", "content": trial.rows[0][4]}]
+            assert "藍色の風鈴" not in body.decode() and QUOTE not in body.decode()
+        assert payload["input"][1:-1] == expected
+    if count == 3 and case != "recall_fail":
+        assert trial.result["previous_main_choice_recalled"]
+    if count < 3:
+        assert not (trial.evidence / "3-attempt.json").exists()
+    w.close_button.click()
+    wait(qapp, lambda: c.state == "closed")
+    expected = "FAIL" if "FAIL" in stages else "UNKNOWN" if "NOT_RUN" in stages else "PASS"
+    assert trial.finish() == expected
+    assert read(trial.evidence, "closure.json")["stage_verdicts"] == stages

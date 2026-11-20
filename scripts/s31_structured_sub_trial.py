@@ -1,4 +1,4 @@
-"""One structured SUB turn, adapted from S31's pinned plain-reply verifier."""
+"""Bounded structured conversation acceptance using S31's normal GUI verifier."""
 from contextlib import ExitStack, closing
 from dataclasses import asdict
 from decimal import Decimal
@@ -32,6 +32,7 @@ from app.services.streaming_text_chunker import StreamingTextChunker
 
 REPO = Path(__file__).resolve().parents[1]
 PLAN = REPO / "docs" / "s31-structured-sub-plan.json"
+SEQUENCE_PLAN = REPO / "docs" / "s31-structured-sequence-plan.json"
 REVISION = "s31-structured-sub-fake"
 FORMAT = re.compile(r"「([^「」『』]+)」|『([^「」『』]+)』|([^「」『』]+)")
 
@@ -54,16 +55,21 @@ def publish(path, record):
     require(path.read_bytes() == raw, "evidence_readback")
 
 
-def load_plan():
-    raw = PLAN.read_bytes()
+def load_plan(plan_path=PLAN):
+    require(plan_path in (PLAN, SEQUENCE_PLAN), "fixed_plan_path")
+    raw = plan_path.read_bytes()
     plan = json.loads(raw)
     limits = plan["limits"]
     price = plan["pricing"]
     settings = plan["settings"]
-    estimate = (limits["planning_input_tokens_per_post"] * Decimal(price["input_usd_per_million"])
-                + settings["max_output_tokens"] * Decimal(price["output_usd_per_million"])) / 1_000_000
+    steps = plan["steps"] if plan_path == SEQUENCE_PLAN else [plan["step"]]
+    scope = [("MAIN", 0), ("SUB", 0), ("MAIN", 1)] if plan_path == SEQUENCE_PLAN else [("SUB", 0)]
+    estimate = ((limits["planning_input_tokens_per_post"] * Decimal(price["input_usd_per_million"])
+                 + settings["max_output_tokens"] * Decimal(price["output_usd_per_million"]))
+                * len(scope)) / 1_000_000
     require((limits["post"], limits["credential_reads"], limits["retry"], settings["max_output_tokens"])
-            == (1, 1, 0, 512) and plan["step"]["role"] == "SUB" and plan["step"]["pairs"] == 0
+            == (len(scope), len(scope), 0, 512)
+            and [(step["role"], step["pairs"]) for step in steps] == scope
             and plan["endpoint"] == "https://api.openai.com/v1/responses"
             and settings["model"] == "gpt-5.4-mini-2026-03-17"
             and estimate == Decimal(price["planning_total_usd"]) < Decimal(price["operator_ceiling_usd"])
@@ -75,9 +81,9 @@ def app_settings(plan):
     return AppSettings(LLMSettings(**plan["settings"]), plan["limits"]["post"], structured_reply=True)
 
 
-def seed(root, *, expected_plan_hash=None):
+def seed(root, *, expected_plan_hash=None, plan_path=PLAN):
     """Create a fresh isolated data root with zero turns; consume no API slot."""
-    plan, plan_hash = load_plan()
+    plan, plan_hash = load_plan(plan_path)
     require(expected_plan_hash is None or expected_plan_hash == plan_hash, "fixed_plan")
     root = Path(root).absolute()
     require(root.parent.resolve() == root.parent and root.parent.is_dir(), "fixture_parent")
@@ -101,7 +107,8 @@ def seed(root, *, expected_plan_hash=None):
         added = store.save_memory(profile.character_id, title=plan["note"]["title"],
                                   body=plan["note"]["body"], conversation_id=main["id"])
         require(added.outcome == "committed" and added.note is not None, "fixture_note")
-        require(store.snapshot(sub["id"]).selected == sub["id"], "fixture_selection")
+        first = main if "steps" in plan else sub
+        require(store.snapshot(first["id"]).selected == first["id"], "fixture_selection")
         require(not store.connection.execute("SELECT 1 FROM turns").fetchone(), "fixture_nonempty")
     finally:
         require(store.close(), "fixture_close")
@@ -138,10 +145,15 @@ def rendered_roles(text):
 
 def check_quality(text, roles, step):
     dialogue, references, descriptions = roles
-    quote = step["reference"]
-    require(bool(dialogue), "missing_own_speech")
-    require(references == [quote] and text.count(quote) == 1, "quote_role_or_duplication")
+    quote = step.get("reference")
+    require(len(dialogue) >= step.get("minimum_speech", 1), "missing_own_speech")
+    require(references == ([quote] if quote else []) and (not quote or text.count(quote) == 1),
+            "quote_role_or_duplication")
     require(any(char.isalpha() for prose in descriptions for char in prose), "missing_description")
+    if step.get("minimum_speech", 1) > 1:
+        speech_matches = [match for match in FORMAT.finditer(text) if match.group(1) is not None]
+        require(any(any(char.isalpha() for char in text[left.end():right.start()])
+                    for left, right in zip(speech_matches, speech_matches[1:])), "description_position")
     require(all(any(fact in part for part in dialogue) for fact in step["regular_speech"]),
             "speech_facts_or_style")
     require(not any(word in text for word in step.get("absent", [])), "scope_reply")
@@ -156,6 +168,13 @@ def speech_chunks(dialogue):
     return chunks
 
 
+def speech_choice(text, dialogue, options):
+    choices = [choice for choice in options if any(choice in line for line in dialogue)]
+    require(len(choices) == 1 and all(choice not in text for choice in options if choice not in choices),
+            "ambiguous_choice")
+    return choices[0]
+
+
 def db_rows(target):
     with closing(sqlite3.connect(target.database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         return db.execute(
@@ -164,17 +183,20 @@ def db_rows(target):
 
 
 class Trial:
-    """One window, one arm and body-free receipts."""
+    """One window, a single active arm and body-free receipts."""
     def __init__(self, window, fixture, *, rehearsal=False, clock=monotonic):
         self.plan, self.target, self.evidence, self.note = fixture
         self.window, self.controller, self.clock = window, window.controller, clock
         require(type(rehearsal) is bool and (rehearsal or self.target.root.parent
                 == PLAN.parents[1] / self.plan["output_root"]), "trial_output_root")
         self.execution = "synthetic_http" if rehearsal else "operator_run"
-        self.step, self.limits = self.plan["step"], self.plan["limits"]
+        self.steps = self.plan["steps"] if "steps" in self.plan else [self.plan["step"]]
+        self.limits = self.plan["limits"]
         self.profile = CharacterProfile(**self.plan["profile"])
         self.settings = app_settings(self.plan)
         self.rows, self.generated = [], []
+        self.results = []
+        self.estimated_uncached = Decimal(0)
         self.played, self.completed, self.released = [], [], []
         self.lock = Lock()
         self.started = clock()
@@ -182,6 +204,7 @@ class Trial:
         self.dispatch = self.body_binding = self.provider_model_matches = self.result = None
         self.document_format = "NOT_EVALUATED"
         self.key_reads = 0
+        self.dispatch_count = 0
         self.attempted = 0
         c = self.controller
         require(c.mode == "openai" and c.api_access_state == "closed" and c.idle_boundary()
@@ -228,6 +251,10 @@ class Trial:
 
         c._generation_final = capture_final
 
+    @property
+    def step(self):
+        return self.steps[min(self.attempted, len(self.steps) - 1)]
+
     def instrument(self, stack):
         """Count and bind the native boundaries without replacing their owners."""
         from app.llm import generation
@@ -257,10 +284,11 @@ class Trial:
 
                 @staticmethod
                 def QueryValueEx(handle, name):
-                    require(name == "OPENAI_API_KEY" and trial.key_reads == 0
+                    n = trial.attempted
+                    require(name == "OPENAI_API_KEY" and trial.key_reads == trial.dispatch_count == n - 1
                             and trial.dispatch is None and trial._send_window(), "credential_boundary")
-                    publish(trial.evidence / "1-key-read-attempt.json", dict(
-                        ordinal=1, execution=trial.execution, source="HKCU Environment"))
+                    publish(trial.evidence / f"{n}-key-read-attempt.json", dict(
+                        ordinal=n, execution=trial.execution, source="HKCU Environment"))
                     require(trial._send_window(), "credential_boundary")
                     trial.key_reads += 1
                     return inner.QueryValueEx(handle, name)
@@ -269,15 +297,18 @@ class Trial:
 
         class CountedTransport(NormalTransport):
             def handle_request(self, request):
-                require(trial.key_reads == 1 and trial.dispatch is None and trial._send_window()
+                n = trial.attempted
+                require(trial.key_reads == n and trial.dispatch_count == n - 1
+                        and trial.dispatch is None and trial._send_window()
                         and request.method == "POST" and str(request.url) == trial.plan["endpoint"],
                         "wire_boundary")
                 actual = (len(request.content), sha256(request.content).hexdigest())
                 require(actual == trial.body_binding, "wire_body_mismatch")
-                publish(trial.evidence / "1-post-dispatch.json",
-                        dict(ordinal=1, body_bytes=actual[0], body_sha256=actual[1]))
+                publish(trial.evidence / f"{n}-post-dispatch.json",
+                        dict(ordinal=n, body_bytes=actual[0], body_sha256=actual[1]))
                 require(trial._send_window(), "wire_boundary")
                 trial.dispatch = self
+                trial.dispatch_count += 1
                 return super().handle_request(request)
 
         class ObservedUsage(UsageCollector):
@@ -303,7 +334,7 @@ class Trial:
         stack.enter_context(patch.object(generation, "project_reply", observe_document))
 
     def _send_window(self):
-        return (not self.failed and self.attempted == 1 and self.pending is not None
+        return (not self.failed and 0 < self.attempted <= self.limits["post"] and self.pending is not None
                 and self.clock() < self.pending[3] + self.limits["arm_to_send_seconds"]
                 and self.clock() < self.started + self.limits["close_start_seconds"])
 
@@ -345,7 +376,7 @@ class Trial:
         n = len(self.rows)
         c = self.controller
         require(not self.failed and self.armed is None and self.pending is None
-                and n == self.attempted < self.limits["post"], "step_sequence")
+                and n == self.attempted == len(self.results) < self.limits["post"], "step_sequence")
         step = self.step
         require(c.mode == "openai" and c.api_access_state == "closed" and c.idle_boundary()
                 and c.preferences == self.settings and c.audio_ready and not c.audio.busy
@@ -393,15 +424,18 @@ class Trial:
                      body_bytes=self.body_binding[0], body_sha256=self.body_binding[1]))
         self.attempted += 1
         self.pending = (request, context_hash, offset, armed_at)
-        self.canonical_reply = None
+        self.canonical_reply = self.typed_speech = self.provider_model_matches = self.dispatch = None
+        self.document_format = "NOT_EVALUATED"
         return request
 
     def assess(self, *, semantic_ok):
         """Call after GUI settles and paid access is CLOSED. A non-PASS ends the run."""
         require(self.pending is not None and not self.failed, "no_pending_attempt")
         request, context_hash, offset, _ = self.pending
+        n = self.attempted
+        step = self.steps[n - 1]
         report = dict(execution=self.execution, technical="UNKNOWN", format=self.document_format,
-                      conversation_quality="NOT_EVALUATED")
+                      conversation_quality="NOT_EVALUATED", step=n, role=step["role"])
         c = self.controller
         try:
             require(c.api_access_state == "closed" and c.idle_boundary() and not c._jobs
@@ -409,20 +443,21 @@ class Trial:
                     and self.clock() < self.started + self.limits["close_start_seconds"],
                     "settlement_unknown")
             rows = db_rows(self.target)
-            require(len(rows) == 1, "db_scope")
-            conv, turn_id, state, user, reply, persona_hash, persisted_hash = rows[0]
+            require(len(rows) == n and rows[:-1] == self.rows, "db_scope")
+            conv, turn_id, state, user, reply, persona_hash, persisted_hash = rows[-1]
             require((conv, user, persona_hash, persisted_hash)
                     == (request.conversation_id, request.user, digest(request.persona), context_hash), "db_scope")
             self.rows = rows
-            report.update(turn_id=turn_id, stored_status=state, request_history_pairs=0,
+            report.update(turn_id=turn_id, stored_status=state, request_history_pairs=len(request.history),
                           completed_model_matches=self.provider_model_matches)
             with self.lock:
                 spoken = self.generated[offset:]
             report["fake_chunks"] = len(spoken)
-            require(self.key_reads == 1 and self.dispatch is not None and self.dispatch.closed
+            played, completed, released = self.played[offset:], self.completed[offset:], self.released[offset:]
+            require(self.key_reads == self.dispatch_count == n and self.dispatch is not None and self.dispatch.closed
                     and self.dispatch._requests == 1, "dispatch_unknown")
             if state != "SUCCEEDED":
-                require(reply is None and not spoken and not self.played, "unexpected_failed_reply")
+                require(reply is None and not spoken and not played, "unexpected_failed_reply")
                 report.update(provider_code=c.last_error_code, safe_silence=True)
                 self._usage(report, request, state)
                 raise TrialError("response_rejected")
@@ -439,20 +474,29 @@ class Trial:
             self._usage(report, request, state)
             require(self.provider_model_matches is not None, "provider_model_unknown")
             require(self.provider_model_matches, "provider_model_mismatch")
-            expected_history = f"あなた [保存済み]\n{user}\n\nキャラクター\n{reply}"
-            require(self._selection(self.step) and self.window.history.toPlainText() == expected_history, "gui_reply")
+            expected_history = "\n\n".join(
+                f"あなた [保存済み]\n{row[3]}\n\nキャラクター\n{row[4]}" for row in rows if row[0] == conv)
+            require(self._selection(step) and self.window.history.toPlainText() == expected_history, "gui_reply")
             report["gui_canonical_sqlite_match"] = True
             dialogue, quotes, descriptions = roles
             report["role_counts"] = dict(speech=len(dialogue), quote=len(quotes), narration_runs=len(descriptions))
             require(self.typed_speech == [digest(text) for text in dialogue]
                     and spoken == speech_chunks(dialogue) and c.audio_ready, "audio_order")
-            require(len(self.played) == len(spoken) and self.played == self.released
-                    and self.completed == [(playback, "completed") for playback in self.played], "playback_return")
+            require(len(played) == len(spoken) and played == released
+                    and completed == [(playback, "completed") for playback in played], "playback_return")
             require(not list(self.target.root.glob("audio/**/*.wav")), "wav_return")
             report.update(technical="PASS", speech_sha256=[digest(text) for text in spoken],
-                          fake_completed_and_released=len(self.completed))
+                          fake_completed_and_released=len(completed))
             try:
-                check_quality(reply, roles, self.step)
+                check_quality(reply, roles, step)
+                if "choose" in step:
+                    speech_choice(reply, dialogue, step["choose"])
+                if step.get("recall_choice"):
+                    options = self.steps[0]["choose"]
+                    first = self.rows[0][4]
+                    first_choice = speech_choice(first, rendered_roles(first)[0], options)
+                    require(speech_choice(reply, dialogue, options) == first_choice, "main_choice_not_recalled")
+                    report["previous_main_choice_recalled"] = True
                 require(semantic_ok is not None, "semantic_review_unknown")
                 require(semantic_ok is True, "semantic_review")
             except TrialError as error:
@@ -466,19 +510,22 @@ class Trial:
                 report["technical"] = outcome
             report.update(outcome=outcome, code=self.failed)
         try:
-            publish(self.evidence / "1-result.json", report)
+            publish(self.evidence / f"{n}-result.json", report)
         except Exception:
             self.failed = "evidence_unknown"
             raise TrialError(self.failed) from None
         self.pending = None
         self.result = report
+        self.results.append(report)
         return report
 
     def _usage(self, report, request, state):
         c = self.controller
         records = c.usage_ledger.records
-        require(len(records) == c.session_requests_used == 1 and not c.usage_ledger.warnings, "usage_unknown")
-        record = records[0]
+        matching = [item for item in records if item["generation"] == request.generation]
+        require(len(records) == c.session_requests_used == self.attempted and len(matching) == 1
+                and not c.usage_ledger.warnings, "usage_unknown")
+        record = matching[0]
         receipt = c.usage_ledger.directory / (request.generation + ".json")
         require(record["generation"] == request.generation and receipt.is_file()
                 and json.loads(receipt.read_bytes()) == record, "usage_readback_unknown")
@@ -491,9 +538,13 @@ class Trial:
         cached = (uncached - usage["cached_input_tokens"] * (Decimal(price["input_usd_per_million"])
                   - Decimal(price["cached_input_usd_per_million"])) / 1_000_000)
         report.update(usage=usage, estimated_usd_uncached=str(uncached), estimated_usd_cached_aware=str(cached))
+        self.estimated_uncached += uncached
+        report["cumulative_estimated_usd_uncached"] = str(self.estimated_uncached)
         require(0 < usage["input_tokens"] <= self.limits["planning_input_tokens_per_post"]
                 and 0 < usage["output_tokens"] <= self.settings.llm.max_output_tokens, "token_limit")
-        require(uncached <= Decimal(price["operator_ceiling_usd"]), "budget_stop")
+        remaining = self.limits["post"] - self.attempted
+        reserve = remaining * Decimal(price["planning_total_usd"]) / self.limits["post"]
+        require(self.estimated_uncached + reserve <= Decimal(price["operator_ceiling_usd"]), "budget_stop")
 
     def finish(self):
         """Record physical return separately, including after a failed trial."""
@@ -501,13 +552,22 @@ class Trial:
         require(c.state == "closed" and c.api_access_state == "closed" and not c.runtime.enabled
                 and c.storage.physically_closed and c.audio.physically_closed and not c._jobs
                 and (self.dispatch is None or self.dispatch.closed), "closure_unknown")
-        require((not self.rows or db_rows(self.target) == self.rows)
+        persisted = db_rows(self.target)
+        require(persisted[:len(self.rows)] == self.rows and len(persisted) <= self.attempted
                 and not list(self.target.root.glob("audio/**/*.wav")), "closure_files_unknown")
         with closing(sqlite3.connect(self.target.database.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
                     and not db.execute("PRAGMA foreign_key_check").fetchone(), "closure_db_unknown")
         elapsed = self.clock() - self.started
-        final = self.result["outcome"] if self.result else ("NOT_RUN" if not self.attempted else "UNKNOWN")
+        stages = [result["outcome"] for result in self.results]
+        stages += ["UNKNOWN"] * (self.attempted - len(stages))
+        stages += ["NOT_RUN"] * (self.limits["post"] - len(stages))
+        if all(stage == "PASS" for stage in stages):
+            final = "PASS"
+        else:
+            final = next((stage for stage in reversed(stages) if stage != "NOT_RUN"), "NOT_RUN")
+            if final == "PASS":
+                final = "UNKNOWN"
         close_start = None if c._close_started is None else c._close_started - self.started
         within_deadline = (close_start is not None and 0 <= close_start <= self.limits["close_start_seconds"]
                            and elapsed < self.limits["session_seconds"])
@@ -518,8 +578,9 @@ class Trial:
                      elapsed_seconds=round(elapsed, 3), within_deadline=within_deadline,
                      close_started_seconds=None if close_start is None else round(close_start, 3),
                      stop_code=self.failed,
+                     stage_verdicts=stages,
                      attempts=self.attempted, credential_read_attempts=self.key_reads,
-                     dispatch_attempts=int(self.dispatch is not None), wav_remaining=0,
+                     dispatch_attempts=self.dispatch_count, wav_remaining=0,
                      sqlite_sha256=sha256(self.target.database.read_bytes()).hexdigest()))
         return final
 
@@ -550,20 +611,30 @@ def install_operator_menu(trial):
                 "assessment_entry")
         answer = None
         if c.snapshot.turns and c.snapshot.turns[-1].status == "SUCCEEDED":
+            step = trial.steps[trial.attempted - 1]
+            if step["role"] == "SUB":
+                checks = "敬体・記憶、本人の発話、案内係の引用と描写"
+            elif step["pairs"] == 0:
+                checks = "敬体・本人の発話、集合場所、地図を開く描写、持ち物の提案"
+            else:
+                checks = "敬体・本人の発話、先ほどの持ち物と共有メモ、MAINで未知の合言葉、描写"
             result = QMessageBox.question(
                 window, "S31 会話品質の判定",
-                "合成キャラクターの敬体・記憶、本人の発話、案内係の引用と描写を確認しましたか。"
+                checks + "を確認しましたか。"
                 "不適合は「いいえ」、判定できない場合は「Cancel」を選んでください。",
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Cancel)
             answer = {QMessageBox.Yes: True, QMessageBox.No: False}.get(result)
         report = trial.assess(semantic_ok=answer)
+        next_step = report["outcome"] == "PASS" and trial.attempted < trial.limits["post"]
         window.statusBar().showMessage(
-            "S31 判定 " + report["outcome"] + "。通常の終了ボタンで閉じてください。", 10000)
+            "S31 判定 " + report["outcome"] +
+            ("。次の固定会話を選んでください。" if next_step else "。通常の終了ボタンで閉じてください。"), 10000)
         return report
 
     def fill():
         require(trial.controller.idle_boundary() and trial.controller.api_access_state == "closed"
-                and not trial.attempted and not trial.failed and trial.armed is None
+                and trial.attempted == len(trial.results) < trial.limits["post"]
+                and not trial.failed and trial.armed is None and trial.pending is None
                 and trial._selection(trial.step), "input_entry")
         window.editor.setPlainText(trial.step["input"])
 
@@ -642,12 +713,12 @@ def run_operator(app, fixture, runtime, *, rehearsal=False):
     return 0 if verdict == "PASS" else 2
 
 
-def verify_launch(*, approved_head, plan_sha256, verifier_sha256, output_root):
+def verify_launch(*, approved_head, plan_sha256, verifier_sha256, output_root, plan_path=PLAN):
     """Compare the future operator's approved binding before any data root or GUI exists."""
     def git(*args):
         return subprocess.check_output(["git", "-C", str(REPO), *args], text=True).strip()
 
-    plan, plan_hash = load_plan()
+    plan, plan_hash = load_plan(plan_path)
     expected = REPO / plan["output_root"]
     require(os.name == "nt" and Path.cwd().resolve() == REPO
             and Path(sys.executable).resolve() == (REPO / ".venv/Scripts/python.exe").resolve()
@@ -676,12 +747,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run only after explicit approval of the exact S31 binding.")
     for option in ("approved-head", "plan-sha256", "verifier-sha256", "output-root"):
         parser.add_argument("--" + option, required=True)
+    parser.add_argument("--sequence", action="store_true", help="Use the fixed MAIN/SUB/MAIN plan.")
     binding = vars(parser.parse_args(argv))
+    plan_path = SEQUENCE_PLAN if binding.pop("sequence") else PLAN
     try:
-        root = verify_launch(**binding)
+        root = verify_launch(**binding, plan_path=plan_path)
         app = QApplication([])
         require(app.platformName().lower() == "windows", "windows_gui_required")
-        fixture = seed(root, expected_plan_hash=binding["plan_sha256"])
+        fixture = seed(root, expected_plan_hash=binding["plan_sha256"], plan_path=plan_path)
         publish(fixture[2] / "operator-binding.json", dict(**binding, operator_pid=os.getpid()))
         return run_operator(app, fixture, SessionRuntime())
     except Exception as error:
