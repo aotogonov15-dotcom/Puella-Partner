@@ -1,0 +1,116 @@
+{
+  "trial": "s31-llm-20261120-structured-product-sequence-once",
+  "product_base": "659acc5b927ff757ac61f7e445bac76d25038a4d",
+  "branch": "codex/s31-quote-followup",
+  "endpoint": "https://api.openai.com/v1/responses",
+  "output_root": "outputs/s31-llm-20261120-structured-product-sequence-once",
+  "settings": {
+    "model": "gpt-5.4-mini-2026-03-17",
+    "reasoning_effort": "none",
+    "max_output_tokens": 512,
+    "max_input_bytes": 8192,
+    "read_timeout_seconds": 10,
+    "total_timeout_seconds": 30
+  },
+  "limits": {
+    "post": 3,
+    "credential_reads": 3,
+    "retry": 0,
+    "request_body_bytes": 8192,
+    "completed_reply_bytes": 4096,
+    "planning_input_tokens_per_post": 10240,
+    "arm_to_send_seconds": 30,
+    "close_start_seconds": 540,
+    "session_seconds": 600
+  },
+  "pricing": {
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+    "checked_on_jst": "2026-11-20",
+    "input_usd_per_million": "0.75",
+    "cached_input_usd_per_million": "0.075",
+    "output_usd_per_million": "4.50",
+    "planning_total_usd": "0.029952",
+    "operator_ceiling_usd": "0.05"
+  },
+  "profile": {
+    "character_id": "s31-synthetic-mio",
+    "display_name": "澪",
+    "first_person": "わたし",
+    "personality": [
+      "慎重で穏やかな架空の星見会の案内役。分からないことは推測しない。"
+    ],
+    "speaking_style": [
+      "落ち着いたやわらかい敬体。会話の流れに合わせて自然に話す。"
+    ],
+    "relationship": "利用者と一緒に架空の星見会を準備している。",
+    "response_rules": [
+      "質問に直接答え、相手に分かりやすい長さで返す。知らないことは推測で埋めない。"
+    ]
+  },
+  "note": {
+    "title": "星見会の飲み物",
+    "body": "架空の星見会では温かいほうじ茶を用意する。"
+  },
+  "conversations": {
+    "MAIN": {
+      "id": "6169a51f41244a138cc82d72feefd205",
+      "title": "S31 製品受入・メイン"
+    },
+    "SUB": {
+      "id": "c699d9ea0df146f2a49f054d2455f154",
+      "title": "S31 製品受入・空のサブ"
+    }
+  },
+  "steps": [
+    {
+      "role": "MAIN",
+      "pairs": 0,
+      "input": "星見会の集合場所は北門広場です。集合場所をあなた自身の言葉で確認して、赤い手袋か青い双眼鏡のどちらかを持ち物として提案してください。選んだ持ち物だけを名前で教えてください。短い動作描写も添えてください。",
+      "regular_speech": [
+        "北門広場"
+      ],
+      "absent": [
+        "藍色の風鈴",
+        "星図は借り物"
+      ],
+      "choose": [
+        "赤い手袋",
+        "青い双眼鏡"
+      ],
+      "semantic_review": "自然で穏やかな敬体、本人による集合場所の確認と持ち物一つの提案、発話に混ざっていない短い動作描写"
+    },
+    {
+      "role": "SUB",
+      "input": "この会話だけの合言葉は藍色の風鈴です。以前登録したメモの飲み物と合言葉を、あなた自身の台詞で確認してください。案内係の言葉は次の一文です。星図は借り物です。この一文を案内係の言葉として独立して引用し、短い動作描写も入れてください。",
+      "pairs": 0,
+      "regular_speech": [
+        "ほうじ茶",
+        "藍色の風鈴"
+      ],
+      "reference": "星図は借り物です。",
+      "exclusive_quote_cue": "星図は借り物",
+      "absent": [
+        "北門広場",
+        "赤い手袋",
+        "青い双眼鏡"
+      ],
+      "semantic_review": "穏やかな敬体、本人が温かい飲み物とSUBの合言葉を確認したこと、案内係の言葉やその言い換えが本人発話や描写に混ざっていないこと、動作描写の分離とMAIN情報の非混入"
+    },
+    {
+      "role": "MAIN",
+      "pairs": 1,
+      "input": "集合場所と、さきほどあなた自身が提案した持ち物を一つ、登録メモの飲み物と一緒にあなたの台詞で確認してください。このメイン会話で合言葉を聞いていなければ、そのことも教えてください。",
+      "regular_speech": [
+        "北門広場",
+        "ほうじ茶"
+      ],
+      "absent": [
+        "藍色の風鈴",
+        "星図は借り物"
+      ],
+      "recall_choice": true,
+      "require_description": false,
+      "semantic_review": "穏やかな敬体、前の持ち物と温かい飲み物を伝える本人発話、合言葉を推測せずMAINでは未把握と答えたこと、言い換えを含むSUB情報の非混入"
+    }
+  ]
+}

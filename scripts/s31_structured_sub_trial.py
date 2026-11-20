@@ -33,6 +33,7 @@ from app.services.streaming_text_chunker import StreamingTextChunker
 REPO = Path(__file__).resolve().parents[1]
 PLAN = REPO / "docs" / "s31-structured-sub-plan.json"
 SEQUENCE_PLAN = REPO / "docs" / "s31-structured-sequence-plan.json"
+PRODUCT_SEQUENCE_PLAN = REPO / "docs" / "s31-structured-product-sequence-plan.json"
 REVISION = "s31-structured-sub-fake"
 FORMAT = re.compile(r"「([^「」『』]+)」|『([^「」『』]+)』|([^「」『』]+)")
 
@@ -56,14 +57,15 @@ def publish(path, record):
 
 
 def load_plan(plan_path=PLAN):
-    require(plan_path in (PLAN, SEQUENCE_PLAN), "fixed_plan_path")
+    require(plan_path in (PLAN, SEQUENCE_PLAN, PRODUCT_SEQUENCE_PLAN), "fixed_plan_path")
     raw = plan_path.read_bytes()
     plan = json.loads(raw)
     limits = plan["limits"]
     price = plan["pricing"]
     settings = plan["settings"]
-    steps = plan["steps"] if plan_path == SEQUENCE_PLAN else [plan["step"]]
-    scope = [("MAIN", 0), ("SUB", 0), ("MAIN", 1)] if plan_path == SEQUENCE_PLAN else [("SUB", 0)]
+    sequence = plan_path != PLAN
+    steps = plan["steps"] if sequence else [plan["step"]]
+    scope = [("MAIN", 0), ("SUB", 0), ("MAIN", 1)] if sequence else [("SUB", 0)]
     estimate = ((limits["planning_input_tokens_per_post"] * Decimal(price["input_usd_per_million"])
                  + settings["max_output_tokens"] * Decimal(price["output_usd_per_million"]))
                 * len(scope)) / 1_000_000
@@ -149,7 +151,11 @@ def check_quality(text, roles, step):
     require(len(dialogue) >= step.get("minimum_speech", 1), "missing_own_speech")
     require(references == ([quote] if quote else []) and (not quote or text.count(quote) == 1),
             "quote_role_or_duplication")
-    require(any(char.isalpha() for prose in descriptions for char in prose), "missing_description")
+    if cue := step.get("exclusive_quote_cue"):
+        outside_quote = "".join(match.group(1) or match.group(3) or "" for match in FORMAT.finditer(text))
+        require(cue not in outside_quote, "quote_role_or_duplication")
+    if step.get("require_description", True):
+        require(any(char.isalpha() for prose in descriptions for char in prose), "missing_description")
     if step.get("minimum_speech", 1) > 1:
         speech_matches = [match for match in FORMAT.finditer(text) if match.group(1) is not None]
         require(any(any(char.isalpha() for char in text[left.end():right.start()])
@@ -612,7 +618,9 @@ def install_operator_menu(trial):
         answer = None
         if c.snapshot.turns and c.snapshot.turns[-1].status == "SUCCEEDED":
             step = trial.steps[trial.attempted - 1]
-            if step["role"] == "SUB":
+            if "semantic_review" in step:
+                checks = step["semantic_review"]
+            elif step["role"] == "SUB":
                 checks = "敬体・記憶、本人の発話、案内係の引用と描写"
             elif step["pairs"] == 0:
                 checks = "敬体・本人の発話、集合場所、地図を開く描写、持ち物の提案"
@@ -747,9 +755,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run only after explicit approval of the exact S31 binding.")
     for option in ("approved-head", "plan-sha256", "verifier-sha256", "output-root"):
         parser.add_argument("--" + option, required=True)
-    parser.add_argument("--sequence", action="store_true", help="Use the fixed MAIN/SUB/MAIN plan.")
+    plans = parser.add_mutually_exclusive_group()
+    plans.add_argument("--sequence", dest="plan_path", action="store_const", const=SEQUENCE_PLAN,
+                       help="Use the original fixed MAIN/SUB/MAIN plan.")
+    plans.add_argument("--product-sequence", dest="plan_path", action="store_const", const=PRODUCT_SEQUENCE_PLAN,
+                       help="Use the product-oriented fixed MAIN/SUB/MAIN plan.")
+    parser.set_defaults(plan_path=PLAN)
     binding = vars(parser.parse_args(argv))
-    plan_path = SEQUENCE_PLAN if binding.pop("sequence") else PLAN
+    plan_path = binding.pop("plan_path")
     try:
         root = verify_launch(**binding, plan_path=plan_path)
         app = QApplication([])

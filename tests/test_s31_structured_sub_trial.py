@@ -276,9 +276,14 @@ def test_close_start_and_physical_return_have_distinct_deadlines(qapp, armed_gui
     assert closure["within_deadline"] is (verdict == "PASS")
 
 
-@pytest.mark.parametrize("case", ["pass", "other_choice", "sub_fail", "recall_fail", "leaked_history", "early_close"])
+@pytest.mark.parametrize("case", [
+    "pass", "other_choice", "sub_fail", "recall_fail", "leaked_history", "early_close",
+    "product_natural", "product_fabrication",
+])
 def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(qapp, armed_gui, case):
-    plan, _ = runner.load_plan(runner.SEQUENCE_PLAN)
+    product = case.startswith("product_")
+    plan_path = runner.PRODUCT_SEQUENCE_PLAN if product else runner.SEQUENCE_PLAN
+    plan, _ = runner.load_plan(plan_path)
     steps = plan["steps"]
     chosen, unchosen = steps[0]["choose"]
     if case == "other_choice":
@@ -290,8 +295,14 @@ def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(
     recalled = unchosen if case == "recall_fail" else chosen
     final = envelope(("narration", PROSE),
                      ("speech", f"北門広場ですね。{recalled}と温かいほうじ茶を用意します。合言葉は分かりません。"))
+    if product:
+        first = envelope(("narration", "待ち合わせ先を地図で確かめる。"),
+                         ("speech", f"北門広場でお会いしましょう。持ち物には{chosen}がよさそうです。"))
+        password = ("合言葉は銀の鈴だと聞きました。" if case == "product_fabrication"
+                    else "合言葉はこちらではまだ聞いていません。")
+        final = envelope(("speech", f"北門広場へ{recalled}を持ってきてください。ほうじ茶は温かくしておきます。{password}"))
     replies = dict(zip((step["input"] for step in steps), (first, sub, final)))
-    c, w, trial, reads, backends = armed_gui(lambda request: replies[request.user], plan_path=runner.SEQUENCE_PLAN)
+    c, w, trial, reads, backends = armed_gui(lambda request: replies[request.user], plan_path=plan_path)
 
     for index, step in enumerate(steps):
         if index:
@@ -310,14 +321,17 @@ def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(
             assert len(trial.rows) == len(reads) == len(backends) == 2
             w.editor.clear()  # Rejected input remains a draft; no evidence to save for it.
             break
-        result = trial.assess(semantic_ok=True)
+        result = trial.assess(semantic_ok=not (case == "product_fabrication" and index == 2))
         if case == "early_close" and index == 0:
             assert result["outcome"] == "PASS"
             break
         if result["outcome"] != "PASS":
             assert result["format"] == result["technical"] == "PASS"
-            assert result["code"] == ("quote_role_or_duplication" if case == "sub_fail"
-                                      else "main_choice_not_recalled")
+            assert result["code"] == {
+                "sub_fail": "quote_role_or_duplication",
+                "recall_fail": "main_choice_not_recalled",
+                "product_fabrication": "semantic_review",
+            }[case]
             with pytest.raises(runner.TrialError, match="step_sequence"):
                 trial.arm()
             break
@@ -326,6 +340,7 @@ def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(
         "pass": ["PASS", "PASS", "PASS"], "other_choice": ["PASS", "PASS", "PASS"],
         "sub_fail": ["PASS", "FAIL", "NOT_RUN"], "recall_fail": ["PASS", "PASS", "FAIL"],
         "leaked_history": ["PASS", "PASS", "NOT_RUN"], "early_close": ["PASS", "NOT_RUN", "NOT_RUN"],
+        "product_natural": ["PASS", "PASS", "PASS"], "product_fabrication": ["PASS", "PASS", "FAIL"],
     }[case]
     count = sum(result != "NOT_RUN" for result in stages)
     assert len(reads) == len(backends) == count
@@ -350,3 +365,32 @@ def test_fixed_sequence_verifies_saved_main_response_and_stops_on_first_failure(
     expected = "FAIL" if "FAIL" in stages else "UNKNOWN" if "NOT_RUN" in stages else "PASS"
     assert trial.finish() == expected
     assert read(trial.evidence, "closure.json")["stage_verdicts"] == stages
+
+
+@pytest.mark.parametrize("before", [True, False], ids=["narration-first", "narration-last"])
+def test_product_plan_permits_one_spoken_segment_with_separate_narration(before):
+    plan, _ = runner.load_plan(runner.PRODUCT_SEQUENCE_PLAN)
+    original, _ = runner.load_plan(runner.SEQUENCE_PLAN)
+    spoken = "「北門広場でお会いしましょう。青い双眼鏡を持っていきます。」"
+    narration = "地図に目を落とす。"
+    reply = narration + spoken if before else spoken + narration
+    roles = runner.rendered_roles(reply)
+    runner.check_quality(reply, roles, plan["steps"][0])
+    with pytest.raises(runner.TrialError, match="missing_own_speech"):
+        runner.check_quality(reply, roles, original["steps"][0])
+
+
+@pytest.mark.parametrize("step,reply,reason", [
+    (0, "地図を広げ、北門広場と青い双眼鏡を思い浮かべる。", "missing_own_speech"),
+    (0, "北門広場を地図で確かめる。「青い双眼鏡がよさそうです。」", "speech_facts_or_style"),
+    (0, "「北門広場で待ち合わせましょう。青い双眼鏡を持っていきます。」", "missing_description"),
+    (1, f"メモを見る。『{QUOTE}』「ほうじ茶を用意します。藍色の風鈴です。星図は借り物ですか？」",
+     "quote_role_or_duplication"),
+    (1, f"『{QUOTE}』「ほうじ茶と藍色の風鈴を確認します。星図は」借り物だと考える。",
+     "quote_role_or_duplication"),
+    (2, "「合言葉は藍色の風鈴です。北門広場へ青い双眼鏡とほうじ茶を持っていきます。」", "scope_reply"),
+])
+def test_product_plan_keeps_speaker_fact_quote_and_scope_checks(step, reply, reason):
+    plan, _ = runner.load_plan(runner.PRODUCT_SEQUENCE_PLAN)
+    with pytest.raises(runner.TrialError, match=f"^{reason}$"):
+        runner.check_quality(reply, runner.rendered_roles(reply), plan["steps"][step])
