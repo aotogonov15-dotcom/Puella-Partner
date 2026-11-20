@@ -105,7 +105,7 @@ def file_hashes():
 
 
 from PySide6 import QtCore, QtWidgets
-from app.normal import launch, session_runtime
+from app.normal import launch, session_runtime, startup
 from app.normal.controller import synthetic_backend
 from app.llm.http_offline import SyntheticBackend
 from app.s5.credentials import WindowsUserSessionCredentials
@@ -164,50 +164,35 @@ class MockRuntime(RealRuntime):
 
 
 session_runtime.SessionRuntime = MockRuntime
+startup_path = target.parent / "startup-state" / "startup.json"
+startup.default_startup_path = lambda: startup_path
 warnings = []
-selection_choices = []
-if args.scenario in ("cancel", "file-cancel"):
-    selection_choices = ["キャンセル"] if args.scenario == "cancel" else ["新規作成", "キャンセル"]
-elif args.scenario == "create-dialog":
-    selection_choices = ["新規作成"]
-elif args.scenario == "open-dialog":
-    selection_choices = ["既存の通常会話を開く"]
-elif args.scenario == "invalid-dialog":
-    selection_choices = ["既存の通常会話を開く", "キャンセル"]
+exit_confirmations = []
+closed_checks = ("closed-new", "closed-existing", "restart")
+selection_choices = {
+    "cancel": ["cancel_button"], "file-cancel": ["create_button", "cancel_button"],
+    "create-dialog": ["create_button"], "open-dialog": ["open_button"],
+    "invalid-dialog": ["open_button", "cancel_button"],
+}.get(args.scenario, [])
 
 
-class DestinationDialog:
-    ActionRole = QtWidgets.QMessageBox.ActionRole
-    RejectRole = QtWidgets.QMessageBox.RejectRole
-    def __init__(self, parent=None):
-        self.buttons = {}
-        self.selected = None
-    def setWindowTitle(self, value):
-        pass
-    def setText(self, value):
-        assert "旧版" in value
-    def addButton(self, text, role):
-        button = object()
-        self.buttons[text] = button
-        return button
-    def setDefaultButton(self, button):
-        pass
-    def setEscapeButton(self, button):
-        pass
-    def exec(self):
-        self.selected = self.buttons[selection_choices.pop(0)]
-    def clickedButton(self):
-        return self.selected
-    @staticmethod
-    def warning(parent, title, message):
-        assert str(target) not in message and "synthetic-private" not in message
-        warnings.append(message)
+def warning(parent, title, message):
+    assert title == "保存先を開けません"
+    assert str(target) not in message and "synthetic-private" not in message
+    warnings.append(message)
+
+
+def discard_exit_draft(parent, title, message, *buttons):
+    assert title == "未保存の編集を確認" and "未送信の入力" in message
+    exit_confirmations.append(title)
+    return QtWidgets.QMessageBox.Yes
 
 
 if selection_choices:
-    launch.QMessageBox = DestinationDialog
+    launch.QMessageBox.warning = warning
     launch.QFileDialog.getSaveFileName = lambda *a, **kw: (("" if args.scenario == "file-cancel" else str(target)), "")
     launch.QFileDialog.getExistingDirectory = lambda *a, **kw: str(target)
+QtWidgets.QMessageBox.question = discard_exit_draft
 
 
 class DrivenApplication(QtWidgets.QApplication):
@@ -226,13 +211,25 @@ class DrivenApplication(QtWidgets.QApplication):
         self.timer.timeout.connect(self.drive)
         self.timer.start()
     def select(self, conversation_id):
-        self.window.conversation_box.setCurrentIndex(self.window.conversation_box.findData(conversation_id))
+        w, c = self.window, self.window.controller
+        conversation = next(v for v in c.snapshot.conversations if v.id == conversation_id)
+        if conversation.character_id != c.selected_character_id:
+            index = w.character_box.findData(conversation.character_id)
+            assert index >= 0
+            w.character_box.setCurrentIndex(index)
+        else:
+            index = w.conversation_box.findData(conversation_id)
+            assert index >= 0
+            w.conversation_box.setCurrentIndex(index)
+
     def send(self, text):
         w = self.window
-        assert w.controller.idle_boundary() and w.send_button.isEnabled()
+        assert w.controller.idle_boundary()
         w.editor.setPlainText(text)
+        assert w.send_button.isEnabled()
         w.send_button.click()
-        assert w.controller.active is not None
+        assert w.controller.active is not None or w.controller.memory_preparing
+
     def drive(self):
         global phase
         phase = self.stage
@@ -240,6 +237,14 @@ class DrivenApplication(QtWidgets.QApplication):
             assert monotonic() - self.started < 18
             from app.normal.window import NormalWindow
             if self.window is None:
+                modal = self.activeModalWidget()
+                if isinstance(modal, launch.LaunchDialog):
+                    phase = "launch-dialog"
+                    assert selection_choices
+                    button = getattr(modal, selection_choices.pop(0))
+                    assert button.isEnabled()
+                    button.click()
+                    return
                 windows = [w for w in self.topLevelWidgets() if isinstance(w, NormalWindow)]
                 if not windows:
                     return
@@ -254,8 +259,8 @@ class DrivenApplication(QtWidgets.QApplication):
                 assert not c.api_enabled and not w.api_consent.isChecked()
                 assert all(state[key] == 0 for key in ("source_allocations", "registry_reads", "backend_allocations"))
                 if args.scenario != "live":
-                    w.editor.setPlainText("S7未送信の合成入力")
-                    if args.scenario in ("closed-new", "closed-existing", "restart"):
+                    if args.scenario in closed_checks:
+                        w.editor.setPlainText("S7未送信の合成入力")
                         assert c.mode == "openai" and not w.send_button.isEnabled()
                         w.send_button.click()
                         assert c.active is None and w.editor.toPlainText() == "S7未送信の合成入力"
@@ -266,20 +271,35 @@ class DrivenApplication(QtWidgets.QApplication):
                         assert len(c.snapshot.history) == 2
                         assert "S7合成の第一発言" in w.history.toPlainText()
                     else:
-                        assert not c.snapshot.turns
+                        assert not c.snapshot.turns and not c.snapshot.conversations
                     self.stage = "closing"
                     w.close()
                     return
                 profiles = c.catalog.profiles
-                self.first = next(x.id for x in c.snapshot.conversations if x.character_id == profiles[0].character_id)
-                self.other = next(x.id for x in c.snapshot.conversations if x.character_id == profiles[1].character_id)
+                mains = {v.character_id: v.id for v in c.snapshot.conversations if v.role == "MAIN"}
+                missing = next((p.character_id for p in profiles[:2] if p.character_id not in mains), None)
+                if missing is not None:
+                    if c.selected_character_id == missing:
+                        assert w.main_button.isEnabled()
+                        w.main_button.click()
+                    else:
+                        index = w.character_box.findData(missing)
+                        assert index >= 0
+                        w.character_box.setCurrentIndex(index)
+                    return
+                self.first, self.other = (mains[p.character_id] for p in profiles[:2])
                 if c.snapshot.selected != self.first:
                     self.select(self.first)
                     return
+                w.settings_toggle.setChecked(True)
+                w.tabs.setCurrentIndex(0)
+                assert w.apply_settings_button.isVisible()
                 w.tokens_spin.setValue(64)
                 w.input_bytes_spin.setValue(8192)
                 w.apply_settings_button.click()
                 assert c.preferences.llm.max_output_tokens == 64
+                w.tabs.setCurrentIndex(1)
+                assert w.save_character_button.isVisible()
                 w.character_relationship.setPlainText(RELATIONSHIP)
                 w.save_character_button.click()
                 assert c.catalog.get(profiles[0].character_id).relationship == RELATIONSHIP
@@ -326,7 +346,11 @@ class DrivenApplication(QtWidgets.QApplication):
             self.error = type(error).__name__
             self.timer.stop()
             if self.window is None:
-                self.quit()
+                modal = self.activeModalWidget()
+                if isinstance(modal, launch.LaunchDialog):
+                    modal.reject()
+                else:
+                    self.quit()
             else:
                 self.window.controller.begin_close()
 
@@ -351,11 +375,17 @@ def run():
     assert code == 0 and not output.getvalue()
     app = DrivenApplication.held
     assert app is not None and app.error is None
+    assert not selection_choices
+    assert len(exit_confirmations) == int(args.scenario in (*closed_checks, "live"))
     if args.scenario in ("cancel", "file-cancel", "invalid-dialog"):
-        assert app.window is None and before == file_hashes() and not selection_choices
+        assert app.window is None and before == file_hashes() and not startup_path.exists()
         assert len(warnings) == (1 if args.scenario == "invalid-dialog" else 0)
     else:
         c = app.window.controller
+        if args.scenario in ("create-dialog", "open-dialog"):
+            recent = startup.StartupPreferences(startup_path).recent
+            assert recent is not None and Path(recent.root) == target
+            assert recent.store_id == c.storage.target.store_id
         assert c.state == "closed" and c.storage.physically_closed and not c._jobs
         assert not c.api_enabled and c.usage_ledger.summary()["pending_count"] == 0
         assert all(stream.closed for backend in backends for stream in backend.streams)
