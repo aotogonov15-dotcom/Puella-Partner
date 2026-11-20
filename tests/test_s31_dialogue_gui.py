@@ -106,6 +106,10 @@ def finish_audio(qapp, c, player):
 
 @pytest.mark.parametrize("text,spoken", [
     ("描写の始まり。\n「最初です。」微笑む。「次です。」\n描写の終わり。", ["最初です。", "次です。"]),
+    ("「準備を始めます。」端末を見る。『荷物を届けました。』「受け取りに行きます。」",
+     ["準備を始めます。", "受け取りに行きます。"]),
+    ("うなずく。「目印は『木の札』です。『荷物を届けました。』」",
+     []),
     ("括弧なしの描写だけです。", []),
     ("「」描写「   」", []),
     ("描写「未完のセリフ", []),
@@ -115,8 +119,8 @@ def finish_audio(qapp, c, player):
     ("『他者は「引用された発言」と述べた』", []),
     ("『資料「開始』「誤読される」終端」", []),
     ("『資料」』「後続」", []),
-], ids=["multiple", "narration", "empty", "unclosed", "valid-prefix", "nested", "stray-close", "quoted-other",
-        "crossed-reference", "unbalanced-reference"])
+], ids=["multiple", "separate-quote", "nested-emphasis-and-quote", "narration", "empty", "unclosed",
+        "valid-prefix", "nested", "stray-close", "quoted-other", "crossed-reference", "unbalanced-reference"])
 def test_fragmented_http_keeps_full_gui_and_sqlite_with_only_dialogue_audio(
         qapp, gui, fake_voice, text, spoken):
     synth, player = fake_voice

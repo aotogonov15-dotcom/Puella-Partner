@@ -66,6 +66,10 @@ def test_dialogue_format_counts_toward_input_budget_and_saved_persona(qapp, gui,
     wire = b"".join(backend.streams[0].writes)
     payload = json.loads(wire.split(b"\r\n\r\n", 1)[1])
     assert payload["instructions"] == expected_persona
+    assert "台詞内に「」や『』は置かない" in payload["instructions"]
+    assert "どの括弧も入れ子にせず、語句の強調にも使わない" in payload["instructions"]
+    assert "台詞を閉じてから、外側の独立した『…』" in payload["instructions"]
+    assert "台詞を続けるときは新しい「…」" in payload["instructions"]
     assert payload["input"] == [{"role": "user", "content": user}]
     assert saved == [("SUCCEEDED", user, reply, digest(payload["instructions"]))]
 
