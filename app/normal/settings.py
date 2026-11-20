@@ -17,6 +17,7 @@ class AppSettings:
         model="gpt-4.1-mini", max_output_tokens=1024, max_input_bytes=262144,
         read_timeout_seconds=10, total_timeout_seconds=60))
     max_session_requests: int = 20
+    structured_reply: bool = False
 
     def validate(self):
         if type(self) is not AppSettings or type(self.llm) is not LLMSettings:
@@ -28,11 +29,27 @@ class AppSettings:
             raise ValueError("reasoning_not_supported")
         if type(self.max_session_requests) is not int or not 1 <= self.max_session_requests <= 10000:
             raise ValueError("session_limit")
+        if type(self.structured_reply) is not bool:
+            raise ValueError("settings_invalid")
 
     def record(self):
         self.validate()
-        return {"schema": "puella-normal-settings-v1", "llm": asdict(self.llm),
-                "max_session_requests": self.max_session_requests}
+        result = {"schema": "puella-normal-settings-v1", "llm": asdict(self.llm),
+                  "max_session_requests": self.max_session_requests}
+        if self.structured_reply:
+            result["structured_reply"] = True
+        return result
+
+    @classmethod
+    def from_record(cls, record):
+        keys = {"schema", "llm", "max_session_requests"}
+        if (type(record) is not dict or not keys <= record.keys() <= keys | {"structured_reply"}
+                or record["schema"] != "puella-normal-settings-v1" or type(record["llm"]) is not dict):
+            raise ValueError("settings_invalid")
+        result = cls(LLMSettings(**record["llm"]), record["max_session_requests"],
+                     structured_reply=record.get("structured_reply", False))
+        result.validate()
+        return result
 
 
 def reference_price(model):
@@ -67,11 +84,7 @@ class Preferences:
                     result[key]=value
                 return result
             value=json.loads(raw,object_pairs_hook=pairs)
-            if type(value) is not dict or set(value)!={"schema","llm","max_session_requests"} or value["schema"]!="puella-normal-settings-v1":
-                raise ValueError()
-            parsed=AppSettings(LLMSettings(**value["llm"]),value["max_session_requests"])
-            parsed.validate()
-            self.value=parsed
+            self.value=AppSettings.from_record(value)
         except Exception:
             self.warning="settings_invalid_preserved"
 

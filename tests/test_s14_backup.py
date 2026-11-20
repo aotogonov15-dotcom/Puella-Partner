@@ -77,7 +77,7 @@ def test_roundtrip_keeps_conversations_memory_profiles_settings_selection_and_us
     catalog = Catalog(root / "characters")
     catalog.save(replace(catalog.get("s1-akari"), detailed_prompt="本人の合成詳細指示"))
     settings = Preferences(root)
-    settings.save(replace(AppSettings(), max_session_requests=42))
+    settings.save(replace(AppSettings(), max_session_requests=42, structured_reply=True))
     usage = UsageLedger(root / "usage")
     generation = identifier()
     assert usage.begin(generation, "gpt-4.1-mini", source="synthetic")
@@ -106,6 +106,7 @@ def test_roundtrip_keeps_conversations_memory_profiles_settings_selection_and_us
         assert not reopened.list_memory("s1-akari").notes[0].enabled
         assert Catalog(restored / "characters").get("s1-akari").detailed_prompt == "本人の合成詳細指示"
         assert Preferences(restored).value.max_session_requests == 42
+        assert Preferences(restored).value.structured_reply is True
         assert UsageLedger(restored / "usage").records[0]["usage"]["total_tokens"] == 15
     finally:
         assert reopened.close()

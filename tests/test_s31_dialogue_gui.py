@@ -17,6 +17,7 @@ from test_normal_window import gui, no_live_io
 from test_s1_gui import wait
 from test_s8_audio import Player, Synth
 from test_s13_memory_practicality import memory_dialog, save_note
+from test_s31_structured_reply_probe import envelope
 
 
 class SplitBackend(SyntheticBackend):
@@ -74,11 +75,19 @@ def fake_voice(monkeypatch, gui):
     player.release()
 
 
-def start(qapp, gui, backend_factory):
+def select_reply_format(window, structured):
+    window.structured_reply_check.setChecked(structured)
+    window.apply_settings_button.click()
+    assert window.controller.preferences.structured_reply is structured
+
+
+def start(qapp, gui, backend_factory, *, structured=False):
     c, w = gui(mode="http-offline", empty=True, backend_factory=backend_factory)
     w.show()
     w.main_button.click()
     wait(qapp, c.idle_boundary)
+    if structured:
+        select_reply_format(w, True)
     w.audio_toggle_button.click()
     wait(qapp, lambda: c.audio.ready)
     return c, w
@@ -271,16 +280,21 @@ def test_main_sub_switch_discards_late_text_and_waits_for_old_wav_owner(
     assert new not in w.history.toPlainText()
 
 
-def test_full_text_context_persona_memory_and_restart(qapp, gui, fake_voice, monkeypatch):
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+def test_full_text_context_persona_memory_and_restart(qapp, gui, fake_voice, monkeypatch, structured):
     synth, player = fake_voice
     observed = []
     replies = {"first": "MAINの描写。\n「最初の返答です。」", "sub": "SUBの描写。「SUBの返答です。」",
                "again": "MAIN続きの描写。「続きの返答です。」"}
     def backend(request, _):
-        b = SplitBackend(replies[request.user])
+        text = replies[request.user]
+        if structured:
+            narration, spoken = text[:-1].split("「")
+            text = envelope(("narration", narration), ("speech", spoken))
+        b = SplitBackend(text)
         observed.append((request, b))
         return b
-    c, w = start(qapp, gui, backend)
+    c, w = start(qapp, gui, backend, structured=structured)
     profile = replace(c.catalog.get(c.selected_character_id),
                       personality=["S31穏やかな性格"], detailed_prompt="S31個別の口調を保持")
     assert c.save_character(profile)
@@ -301,9 +315,14 @@ def test_full_text_context_persona_memory_and_restart(qapp, gui, fake_voice, mon
         assert "「" in payload["instructions"] and "」" in payload["instructions"]
         assert "S31共有する合成の記憶" in payload["input"][0]["content"]
         assert request.persona in payload["instructions"]
+        assert request.structured_reply is structured
+        assert ("text" in payload) is structured
     assert observed[0][0].history == observed[1][0].history == ()
     assert observed[2][0].history == (("first", replies["first"]),)
     assert replies["sub"] not in str(observed[2][0])
+    final_wire = b"".join(observed[2][1].streams[0].writes).split(b"\r\n\r\n", 1)[1]
+    assert json.loads(final_wire)["input"][2] == {"role": "assistant", "content": replies["first"]}
+    assert [text for text, _ in synth.generated] == ["最初の返答です。", "SUBの返答です。", "続きの返答です。"]
     target, history = c.storage.target, w.history.toPlainText()
     w.close_button.click()
     wait(qapp, lambda: c.state == "closed")
@@ -312,10 +331,12 @@ def test_full_text_context_persona_memory_and_restart(qapp, gui, fake_voice, mon
     count = len(synth.generated)
     resumed, reopened = gui(target=NormalTarget.prepare(target.root), empty=True)
     assert resumed.snapshot.selected == main and reopened.history.toPlainText() == history
+    assert reopened.structured_reply_check.isChecked() is structured
     assert not resumed.audio.enabled and not resumed.api_enabled and len(synth.generated) == count
 
 
-def test_unsaved_full_text_retries_without_duplicate_audio_or_http(qapp, gui, fake_voice):
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+def test_unsaved_full_text_retries_without_duplicate_audio_or_http(qapp, gui, fake_voice, structured):
     synth, player = fake_voice
     fault, calls = [True], []
     gui.faults.append(fault)
@@ -325,8 +346,11 @@ def test_unsaved_full_text_retries_without_duplicate_audio_or_http(qapp, gui, fa
             raise OSError("synthetic final write fault")
     def backend(*args):
         calls.append(True)
-        return SplitBackend(text)
+        return SplitBackend(envelope(("narration", "保存前の描写。"), ("speech", "保存するセリフ。"),
+                                     ("narration", "保存後の描写。")) if structured else text)
     c, w = gui(mode="http-offline", hook=hook, backend_factory=backend)
+    if structured:
+        select_reply_format(w, True)
     w.audio_toggle_button.click()
     wait(qapp, lambda: c.audio.ready)
     send(w, "S31保存再試行")

@@ -11,6 +11,7 @@ from app.s1.fake import GenerationEvent
 from .control import StreamControl
 from .responses import (ClientOptions, LLMFailure, ResponseDecoder, build_payload,
                         classify_error, live_client_factory)
+from .structured_reply import project_reply
 
 
 class ResponsesGeneration:
@@ -45,8 +46,8 @@ class ResponsesGeneration:
         self._thread.join(0)
         return not self._thread.is_alive() and self._resources_closed.is_set()
 
-    def _publish(self, kind, text="", code=""):
-        event = GenerationEvent(self.request.generation, kind, text, code)
+    def _publish(self, kind, text="", code="", *, speech=None):
+        event = GenerationEvent(self.request.generation, kind, text, code, speech)
         while not self.cancel.is_set():
             try:
                 self.events.put(event, timeout=.05)
@@ -87,14 +88,16 @@ class ResponsesGeneration:
             payload = build_payload(self.request)
             if self.cancel.is_set():
                 return
-            options = ClientOptions(self.request.llm_settings.read_timeout_seconds)
+            structured = self.request.structured_reply
+            options = ClientOptions(self.request.llm_settings.read_timeout_seconds, structured_reply=structured)
             client = self._factory(options)
             control = StreamControl(self.cancel, started + self.request.llm_settings.total_timeout_seconds)
             client.bind_control(control)
             if self.cancel.is_set():
                 return
             stream = client.responses.create(**payload)
-            decoder = ResponseDecoder(self.request.max_output_bytes)
+            decoder = ResponseDecoder(self.request.max_output_bytes, single_document=structured)
+            preview = []
             for event in stream:
                 if self.cancel.is_set():
                     return
@@ -103,7 +106,14 @@ class ResponsesGeneration:
                 decoded = decoder.feed(event)
                 if decoded is not None:
                     kind, text = decoded
-                    self._publish(kind, text)
+                    if not structured:
+                        self._publish(kind, text)
+                    elif kind == "delta":
+                        preview.append(text)
+                    else:
+                        reply = project_reply(text, preview="".join(preview) if preview else None,
+                                              maximum=decoder.max_output_bytes)
+                        self._publish("final", reply.text, speech=reply.speech)
                     if kind == "final":
                         return
             if not self.cancel.is_set():

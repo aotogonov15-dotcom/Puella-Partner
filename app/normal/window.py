@@ -301,6 +301,9 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.reasoning_box.addItem("指定なし", None)
         for effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
             self.reasoning_box.addItem(effort, effort)
+        self.structured_reply_check = QCheckBox("構造化返答を使う（HTTP接続）")
+        self.structured_reply_check.setToolTip(
+            "Structured Outputs対応モデルが必要です。画面表示と音声は、返答全体の検証後に開始します。")
         self.session_limit_spin = QSpinBox()
         self.session_limit_spin.setRange(1, 10000)
         self.session_limit_spin.setAccessibleName("この起動中のLLM要求上限")
@@ -320,6 +323,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         form.addRow("read timeout", self.read_timeout_spin)
         form.addRow("総期限", self.total_timeout_spin)
         form.addRow("reasoning effort", self.reasoning_box)
+        form.addRow(self.structured_reply_check)
         form.addRow("この起動中のLLM要求上限", self.session_limit_spin)
         form.addRow(self.apply_settings_button)
         form.addRow(self.repair_settings_button)
@@ -332,6 +336,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                       self.total_timeout_spin, self.session_limit_spin):
             field.valueChanged.connect(self._refresh_settings_draft)
         self.reasoning_box.currentIndexChanged.connect(self._refresh_settings_draft)
+        self.structured_reply_check.toggled.connect(self._refresh_settings_draft)
 
     def _build_character_tab(self):
         self.character_group = QWidget()
@@ -410,6 +415,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.read_timeout_spin.setValue(settings.read_timeout_seconds)
         self.total_timeout_spin.setValue(settings.total_timeout_seconds)
         self.reasoning_box.setCurrentIndex(self.reasoning_box.findData(settings.reasoning_effort))
+        self.structured_reply_check.setChecked(preferences.structured_reply)
         self.session_limit_spin.setValue(preferences.max_session_requests)
 
     def _preferences_dirty(self):
@@ -420,6 +426,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             or self.read_timeout_spin.value() != settings.read_timeout_seconds
             or self.total_timeout_spin.value() != settings.total_timeout_seconds
             or self.reasoning_box.currentData() != settings.reasoning_effort
+            or self.structured_reply_check.isChecked() != self.controller.preferences.structured_reply
             or self.session_limit_spin.value() != self.controller.preferences.max_session_requests)
 
     def _refresh_settings_draft(self, *_):
@@ -454,6 +461,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                 reasoning_effort=self.reasoning_box.currentData())
             llm.validate()
             updated = replace(self.controller.preferences, llm=llm,
+                              structured_reply=self.structured_reply_check.isChecked(),
                               max_session_requests=self.session_limit_spin.value())
             ok = self.controller.apply_preferences(updated, replace_invalid=replace_invalid)
         except (TypeError, ValueError):
@@ -767,7 +775,8 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             remaining = max(0, c.preferences.max_session_requests-c.session_requests_used)
             self.applied_status.setText("適用済み：" + settings.model + " ／ 出力上限 " +
                 str(settings.max_output_tokens) + " tokens ／ この起動の残り " + str(remaining) +
-                " 回（使用 " + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) + "）")
+                " 回（使用 " + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) + "）"
+                + (" ／ 構造化返答" if c.preferences.structured_reply else ""))
         else:
             self.connection_status.setText(
                 "通信・API課金なし。" + ("Fake応答を使用します。" if c.mode == "fake" else "HTTP形式の合成応答を使用します。"))
@@ -789,7 +798,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                 str(len(catalog_errors))+"件）。")
         for control in (self.model_edit, self.tokens_spin, self.input_bytes_spin,
                 self.read_timeout_spin, self.total_timeout_spin, self.reasoning_box,
-                self.session_limit_spin, self.apply_settings_button):
+                self.structured_reply_check, self.session_limit_spin, self.apply_settings_button):
             control.setEnabled(allowed)
         self.repair_settings_button.setVisible(bool(c.settings_warning))
         self.repair_settings_button.setEnabled(allowed and bool(c.settings_warning))

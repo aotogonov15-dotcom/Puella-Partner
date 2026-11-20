@@ -4,6 +4,7 @@ import json
 import unicodedata
 
 from app.llm.responses import MEMORY_GUIDANCE, MAX_MEMORY_CONTEXT_BYTES
+from app.llm.structured_reply import STRUCTURED_INPUT_BYTES
 from .memory import (MemoryContext, MemoryNote, HistoryReference,
                      MAX_MEMORY_BODY_BYTES, MAX_MEMORY_TITLE_BYTES)
 
@@ -107,6 +108,8 @@ def attach_memory(request, context, *, include_notes=True):
     reserve = sum(len(v.encode("utf-8")) for pair in request.history[-2:] for v in pair)
     available = (request.llm_settings.max_input_bytes
         - len(request.user.encode("utf-8")) - len(request.persona.encode("utf-8")))
+    if request.structured_reply:
+        available -= STRUCTURED_INPUT_BYTES
     budget = min(MAX_MEMORY_CONTEXT_BYTES, max(0, available - reserve
         - len(MEMORY_GUIDANCE.encode("utf-8"))))
     try:

@@ -8,17 +8,21 @@ import pytest
 
 from app.llm.http_offline import SyntheticBackend
 from app.llm.responses import MAX_PERSONA_BYTES
+from app.llm.structured_reply import GUIDANCE, STRUCTURED_INPUT_BYTES, text_format
 from app.normal.controller import DIALOGUE_FORMAT_GUIDANCE
 from app.s1.model import digest
 from test_normal_window import gui, no_live_io
 from test_s1_gui import wait
+from test_s31_structured_reply_probe import envelope
 
 
 @pytest.mark.parametrize("overage", [0, 1], ids=["exact-budget", "one-byte-over"])
-def test_dialogue_format_counts_toward_input_budget_and_saved_persona(qapp, gui, overage):
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+def test_dialogue_format_counts_toward_input_budget_and_saved_persona(qapp, gui, overage, structured):
     generations, backend_requests, accepted = [], [], []
     reply = "合成の描写。「合成の台詞です。」"
-    backend = SyntheticBackend(reply, delay=0)
+    raw = envelope(("narration", "合成の描写。"), ("speech", "合成の台詞です。")) if structured else reply
+    backend = SyntheticBackend(raw, delay=0)
 
     def connect(request, _control):
         backend_requests.append(request)
@@ -34,13 +38,14 @@ def test_dialogue_format_counts_toward_input_budget_and_saved_persona(qapp, gui,
     controller.generation_factory = observe_generation
     controller.accepted.connect(accepted.append)
     profile = controller.catalog.get(controller.selected_character_id).build_instructions()
-    expected_persona = profile + DIALOGUE_FORMAT_GUIDANCE
-    limit = 1024
+    expected_persona = profile + (GUIDANCE if structured else DIALOGUE_FORMAT_GUIDANCE)
+    limit = 2048 if structured else 1024
     settings = replace(controller.llm_settings, max_input_bytes=limit)
-    assert controller.apply_preferences(replace(controller.preferences, llm=settings))
+    assert controller.apply_preferences(replace(controller.preferences, llm=settings, structured_reply=structured))
 
     prefix = "S31合成🙂"
-    fill_bytes = limit + overage - len((expected_persona + prefix).encode("utf-8"))
+    schema_bytes = STRUCTURED_INPUT_BYTES if structured else 0
+    fill_bytes = limit + overage - len((expected_persona + prefix).encode("utf-8")) - schema_bytes
     assert fill_bytes > 0
     user = prefix + "x" * fill_bytes
     assert len((profile + user).encode("utf-8")) <= limit
@@ -66,10 +71,14 @@ def test_dialogue_format_counts_toward_input_budget_and_saved_persona(qapp, gui,
     wire = b"".join(backend.streams[0].writes)
     payload = json.loads(wire.split(b"\r\n\r\n", 1)[1])
     assert payload["instructions"] == expected_persona
-    assert "台詞内に「」や『』は置かない" in payload["instructions"]
-    assert "どの括弧も入れ子にせず、語句の強調にも使わない" in payload["instructions"]
-    assert "台詞を閉じてから、外側の独立した『…』" in payload["instructions"]
-    assert "台詞を続けるときは新しい「…」" in payload["instructions"]
+    if structured:
+        assert payload["text"] == text_format()
+    else:
+        assert "text" not in payload
+        assert "台詞内に「」や『』は置かない" in payload["instructions"]
+        assert "どの括弧も入れ子にせず、語句の強調にも使わない" in payload["instructions"]
+        assert "台詞を閉じてから、外側の独立した『…』" in payload["instructions"]
+        assert "台詞を続けるときは新しい「…」" in payload["instructions"]
     assert payload["input"] == [{"role": "user", "content": user}]
     assert saved == [("SUCCEEDED", user, reply, digest(payload["instructions"]))]
 

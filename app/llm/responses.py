@@ -6,6 +6,7 @@ The final response output is canonical; provisional deltas are never persisted.
 from dataclasses import dataclass, replace
 
 from app.s1.model import MAX_TEXT_BYTES
+from .structured_reply import STRUCTURED_INPUT_BYTES, text_format
 
 MAX_PERSONA_BYTES = 262144
 MAX_MEMORY_CONTEXT_BYTES = 8192
@@ -56,6 +57,8 @@ def text_bytes(text, *, maximum, nonempty=False):
 def prepare_request(request):
     try:
         request.llm_settings.validate()
+        if type(request.structured_reply) is not bool:
+            raise ValueError()
         current = text_bytes(request.user, maximum=MAX_TEXT_BYTES, nonempty=True)
         persona = text_bytes(request.persona, maximum=MAX_PERSONA_BYTES, nonempty=True)
         memory = text_bytes(request.memory_context, maximum=MAX_MEMORY_CONTEXT_BYTES)
@@ -71,6 +74,8 @@ def prepare_request(request):
             sizes.append(sum(text_bytes(value, maximum=MAX_TEXT_BYTES, nonempty=True) for value in pair))
             history.append(pair)
         budget = request.llm_settings.max_input_bytes
+        if request.structured_reply:
+            budget -= STRUCTURED_INPUT_BYTES
         if current + persona + memory > budget:
             raise ValueError()
         while history and current + persona + memory + sum(sizes) > budget:
@@ -98,6 +103,8 @@ def build_payload(request):
                    timeout=request.llm_settings.read_timeout_seconds)
     if request.llm_settings.reasoning_effort is not None:
         payload["reasoning"] = {"effort": request.llm_settings.reasoning_effort}
+    if request.structured_reply:
+        payload["text"] = text_format()
     return payload
 
 
@@ -108,6 +115,7 @@ class ClientOptions:
     max_retries: int = 0
     trust_env: bool = False
     follow_redirects: bool = False
+    structured_reply: bool = False
 
 
 def live_client_factory(options):
@@ -151,7 +159,7 @@ def index(value):
 
 
 class ResponseDecoder:
-    def __init__(self, max_output_bytes=MAX_TEXT_BYTES):
+    def __init__(self, max_output_bytes=MAX_TEXT_BYTES, *, single_document=False):
         self.response_id = None
         self.sequence = -1
         self.events = 0
@@ -160,6 +168,45 @@ class ResponseDecoder:
         self.items = {}
         self.parts = set()
         self.completed = False
+        self.single_document = single_document
+        self.document_position = None
+        self.document_done = None
+        self.reasoning_positions = set()
+
+    def _document_part(self, position, part):
+        if part != 0 or position in self.reasoning_positions or self.document_position not in (None, position):
+            raise LLMFailure("invalid_response")
+        self.document_position = position
+
+    def _document_done(self, text):
+        if self.document_done is not None and self.document_done != text:
+            raise LLMFailure("invalid_response")
+        self.document_done = text
+
+    def _document_item(self, position, item, *, done):
+        if field(item, "type") == "reasoning":
+            if position == self.document_position:
+                raise LLMFailure("invalid_response")
+            self.reasoning_positions.add(position)
+            return
+        self._document_part(position, 0)
+        content, status = field(item, "content"), field(item, "status")
+        if status == "incomplete":
+            raise LLMFailure("incomplete")
+        if (field(item, "type") != "message" or field(item, "role") != "assistant"
+                or status != ("completed" if done else "in_progress")
+                or type(content) is not list or len(content) > 1 or (done and not content)):
+            raise LLMFailure("invalid_response")
+        if content:
+            part = content[0]
+            if field(part, "type") == "refusal":
+                raise LLMFailure("refused")
+            if field(part, "type") != "output_text":
+                raise LLMFailure("invalid_response")
+            text = field(part, "text")
+            text_bytes(text, maximum=self.max_output_bytes)
+            if done:
+                self._document_done(text)
 
     def feed(self, event):
         if self.completed:
@@ -201,6 +248,8 @@ class ResponseDecoder:
             if position in self.items and self.items[position] != item_id:
                 raise LLMFailure("invalid_response")
             self.items[position] = item_id
+            if self.single_document:
+                self._document_item(position, item, done=kind.endswith(".done"))
         elif kind in ("response.content_part.added", "response.content_part.done"):
             position = index(field(event, "output_index"))
             part_index = index(field(event, "content_index"))
@@ -214,7 +263,12 @@ class ResponseDecoder:
                 raise LLMFailure("refused")
             if field(part, "type") != "output_text":
                 raise LLMFailure("invalid_response")
-            text_bytes(field(part, "text"), maximum=self.max_output_bytes)
+            text = field(part, "text")
+            text_bytes(text, maximum=self.max_output_bytes)
+            if self.single_document:
+                self._document_part(position, part_index)
+                if kind.endswith(".done"):
+                    self._document_done(text)
         elif kind in ("response.output_text.delta", "response.output_text.done", "response.refusal.delta", "response.refusal.done"):
             position = index(field(event, "output_index"))
             part = index(field(event, "content_index"))
@@ -227,6 +281,10 @@ class ResponseDecoder:
                 raise LLMFailure("refused")
             value = field(event, "delta" if kind.endswith("delta") else "text")
             size = text_bytes(value, maximum=self.max_output_bytes)
+            if self.single_document:
+                self._document_part(position, part)
+                if kind.endswith(".done"):
+                    self._document_done(value)
             if kind.endswith("delta"):
                 self.delta_bytes += size
                 if self.delta_bytes > self.max_output_bytes:
@@ -250,6 +308,8 @@ class ResponseDecoder:
             if position in self.items and self.items[position] != item_id:
                 raise LLMFailure("invalid_response")
             if field(item, "type") == "reasoning":
+                if self.single_document:
+                    self._document_item(position, item, done=True)
                 continue
             if (field(item, "type") != "message" or field(item, "role") != "assistant"
                     or field(item, "status") != "completed"):
@@ -257,6 +317,10 @@ class ResponseDecoder:
             content = field(item, "content")
             if type(content) is not list or len(content) > MAX_OUTPUT_ITEMS:
                 raise LLMFailure("invalid_response")
+            if self.single_document:
+                if texts or len(content) != 1:
+                    raise LLMFailure("invalid_response")
+                self._document_part(position, 0)
             for part, value in enumerate(content):
                 if field(value, "type") == "refusal":
                     raise LLMFailure("refused")
@@ -272,4 +336,6 @@ class ResponseDecoder:
             raise LLMFailure("invalid_response")
         result = "".join(texts)
         text_bytes(result, maximum=self.max_output_bytes, nonempty=True)
+        if self.single_document:
+            self._document_done(result)
         return result

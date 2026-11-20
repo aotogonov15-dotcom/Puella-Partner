@@ -10,6 +10,7 @@ class GenerationEvent:
     kind: str
     text: str = ""
     code: str = ""
+    speech: tuple[str, ...] | None = None
 
 
 class FakeGeneration:

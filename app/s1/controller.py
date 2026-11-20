@@ -128,10 +128,13 @@ class ConversationController(QObject):
         except Exception:
             self._announce("idle", "要求設定または入力を確認できません。入力は未受付のまま保持します。")
             return False
+        context = (request.provider, request.max_output_bytes, asdict(request.llm_settings), request.history, text)
+        if request.memory_context:
+            context += (request.memory_context,)
+        if request.structured_reply:
+            context += ({"structured_reply": True},)
         initial = InitialWrite(self.storage.target.store_id, conversation.id, character[0], identifier(),
-                               conversation.next_seq, text, now_us(), digest(request.persona),
-                               digest((request.provider, request.max_output_bytes, asdict(request.llm_settings), request.history, text)
-                                      + ((request.memory_context,) if request.memory_context else ())))
+                               conversation.next_seq, text, now_us(), digest(request.persona), digest(context))
         self.active = Active(request, initial, Event())
         self.partial = ""
         self._pending = ("initial", self.storage.submit("write", initial, self.active.initial_cancel), initial)
@@ -318,6 +321,14 @@ class ConversationController(QObject):
         from app.llm.responses import ERROR_MESSAGES
         self.notice = ERROR_MESSAGES.get(code, ERROR_MESSAGES["provider"])
 
+    def _generation_final(self, event):
+        self.partial = ""
+        self._save_terminal("SUCCEEDED", event.text)
+
+    def _generation_failed(self, code):
+        self._generation_error(code)
+        self._save_terminal("FAILED", reason="provider_error")
+
     def _drain_generation(self):
         active = self.active
         if active is None or active.worker is None:
@@ -341,6 +352,10 @@ class ConversationController(QObject):
                 self._save_terminal("FAILED", reason="provider_result_invalid")
                 continue
             if event.kind == "delta":
+                if active.request.structured_reply:
+                    worker.stop()
+                    self._generation_failed("invalid_response")
+                    continue
                 try:
                     if len((self.partial + event.text).encode("utf-8")) > MAX_TEXT_BYTES:
                         raise ValueError()
@@ -356,13 +371,11 @@ class ConversationController(QObject):
                 except UnicodeError:
                     valid = False
                 if valid:
-                    self.partial = ""
-                    self._save_terminal("SUCCEEDED", event.text)
+                    self._generation_final(event)
                 else:
                     self._save_terminal("FAILED", reason="provider_result_invalid")
             elif event.kind == "failed":
-                self._generation_error(event.code)
-                self._save_terminal("FAILED", reason="provider_error")
+                self._generation_failed(event.code)
         if (worker.physically_finished and worker.events.empty()
                 and active.terminal is None and self._pending is None):
             self._save_terminal("CANCELLED", reason=active.cancel_reason) if active.cancelled else self._save_terminal("FAILED", reason="worker_finished_without_result")

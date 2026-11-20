@@ -10,6 +10,7 @@ from app.llm.credentials import MemoryCredential
 from app.llm.http_client import HttpResponsesClient, live_http_client_factory, _body
 from app.llm.log_privacy import PrivateTransportLogs
 from app.llm.responses import ClientOptions, LLMFailure, build_payload
+from app.llm.structured_reply import text_format
 from app.llm.sse import iter_events
 from app.models.llm_settings import LLMSettings
 from app.s1.model import Request
@@ -119,6 +120,20 @@ def test_timeout_is_transport_only_and_body_retains_explicit_policy():
     assert "timeout" not in decoded
     assert decoded["model"] == "offline-model" and decoded["store"] is False
     assert decoded["input"] == [{"role": "user", "content": "synthetic-user"}]
+
+
+def test_fixed_structured_schema_cannot_be_enabled_implicitly_or_replaced():
+    plain = payload()
+    fixed = dict(plain, text=text_format())
+    assert json.loads(_body(fixed, 30, structured_reply=True))["text"] == text_format()
+    with pytest.raises(LLMFailure, match="input_limit"):
+        _body(fixed, 30)
+    with pytest.raises(LLMFailure, match="input_limit"):
+        _body(plain, 30, structured_reply=True)
+    for replacement in ({"format": {"type": "json_object"}}, {**text_format(), "verbosity": "high"},
+                        {"format": {**text_format()["format"], "strict": 1}}):
+        with pytest.raises(LLMFailure, match="input_limit"):
+            _body(dict(plain, text=replacement), 30, structured_reply=True)
 
 
 def test_debug_suppression_is_thread_scoped_and_restores_filters(caplog):

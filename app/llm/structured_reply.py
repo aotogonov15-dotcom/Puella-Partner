@@ -1,13 +1,12 @@
-"""Offline-only candidate for S31. The application does not import this module."""
+"""The fixed Responses schema and complete-reply projection for S31."""
 from dataclasses import dataclass
 import json
 
-from app.llm.responses import LLMFailure, text_bytes
 from app.s1.model import MAX_TEXT_BYTES
 
 
 SEGMENT_KINDS = ("speech", "narration", "quote")
-RESPONSE_FORMAT = {
+_FORMAT = {
     "type": "json_schema",
     "name": "character_reply",
     "strict": True,
@@ -31,6 +30,26 @@ RESPONSE_FORMAT = {
         },
     },
 }
+_TEXT_FORMAT = json.dumps({"format": _FORMAT}, sort_keys=True, separators=(",", ":"))
+STRUCTURED_INPUT_BYTES = len(',"text":' + _TEXT_FORMAT)
+GUIDANCE = (
+    "\n\n【構造化返答】"
+    "キャラクター設定・記憶・会話文脈に従い、読まれる順にsegmentsへ書いてください。"
+    "speechは本人が今声に出す台詞、narrationは描写・動作・心の声、quoteは他者の発話や引用です。"
+    "他者の言葉はspeechの外の独立したquoteに置き、その後の本人の台詞は新しいspeechにしてください。"
+    "表示用の「」や『』はアプリが付けるため、どのtextにも書かないでください。"
+)
+_DISPLAY_SPACES = str.maketrans({"\r": "\n", "\u2028": "\n", "\u2029": "\n", "\xa0": " "})
+_RESERVED_MARKS = frozenset("「」『』\ufdd0\ufdd1\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def text_format():
+    return json.loads(_TEXT_FORMAT)
+
+
+def has_fixed_format(value):
+    # JSON comparison keeps bool and int distinct at the wire boundary.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) == _TEXT_FORMAT
 
 
 @dataclass(frozen=True)
@@ -42,13 +61,15 @@ class Projection:
 def _unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise LLMFailure("invalid_response")
+        raise ValueError("duplicate_json_key")
     return fields
 
 
-def project_reply(canonical, *, preview=None):
+def project_reply(canonical, *, preview=None, maximum=MAX_TEXT_BYTES):
     """Project one complete JSON body. Incomplete or invalid JSON yields no projection."""
-    text_bytes(canonical, maximum=MAX_TEXT_BYTES, nonempty=True)
+    from .responses import LLMFailure, text_bytes
+
+    text_bytes(canonical, maximum=maximum, nonempty=True)
     try:
         reply = json.loads(canonical, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
@@ -66,11 +87,12 @@ def project_reply(canonical, *, preview=None):
         kind, text = segment["kind"], segment["text"]
         if kind not in SEGMENT_KINDS:
             raise LLMFailure("invalid_response")
-        text_bytes(text, maximum=MAX_TEXT_BYTES, nonempty=True)
+        text_bytes(text, maximum=maximum, nonempty=True)
         # Only the renderer may produce role delimiters. Otherwise narration
         # could look identical to a spoken line, including after a history reload.
-        if not text.strip() or any(mark in text for mark in "「」『』"):
+        if not text.strip() or not _RESERVED_MARKS.isdisjoint(text):
             raise LLMFailure("invalid_response")
+        text = text.replace("\r\n", "\n").translate(_DISPLAY_SPACES)
         if kind == "speech":
             display.append("「" + text + "」")
             speech.append(text)
@@ -80,6 +102,6 @@ def project_reply(canonical, *, preview=None):
             display.append(text)
 
     full_text = "".join(display)
-    text_bytes(full_text, maximum=MAX_TEXT_BYTES, nonempty=True)
+    text_bytes(full_text, maximum=maximum, nonempty=True)
     # The canonical text still survives if provisional and final bodies differ.
     return Projection(full_text, tuple(speech) if preview is None or preview == canonical else ())

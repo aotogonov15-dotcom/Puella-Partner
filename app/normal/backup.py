@@ -15,7 +15,6 @@ from time import time_ns
 from types import SimpleNamespace
 from uuid import uuid4
 
-from app.models.llm_settings import LLMSettings
 from app.services import conversation_schema_v2 as schema
 from app.services.character_profile_loader import CharacterProfileLoader
 from app.services.store_exclusive import canonical_database_path
@@ -276,10 +275,10 @@ def _validate_data(root, names, *, marker_raw=None):
         connection.close()
     if "settings.json" in names:
         settings = _decode(_read(root / "settings.json", MAX_FILE_BYTES))
-        _require(set(settings) == {"schema", "llm", "max_session_requests"}
-                 and settings["schema"] == "puella-normal-settings-v1" and type(settings["llm"]) is dict,
-                 "backup_settings_invalid")
-        AppSettings(LLMSettings(**settings["llm"]), settings["max_session_requests"]).validate()
+        try:
+            AppSettings.from_record(settings)
+        except (TypeError, ValueError):
+            raise _Invalid("backup_settings_invalid") from None
     folded = {"s1-akari": "s1-akari", "s1-hikari": "s1-hikari"}
     for name in names:
         if name.startswith("characters/"):

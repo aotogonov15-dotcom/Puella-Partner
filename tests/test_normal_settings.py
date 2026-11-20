@@ -27,3 +27,17 @@ def test_unknown_model_does_not_invent_unit_prices():
     value=replace(AppSettings(),llm=replace(AppSettings().llm,model="user-selected-model"))
     value.validate()
     assert reference_price(value.llm.model) is None
+
+
+def test_structured_preference_defaults_off_for_old_records_and_roundtrips(tmp_path):
+    path = tmp_path / "settings.json"
+    record = AppSettings().record()
+    assert "structured_reply" not in record
+    path.write_text(json.dumps(record), encoding="utf-8")
+    preferences = Preferences(tmp_path)
+    assert not preferences.warning and preferences.value.structured_reply is False
+    preferences.save(replace(preferences.value, structured_reply=True))
+    assert Preferences(tmp_path).value.structured_reply is True
+    path.write_text(json.dumps({**record, "structured_reply": 1}), encoding="utf-8")
+    invalid = Preferences(tmp_path)
+    assert invalid.warning == "settings_invalid_preserved" and invalid.value.structured_reply is False

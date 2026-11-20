@@ -7,6 +7,7 @@ from .credentials import MemoryCredential
 from .log_privacy import PrivateTransportLogs
 from .responses import ClientOptions, LLMFailure
 from .sse import iter_events
+from .structured_reply import has_fixed_format
 
 ENDPOINT = "https://api.openai.com/v1/responses"
 MAX_REQUEST_BYTES = 8388608
@@ -21,23 +22,27 @@ def _validate_options(options):
     if (type(options) is not ClientOptions or options.base_url != "https://api.openai.com/v1"
             or type(options.max_retries) is not int or options.max_retries != 0
             or options.trust_env is not False or options.follow_redirects is not False
+            or type(options.structured_reply) is not bool
             or type(options.timeout_seconds) not in (int, float)
             or not math.isfinite(options.timeout_seconds) or not .01 <= options.timeout_seconds <= 600):
         raise LLMFailure("not_authorized")
 
 
-def _body(payload, timeout):
+def _body(payload, timeout, *, structured_reply=False):
     allowed = {"model", "instructions", "input", "stream", "store", "background",
                "truncation", "max_output_tokens", "tools", "tool_choice",
-               "parallel_tool_calls", "timeout", "reasoning"}
-    required = allowed - {"reasoning"}
+               "parallel_tool_calls", "timeout", "reasoning", "text"}
+    required = allowed - {"reasoning", "text"}
     if (not required <= payload.keys() <= allowed or payload.get("timeout") != timeout
+            or ("text" in payload) != structured_reply
             or payload.get("stream") is not True or payload.get("store") is not False
             or payload.get("background") is not False or payload.get("truncation") != "disabled"
             or payload.get("tools") != [] or payload.get("tool_choice") != "none"
             or payload.get("parallel_tool_calls") is not False):
         raise LLMFailure("input_limit")
     try:
+        if "text" in payload and not has_fixed_format(payload["text"]):
+            raise LLMFailure("input_limit")
         data = json.dumps({key: value for key, value in payload.items() if key != "timeout"},
                           ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError, UnicodeError, RecursionError):
@@ -110,7 +115,7 @@ class HttpResponsesClient:
             raise LLMFailure("invalid_response")
         self.used = True
         self.control.check()
-        body = _body(payload, self.options.timeout_seconds)
+        body = _body(payload, self.options.timeout_seconds, structured_reply=self.options.structured_reply)
         try:
             self.credential = self.credential_source()
         except Exception:

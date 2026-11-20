@@ -605,6 +605,12 @@ class AudioPipeline:
         operation = self._current
         return operation if operation and operation.generation == generation and operation.mode == "active" else None
 
+    @staticmethod
+    def _speech_chunks(text):
+        chunker = StreamingTextChunker(min_chars=1)
+        chunks = chunker.feed(text) + chunker.finish()
+        return [c.speech_text for c in chunks if c.is_speakable and c.speech_text]
+
     def _extract(self, operation, text):
         for char in text:
             if operation.malformed:
@@ -629,9 +635,7 @@ class AudioPipeline:
                 operation.malformed = True
                 operation.quote = None
             elif char == "」":
-                chunker = StreamingTextChunker(min_chars=1)
-                chunks = chunker.feed(operation.quote) + chunker.finish()
-                operation.pending.extend(c.speech_text for c in chunks if c.is_speakable and c.speech_text)
+                operation.pending.extend(self._speech_chunks(operation.quote))
                 operation.quote = None
             else:
                 operation.quote += char
@@ -679,6 +683,22 @@ class AudioPipeline:
                 self._format_warning = "閉じていない台詞・引用を読み飛ばしました。確認済み音声だけを再生します。"
                 self._touch()
             self.poll()
+
+    def complete_speech(self, generation, speech):
+        """Accept only the typed observer's complete speech segments."""
+        self._owner()
+        operation = self._operation(generation)
+        if operation is None or operation.finished:
+            return
+        try:
+            chunks = [chunk for text in speech for chunk in self._speech_chunks(text)]
+        except ValueError:
+            self._cancel_operation(operation)
+            self._touch("音声抽出に失敗しました。テキスト本文・保存は維持します。")
+            return
+        operation.finished = True
+        operation.pending.extend(chunks)
+        self.poll()
 
     def failed(self, generation):
         self._owner()

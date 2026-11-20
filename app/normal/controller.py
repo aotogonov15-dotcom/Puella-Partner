@@ -11,6 +11,7 @@ from app.llm.generation import ResponsesGeneration
 from app.llm.http_offline import SyntheticBackend
 from app.llm.offline import synthetic_events
 from app.llm.responses import LLMFailure, prepare_request, text_bytes, MAX_PERSONA_BYTES
+from app.llm.structured_reply import GUIDANCE as STRUCTURED_GUIDANCE
 from app.s1.model import MAX_TEXT_BYTES
 from app.s1.controller import ConversationController
 from app.s1.fake import FakeGeneration
@@ -55,6 +56,11 @@ class _SyntheticRegistry:
 def synthetic_backend(request,control):
     text=("【HTTP模擬応答】"+request.character_name+"：\n"+request.user+
           "\n成功履歴 "+str(len(request.history))+" 往復の文脈を受け取りました。")
+    if request.structured_reply:
+        text = json.dumps({"segments": [
+            {"kind": "narration", "text": f"HTTP模擬応答。成功履歴は{len(request.history)}往復。"},
+            {"kind": "speech", "text": "受け取りました。"},
+        ]}, ensure_ascii=False)
     events=list(synthetic_events(text))
     used_input=120+40*len(request.history)
     used_output=min(request.llm_settings.max_output_tokens,24)
@@ -253,15 +259,34 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
     def _delta_received(self, request, text):
         self._audio_call("delta",request.generation,text)
 
+    def _generation_final(self, event):
+        if not self.active.request.structured_reply:
+            super()._generation_final(event)
+            return
+        if type(event.speech) is not tuple or any(type(line) is not str for line in event.speech):
+            self._generation_failed("invalid_response")
+            return
+        super()._generation_final(event)
+        self._audio_call("complete_speech", event.generation, event.speech)
+
+    def _generation_failed(self, code):
+        if not self.active.request.structured_reply:
+            super()._generation_failed(code)
+            return
+        self._generation_error(code)
+        reason = {"invalid_response": "provider_result_invalid", "output_limit": "provider_result_invalid",
+                  "incomplete": "provider_incomplete", "stream_ended": "provider_incomplete"}.get(code, "provider_error")
+        self._save_terminal("FAILED", reason=reason)
+
     def _save_terminal(self, status, text=None, reason=None):
         active=self.active
         first=active is not None and active.terminal is None
         super()._save_terminal(status,text,reason)
         if first:
-            if status=="SUCCEEDED":
-                self._audio_call("complete",active.request.generation,text)
-            else:
+            if status!="SUCCEEDED":
                 self._audio_call("failed",active.request.generation)
+            elif not active.request.structured_reply:
+                self._audio_call("complete",active.request.generation,text)
 
     def stop(self, reason="user_cancelled"):
         self._owner()
@@ -482,7 +507,9 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
     def _prepare(self,request):
         if type(request.persona) is not str or not request.persona:
             raise LLMFailure("invalid_response")
-        request = replace(request, persona=request.persona + DIALOGUE_FORMAT_GUIDANCE)
+        structured = self.mode != "fake" and self.preferences.structured_reply
+        guidance = STRUCTURED_GUIDANCE if structured else DIALOGUE_FORMAT_GUIDANCE
+        request = replace(request, persona=request.persona + guidance, structured_reply=structured)
         text_bytes(request.persona,maximum=MAX_PERSONA_BYTES,nonempty=True)
         text_bytes(request.user,maximum=MAX_TEXT_BYTES,nonempty=True)
         request, packed = attach_memory(request, self._memory_payload,

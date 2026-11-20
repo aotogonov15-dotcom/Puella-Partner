@@ -1,12 +1,12 @@
-"""Exercise the candidate format with the existing offline Responses decoder."""
+"""Exercise the structured format with the existing offline Responses decoder."""
 import json
 
 import pytest
 
 from app.llm.offline import synthetic_events
 from app.llm.responses import LLMFailure, ResponseDecoder
+from app.llm.structured_reply import Projection, project_reply, text_format
 from app.s1.model import MAX_TEXT_BYTES
-from scripts.s31_structured_reply_probe import RESPONSE_FORMAT, Projection, project_reply
 
 
 def envelope(*segments):
@@ -15,7 +15,7 @@ def envelope(*segments):
 
 
 def replay(events):
-    decoder = ResponseDecoder()
+    decoder = ResponseDecoder(single_document=True)
     preview = []
     for event in events:
         decoded = decoder.feed(event)
@@ -30,8 +30,9 @@ def replay(events):
 
 
 def test_candidate_schema_enumerates_the_same_roles():
-    assert RESPONSE_FORMAT["type"] == "json_schema" and RESPONSE_FORMAT["strict"] is True
-    root = RESPONSE_FORMAT["schema"]
+    schema = text_format()["format"]
+    assert schema["type"] == "json_schema" and schema["strict"] is True
+    root = schema["schema"]
     item = root["properties"]["segments"]["items"]
     assert root["additionalProperties"] is item["additionalProperties"] is False
     assert root["required"] == ["segments"] and item["required"] == ["kind", "text"]
@@ -80,6 +81,35 @@ def test_delta_replacement_projects_final_text_but_silences_the_turn():
     events = list(synthetic_events(draft, step=1))
     events[-1]["response"]["output"][0]["content"][0]["text"] = canonical
     assert replay(events) == Projection("「完成した別の台詞。」うなずく。", ())
+
+
+def test_one_assistant_document_can_follow_reasoning_metadata():
+    body = envelope(("speech", "お待たせしました。"))
+    events = list(synthetic_events(body, step=3))
+    for event in events[1:-1]:
+        event["output_index"] = 1
+    events[-1]["response"]["output"].insert(0, {"id": "reasoning_1", "type": "reasoning"})
+    final = events[-1]
+    item = final["response"]["output"][1]
+    events.insert(1, {"type": "response.output_item.added", "output_index": 1,
+                      "item": {**item, "status": "in_progress", "content": []}})
+    events.insert(-1, {"type": "response.output_text.done", "output_index": 1, "content_index": 0,
+                       "item_id": item["id"], "text": body})
+    events.insert(-1, {"type": "response.output_item.done", "output_index": 1, "item": item})
+    for seq, event in enumerate(events):
+        event["sequence_number"] = seq
+    assert replay(events) == Projection("「お待たせしました。」", ("お待たせしました。",))
+
+
+def test_completed_assistant_cannot_reuse_reasoning_item_position_and_identity():
+    body = envelope(("speech", "一致しない出力項目。"))
+    events = list(synthetic_events(body))
+    created, final = events[0], events[-1]
+    item_id = final["response"]["output"][0]["id"]
+    observed = {"type": "response.output_item.done", "output_index": 0, "sequence_number": 1,
+                "item": {"id": item_id, "type": "reasoning", "status": "completed", "summary": []}}
+    with pytest.raises(LLMFailure, match="^invalid_response$"):
+        replay([created, observed, final])
 
 
 @pytest.mark.parametrize("raw", [
