@@ -48,6 +48,8 @@ S27の終了証拠は、同じcreatorによるJob・プロセスハンドル・�
 
 [S29 完了引継ぎ](s29-completion-handoff.md)に、生成PASS、初回再生UNKNOWN、r2の技術PASSとGUI側の聴感上の語尾欠け、r3の技術PASSと聴感改善を記録した。WindowsのAudioPlayerは対応する48 kHzモノラルPCM16 WAVをQAudioSinkで扱い、全フレーム消費と0.5秒のIdle観測後に完了・解放する。取消と解放未確認時のowner保持は従来の契約に従う。限定診断の再生証拠は同一透かし済みWAV・AW920H BTの1組に限る。各限定実行は対応する固定計画と段階ごとの承認を要する。
 
+[S30 通常GUI側の完了引継ぎ](s30-completion-handoff.md)に、通常GUIのオフライン受入PASSと、保全WAVをAW920H BTで1回再生した限定技術PASSを記録した。PCM自動選択・フォールバック、保存後の音声のみの停止、次の再生、同一MAIN再開はFakeで確認した。有線側の再生は未実施で2出力比較は未完了。選択を観測する比較用入口は通常起動と分離し、後日の有線試験は新しい固定計画と別承認を要する。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
