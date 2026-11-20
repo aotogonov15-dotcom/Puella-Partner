@@ -1,5 +1,5 @@
 """Ordinary multi-turn conversation on S1's event and persistence owner."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -25,6 +25,14 @@ from .memory_controller import MemoryControls
 from .memory_context import attach_memory
 from .data_protection import DataProtectionControls
 from .conversation_controller import ConversationControls
+
+
+DIALOGUE_FORMAT_GUIDANCE = (
+    "\n\n【返答形式】\n"
+    "キャラクター設定と会話の文脈に従い、あなた自身が声に出す台詞だけを「…」で囲んでください。"
+    "描写、動作、心の声は括弧の外に書き、他の人物の発話や引用には『…』を使ってください。"
+    "台詞ごとに括弧を閉じ、括弧を入れ子にしないでください。"
+)
 
 
 class _SyntheticRegistry:
@@ -470,6 +478,9 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         return True
 
     def _prepare(self,request):
+        if type(request.persona) is not str or not request.persona:
+            raise LLMFailure("invalid_response")
+        request = replace(request, persona=request.persona + DIALOGUE_FORMAT_GUIDANCE)
         text_bytes(request.persona,maximum=MAX_PERSONA_BYTES,nonempty=True)
         text_bytes(request.user,maximum=MAX_TEXT_BYTES,nonempty=True)
         request, packed = attach_memory(request, self._memory_payload,

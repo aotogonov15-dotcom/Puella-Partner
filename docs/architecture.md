@@ -50,6 +50,8 @@ S27の終了証拠は、同じcreatorによるJob・プロセスハンドル・�
 
 [S30 通常GUI側の完了引継ぎ](s30-completion-handoff.md)に、通常GUIのオフライン受入PASSと、保全WAVをAW920H BTで1回再生した限定技術PASSを記録した。PCM自動選択・フォールバック、保存後の音声のみの停止、次の再生、同一MAIN再開はFakeで確認した。有線側の再生は未実施で2出力比較は未完了。選択を観測する比較用入口は通常起動と分離し、後日の有線試験は新しい固定計画と別承認を要する。
 
+[S31 全文保存とセリフ音声連携](s31-dialogue-speech.md)は通常personaにセリフ・描写の形式指示を追加し、全文の表示・保存と閉じた `「…」` の逐次音声を分離する。`『…』` 内の引用を音声から除外し、deltaなしの完成本文にも同じ抽出を適用する。既存のcanonical不一致取消、保存責任、MAIN／SUB切替のgeneration照合、WAV参照帰還待ちを維持する。隔離DB・模擬HTTP・Fake音声の通常GUIで検証し、実LLMの形式追従や話者の意味的な識別は未検証とする。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、

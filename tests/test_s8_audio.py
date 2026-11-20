@@ -247,6 +247,56 @@ def test_only_closed_quotes_and_fifo_generate_play(audio):
     assert not p._clips
 
 
+def test_reference_quote_split_across_deltas_does_not_become_speech(audio):
+    p, synth, player = start(audio)
+    p.accepted("g", "a")
+    parts = ("描写『本の登場人物「", "引用内の台詞。」", "』を閉じた。『別の引用』「キャラの台", "詞。」")
+    for fragment in parts[:-1]:
+        p.delta("g", fragment)
+        assert not synth.generated and not player.started and p._job is None
+    p.delta("g", parts[-1])
+    p.complete("g", "".join(parts))
+    wait(p, lambda: player.active is not None)
+    player.finish()
+    wait(p, lambda: not p.can_stop)
+    assert [text for text, _ in synth.generated] == ["キャラの台詞。"]
+
+
+@pytest.mark.parametrize("text,malformed", [
+    ("描写のみです。", False),
+    ("『引用内の発話「他の人物の台詞。」』", False),
+    ("「閉じていない台詞", True),
+    ("『閉じていない引用「引用内の台詞。」", True),
+    ("』「孤立した閉じ括弧の後の台詞。」", True),
+    ("『引用『入れ子』』「壊れた記法の後の台詞。」", True),
+    ("『資料「開始』「誤読される」終端」", True),
+    ("『資料」』「後続」", True),
+    ("『資料「外「内」終端」』「後続」", True),
+])
+def test_no_speech_fallback_for_narration_or_ambiguous_quotes(audio, text, malformed):
+    p, synth, player = start(audio)
+    p.accepted("g", "a")
+    for char in text:
+        p.delta("g", char)
+    p.complete("g", text)
+    assert p.ready and not p.can_stop
+    assert not synth.generated and not player.started and not list(p.root.rglob("*.wav"))
+    assert ("抽出を停止" in p.message or "読み飛ばしました" in p.message) == malformed
+
+
+def test_final_without_deltas_extracts_only_completed_speech_once(audio):
+    p, synth, player = start(audio)
+    p.accepted("g", "a")
+    text = "描写『引用「別人の発言。」』「自分の発言。」描写「閉じていない台詞"
+    p.complete("g", text)
+    p.complete("g", text)
+    wait(p, lambda: player.active is not None)
+    player.finish()
+    wait(p, lambda: not p.can_stop)
+    assert [text for text, _ in synth.generated] == ["自分の発言。"]
+    assert "読み飛ばしました" in p.message
+
+
 def test_small_clip_window_resumes_all_pending_text_without_truncation(audio):
     p, synth, player = start(audio, max_clips=2)
     text = "".join("「区切り" + str(i) + "です。」" for i in range(20))

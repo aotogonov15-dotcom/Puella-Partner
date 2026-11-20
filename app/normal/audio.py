@@ -193,6 +193,7 @@ class _Operation:
     mode: str = "active"
     raw: str = ""
     quote: str | None = None
+    reference_close: str | None = None
     malformed: bool = False
     finished: bool = False
     pending: deque = field(default_factory=deque)
@@ -541,6 +542,7 @@ class AudioPipeline:
             self._cancel_operation(operation)
         self._drains.clear()
         self._current = None
+        self._format_warning = ""
         self._touch("音声を停止しました。")
         self.poll()
 
@@ -607,10 +609,21 @@ class AudioPipeline:
         for char in text:
             if operation.malformed:
                 break
-            if operation.quote is None:
+            if operation.reference_close is not None:
+                # Skip quoted material, checking the boundaries of any inner 「…」.
+                if char == operation.reference_close:
+                    operation.reference_close = "』" if char == "」" else None
+                elif char == "「" and operation.reference_close == "』":
+                    operation.reference_close = "」"
+                elif char in "「」『』":
+                    operation.reference_close = None
+                    operation.malformed = True
+            elif operation.quote is None:
                 if char == "「":
                     operation.quote = ""
-                elif char == "」":
+                elif char == "『":
+                    operation.reference_close = "』"
+                elif char in "」』":
                     operation.malformed = True
             elif char in "「『』":
                 operation.malformed = True
@@ -647,17 +660,23 @@ class AudioPipeline:
     def complete(self, generation, canonical_text):
         self._owner()
         operation = self._operation(generation)
-        if operation is None:
+        if operation is None or operation.finished:
             return
+        if not operation.raw:
+            # The provider may send a final without any text deltas.
+            self.delta(generation, canonical_text)
+            if self._operation(generation) is not operation:
+                return
         if canonical_text != operation.raw:
             self._cancel_operation(operation)
             self._touch("完成本文が途中表示と異なるため、この返答の音声を停止しました。")
         else:
             operation.finished = True
-            if operation.quote is not None:
+            if operation.quote is not None or operation.reference_close is not None:
                 operation.quote = None
+                operation.reference_close = None
                 operation.malformed = True
-                self._format_warning = "閉じていないセリフを読み飛ばしました。確認済み音声だけを再生します。"
+                self._format_warning = "閉じていない台詞・引用を読み飛ばしました。確認済み音声だけを再生します。"
                 self._touch()
             self.poll()
 

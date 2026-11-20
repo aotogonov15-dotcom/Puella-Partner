@@ -87,6 +87,7 @@ DRIVEN={"normal-fake","normal-http","restart-fake","restart-http","stop","switch
 
 def make_driver():
     from PySide6 import QtCore,QtWidgets
+    from app.normal.controller import DIALOGUE_FORMAT_GUIDANCE
     RealApplication=QtWidgets.QApplication
     class DrivenApplication(RealApplication):
         instance_for_probe=None
@@ -143,7 +144,7 @@ def make_driver():
             self.probe_histories.append(len(active.request.history))
             assert len(active.request.history)==history_count
             expected=controller.catalog.get(active.request.character_id).build_instructions()
-            self.probe_persona_matches.append(active.request.persona==expected)
+            self.probe_persona_matches.append(active.request.persona==expected+DIALOGUE_FORMAT_GUIDANCE)
             assert self.probe_persona_matches[-1]
             if controller.snapshot.selected==self.probe_first:
                 assert RELATIONSHIP in active.request.persona
