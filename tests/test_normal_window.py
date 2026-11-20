@@ -5,6 +5,9 @@ import os
 import socket
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from app.llm.http_offline import SyntheticBackend
@@ -93,6 +96,38 @@ def gui(qapp, tmp_path):
         window._character_dirty = False
         window.close()
         window.deleteLater()
+
+
+def test_message_hint_stays_outside_japanese_composition_and_enter_edits(qapp, gui):
+    c, window = gui()
+    window.show()
+    editor = window.editor
+    editor.setFocus()
+    qapp.processEvents()
+    hint = window.editor_hint
+    assert hint.isVisible() and editor.geometry().bottom() < hint.geometry().top()
+    assert hint.buddy() is editor and not editor.placeholderText()
+
+    qapp.sendEvent(editor, QInputMethodEvent("かな", []))
+    assert editor.document().isEmpty()
+    assert editor.document().firstBlock().layout().preeditAreaText() == "かな"
+    assert hint.isVisible() and not editor.placeholderText()
+    qapp.sendEvent(editor, QInputMethodEvent())
+    assert not editor.toPlainText()
+    assert not editor.document().firstBlock().layout().preeditAreaText()
+
+    qapp.sendEvent(editor, QInputMethodEvent("仮名", []))
+    commit = QInputMethodEvent()
+    commit.setCommitString("仮名")
+    qapp.sendEvent(editor, commit)
+    QTest.keyClick(editor, Qt.Key_Return)
+    QTest.keyClicks(editor, "170")
+    assert editor.toPlainText() == "仮名\n170"
+    assert c.active is None and not c.snapshot.turns
+    window.send_button.click()
+    wait(qapp, lambda: c.idle_boundary() and bool(c.snapshot.turns))
+    assert c.snapshot.turns[-1].user == "仮名\n170"
+    assert not editor.toPlainText() and hint.isVisible()
 
 
 @pytest.mark.parametrize("mode", ["fake", "http-offline"])

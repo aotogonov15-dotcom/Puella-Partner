@@ -50,7 +50,14 @@ def test_normal_gui_saved_data_roundtrip_and_restart(qapp, gui, tmp_path):
     restored = tmp_path / "restored-copy"
     d = run_dialog(qapp, c, w, "restore_backup", backup, restored)
     assert d.last_result.outcome == "complete"
-    assert "再起動" in d.next_step.text()
+    assert d.current_path.text() == str(c.storage.target.root)
+    assert d.result_path_label.text() == "新しい復元先"
+    assert d.result_path.text() == str(restored)
+    assert all(s in d.next_step.text() for s in (
+        "再起動", "別の保存先を開く", "前回の会話を再開", "起動先が「ホーム」以外", "起動先設定"))
+    assert d.current_path.cursorPosition() == len(d.current_path.text())
+    assert d.result_path.cursorPosition() == len(d.result_path.text())
+    assert d.copy_restored_button.isEnabled() and not d.open_button.isEnabled()
     assert c.storage.target.root != restored
     d.close_button.click()
     c2, w2 = gui(target=NormalTarget.prepare(restored))
@@ -135,6 +142,9 @@ def test_standalone_restore_validates_then_opens_only_new_target(qapp, gui, tmp_
         assert not start.request_close()
         wait(qapp, lambda: not start.busy)
         assert start.last_result.outcome == "complete" and start.open_button.isEnabled()
+        assert not start.open_button.autoDefault()
+        assert start.result_path_label.text() == "新しい復元先"
+        assert "復元した保存先を開く" in start.next_step.text()
         assert NormalTarget.prepare(restored)
         assert not c.api_enabled
     finally:
@@ -148,7 +158,12 @@ def test_file_picker_paths_use_ordinary_gui_actions(qapp, gui, tmp_path, monkeyp
     assert w.open_data_protection()
     d = w._data_dialog
     backup = tmp_path / "picked-backup"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(backup), ""))
+    destination_picks = iter([backup, tmp_path / "picked-restore"])
+    picker_calls = []
+    def choose_destination(_parent, title, suggested_path, _filter, **options):
+        picker_calls.append((title, suggested_path, options))
+        return str(next(destination_picks)), ""
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose_destination)
     d.backup_button.click()
     wait(qapp, lambda: not c.protection_busy)
     assert d.last_result.outcome == "complete"
@@ -156,11 +171,16 @@ def test_file_picker_paths_use_ordinary_gui_actions(qapp, gui, tmp_path, monkeyp
     d.verify_button.click()
     wait(qapp, lambda: not c.protection_busy)
     assert d.last_result.code == "backup_verified"
-    restored = tmp_path / "picked-restore"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(restored), ""))
     d.restore_button.click()
     wait(qapp, lambda: not c.protection_busy)
     assert d.last_result.code == "restore_complete"
+    assert all("ファイル名" in title and "拡張子不要" in title for title, _, _ in picker_calls)
+    assert picker_calls[1][1] == str(backup.parent / "復元した会話")
+    assert picker_calls[1][2]["options"] == QFileDialog.DontConfirmOverwrite
+    copied_paths = []
+    monkeypatch.setattr(d.result_path, "copy", lambda: copied_paths.append(d.result_path.selectedText()))
+    d.copy_restored_button.click()
+    assert copied_paths == [str(tmp_path / "picked-restore")]
 
 
 def test_existing_destination_is_preserved_in_gui(qapp, gui, tmp_path):
@@ -258,4 +278,4 @@ def test_partial_output_path_is_shown_without_claiming_valid_restore(qapp, gui, 
     d = run_dialog(qapp, c, w, "create_backup", path)
     assert d.last_result.outcome == "partial" and d.result_path.text() == str(path)
     assert "完了していません" in d.status.text()
-    assert not d.open_button.isEnabled()
+    assert not d.open_button.isEnabled() and not d.copy_restored_button.isEnabled()

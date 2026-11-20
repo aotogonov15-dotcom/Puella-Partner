@@ -1,10 +1,11 @@
 """Manual whole-store backup/restore, without replacing an existing target."""
 from concurrent.futures import Future
+from pathlib import Path
 from threading import Thread
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QVBoxLayout)
 
 from .backup import BackupResult, verify_backup, restore_backup
@@ -28,6 +29,7 @@ class DataProtectionDialog(QDialog):
         text = QLabel(
             "保存済みの会話履歴・キャラクター設定・記憶メモ・設定・使用量記録を一式で保管します。\n"
             "復元は未作成の新しいフォルダーだけに行います。現在のデータは上書きしません。\n"
+            "保存の画面では「ファイル名」欄にフォルダー名を入力し、「保存」を押します。拡張子は不要です。\n"
             "バックアップは暗号化されません。信頼できる別の保存媒体にも保管してください。")
         text.setWordWrap(True)
         layout.addWidget(text)
@@ -50,19 +52,34 @@ class DataProtectionDialog(QDialog):
         self.status.setTextFormat(Qt.PlainText)
         self.status.setAccessibleName("データ保護の処理状態")
         layout.addWidget(self.status)
+        paths = QFormLayout()
+        if controller is not None:
+            self.current_path = QLineEdit(str(controller.storage.target.root))
+            self.current_path.setReadOnly(True)
+            self.current_path.end(False)
+            self.current_path.setAccessibleName("現在開いている保存先")
+            paths.addRow("現在開いている保存先", self.current_path)
+        self.result_path_label = QLabel("処理対象の場所")
         self.result_path = QLineEdit()
         self.result_path.setReadOnly(True)
-        self.result_path.setAccessibleName("処理対象の保存先")
-        layout.addWidget(self.result_path)
+        self.result_path_label.setBuddy(self.result_path)
+        paths.addRow(self.result_path_label, self.result_path)
+        layout.addLayout(paths)
         self.next_step = QLabel()
         self.next_step.setWordWrap(True)
         layout.addWidget(self.next_step)
+        self.copy_restored_button = QPushButton("復元先のパスをコピー")
+        self.copy_restored_button.setAutoDefault(False)
+        self.copy_restored_button.clicked.connect(self._copy_restored_path)
+        layout.addWidget(self.copy_restored_button)
         self.open_button = QPushButton("復元した保存先を開く")
+        self.open_button.setAutoDefault(False)
         self.open_button.setVisible(controller is None)
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self.accept)
         layout.addWidget(self.open_button)
         self.close_button = QPushButton("閉じる")
+        self.close_button.setAutoDefault(False)
         self.close_button.clicked.connect(self.reject)
         layout.addWidget(self.close_button)
         self.backup_button.clicked.connect(self._choose_backup)
@@ -89,16 +106,24 @@ class DataProtectionDialog(QDialog):
         self.verify_button.setEnabled(allowed)
         self.restore_button.setEnabled(allowed)
         self.close_button.setEnabled(not self.busy)
-        self.open_button.setEnabled(not self.busy and self.last_result is not None
+        restored = (allowed and self.last_result is not None and self.last_result.path is not None
             and self.last_result.outcome == "complete" and self.last_result.code == "restore_complete")
+        self.copy_restored_button.setVisible(restored)
+        self.copy_restored_button.setEnabled(restored)
+        self.open_button.setEnabled(restored and self.controller is None)
 
-    def _new_destination(self, title):
-        path, _ = QFileDialog.getSaveFileName(self, title, "", "",
+    def _copy_restored_path(self):
+        if self.copy_restored_button.isEnabled():
+            self.result_path.selectAll()
+            self.result_path.copy()
+
+    def _new_destination(self, title, suggested_path=""):
+        path, _ = QFileDialog.getSaveFileName(self, title, suggested_path, "",
             options=QFileDialog.DontConfirmOverwrite)
         return path
 
     def _choose_backup(self):
-        path = self._new_destination("未作成のバックアップフォルダー名を指定")
+        path = self._new_destination("「ファイル名」欄に新しいバックアップフォルダー名を入力（拡張子不要）")
         if path:
             self.start("create_backup", path)
 
@@ -111,7 +136,9 @@ class DataProtectionDialog(QDialog):
         source = QFileDialog.getExistingDirectory(self, "復元するバックアップフォルダーを選択")
         if not source:
             return
-        destination = self._new_destination("未作成の新しい復元先フォルダー名を指定")
+        suggested_path = str(Path(source).parent / "復元した会話")
+        destination = self._new_destination(
+            "「ファイル名」欄に新しい復元先フォルダー名を入力（拡張子不要）", suggested_path)
         if destination:
             self.start("restore_backup", source, destination)
 
@@ -147,6 +174,7 @@ class DataProtectionDialog(QDialog):
                 return False
             self._worker = worker
         self.last_result = None
+        self.result_path_label.setText("処理対象の場所")
         self.result_path.clear()
         self.next_step.clear()
         self.status.setText("データを検証・処理しています。完了まで待ってください。")
@@ -169,16 +197,24 @@ class DataProtectionDialog(QDialog):
     def _completed(self, result):
         self.timer.stop()
         self.last_result = result
+        self.result_path_label.setText("処理対象の場所")
         self.result_path.clear()
         self.next_step.clear()
         if result.path is not None:
             self.result_path.setText(str(result.path))
+            self.result_path.end(False)
         if result.outcome == "complete":
             self.status.setText(_MESSAGES.get(result.code, "検証が完了しました。"))
             if result.code == "restore_complete":
-                self.next_step.setText("復元先の内容を確認してください。"
-                    + ("このウィンドウを閉じ、アプリを再起動して新しい保存先を選択できます。"
-                       if self.controller is not None else "「復元した保存先を開く」で続行できます。"))
+                self.result_path_label.setText("新しい復元先")
+                if self.controller is None:
+                    self.next_step.setText("上の復元先を確認し、「復元した保存先を開く」を押します。")
+                else:
+                    self.next_step.setText(
+                        "この画面を閉じ、会話画面の「終了」を押します。再起動時のホームで"
+                        "「別の保存先を開く」を選び、上の新しい復元先を指定します。\n"
+                        "「前回の会話を再開」は起動履歴の保存先を開きます。起動先が「ホーム」以外の場合は、"
+                        "終了前に「起動先設定」で「ホーム」を保存してください。")
         else:
             self.status.setText({
                 "rejected": "処理を拒否しました。破損・非対応の形式や、既に存在する保存先を確認してください。",
