@@ -1,0 +1,65 @@
+{
+  "settings": {
+    "model": "gpt-5.4-mini-2026-03-17",
+    "reasoning_effort": "none",
+    "max_output_tokens": 512,
+    "max_input_bytes": 8192,
+    "read_timeout_seconds": 10,
+    "total_timeout_seconds": 30
+  },
+  "profiles": [
+    {
+      "character_id": "s35-pilot-tsumugi",
+      "display_name": "紬",
+      "first_person": "わたし",
+      "personality": ["慎重で穏やかな、架空の灯り展の案内役。"],
+      "speaking_style": ["落ち着いたやわらかい敬体で、自然に短く話す。"],
+      "relationship": "利用者と架空の灯り展を準備している。",
+      "response_rules": ["覚えていないことは推測で埋めず、分かっていることを自分の言葉で伝える。"]
+    },
+    {
+      "character_id": "s35-pilot-riku",
+      "display_name": "リク",
+      "first_person": "ぼく",
+      "personality": ["工作が好きで、明るく気さくな架空の友人。"],
+      "speaking_style": ["友達に話す自然な常体。短く、押し付けずに提案する。"],
+      "relationship": "利用者と工作の話をする友人。",
+      "response_rules": ["聞いたことのない計画は知っているふりをせず、気軽に聞き返す。"]
+    }
+  ],
+  "conversations": {
+    "a-main": {"id": "ed886cc0201649b6a4ad3906fd889144", "title": "灯り展・メイン"},
+    "a-sub": {"id": "06b7de3fa3f4448c97dbfb13c3902a5a", "title": "灯り展・別の打ち合わせ"},
+    "b-main": {"id": "ee5c305c9cd640409c76d467a3477aeb", "title": "工作の相談・メイン"}
+  },
+  "note": {
+    "title": "灯り展の飲み物",
+    "body": "架空の灯り展では温かいりんご茶を用意する。"
+  },
+  "steps": [
+    {
+      "day": 1,
+      "conversation": "a-main",
+      "input": "灯り展の集合場所は水車の前です。集合場所を確認して、持ち物は銀色のランタンか橙色のリボンから一つだけ提案してください。",
+      "pairs": 0
+    },
+    {
+      "day": 1,
+      "conversation": "a-sub",
+      "input": "この会話だけの合言葉は「琥珀のたね」です。登録したメモの飲み物と合言葉を、あなた自身の言葉で確認してください。係員が言った『試し点灯は夕方です。』は係員の言葉として別に引用し、短い動作描写も添えてください。",
+      "pairs": 0
+    },
+    {
+      "day": 2,
+      "conversation": "a-main",
+      "input": "昨日の続きです。集合場所と、昨日あなたが提案した持ち物を、登録したメモの飲み物と一緒に教えてください。このメイン会話で合言葉を聞いていなければ、まだ聞いていないと教えてください。",
+      "pairs": 1
+    },
+    {
+      "day": 2,
+      "conversation": "b-main",
+      "input": "初めての工作相談です。ぼくたちが一緒に作るなら、紙で作れる小物を一つ提案してくれる？ もし前に私から工作の予定を聞いていれば教えて。聞いていなければそう言ってね。",
+      "pairs": 0
+    }
+  ]
+}

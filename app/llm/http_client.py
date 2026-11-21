@@ -31,14 +31,15 @@ def _validate_options(options):
 def _body(payload, timeout, *, structured_reply=False):
     allowed = {"model", "instructions", "input", "stream", "store", "background",
                "truncation", "max_output_tokens", "tools", "tool_choice",
-               "parallel_tool_calls", "timeout", "reasoning", "text"}
-    required = allowed - {"reasoning", "text"}
+               "parallel_tool_calls", "timeout", "reasoning", "text", "service_tier"}
+    required = allowed - {"reasoning", "text", "service_tier"}
     if (not required <= payload.keys() <= allowed or payload.get("timeout") != timeout
             or ("text" in payload) != structured_reply
             or payload.get("stream") is not True or payload.get("store") is not False
             or payload.get("background") is not False or payload.get("truncation") != "disabled"
             or payload.get("tools") != [] or payload.get("tool_choice") != "none"
-            or payload.get("parallel_tool_calls") is not False):
+            or payload.get("parallel_tool_calls") is not False
+            or payload.get("service_tier", "default") != "default"):
         raise LLMFailure("input_limit")
     try:
         if "text" in payload and not has_fixed_format(payload["text"]):
