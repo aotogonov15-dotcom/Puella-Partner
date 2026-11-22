@@ -147,9 +147,11 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self._build_character_tab()
         self._build_usage_tab()
         # Give the normal conversation the space; expand settings when needed.
-        self.settings_toggle = QPushButton("設定・キャラクター・利用状況を開く")
+        self.settings_toggle = QPushButton("設定・キャラクター")
         self.settings_toggle.setCheckable(True)
         self.settings_toggle.toggled.connect(self._toggle_settings)
+        self.usage_button = QPushButton("利用状況")
+        self.usage_button.clicked.connect(self._open_usage)
         memory_controls = QWidget()
         memory_row = QHBoxLayout(memory_controls)
         memory_row.setContentsMargins(0, 0, 0, 0)
@@ -160,6 +162,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.memory_status.setWordWrap(True)
         self.memory_status.setTextFormat(Qt.PlainText)
         memory_row.addWidget(self.settings_toggle)
+        memory_row.addWidget(self.usage_button)
         memory_row.addWidget(self.memory_button)
         memory_row.addWidget(self.memory_status, 1)
         self.data_button = QPushButton("バックアップ・復元")
@@ -274,13 +277,18 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
 
     def _toggle_settings(self, visible):
         self.tabs.setVisible(visible)
-        self.settings_toggle.setText("設定を閉じる" if visible else "設定・キャラクター・利用状況を開く")
+        self.settings_toggle.setText("設定を閉じる" if visible else "設定・キャラクター")
+
+    def _open_usage(self):
+        self.tabs.setCurrentWidget(self.usage_tab)
+        self.settings_toggle.setChecked(True)
 
     def _scroll_tab(self, name, content):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(content)
         self.tabs.addTab(scroll, name)
+        return scroll
 
     def _build_settings_tab(self):
         self.settings_group = QWidget()
@@ -404,7 +412,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         layout.addWidget(self.usage_status)
         layout.addWidget(QLabel("利用記録（直近10件） ／ OpenAIの請求明細：未照合"))
         layout.addWidget(self.usage_records)
-        self._scroll_tab("利用状況", tab)
+        self.usage_tab = self._scroll_tab("利用状況", tab)
 
     def _idle(self):
         c = self.controller

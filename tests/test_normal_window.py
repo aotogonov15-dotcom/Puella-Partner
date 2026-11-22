@@ -272,6 +272,13 @@ def test_paid_preview_and_saved_usage_after_restart(qapp, gui):
 
     reopened, view = gui(mode="openai", runtime=_session(calls), target=NormalTarget.prepare(c.storage.target.root))
     assert not reopened.api_enabled and not view.api_consent.isChecked()
+    view.show()
+    assert view.usage_button.isVisible() and not view.tabs.isVisible()
+    QTest.mouseClick(view.usage_button, Qt.LeftButton)
+    assert view.settings_toggle.isChecked() and view.usage_records.isVisible()
+    assert view.tabs.currentWidget() is view.usage_tab
+    view.settings_toggle.click()
+    assert not view.tabs.isVisible()
     assert calls == ["open", "read", "close"] * 2 and len(requests) == 2
     assert original_receipt.read_bytes() == original_bytes
     assert "残り 20 回" in view.applied_status.text()
@@ -282,6 +289,26 @@ def test_paid_preview_and_saved_usage_after_restart(qapp, gui):
     rows = view.usage_records.toPlainText()
     assert "入力 7 / 出力 3 / 合計 10 tokens / 単価未登録" in rows
     assert "使用量未照合" in rows and "推計 USD 0.000198" in rows
+
+
+def test_usage_shortcut_keeps_open_settings_and_message_drafts(gui):
+    c, window = gui(mode="openai")
+    window.show()
+    window.settings_toggle.click()
+    original = c.preferences
+    settings_tab = window.tabs.currentWidget()
+    window.model_edit.setText("draft-model")
+    window.editor.setPlainText("まだ送らない模擬入力")
+    QTest.mouseClick(window.usage_button, Qt.LeftButton)
+    assert window.settings_toggle.isChecked() and window.usage_records.isVisible()
+    assert window.editor.toPlainText() == "まだ送らない模擬入力"
+    assert c.preferences == original and c.api_access_state == "closed" and not window.api_consent.isChecked()
+    assert not c.snapshot.turns and not c.usage_ledger.records
+    window.tabs.setCurrentWidget(settings_tab)
+    assert window.model_edit.text() == "draft-model"
+    QTest.mouseClick(window.usage_button, Qt.LeftButton)
+    QTest.mouseClick(window.usage_button, Qt.LeftButton)
+    assert window.usage_records.isVisible()
 
 
 def test_usage_publication_failure_is_not_in_saved_totals(qapp, gui, monkeypatch):
