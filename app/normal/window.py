@@ -74,8 +74,11 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.credentials_help_button.clicked.connect(self._show_credentials_help)
         controls.addWidget(self.credentials_help_button)
         row.addLayout(controls)
-        self.api_scope = QLabel("OpenAIへの送信内容：入力・キャラ設定・成功履歴・利用するメモと過去会話。有料APIの料金が発生します。")
+        self.api_scope = QLabel("OpenAIへの送信範囲：入力・キャラ設定・同じ会話の成功履歴。"
+            "メモや過去会話は使用時のみ送信対象です。")
         self.api_scope.setWordWrap(True)
+        self.api_scope.setToolTip("メモの使用設定と、選択・自動検索した過去会話を参照します。"
+            "重複や入力上限により一部を省きます。")
         row.addWidget(self.api_scope)
         self.api_consent = QCheckBox("外部送信とAPI料金を確認し、同意する")
         self.api_consent.setAccessibleName("外部送信とAPI料金への同意")
@@ -84,9 +87,11 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.connection_status = QLabel()
         self.connection_status.setWordWrap(True)
         self.connection_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.connection_status.setToolTip("送信先：https://api.openai.com/v1/responses。既存キーは送信時のみ参照します。")
         row.addWidget(self.connection_status)
         self.applied_status = QLabel()
         self.applied_status.setWordWrap(True)
+        self.applied_status.setTextFormat(Qt.PlainText)
         self.applied_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         row.addWidget(self.applied_status)
         self.safety_status = QLabel()
@@ -397,7 +402,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.usage_records.setReadOnly(True)
         self.usage_records.setAccessibleName("API使用量と料金の推計記録")
         layout.addWidget(self.usage_status)
-        layout.addWidget(QLabel("利用記録（最大10件表示。請求書・確定課金額ではありません）"))
+        layout.addWidget(QLabel("利用記録（直近10件） ／ OpenAIの請求明細：未照合"))
         layout.addWidget(self.usage_records)
         self._scroll_tab("利用状況", tab)
 
@@ -668,52 +673,56 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
 
     def _render_usage(self):
         ledger = self.controller.usage_ledger
-        summary = ledger.summary()
-        provider_amount = summary.get("provider_known_estimated_usd")
-        synthetic_amount = summary.get("synthetic_known_estimated_usd")
-        def amount_text(value):
-            return "未確認" if value is None else "USD " + str(value)
-        unknown = summary.get("unknown_cost_count")
-        pending = summary.get("pending_count")
-        self.usage_status.setText(
-            "OpenAI報告usageの既知分小計：" + amount_text(provider_amount) +
-            " ／ 模擬応答の既知分小計：" + amount_text(synthetic_amount) +
-            "\n金額未確認：" + ("不明" if unknown is None else str(unknown)) +
-            "件 ／ 応答待ち：" + ("不明" if pending is None else str(pending)) +
-            "件。中断・失敗・usage未取得を無料とは扱いません。")
-        unreadable = summary.get("unreadable_receipt_count")
-        unavailable = bool(summary.get("ledger_unavailable"))
-        unreadable_text = "件数不明" if unavailable or unreadable is None else str(unreadable)+"件"
-        self.usage_status.setText(self.usage_status.text()+"\n読取・記録不明："+unreadable_text)
+        unconfirmed = ledger.unconfirmed_generations
+        summary = ledger.summary(saved_only=True)
+        lines = []
+        for source, label in (("provider", "保存済みのOpenAI報告"), ("synthetic", "保存済みの模擬応答（課金なし）")):
+            saved = summary["usage_by_source"][source]
+            tokens = (f"入力 {saved['input_tokens']:,} ／ 出力 {saved['output_tokens']:,} tokens"
+                      if saved["reported_count"] else "使用量の報告なし")
+            amount = (f"USD {summary[f'{source}_known_estimated_usd']}" if saved["estimated_count"] else "算出分なし")
+            subtotal = "標準単価の既知分小計" if source == "provider" else "模擬値での参考換算"
+            lines.append(f"{label}：{tokens} ／ {subtotal}：{amount}")
+            if saved["unreported_count"] or saved["unpriced_count"]:
+                lines.append(f"  使用量未照合：{saved['unreported_count']}件 ／ 単価未登録：{saved['unpriced_count']}件")
+        unreadable = summary["unreadable_receipt_count"]
+        unavailable = summary["ledger_unavailable"]
+        unreadable_text = "件数不明" if unavailable else f"{unreadable + len(unconfirmed)}件"
+        lines.append(f"応答待ち：{summary['pending_count']}件 ／ 読取・記録不明：{unreadable_text}")
+        if ledger.warnings:
+            lines.append("未照合や読取・記録不明の分は、小計に含まれません。")
+        self.usage_status.setText("\n".join(lines))
         records = []
         labels = {"SUCCEEDED": "成功", "FAILED": "失敗", "CANCELLED": "中断",
-                  "INTERRUPTED": "前回中断", "PENDING": "処理中", "UNKNOWN": "不明",
+                  "INTERRUPTED": "前回の記録が未完了", "PENDING": "処理中", "UNKNOWN": "不明",
                   "REJECTED": "未受付"}
-        for record in tuple(ledger.records)[-10:]:
-            usage = record.get("usage")
-            source = "模擬応答" if record.get("source") == "synthetic" else "OpenAI"
-            line = source + " / " + str(record.get("model", "モデル未確認")) + " / " + labels.get(record.get("outcome"), "不明")
-            if usage is None:
-                line += " / tokens 未取得"
+        for record in ledger.records[-10:]:
+            source = "模擬応答" if record["source"] == "synthetic" else "OpenAI"
+            line = f"{source} / {record['model']} / {labels[record['outcome']]}"
+            usage, cost = record["usage"], record["estimated_usd"]
+            if record["generation"] in unconfirmed:
+                line += " / 記録未確認"
+            elif record["state"] == "pending":
+                line += " / 使用量の確認待ち"
+            elif usage is None:
+                line += " / 使用量未照合"
             else:
-                line += (" / 入力 " + str(usage.get("input_tokens", "未取得")) +
-                         " / 出力 " + str(usage.get("output_tokens", "未取得")) +
-                         " / 合計 " + str(usage.get("total_tokens", "未取得")) + " tokens")
-            cost = record.get("estimated_usd")
-            line += " / 料金 未確認" if cost is None else " / 推計 USD " + str(cost)
+                line += (f" / 入力 {usage['input_tokens']:,} / 出力 {usage['output_tokens']:,}"
+                         f" / 合計 {usage['total_tokens']:,} tokens")
+                if cost is None:
+                    line += " / 単価未登録"
+                else:
+                    kind = "参考換算" if record["source"] == "synthetic" else "推計"
+                    line += f" / {kind} USD {cost}（単価確認日 {record['price']['checked_on']}）"
             records.append(line)
         if records:
             text = "\n".join(records)
-        elif unavailable or unreadable or summary.get("persistence_warning") or tuple(getattr(ledger, "warnings", ())):
+        elif unavailable or unreadable or ledger.warnings:
             text = "利用記録を読み取れないため、過去の利用がないとは確認できません。"
         else:
             text = "利用記録はまだありません。"
         if self.usage_records.toPlainText() != text:
             self.usage_records.setPlainText(text)
-        warnings = tuple(getattr(ledger, "warnings", ()))
-        if warnings:
-            self.usage_status.setText(self.usage_status.text() +
-                "\n利用記録の一部を保存・確認できません。表示には未確認分が含まれます。")
 
     def _render_conversation_selection(self, snapshot):
         if hasattr(self, "character_box"):
@@ -762,6 +771,12 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.api_button.setText("接続を無効化して停止" if c.api_enabled else "この起動中だけ接続を有効化")
         self.api_button.setEnabled(c.mode == "openai" and
             (c.api_enabled or (allowed and api_state == "closed" and self.api_consent.isChecked())))
+        preview = c.cost_preview()
+        amount = preview.get("estimated_request_usd")
+        price_text = "金額未確認（単価未登録）" if amount is None else f"USD {amount}（標準単価）"
+        checked_on = preview.get("checked_on")
+        if checked_on:
+            price_text += f" ／ 単価確認日 {checked_on}"
         if c.mode == "openai":
             states = {
                 "enabled": "有効（この起動中のみ）。停止は現在の要求だけを中断します。",
@@ -769,14 +784,15 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                 "closing": "無効化済み／終了処理中。保存・通信資源の終了を待っています。",
                 "unknown": "無効／資源の終了未確認（UNKNOWN）。正常終了は確認できていません。",
             }
-            self.connection_status.setText("接続：" + states.get(api_state, states["unknown"]) +
-                "\n送信先：https://api.openai.com/v1/responses ／ 既存キーは送信時のみ参照")
+            self.connection_status.setText("接続：" + states.get(api_state, states["unknown"]))
             settings = c.preferences.llm
             remaining = max(0, c.preferences.max_session_requests-c.session_requests_used)
-            self.applied_status.setText("適用済み：" + settings.model + " ／ 出力上限 " +
+            self.applied_status.setText("適用モデル：" + settings.model + " ／ 出力上限 " +
                 str(settings.max_output_tokens) + " tokens ／ この起動の残り " + str(remaining) +
                 " 回（使用 " + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) + "）"
-                + (" ／ 構造化返答" if c.preferences.structured_reply else ""))
+                + (" ／ 構造化返答" if c.preferences.structured_reply else "")
+                + "\n1回の料金目安：" + price_text + " ／ 請求上限の保証なし")
+            self.applied_status.setToolTip(preview.get("warning", ""))
         else:
             self.connection_status.setText(
                 "通信・API課金なし。" + ("Fake応答を使用します。" if c.mode == "fake" else "HTTP形式の合成応答を使用します。"))
@@ -802,12 +818,14 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             control.setEnabled(allowed)
         self.repair_settings_button.setVisible(bool(c.settings_warning))
         self.repair_settings_button.setEnabled(allowed and bool(c.settings_warning))
-        preview = c.cost_preview()
-        amount = preview.get("estimated_request_usd")
+        assumed = preview.get("input_tokens_assumed")
+        assumptions = (f"入力 {assumed:,} tokens（設定の入力bytesに2,048を加えた仮定）、"
+                       f"出力 {c.preferences.llm.max_output_tokens:,} tokens、キャッシュ割引なし。\n"
+                       if assumed is not None else "")
         self.cost_status.setText(
-            "適用済み設定の参考見積：" + ("金額未確認" if amount is None else "USD " + str(amount)) +
-            " ／ この起動中のLLM要求：" + str(c.session_requests_used) + "/" + str(c.preferences.max_session_requests) +
-            "\n参考額・要求回数の上限は、課金額の強制上限ではありません。\n" +
+            "適用済み設定の参考見積：" + price_text +
+            f" ／ この起動中のLLM要求：{c.session_requests_used}/{c.preferences.max_session_requests}\n" + assumptions +
+            "参考額・要求回数の上限は、課金額の強制上限ではありません。\n" +
             str(preview.get("warning") or "推計は確定請求額・請求上限を保証しません。"))
         self._refresh_settings_draft()
         character_id = self._selected_character_id()

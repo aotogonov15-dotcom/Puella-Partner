@@ -1,7 +1,6 @@
 """Ordinary multi-turn conversation on S1's event and persistence owner."""
 from dataclasses import dataclass, replace
-from datetime import date
-from decimal import Decimal
+from datetime import date, timedelta
 from pathlib import Path
 import json
 
@@ -628,20 +627,22 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         return super().retry()
 
     def cost_preview(self):
-        model=self.preferences.llm.model
-        price=reference_price(model)
-        warning="参考単価による未検証の概算です。実請求の上限を保証しません。"
-        if model=="gpt-4.1-mini":
-            warning+=" このモデルはDeprecated、2027-01-14停止予定です。"
-        if date.today()>date(2026,11,10):
-            warning+=" 料金・モデル情報の確認日が古いため再確認してください。"
+        settings = self.preferences.llm
+        model = settings.model
+        price = reference_price(model)
         if price is None:
-            return {"model":model,"known":False,"estimated_request_usd":None,
-                    "warning":"料金未登録のため概算できません。利用権限・現在単価を確認してください。"}
-        assumed=self.preferences.llm.max_input_bytes+2048
-        output=self.preferences.llm.max_output_tokens
-        estimated=price.cost(TokenUsage(assumed,output,assumed+output))
-        return {"model":model,"known":True,"input_usd_per_million":str(price.input_usd_per_million),
-                "output_usd_per_million":str(price.output_usd_per_million),
-                "estimated_request_usd":str(estimated),"warning":warning,
-                "input_tokens_assumed":assumed,"source":"2026-11-03 reference; input bytes treated as tokens plus overhead"}
+            return {"model": model, "known": False, "estimated_request_usd": None,
+                    "warning": "参考単価未登録。最新の単価と利用権限を確認してください。"}
+        warning = "標準単価による推計です。契約・処理tierなどで実請求は変わります。"
+        if model == "gpt-4.1-mini":
+            warning += " このモデルはDeprecated、2027-01-14停止予定です。"
+        if date.today() > price.checked_on + timedelta(days=7):
+            warning += " 単価の確認日から7日を過ぎています。最新の単価を確認してください。"
+        assumed = settings.max_input_bytes + 2048
+        output = settings.max_output_tokens
+        estimated = price.cost(TokenUsage(assumed, output, assumed + output))
+        return {"model": model, "known": True, "input_usd_per_million": str(price.input_usd_per_million),
+                "output_usd_per_million": str(price.output_usd_per_million),
+                "estimated_request_usd": str(estimated), "warning": warning,
+                "input_tokens_assumed": assumed, "checked_on": price.checked_on.isoformat(),
+                "source": "input bytes treated as tokens plus overhead"}

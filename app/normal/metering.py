@@ -224,6 +224,10 @@ class UsageLedger:
         return tuple(deepcopy(record) for record in sorted(
             self._records.values(), key=lambda record: (record["started_at_us"], record["generation"])))
 
+    @property
+    def unconfirmed_generations(self):
+        return frozenset(g for g in self._records if g in self._blocked or g not in self._raw)
+
     def _directory_safe(self):
         if self.directory.resolve() != self.directory or not self.directory.is_dir():
             raise ValueError("usage_storage_unavailable")
@@ -288,7 +292,10 @@ class UsageLedger:
         return record
 
     def _load(self):
-        for path in self.directory.glob("*.json"):
+        # glob may silently turn a denied directory listing into an empty ledger.
+        for path in self.directory.iterdir():
+            if not path.match("*.json"):
+                continue
             generation = path.stem
             if _GENERATION.fullmatch(generation) is None:
                 self._unreadable += 1
@@ -392,18 +399,29 @@ class UsageLedger:
         self._publish(generation, initial=False)
         return True
 
-    def summary(self):
-        records = tuple(self._records.values())
+    def summary(self, *, saved_only=False):
+        unconfirmed = self.unconfirmed_generations if saved_only else frozenset()
+        records = tuple(r for g, r in self._records.items() if g not in unconfirmed)
         with localcontext() as context:
             context.prec = 100
             known = sum((Decimal(r["estimated_usd"]) for r in records
                          if r["estimated_usd"] is not None), Decimal(0))
-        by_source = {}
+        by_source, usage_by_source = {}, {}
         for source in ("provider", "synthetic"):
+            source_records = [r for r in records if r["source"] == source]
+            reported = [r["usage"] for r in source_records if r["usage"] is not None]
             with localcontext() as context:
                 context.prec = 100
-                by_source[source] = sum((Decimal(r["estimated_usd"]) for r in records
-                    if r["source"] == source and r["estimated_usd"] is not None), Decimal(0))
+                by_source[source] = sum((Decimal(r["estimated_usd"]) for r in source_records
+                    if r["estimated_usd"] is not None), Decimal(0))
+            usage_by_source[source] = {
+                "reported_count": len(reported),
+                "input_tokens": sum(u["input_tokens"] for u in reported),
+                "output_tokens": sum(u["output_tokens"] for u in reported),
+                "estimated_count": sum(r["estimated_usd"] is not None for r in source_records),
+                "unreported_count": sum(r["usage"] is None and r["state"] != "pending" for r in source_records),
+                "unpriced_count": sum(r["usage"] is not None and r["estimated_usd"] is None for r in source_records),
+            }
         return {"known_estimated_usd": str(known),
                 "provider_known_estimated_usd": str(by_source["provider"]),
                 "synthetic_known_estimated_usd": str(by_source["synthetic"]),
@@ -412,4 +430,5 @@ class UsageLedger:
                 "reported_usage_count": sum(r["usage"] is not None for r in records),
                 "pending_count": sum(r["state"] == "pending" for r in records),
                 "total_request_count": len(records), "unreadable_receipt_count": self._unreadable,
-                "persistence_warning": bool(self._warnings), "cost_is_invoice": False}
+                "persistence_warning": bool(self._warnings), "cost_is_invoice": False,
+                "usage_by_source": usage_by_source}

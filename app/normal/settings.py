@@ -53,10 +53,14 @@ class AppSettings:
 
 
 def reference_price(model):
-    if model != "gpt-4.1-mini":
+    if model == "gpt-4.1-mini":
+        rates = ("0.40", "1.60", "0.10")
+    elif model in ("gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"):
+        rates = ("0.75", "4.50", "0.075")
+    else:
         return None
     from .metering import PriceReference
-    return PriceReference(model, Decimal("0.40"), Decimal("1.60"), Decimal("0.10"), date(2026,11,3))
+    return PriceReference(model, *map(Decimal, rates), date(2026, 11, 22))
 
 
 class Preferences:

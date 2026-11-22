@@ -227,6 +227,120 @@ def test_active_request_locks_model_and_character_changes_but_keeps_stop(qapp, g
     assert c.session_requests_used == 1
 
 
+def test_paid_preview_and_saved_usage_after_restart(qapp, gui):
+    from app.normal.controller import synthetic_backend
+
+    calls, requests = [], []
+
+    def backend(request, control):
+        requests.append(request)
+        if len(requests) == 2:
+            return SyntheticBackend("合成の使用量未報告返答")
+        return synthetic_backend(request, control)
+
+    c, window = gui(mode="openai", runtime=_session(calls, backend))
+    window.show()
+    assert not window.tabs.isVisible() and not window.api_button.isEnabled()
+    model = "gpt-5.4-mini-2026-03-17"
+    window.model_edit.setText(model)
+    window.input_bytes_spin.setValue(8192)
+    window.tokens_spin.setValue(512)
+    assert model not in window.applied_status.text()
+    assert window.apply_settings()
+    assert window.applied_status.isVisible() and window.api_scope.isVisible()
+    assert model in window.applied_status.text() and "USD 0.009984" in window.applied_status.text()
+    assert "単価確認日 2026-11-22" in window.applied_status.text()
+    assert all(label in window.api_scope.text() for label in ("入力", "キャラ設定", "同じ会話の成功履歴", "メモ", "過去会話"))
+    assert not calls and not requests and not c.api_enabled
+
+    # An older receipt with a missing price keeps its original meaning even if
+    # the model is now in the reference-price table.
+    from app.normal.metering import TokenUsage
+    old = "a" * 32
+    assert c.usage_ledger.begin(old, model)
+    assert c.usage_ledger.finish(old, TokenUsage(7, 3, 10), outcome="SUCCEEDED")
+    original_receipt = c.usage_ledger.directory / (old + ".json")
+    original_bytes = original_receipt.read_bytes()
+    _enable_from_gui(window)
+    for count in (1, 2):
+        window.editor.setPlainText(f"模擬送信 {count}")
+        window.send_button.click()
+        wait(qapp, lambda: c.idle_boundary() and not c._jobs and len(c.snapshot.turns) == count)
+    assert len(requests) == 2 and calls == ["open", "read", "close"] * 2
+    c.begin_close()
+    wait(qapp, lambda: c.state == "closed")
+
+    reopened, view = gui(mode="openai", runtime=_session(calls), target=NormalTarget.prepare(c.storage.target.root))
+    assert not reopened.api_enabled and not view.api_consent.isChecked()
+    assert calls == ["open", "read", "close"] * 2 and len(requests) == 2
+    assert original_receipt.read_bytes() == original_bytes
+    assert "残り 20 回" in view.applied_status.text()
+    summary = view.usage_status.text()
+    assert "保存済みのOpenAI報告：入力 127 ／ 出力 27 tokens" in summary
+    assert "標準単価の既知分小計：USD 0.000198" in summary
+    assert "使用量未照合：1件" in summary and "単価未登録：1件" in summary
+    rows = view.usage_records.toPlainText()
+    assert "入力 7 / 出力 3 / 合計 10 tokens / 単価未登録" in rows
+    assert "使用量未照合" in rows and "推計 USD 0.000198" in rows
+
+
+def test_usage_publication_failure_is_not_in_saved_totals(qapp, gui, monkeypatch):
+    c, window = gui(mode="http-offline")
+    usage = c.usage_ledger.directory
+    real_replace = os.replace
+
+    def replace_except_usage(source, destination):
+        if os.path.dirname(os.fspath(destination)) == str(usage):
+            raise OSError("simulated usage write failure")
+        return real_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace_except_usage)
+        window.editor.setPlainText("使用量だけ保存できない模擬要求")
+        window.send_button.click()
+        wait(qapp, lambda: c.idle_boundary() and not c._jobs and bool(c.snapshot.turns))
+    assert c.snapshot.turns[0].status == "SUCCEEDED"
+    assert "読取・記録不明：1件" in window.usage_status.text()
+    assert "記録未確認" in window.usage_records.toPlainText()
+    assert "入力 120" not in window.usage_status.text() + window.usage_records.toPlainText()
+    c.begin_close()
+    wait(qapp, lambda: c.state == "closed")
+
+    _, view = gui(mode="http-offline", target=NormalTarget.prepare(c.storage.target.root))
+    assert "使用量未照合：1件" in view.usage_status.text()
+    assert "前回の記録が未完了" in view.usage_records.toPlainText()
+    assert "入力 120" not in view.usage_records.toPlainText()
+
+
+def test_usage_listing_failure_on_restart_is_not_empty_history(qapp, gui, monkeypatch):
+    from app.normal.metering import TokenUsage
+
+    c, _ = gui()
+    generation = "a" * 32
+    assert c.usage_ledger.begin(generation, "gpt-4.1-mini")
+    assert c.usage_ledger.finish(generation, TokenUsage(19, 1, 20), outcome="SUCCEEDED")
+    usage = c.usage_ledger.directory
+    receipt = usage / (generation + ".json")
+    original = receipt.read_bytes()
+    c.begin_close()
+    wait(qapp, lambda: c.state == "closed")
+
+    def deny_usage_listing(listing):
+        def read(path="."):
+            if not isinstance(path, int) and os.fspath(path) == str(usage):
+                raise PermissionError("simulated usage directory denial")
+            return listing(path)
+        return read
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", deny_usage_listing(os.listdir))
+        patch.setattr(os, "scandir", deny_usage_listing(os.scandir))
+        _, view = gui(target=NormalTarget.prepare(c.storage.target.root))
+        assert "読取・記録不明：件数不明" in view.usage_status.text()
+        assert "過去の利用がないとは確認できません" in view.usage_records.toPlainText()
+    assert receipt.read_bytes() == original
+
+
 def test_profile_edit_changes_only_edited_fields_and_updates_visible_character_name(qapp, gui):
     c, _ = gui()
     selected = next(item for item in c.snapshot.conversations if item.id == c.snapshot.selected)
