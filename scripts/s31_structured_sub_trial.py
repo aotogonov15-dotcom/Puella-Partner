@@ -430,9 +430,12 @@ class Trial:
                 and self.window.editor.toPlainText() == step["input"] and db_rows(self.target) == self.rows,
                 "arm_preflight")
         now = self.clock()
-        require(now + self.limits["arm_to_send_seconds"] + self.settings.llm.total_timeout_seconds
-                < self.started + self.limits["close_start_seconds"], "session_deadline")
+        require(self._can_arm_at(now), "session_deadline")
         self.armed = (now, len(self.generated))
+
+    def _can_arm_at(self, now):
+        return (now + self.limits["arm_to_send_seconds"] + self.settings.llm.total_timeout_seconds
+                < self.started + self.limits["close_start_seconds"])
 
     def _admit(self, request):
         require(not self.failed and self.armed is not None and self.pending is None, "unarmed")

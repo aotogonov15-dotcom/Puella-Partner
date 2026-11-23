@@ -329,6 +329,19 @@ class _PaidVoiceWindow(NormalWindow):
 
 class _PaidVoiceController(NormalController):
     owner_failure_observed = False
+    operator = None
+    _prepared_send_started = False
+
+    def enable_api(self):
+        self._owner()
+        return self.operator is not None and self.operator._can_use_preparation() and super().enable_api()
+
+    def send(self, text):
+        self._owner()
+        if self.operator is None or not self.operator._can_use_preparation() or not self.can_send:
+            return False
+        self._prepared_send_started = True
+        return super().send(text)
 
     def _announce(self, state, message):
         self.owner_failure_observed |= state in _OWNER_FAILURE_STATES
@@ -421,6 +434,7 @@ class _PaidVoiceOperator:
                                     player_factory=lambda **_: self.sink, player=self.sink)
         self.trial.instrument(stack)
         self.window.operator = self
+        c.operator = self
         menu = self.window.menuBar().addMenu("S46 試用")
         self.advance = menu.addAction("次の固定入力を準備", lambda: self._check_action(self._select_step))
         self.accept = menu.addAction("内容を確認したので本人発話を再生", lambda: self._check_action(self._release))
@@ -445,6 +459,36 @@ class _PaidVoiceOperator:
         self.advance.setEnabled(False)
         self.selecting = True
 
+    def _can_use_preparation(self):
+        trial = self.trial
+        # A click can arrive after the cutoff and before the next timer poll.
+        return (trial.armed is not None and not trial.failed and not self.session.failure
+                and not self.controller.closing and self.session.approval_current() and _before_closing(self.session)
+                and not self._expire_preparation() and not self.controller._prepared_send_started)
+
+    def _expire_preparation(self):
+        trial, c = self.trial, self.controller
+        if trial.armed is None or trial.clock() < trial.armed[0] + trial.limits["arm_to_send_seconds"]:
+            return False
+        # A failed memory lookup can already be back at idle after a send click.
+        if (c._prepared_send_started or not c._memory_database_available or not c.idle_boundary()
+                or c._jobs or trial.pending is not None
+                or not (trial.attempted == len(trial.results) == trial.key_reads
+                        == trial.dispatch_count == c.session_requests_used)):
+            self._abort("s46_arm_expired")
+            return True
+        trial.armed = None
+        c.disable_api()
+        if c.api_access_state != "closed" or c.runtime.enabled:
+            self._abort("s46_access_return_unknown")
+            return True
+        self.advance.setText("同じ固定入力を準備し直す")
+        next_action = ("「S46 試用」から同じ入力を準備し直してください。"
+                       if trial._can_arm_at(trial.clock()) else "残り時間が足りないため、試用を終了してください。")
+        seconds = trial.limits["arm_to_send_seconds"]
+        self.window.statusBar().showMessage(f"送信準備の{seconds}秒が過ぎました。この入力は未送信です。" + next_action)
+        return True
+
     def _release(self):
         s31.require(self._review_ready(), "s46_review_unknown")
         self.accept.setEnabled(False)
@@ -466,14 +510,23 @@ class _PaidVoiceOperator:
 
     def _observe(self):
         trial, c = self.trial, self.controller
-        if trial.armed is not None and trial.clock() >= trial.armed[0] + trial.limits["arm_to_send_seconds"]:
-            self._abort("s46_arm_expired")
+        if self._expire_preparation() and c.closing:
             return
         if self.selecting and c.idle_boundary():
             self.selecting = False
             self.window.editor.setPlainText(trial.step["input"])
-            trial.arm()
-            self.window.statusBar().showMessage("送信範囲と費用を確認し、同意・接続有効化の後に送信してください。")
+            try:
+                trial.arm()
+            except s31.TrialError as error:
+                if str(error) != "session_deadline":
+                    raise
+                self.window.statusBar().showMessage("残り時間が足りないため、試用を終了してください。")
+            else:
+                c._prepared_send_started = False
+                self.advance.setText("次の固定入力を準備")
+                seconds = trial.limits["arm_to_send_seconds"]
+                self.window.statusBar().showMessage(
+                    f"入力準備から{seconds}秒以内に、送信範囲と費用を確認して同意し、接続を有効にした後で送信してください。")
             self.window.render()
         if trial.pending is not None and c.idle_boundary() and not c._jobs:
             if c.api_enabled:
@@ -495,7 +548,8 @@ class _PaidVoiceOperator:
                     else "3件の保存と再生を確認しました。「S46 試用」から終了してください。")
         self.advance.setEnabled(c.api_access_state == "closed" and not self.selecting
                                 and trial.armed is None and trial.pending is None and c.audio_ready
-                                and c.idle_boundary() and not c.audio.busy and len(trial.results) < len(trial.steps))
+                                and c.idle_boundary() and not c.audio.busy and len(trial.results) < len(trial.steps)
+                                and trial._can_arm_at(trial.clock()))
         self.accept.setEnabled(self._review_ready())
         self.reject.setEnabled(self.accept.isEnabled())
         self.unknown.setEnabled(self.accept.isEnabled())

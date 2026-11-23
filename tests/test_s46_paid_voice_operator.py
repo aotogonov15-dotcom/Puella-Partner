@@ -1,6 +1,8 @@
 """Exercise the bounded S46 composition with its real owners and fake leaves."""
 
+from concurrent.futures import Future
 import os
+from time import monotonic
 
 import pytest
 from PySide6.QtCore import QTimer
@@ -18,6 +20,8 @@ from test_s8_audio import Player
 @pytest.mark.skipif(os.name != "nt", reason="Windows registered WAV custody")
 @pytest.mark.parametrize("fault", [
     None, "unconfirmed_tier", "human_reject", "cancelled_playback", "http_close", "missing_dispatch_receipt",
+    "arm_expired_closed", "arm_expired_enable_click", "arm_expired_send_click", "arm_expired_memory",
+    "arm_expired_memory_failed", "arm_expired_too_late_to_prepare",
 ])
 def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io, no_physical_player, fault):
     plan, _ = runner.s31.load_plan(runner.s31.PRODUCT_SEQUENCE_PLAN)
@@ -56,12 +60,76 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
         runtime._backend_factory = with_close_fault
     player = Player()
     player.auto_release = False
-    session = PaidVoiceSession(paid_plan)
+    clock_shift = 0
+    session = PaidVoiceSession(paid_plan, clock=lambda: monotonic() + clock_shift)
     session.initialize()
     operator = runner._PaidVoiceOperator(session, runtime, lambda _: player, lambda: ("01", ["01"]))
     seen, errors, holding = [], [], []
+    recovered_cases = {"arm_expired_closed", "arm_expired_enable_click", "arm_expired_send_click"}
+    memory_cases = {"arm_expired_memory", "arm_expired_memory_failed"}
+    expiry_cases = recovered_cases | memory_cases | {"arm_expired_too_late_to_prepare"}
+    expiry_triggered = expiry_checked = False
+
+    def expire_armed_sub(window, trial, c):
+        nonlocal clock_shift
+        assert c.selected_conversation.role == "SUB" and not c.snapshot.turns
+        assert trial.attempted == trial.key_reads == trial.dispatch_count == len(backends) == len(reads) == 1
+        window.api_consent.setChecked(True)
+        if fault == "arm_expired_send_click" or fault in memory_cases:
+            window.api_button.click()
+            assert c.api_enabled and window.send_button.isEnabled()
+        if fault == "arm_expired_memory_failed":
+            submit = c.storage.submit
+
+            def fail_memory(operation, *args):
+                if operation != "memory_context":
+                    return submit(operation, *args)
+                unavailable = Future()
+                unavailable.set_exception(OSError("synthetic memory failure"))
+                return unavailable
+
+            monkeypatch.setattr(c.storage, "submit", fail_memory)
+        if fault in memory_cases:
+            window.send_button.click()
+            assert c.memory_preparing and c.active is None
+        if fault == "arm_expired_memory_failed":
+            c._poll_memory()
+            assert c.idle_boundary() and not c._memory_database_available
+        clock_shift += trial.limits["arm_to_send_seconds"]
+        if fault == "arm_expired_too_late_to_prepare":
+            clock_shift += (trial.started + trial.limits["close_start_seconds"]
+                            - trial.settings.llm.total_timeout_seconds
+                            - trial.limits["arm_to_send_seconds"] - trial.clock())
+        elif fault == "arm_expired_enable_click":
+            window.api_button.click()
+        elif fault == "arm_expired_send_click":
+            window.send_button.click()
+        # Re-run the poll on the GUI owner immediately so the memory-preparing
+        # case still has a pending local operation even if SQLite already read it.
+        operator.poll()
+        if fault in memory_cases:
+            assert c.closing and session.failure == "s46_arm_expired"
+            return
+        assert not c.closing and trial.armed is None and c.api_access_state == "closed"
+        assert not c.runtime.enabled and not window.api_consent.isChecked()
+        assert not window.send_button.isEnabled() and not window.api_button.isEnabled()
+        assert c.selected_conversation.role == "SUB" and window.editor.toPlainText() == trial.step["input"]
+        assert not c.send(trial.step["input"]) and not c.enable_api()
+        assert trial.attempted == len(reads) == len(backends) == 1
+        assert len(trial.rows) == 1 and runner.s31.db_rows(trial.target) == trial.rows
+        assert not any(operator.evidence.glob("2-*"))
+        assert session.counts["generate"] == session.counts["playback"] == len(holding) == 2
+        assert "過ぎました" in window.statusBar().currentMessage()
+        if fault == "arm_expired_too_late_to_prepare":
+            assert not operator.advance.isEnabled()
+            assert "残り時間が足りない" in window.statusBar().currentMessage()
+            operator.stop.trigger()
+        else:
+            assert operator.advance.isEnabled()
+            assert operator.advance.text() == "同じ固定入力を準備し直す"
 
     def drive():
+        nonlocal expiry_triggered, expiry_checked
         if operator.window is None:
             return
         if operator.controller.closing:
@@ -95,6 +163,11 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
                 else:
                     operator.accept.trigger()
             elif trial.armed is not None:
+                if fault in expiry_cases and trial.attempted == 1 and not expiry_triggered:
+                    expiry_triggered = True
+                    expire_armed_sub(window, trial, c)
+                    expiry_checked = True
+                    return
                 if not c.api_enabled:
                     window.api_consent.setChecked(True)
                     window.api_button.click()
@@ -130,7 +203,9 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
     assert result == read(operator.evidence, "result.json")
     assert result["owner_return"] and operator.controller.storage.physically_closed
     assert operator.controller.audio.physically_closed and not list(operator.fixture[1].root.glob("audio/**/*.wav"))
-    if fault is None:
+    if fault in expiry_cases:
+        assert expiry_checked
+    if fault is None or fault in recovered_cases:
         assert result["outcome"] == "PASS", result
         assert result["verified_clips"] == 6 and len(reads) == len(backends) == 3
         assert seen == ["MAIN", "SUB", "MAIN"]
@@ -141,6 +216,11 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
     elif fault == "missing_dispatch_receipt":
         assert result["outcome"] == "UNKNOWN" and result["stop_code"] == "s46_final_evidence_unknown"
         assert len(reads) == len(backends) == 3
+    elif fault in expiry_cases:
+        assert result["outcome"] == "UNKNOWN" and result["stages"] == ["PASS", "NOT_RUN", "NOT_RUN"]
+        assert len(reads) == len(backends) == 1 and len(player.started) == 2
+        if fault in memory_cases:
+            assert result["stop_code"] == "s46_arm_expired"
     else:
         assert result["outcome"] != "PASS" and len(reads) == len(backends) == 1, result
         assert result["stages"][-2:] == ["NOT_RUN", "NOT_RUN"]
