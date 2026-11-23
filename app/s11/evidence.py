@@ -8,7 +8,7 @@ import re
 from app.normal.irodori_launch import canonical
 from app.normal.tts_worker import TtsWorkerError
 
-from .gate import MAX_PLAN, TrialPlan, decode, is_tail_plan, read_bounded, refused, safe_path
+from .gate import MAX_PLAN, REFERENCE_GUI_PROOF_SCHEMA, TrialPlan, decode, is_tail_plan, read_bounded, refused, safe_path
 
 
 PLAYBACK_COMPLETION = (("started", ""), ("terminal", "completed"), ("released", ""))
@@ -94,16 +94,23 @@ def publish_record(path, value):
 def verify_pass_evidence(plan, operator_result):
     """Return a committed result and its closure, or refuse incomplete evidence."""
     from .gui_gate import GuiPlaybackPlan
-
     code = "s11_final_evidence_unconfirmed"
-    if type(plan) not in (TrialPlan, GuiPlaybackPlan) and not is_tail_plan(plan):
+    reference = getattr(plan, "proof_schema", None) == REFERENCE_GUI_PROOF_SCHEMA
+    if reference:
+        from .reference_gate import ReferenceGuiPlan
+        if type(plan) is not ReferenceGuiPlan:
+            refused(code)
+    elif type(plan) not in (TrialPlan, GuiPlaybackPlan) and not is_tail_plan(plan):
         refused(code)
-    gui = type(plan) is GuiPlaybackPlan
-    prefix = "puella-s27-gui" if gui else "puella-s11"
+    gui = reference or type(plan) is GuiPlaybackPlan
+    prefix = "puella-s27-gui" if type(plan) is GuiPlaybackPlan else "puella-s11"
     evidence = Path(plan.root) / "evidence"
     counts = dict(start=1, worker=1, preload=1, claim_character=1, generate=1, shutdown=1)
     if gui:
         counts["playback"] = 1
+    if reference:
+        prefix = "puella-s38-reference-gui"
+        counts["prepare_voice"] = 1
 
     try:
         if any(evidence.glob("*.pending")):
@@ -148,6 +155,14 @@ def verify_pass_evidence(plan, operator_result):
             expected_closure.update(playback)
         for record, expected in ((result, expected_result), (closure, expected_closure)):
             if canonical({key: record[key] for key in expected}) != canonical(expected):
+                refused(code)
+
+        if reference:
+            records = [decode(read_bounded(evidence / f"reference-{kind}.json"))
+                       for kind in ("prepare_voice", "generate")]
+            revision = records[0]["reference_revision"]
+            bound = dict(plan=plan.fingerprint, reference_sha256=plan.reference_file.sha256, reference_revision=revision)
+            if records != [bound, bound] or type(revision) is not str or re.fullmatch("[0-9a-f]{64}", revision) is None:
                 refused(code)
 
         receipts = result["wav_metadata"]

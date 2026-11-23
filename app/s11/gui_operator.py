@@ -274,7 +274,8 @@ class _GuiController(SyntheticController):
         self.prepare_count = 1
         self._binding_irodori = True
         try:
-            voice = VoiceSnapshot(self.plan.settings, reference=None, revision=self.plan.fingerprint)
+            voice = VoiceSnapshot(self.plan.settings, reference=getattr(self.plan, "reference", None),
+                                  revision=self.plan.fingerprint)
             if not self.configure_irodori(self.plan.launch, {self.plan.character_id: voice},
                                           peer_factory=self.peer_factory):
                 self.session.fail("s11_configuration_failed")
@@ -355,18 +356,19 @@ class _GuiWindow(NormalWindow):
             self.editor.setPlainText(c.plan.user)
         self.main_button.setEnabled(c._admitted() and c.main_count == 0 and c.can_manage_conversations)
         self.send_button.setEnabled(c.can_send and c.send_count == 0)
+        series = "S38 参照音源" if getattr(c.plan, "reference", None) is not None else "S27"
         self.audio_toggle_button.setEnabled(not c.closing and (c.audio.enabled or
             (c._admitted() and not c.prepare_count and c.main_count == 1 and c.idle_boundary())))
         self.audio_toggle_button.setText("音声を無効化" if c.audio.enabled else "限定音声を準備（1回）")
-        self.audio_toggle_button.setAccessibleName("S27限定音声の準備・無効化")
+        self.audio_toggle_button.setAccessibleName(series + "限定音声の準備・無効化")
         self.audio_toggle_button.setToolTip("固定短文1件のみ。Fake限定起動は無音で、実TTSは別の明示承認が必要です。")
-        self.audio_source_box.setItemText(2, "S27限定接続（この試験のみ）")
-        self.audio_source_box.setAccessibleName("S27限定音声の接続方式（固定）")
+        self.audio_source_box.setItemText(2, series + "限定接続（この試験のみ）")
+        self.audio_source_box.setAccessibleName(series + "限定音声の接続方式（固定）")
         self.audio_status.setText(self.audio_status.text().replace("Fake音声（確認音）",
-            "S27限定音声" if c.session.live else "無音Fake").replace(
+            series + "限定音声" if c.session.live else "無音Fake").replace(
                 "。有効化すると確認音が鳴ります。", "。準備中の確認音はありません。"))
         mode = "当日承認済み限定実再生" if c.session.live else "無音Fake / 実TTS・実再生は未承認"
-        self.setWindowTitle("Puella Partner — S27 " + mode)
+        self.setWindowTitle("Puella Partner — " + series + " " + mode)
         self._conversation_header.setText("固定合成キャラクター・MAIN1・送信1 • " + mode)
         self.connection_status.setText("ローカル固定応答のみ。外部APIはCLOSED。" + mode)
         self.connection_status.setText(self.connection_status.text() +
@@ -392,6 +394,12 @@ class _GuiOperator(_Operator):
 
     def __init__(self, session, peer_factory, player_factory, device_reader):
         super().__init__(session, peer_factory)
+        self.expected_counts = dict(start=1, worker=1, preload=1, claim_character=1, generate=1,
+                                    playback=1, shutdown=1)
+        if getattr(self.plan, "reference", None) is not None:
+            self.result_schema = "puella-s38-reference-gui-result-v1"
+            self.closure_schema = "puella-s38-reference-gui-closure-v1"
+            self.expected_counts["prepare_voice"] = 1
         self.binding = _DeviceBinding(session, device_reader)
         self.sink = _BoundPlayer(session, player_factory(self.binding), self.binding)
         self.window = None
@@ -419,8 +427,7 @@ class _GuiOperator(_Operator):
         c = self.controller
         return (self.saved_before_close and len(self.sink.receipts) == 1
             and c.generation_count == c.send_count == c.main_count == c.prepare_count == 1
-            and self.session.counts == dict(start=1, worker=1, preload=1,
-                claim_character=1, generate=1, playback=1, shutdown=1)
+            and self.session.counts == self.expected_counts
             and c.storage.physically_closed and c.audio.physically_closed
             and self.sink.physically_closed)
 
@@ -509,6 +516,15 @@ def run_approved_gui_trial(plan, approval):
     from .gui_gate import approved_gui_run
     from .transport import trial_peer_factory
     with approved_gui_run(plan, approval) as session:
+        return _run_gui(session, lambda spec: trial_peer_factory(session, spec),
+            lambda binding: _physical_player(session, binding), _qt_device_snapshot)
+
+
+def run_approved_reference_gui_trial(plan, approval):
+    """Named operator entry only, after separate approval of the exact reference and trial."""
+    from .reference_gate import approved_reference_run
+    from .transport import trial_peer_factory
+    with approved_reference_run(plan, approval) as session:
         return _run_gui(session, lambda spec: trial_peer_factory(session, spec),
             lambda binding: _physical_player(session, binding), _qt_device_snapshot)
 

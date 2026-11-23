@@ -63,10 +63,14 @@ class RestrictedPeer:
     def request(self, frame, cancel_event=None):
         try:
             self.session.phase(frame)
-            reply = self.inner.request(frame, _Cancellation(self.session, cancel_event))
+            wire = getattr(self.session, "wire_frame", None)
+            reply = self.inner.request(frame if wire is None else wire(frame), _Cancellation(self.session, cancel_event))
             self.session.check()
             if reply.get("ok") is not True:
                 refused("s11_worker_failed")
+            observe = getattr(self.session, "observe_reply", None)
+            if observe is not None:
+                observe(frame, reply)
             return reply
         except BaseException:
             self.session.fail("s11_request_failed")

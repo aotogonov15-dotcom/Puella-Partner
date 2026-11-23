@@ -26,6 +26,7 @@ from app.normal.tts_worker import TtsWorkerError
 MAX_PLAN = 65536
 S28_PROOF_SCHEMA = "puella-s28-audio-session-proof-v1"
 QUALITY_TAIL_PROOF_SCHEMA = "puella-audio-tail-quality-proof-v1"
+REFERENCE_GUI_PROOF_SCHEMA = "puella-s38-reference-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -335,6 +336,8 @@ def validate_approval(plan, approval, *, state_reader=repository_state, today=No
 
 
 class TrialSession:
+    _worker_phases = ("preload", "claim_character", "generate", "shutdown")
+
     def __init__(self, plan, *, live=False, clock=monotonic):
         self.plan, self.live, self.clock = plan, live, clock
         self.deadline = clock() + 600
@@ -359,17 +362,22 @@ class TrialSession:
 
     def initialize(self, approval=None):
         root = safe_path(self.plan.root)
+        with self._create_root(root):
+            (root / "evidence").mkdir()
+            # Durable nonrefundable start consumption precedes layout, DB, primitives.
+            write_once(root / "evidence" / "start.json",
+                dict(plan=self.plan.fingerprint, live=self.live, deadline=self.deadline))
+            self.counts["start"] = 1
+            if self.live:
+                from uuid import uuid4
+                self.proof = dict(schema=getattr(self.plan, "proof_schema", "puella-s11-proof-v1"), plan=self.plan.record(),
+                    approval=approval.record(), deadline=self.deadline, nonce=uuid4().hex)
+                write_once(root / "evidence" / "authority.json", self.proof)
+
+    @contextmanager
+    def _create_root(self, root):
         root.mkdir(exist_ok=False)
-        (root / "evidence").mkdir()
-        # Durable nonrefundable start consumption precedes layout, DB, primitives.
-        write_once(root / "evidence" / "start.json",
-            dict(plan=self.plan.fingerprint, live=self.live, deadline=self.deadline))
-        self.counts["start"] = 1
-        if self.live:
-            from uuid import uuid4
-            self.proof = dict(schema=getattr(self.plan, "proof_schema", "puella-s11-proof-v1"), plan=self.plan.record(),
-                approval=approval.record(), deadline=self.deadline, nonce=uuid4().hex)
-            write_once(root / "evidence" / "authority.json", self.proof)
+        yield
 
     def create_layout(self):
         self.check()
@@ -384,14 +392,13 @@ class TrialSession:
         with self._lock:
             try:
                 self.check(cleanup=kind == "shutdown")
-                if kind not in ("preload", "claim_character", "generate", "shutdown"):
+                if kind not in self._worker_phases or side not in ("parent", "child"):
                     refused("s11_request_refused")
                 if self.counts[kind]:
                     refused("s11_trial_consumed")
-                if (kind == "claim_character" and not self.counts["preload"]
-                        or kind == "generate" and not self.counts["claim_character"]):
+                if not self._phase_ready(kind):
                     refused("s11_sequence_refused")
-                self._validate_frame(frame)
+                self._validate_frame(frame, side=side)
                 # Spend before I/O. Failures never restore this count or marker.
                 self.counts[kind] = 1
                 write_once(Path(self.plan.root) / "evidence" / (side + "-" + kind + ".json"),
@@ -404,7 +411,11 @@ class TrialSession:
                 self.failure = self.failure or "s11_request_refused"
                 raise
 
-    def _validate_frame(self, f):
+    def _phase_ready(self, kind):
+        return not (kind == "claim_character" and not self.counts["preload"]
+                    or kind == "generate" and not self.counts["claim_character"])
+
+    def _validate_frame(self, f, *, side="parent"):
         kind = f["type"]
         if type(f.get("id")) is not str or not f["id"]:
             refused("s11_request_refused")
@@ -471,7 +482,10 @@ def require_live(session):
         from .session_gate import AudioSession
 
         if type(session) is not AudioSession:
-            refused()
+            from .reference_gate import ReferenceSession
+
+            if type(session) is not ReferenceSession:
+                refused()
     with _lock:
         if session is not _active or not session.live:
             refused()

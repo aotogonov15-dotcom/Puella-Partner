@@ -105,9 +105,14 @@ class ApprovedGuiPlayback(gate.ApprovedTrial):
 
 
 def validate_gui_approval(plan, approval, *, state_reader=gate.repository_state, today=None):
+    if type(plan) is not GuiPlaybackPlan or type(approval) is not ApprovedGuiPlayback:
+        gate.refused("s27_gui_not_authorized")
+    return _validate_gui_fields(plan, approval, state_reader=state_reader, today=today)
+
+
+def _validate_gui_fields(plan, approval, *, state_reader=gate.repository_state, today=None):
     current = date.today() if today is None else today
-    if (type(plan) is not GuiPlaybackPlan or type(approval) is not ApprovedGuiPlayback
-            or type(current) is not date or type(approval.approved_on) is not date
+    if (type(current) is not date or type(approval.approved_on) is not date
             or approval.approved_on != current
             or type(approval.execution_sha) is not str
             or re.fullmatch("[0-9a-f]{40}", approval.execution_sha) is None
@@ -135,11 +140,17 @@ def approved_gui_run(plan, approval):
     existing single-use active session, Native creator and child handoff.
     """
     validate_gui_approval(plan, approval)
+    with _gui_session(plan, approval, gate.TrialSession) as session:
+        yield session
+
+
+@contextmanager
+def _gui_session(plan, approval, session_type):
     with gate._lock:
         if gate._spent or gate._active is not None:
             gate.refused("s11_trial_consumed")
         gate._spent = True
-        session = gate.TrialSession(plan, live=True)
+        session = session_type(plan, live=True)
         gate._active = session
     try:
         session.initialize(approval)

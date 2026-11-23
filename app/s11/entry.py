@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, QUALITY_TAIL_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+from app.s11.gate import (MAX_PLAN, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
                    TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -38,8 +38,12 @@ def child_session(stream, *, clock=monotonic, today=None):
     tail = proof["schema"] == TailDiagnosticPlan.proof_schema
     quality = proof["schema"] == QUALITY_TAIL_PROOF_SCHEMA
     multi = proof["schema"] == S28_PROOF_SCHEMA
+    reference = proof["schema"] == REFERENCE_GUI_PROOF_SCHEMA
     gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
-    if multi:
+    if reference:
+        from app.s11.reference_gate import ApprovedReferenceGui, ReferenceGuiPlan, ReferenceSession, check_reference_fields
+        plan_type, approval_type, session_type = ReferenceGuiPlan, ApprovedReferenceGui, ReferenceSession
+    elif multi:
         from app.s11.session_gate import (ApprovedAudioSession, AudioSession,
                                           AudioSessionPlan, check_approval_fields)
         plan_type, approval_type, session_type = AudioSessionPlan, ApprovedAudioSession, AudioSession
@@ -69,6 +73,8 @@ def child_session(stream, *, clock=monotonic, today=None):
         refused()
     if quality:
         check_generation_scope(plan, approval)
+    if reference:
+        check_reference_fields(plan, approval)
     if multi:
         check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed

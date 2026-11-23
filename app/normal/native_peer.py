@@ -688,6 +688,12 @@ class ModelledBackend:
                 if no_ref:
                     if any(k in request for k in ("reference", "prepared_voice_id", "reference_revision")):
                         raise ValueError()
+                elif "reference" not in request:
+                    handle = request.get("prepared_voice_id")
+                    revision = next((rev for rev, candidate in self._handles.items() if handle == candidate), None)
+                    if revision is None or "reference_revision" in request:
+                        raise ValueError()
+                    hit = True
                 else:
                     revision = self._revision(request["reference"], values)
                     if request.get("reference_revision") != revision:
