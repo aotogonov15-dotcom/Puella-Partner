@@ -2,7 +2,9 @@
 
 from dataclasses import replace
 import os
+from pathlib import Path
 import pytest
+from PySide6.QtWidgets import QInputDialog
 
 from app.llm.http_offline import SyntheticBackend
 from app.normal.irodori_launch import synthetic_launch_spec
@@ -12,7 +14,7 @@ from app.normal.tts_worker import TtsWorkerError
 from test_normal_window import no_live_io
 from test_s1_gui import wait
 from test_s10_integration import connected, send
-from test_s31_dialogue_gui import rows
+from test_s31_dialogue_gui import rows, select_reply_format
 from test_s31_structured_reply_probe import envelope
 from test_s40_reference_audio import make_wav
 
@@ -122,6 +124,182 @@ def test_gui_uses_selected_registrations_and_preserves_them_after_switch_and_shu
     assert reopened.audio_backend == "fake" and not reopened.audio.enabled and not reopened.api_enabled
     assert len(connected.peers) == 2
     assert "登録済み" in reopened_window.reference_status.text()
+
+
+def test_main_sub_main_registered_voice_separates_audio_release_from_saved_history(
+        qapp, connected, tmp_path, monkeypatch):
+    initial, branch, resumed, closing = "MAINの最初", "SUBだけの入力", "MAINの続き", "MAINの最後"
+    segments = {
+        initial: (("speech", "おかえりなさい。"), ("narration", "帳簿を開く。"),
+                  ("quote", "受付は右です。"), ("speech", "続きを始めましょう。")),
+        branch: (("narration", "別の紙を取る。"), ("speech", "こちらはサブの話です。"),
+                 ("speech", "これもサブだけです。")),
+        resumed: (("quote", "ここは資料室です。"), ("speech", "メインの話に戻ります。")),
+        closing: (("narration", "手を振る。"), ("speech", "またお話ししましょう。")),
+    }
+    full = {
+        initial: "「おかえりなさい。」帳簿を開く。『受付は右です。』「続きを始めましょう。」",
+        branch: "別の紙を取る。「こちらはサブの話です。」「これもサブだけです。」",
+        resumed: "『ここは資料室です。』「メインの話に戻ります。」",
+        closing: "手を振る。「またお話ししましょう。」",
+    }
+    requests, exchanges, events = [], [], []
+
+    def response(request, _control):
+        requests.append((request.user, request.history))
+        return SyntheticBackend(envelope(*segments[request.user]))
+
+    def peer_factory(spec):
+        peer = connected.peer_factory(spec)
+        request = peer.request
+
+        def record(frame, cancel_event=None):
+            reply = request(frame, cancel_event)
+            exchanges.append((frame, reply))
+            return reply
+
+        peer.request = record
+        return peer
+
+    def composition(target):
+        return ManagedVoiceConnection(synthetic_launch_spec(output_root=target.root / "audio"), peer_factory)
+
+    def generations():
+        return [(frame, reply) for frame, reply in exchanges if frame["type"] == "generate"]
+
+    controller, window, player = connected(
+        mode="http-offline", backend_factory=response, managed_voice_factory=composition)
+    select_reply_format(window, True)
+    main = controller.selected_conversation
+    root = controller.storage.target.root
+    register(qapp, controller, make_wav(tmp_path / "source.wav"))
+    poll = player.poll
+
+    def record_events():
+        batch = poll()
+        events.extend(batch)
+        return batch
+
+    def queued_for_playback(path):
+        # The Native reply precedes WAV inspection and admission to this queue.
+        operation = controller.audio._current
+        return operation is not None and [clip.path for clip in operation.clips] == [path]
+
+    monkeypatch.setattr(player, "poll", record_events)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("合成SUB", True))
+    choose_managed(window)
+    window.audio_toggle_button.click()
+    wait(qapp, lambda: controller.audio_ready)
+    assert not controller.api_enabled and len(connected.peers) == 1
+    peer = connected.peers[0]
+
+    assert send(qapp, controller, window, initial) == full[initial]
+    for count in (1, 2):
+        wait(qapp, lambda: len(player.started) == count and player.active is not None)
+        player.finish()
+    wait(qapp, lambda: not controller.audio.busy)
+    assert full[initial] in window.history.toPlainText()
+
+    assert window.sub_button.isEnabled()
+    window.sub_button.click()
+    wait(qapp, controller.idle_boundary)
+    sub = controller.selected_conversation
+    assert sub.role == "SUB" and sub.character_id == main.character_id and sub.id != main.id
+    assert not controller.snapshot.turns
+    assert send(qapp, controller, window, branch) == full[branch]
+    wait(qapp, lambda: player.active is not None and len(generations()) == 4)
+    sub_id, sub_wav = player.active, player.paths[-1]
+    queued_sub_wav = Path(generations()[-1][0]["output_path"])
+    wait(qapp, lambda: queued_for_playback(queued_sub_wav))
+    assert sub_wav.is_file() and queued_sub_wav.is_file() and sub_wav != queued_sub_wav
+    player.auto_release = False
+
+    assert window.main_button.isEnabled()
+    window.main_button.click()
+    wait(qapp, lambda: controller.idle_boundary() and controller.snapshot.selected == main.id)
+    wait(qapp, lambda: ("terminal", sub_id, "cancelled") in events and not queued_sub_wav.exists())
+    assert ("released", sub_id, "") not in events and sub_wav.is_file()
+    assert full[initial] in window.history.toPlainText() and full[branch] not in window.history.toPlainText()
+    assert send(qapp, controller, window, resumed) == full[resumed]
+    wait(qapp, lambda: len(generations()) == 5)
+    resumed_wav = Path(generations()[-1][0]["output_path"])
+    wait(qapp, lambda: queued_for_playback(resumed_wav))
+    assert len(player.started) == 3 and player.active == sub_id
+    player.release()
+    wait(qapp, lambda: player.paths[-1] == resumed_wav and not sub_wav.exists())
+
+    resumed_id = player.active
+    assert window.stop_button.isEnabled()
+    window.stop_button.click()
+    wait(qapp, lambda: ("terminal", resumed_id, "cancelled") in events)
+    assert resumed_wav.is_file() and controller.snapshot.turns[-1].assistant == full[resumed]
+    player.release()
+    wait(qapp, lambda: not resumed_wav.exists() and not controller.audio.busy)
+    assert connected.peers == [peer] and not peer.returned and controller.audio_ready
+
+    assert send(qapp, controller, window, closing) == full[closing]
+    wait(qapp, lambda: len(player.started) == 5 and player.active is not None)
+    closing_id, closing_wav = player.active, player.paths[-1]
+    storage_close = []
+    submit = controller.storage.submit
+
+    def observe_storage_submission(operation, *args, **kwargs):
+        if operation == "close":
+            storage_close.append((controller.audio.physically_closed, peer.returned,
+                                  ("released", closing_id, "") in events))
+        return submit(operation, *args, **kwargs)
+
+    monkeypatch.setattr(controller.storage, "submit", observe_storage_submission)
+    assert window.close_button.isEnabled()
+    assert not window._preferences_dirty() and not window.editor.toPlainText()
+    window.close_button.click()
+    wait(qapp, lambda: ("terminal", closing_id, "cancelled") in events)
+    assert closing_wav.is_file() and ("released", closing_id, "") not in events
+    assert controller.closing and not controller.storage.physically_closed and not storage_close
+    assert controller.state != "closed" and not controller.audio.physically_closed
+    player.release()
+    wait(qapp, lambda: controller.state == "closed", timeout=8)
+    assert controller.storage.physically_closed and controller.audio.physically_closed and peer.returned
+    assert storage_close == [(True, True, True)]
+    assert not list((root / "audio").rglob("*.wav"))
+    assert (root / DIRECTORY / (main.character_id + ".wav")).is_file()
+
+    prepares = [(frame, reply) for frame, reply in exchanges if frame["type"] == "prepare_voice"]
+    assert len(prepares) == 1 and connected.peers == [peer]
+    prepare, prepared = prepares[0]
+    assert prepare["reference"]["files"] == [str(root / DIRECTORY / (main.character_id + ".wav"))]
+    generated = generations()
+    assert [frame["text"] for frame, _ in generated] == [
+        "おかえりなさい。", "続きを始めましょう。", "こちらはサブの話です。",
+        "これもサブだけです。", "メインの話に戻ります。", "またお話ししましょう。"]
+    assert all(frame["character_session_id"] == main.character_id
+               and frame["prepared_voice_id"] == prepared["prepared_voice_id"]
+               and reply["cache_hit"] is True for frame, reply in generated)
+    assert player.paths == [Path(generated[i][0]["output_path"]) for i in (0, 1, 2, 4, 5)]
+    assert len(set(player.started)) == 5
+    assert [identity for kind, identity, _ in events if kind == "released"] == player.started
+    for identity, outcome in zip(player.started, ("completed", "completed", "cancelled", "cancelled", "cancelled")):
+        clip_events = [(kind, value) for kind, clip, value in events if clip == identity]
+        assert clip_events[0] == ("started", "") and clip_events[-1] == ("released", "")
+        # The Fake player may repeat the terminal when shutdown follows stop.
+        assert set(clip_events[1:-1]) == {("terminal", outcome)}
+    assert requests == [(initial, ()), (branch, ()),
+                        (resumed, ((initial, full[initial]),)),
+                        (closing, ((initial, full[initial]), (resumed, full[resumed])))]
+    assert rows(controller, main.id) == [("SUCCEEDED", text, full[text]) for text in (initial, resumed, closing)]
+    assert rows(controller, sub.id) == [("SUCCEEDED", branch, full[branch])]
+
+    reopened, reopened_window, reopened_player = connected(root, managed_voice_factory=composition)
+    select(qapp, reopened, main)
+    history = reopened_window.history.toPlainText()
+    assert all(full[text] in history for text in (initial, resumed, closing))
+    assert full[branch] not in history
+    select(qapp, reopened, sub)
+    sub_history = reopened_window.history.toPlainText()
+    assert full[branch] in sub_history
+    assert all(full[text] not in sub_history for text in (initial, resumed, closing))
+    assert not reopened.api_enabled and not reopened.audio.enabled and not reopened_player.started
+    assert connected.peers == [peer]
 
 
 @pytest.mark.parametrize("state", ["missing", "pending", "corrupt"])
