@@ -22,6 +22,7 @@ from test_s8_audio import Player
     None, "unconfirmed_tier", "human_reject", "cancelled_playback", "http_close", "missing_dispatch_receipt",
     "arm_expired_closed", "arm_expired_enable_click", "arm_expired_send_click", "arm_expired_memory",
     "arm_expired_memory_failed", "arm_expired_too_late_to_prepare",
+    "sub_complete_without_time_to_prepare", "prepare_click_at_cutoff", "first_audio_not_ready_at_cutoff",
 ])
 def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io, no_physical_player, fault):
     plan, _ = runner.s31.load_plan(runner.s31.PRODUCT_SEQUENCE_PLAN)
@@ -68,7 +69,14 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
     recovered_cases = {"arm_expired_closed", "arm_expired_enable_click", "arm_expired_send_click"}
     memory_cases = {"arm_expired_memory", "arm_expired_memory_failed"}
     expiry_cases = recovered_cases | memory_cases | {"arm_expired_too_late_to_prepare"}
+    cutoff_cases = {"sub_complete_without_time_to_prepare", "prepare_click_at_cutoff"}
     expiry_triggered = expiry_checked = False
+
+    def reach_last_preparation_cutoff(trial):
+        nonlocal clock_shift
+        clock_shift += (trial.started + trial.limits["close_start_seconds"]
+                        - trial.settings.llm.total_timeout_seconds
+                        - trial.limits["arm_to_send_seconds"] - trial.clock())
 
     def expire_armed_sub(window, trial, c):
         nonlocal clock_shift
@@ -97,9 +105,7 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
             assert c.idle_boundary() and not c._memory_database_available
         clock_shift += trial.limits["arm_to_send_seconds"]
         if fault == "arm_expired_too_late_to_prepare":
-            clock_shift += (trial.started + trial.limits["close_start_seconds"]
-                            - trial.settings.llm.total_timeout_seconds
-                            - trial.limits["arm_to_send_seconds"] - trial.clock())
+            reach_last_preparation_cutoff(trial)
         elif fault == "arm_expired_enable_click":
             window.api_button.click()
         elif fault == "arm_expired_send_click":
@@ -119,14 +125,16 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
         assert len(trial.rows) == 1 and runner.s31.db_rows(trial.target) == trial.rows
         assert not any(operator.evidence.glob("2-*"))
         assert session.counts["generate"] == session.counts["playback"] == len(holding) == 2
-        assert "過ぎました" in window.statusBar().currentMessage()
+        assert window.trial_notice.isVisible()
+        assert "過ぎました" in window.trial_notice.text()
         if fault == "arm_expired_too_late_to_prepare":
             assert not operator.advance.isEnabled()
-            assert "残り時間が足りない" in window.statusBar().currentMessage()
-            operator.stop.trigger()
+            assert not window.trial_buttons[operator.advance].isEnabled()
+            assert "残り時間が足りません" in window.trial_notice.text()
+            window.trial_buttons[operator.stop].click()
         else:
             assert operator.advance.isEnabled()
-            assert operator.advance.text() == "同じ固定入力を準備し直す"
+            assert window.trial_buttons[operator.advance].text() == "同じ固定入力を準備し直す"
 
     def drive():
         nonlocal expiry_triggered, expiry_checked
@@ -143,7 +151,22 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
         try:
             if window.audio_toggle_button.isEnabled():
                 assert not reads and not backends and not player.started and not c.api_enabled
-                window.audio_toggle_button.click()
+                layout = window.conversation_page.layout()
+                editor_index = layout.indexOf(window.editor)
+                assert layout.itemAt(editor_index - 2).widget() is window.trial_notice
+                assert [layout.itemAt(editor_index - 1).layout().itemAt(i).widget()
+                        for i in range(len(window.trial_buttons))] == list(window.trial_buttons.values())
+                assert all(button.defaultAction() is action and button.isVisible()
+                           for action, button in window.trial_buttons.items())
+                assert not window.trial_buttons[operator.advance].isEnabled()
+                if fault == "first_audio_not_ready_at_cutoff":
+                    reach_last_preparation_cutoff(trial)
+                    operator.poll()
+                    assert not window.trial_buttons[operator.advance].isEnabled()
+                    assert "残り時間が足りません" in window.trial_notice.text()
+                    window.trial_buttons[operator.stop].click()
+                else:
+                    window.audio_toggle_button.click()
             elif player.active:
                 if fault == "cancelled_playback":
                     player.stop()
@@ -151,6 +174,8 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
                 elif holding[-1:] == [player.active]:
                     assert session.counts["generate"] == len(player.started)
                     assert trial.pending is not None and not c.api_enabled and not operator.advance.isEnabled()
+                    if fault == "sub_complete_without_time_to_prepare" and len(player.started) == 4:
+                        reach_last_preparation_cutoff(trial)
                     player.release()
                 else:
                     holding.append(player.active)
@@ -158,10 +183,11 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
             elif operator.accept.isEnabled() and trial.released_turn < trial.attempted:
                 assert c.api_access_state == "closed" and not c._jobs
                 assert session.counts["generate"] == len(player.started)
+                assert window.trial_notice.text() == trial.steps[trial.attempted - 1]["semantic_review"]
                 if fault == "human_reject":
-                    operator.reject.trigger()
+                    window.trial_buttons[operator.reject].click()
                 else:
-                    operator.accept.trigger()
+                    window.trial_buttons[operator.accept].click()
             elif trial.armed is not None:
                 if fault in expiry_cases and trial.attempted == 1 and not expiry_triggered:
                     expiry_triggered = True
@@ -174,12 +200,25 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
                 if window.send_button.isEnabled():
                     seen.append(c.selected_conversation.role)
                     window.send_button.click()
+            elif fault in cutoff_cases and len(trial.results) == 2:
+                prepare = window.trial_buttons[operator.advance]
+                if fault == "prepare_click_at_cutoff":
+                    assert prepare.isEnabled()
+                    reach_last_preparation_cutoff(trial)
+                    prepare.click()
+                assert c.selected_conversation.role == "SUB"
+                assert c.api_access_state == "closed" and not c.runtime.enabled
+                assert trial.armed is None and trial.pending is None and not operator.selecting
+                assert not prepare.isEnabled() and not operator.advance.isEnabled()
+                assert "残り時間が足りません" in window.trial_notice.text()
+                assert not any(operator.evidence.glob("3-*"))
+                window.trial_buttons[operator.stop].click()
             elif operator.advance.isEnabled() and trial.pending is None:
-                operator.advance.trigger()
+                window.trial_buttons[operator.advance].click()
             elif len(trial.results) == 3:
                 if fault == "missing_dispatch_receipt":
                     (operator.evidence / "1-post-dispatch.json").unlink()
-                operator.stop.trigger()
+                window.trial_buttons[operator.stop].click()
         except BaseException as error:
             errors.append(error)
             if player.active:
@@ -221,6 +260,12 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
         assert len(reads) == len(backends) == 1 and len(player.started) == 2
         if fault in memory_cases:
             assert result["stop_code"] == "s46_arm_expired"
+    elif fault in cutoff_cases:
+        assert result["outcome"] == "UNKNOWN" and result["stages"] == ["PASS", "PASS", "NOT_RUN"]
+        assert seen == ["MAIN", "SUB"] and len(reads) == len(backends) == 2 and len(player.started) == 4
+    elif fault == "first_audio_not_ready_at_cutoff":
+        assert result["stages"] == ["NOT_RUN", "NOT_RUN", "NOT_RUN"]
+        assert not seen and not reads and not backends and not player.started
     else:
         assert result["outcome"] != "PASS" and len(reads) == len(backends) == 1, result
         assert result["stages"][-2:] == ["NOT_RUN", "NOT_RUN"]

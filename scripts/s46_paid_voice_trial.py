@@ -5,8 +5,8 @@ from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox
+from PySide6.QtCore import QEventLoop, Qt, QTimer
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QHBoxLayout, QLabel, QToolButton
 
 from app.normal.audio import AudioPipeline
 from app.normal.controller import NormalController
@@ -301,6 +301,26 @@ def _before_closing(session):
 class _PaidVoiceWindow(NormalWindow):
     operator = None
 
+    def add_trial_controls(self, actions):
+        layout = self.conversation_page.layout()
+        editor_index = layout.indexOf(self.editor)
+        s31.require(editor_index >= 0, "s46_controls_layout")
+        self.trial_notice = QLabel()
+        self.trial_notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.trial_notice.setWordWrap(True)
+        self.trial_notice.setAccessibleName("試用の操作案内")
+        layout.insertWidget(editor_index, self.trial_notice)
+        row = QHBoxLayout()
+        self.trial_buttons = {}
+        for action in actions:
+            button = QToolButton()
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            button.setDefaultAction(action)
+            row.addWidget(button)
+            self.trial_buttons[action] = button
+        row.addStretch()
+        layout.insertLayout(editor_index + 1, row)
+
     def render(self):
         super().render()
         if self.operator is None:
@@ -308,6 +328,10 @@ class _PaidVoiceWindow(NormalWindow):
         trial = self.operator.trial
         actions = {self.audio_toggle_button, self.audio_retry_button, self.retry_button, self.api_button, self.api_consent,
                    self.send_button, self.stop_button}
+        actions.update(self.trial_buttons.values())
+        if self.controller.closing:
+            for action in self.trial_buttons:
+                action.setEnabled(False)
         for widget in self.findChildren(QAbstractButton):
             if widget not in actions:
                 widget.setEnabled(False)
@@ -365,6 +389,7 @@ class _PaidVoiceOperator:
         self.registering = self.registered = self.cleanup_rechecked = False
         self.trial = self.window = self.sink = self.startup_deadline = None
         self.selecting = False
+        self.preparation_expired = False
 
     def _peer(self, spec):
         self.session.check()
@@ -433,8 +458,6 @@ class _PaidVoiceOperator:
         self.trial = PaidVoiceTrial(self.window, self.fixture, session=self.session,
                                     player_factory=lambda **_: self.sink, player=self.sink)
         self.trial.instrument(stack)
-        self.window.operator = self
-        c.operator = self
         menu = self.window.menuBar().addMenu("S46 試用")
         self.advance = menu.addAction("次の固定入力を準備", lambda: self._check_action(self._select_step))
         self.accept = menu.addAction("内容を確認したので本人発話を再生", lambda: self._check_action(self._release))
@@ -443,9 +466,12 @@ class _PaidVoiceOperator:
         for action in (self.advance, self.accept, self.reject, self.unknown):
             action.setEnabled(False)
         self.stop = menu.addAction("試用を終了", self.window.close)
+        self.window.add_trial_controls((self.advance, self.accept, self.reject, self.unknown, self.stop))
+        self.window.operator = self
+        c.operator = self
+        self.window.trial_notice.setText("キャラクター音声を有効にすると、最初の入力を準備できます。")
         self.window.show()
         self.window.render()
-        self.window.statusBar().showMessage("登録音声を有効にし、「S46 試用」から次の固定入力を準備してください。")
 
     def _select_step(self):
         trial, c = self.trial, self.controller
@@ -453,6 +479,9 @@ class _PaidVoiceOperator:
                     and c.idle_boundary() and not c.audio.busy and not self.selecting
                     and trial.pending is None and len(trial.results) < len(trial.steps), "s46_step_scope")
         trial.verify_paid_evidence()
+        if not trial._can_arm_at(trial.clock()):
+            self._update_prepare_action()
+            return
         selected = trial.plan["conversations"][trial.step["role"]]["id"]
         if c.selected_conversation.id != selected:
             s31.require(c.switch(selected), "s46_selection_unknown")
@@ -483,10 +512,8 @@ class _PaidVoiceOperator:
             self._abort("s46_access_return_unknown")
             return True
         self.advance.setText("同じ固定入力を準備し直す")
-        next_action = ("「S46 試用」から同じ入力を準備し直してください。"
-                       if trial._can_arm_at(trial.clock()) else "残り時間が足りないため、試用を終了してください。")
-        seconds = trial.limits["arm_to_send_seconds"]
-        self.window.statusBar().showMessage(f"送信準備の{seconds}秒が過ぎました。この入力は未送信です。" + next_action)
+        self.preparation_expired = True
+        self._update_prepare_action()
         return True
 
     def _release(self):
@@ -495,7 +522,7 @@ class _PaidVoiceOperator:
         self.reject.setEnabled(False)
         self.unknown.setEnabled(False)
         self.trial.release_after_review(semantic_ok=True)
-        self.window.statusBar().showMessage("確認済みの本人発話を再生しています。")
+        self.window.trial_notice.setText("確認済みの本人発話を再生しています。")
 
     def _reject(self, decision):
         s31.require(self._review_ready(), "s46_review_unknown")
@@ -507,6 +534,27 @@ class _PaidVoiceOperator:
                 and trial.preview is not None and trial.preview["step"] == trial.attempted
                 and trial.released_turn < trial.attempted and c.api_access_state == "closed"
                 and c.idle_boundary() and not c._jobs)
+
+    def _update_prepare_action(self):
+        trial, c = self.trial, self.controller
+        between_steps = (not self.selecting and trial.armed is None and trial.pending is None
+                         and len(trial.results) < len(trial.steps))
+        ready = (between_steps and c.api_access_state == "closed"
+                 and c.audio_ready and c.idle_boundary() and not c.audio.busy)
+        have_time = trial._can_arm_at(trial.clock())
+        self.advance.setEnabled(ready and have_time)
+        if ready or (between_steps and not have_time):
+            prefix = ""
+            if self.preparation_expired:
+                seconds = trial.limits["arm_to_send_seconds"]
+                prefix = f"送信準備の{seconds}秒が過ぎました。この入力は未送信です。"
+            if not have_time:
+                message = "次の送信に必要な残り時間が足りません。「試用を終了」を押してください。"
+            elif self.preparation_expired:
+                message = "同じ入力を準備し直してください。"
+            else:
+                message = f"次は{trial.step['role']}です。固定入力を準備してください。"
+            self.window.trial_notice.setText(prefix + message)
 
     def _observe(self):
         trial, c = self.trial, self.controller
@@ -520,12 +568,13 @@ class _PaidVoiceOperator:
             except s31.TrialError as error:
                 if str(error) != "session_deadline":
                     raise
-                self.window.statusBar().showMessage("残り時間が足りないため、試用を終了してください。")
+                self.window.trial_notice.setText("次の送信に必要な残り時間が足りません。「試用を終了」を押してください。")
             else:
                 c._prepared_send_started = False
+                self.preparation_expired = False
                 self.advance.setText("次の固定入力を準備")
                 seconds = trial.limits["arm_to_send_seconds"]
-                self.window.statusBar().showMessage(
+                self.window.trial_notice.setText(
                     f"入力準備から{seconds}秒以内に、送信範囲と費用を確認して同意し、接続を有効にした後で送信してください。")
             self.window.render()
         if trial.pending is not None and c.idle_boundary() and not c._jobs:
@@ -536,20 +585,16 @@ class _PaidVoiceOperator:
                 trial.meter_pending()
                 s31.require(trial.provider_model_matches is True and trial.provider_tier_matches is True,
                             "s46_provider_mismatch")
-                self.window.statusBar().showMessage(trial.steps[trial.attempted - 1]["semantic_review"])
+                self.window.trial_notice.setText(trial.steps[trial.attempted - 1]["semantic_review"])
             if trial.held is None and trial.released_turn < trial.attempted:
                 self._abort("s46_document_rejected")
                 return
             if trial.released_turn == trial.attempted and not c.audio.busy:
                 result = trial.assess(semantic_ok=True)
                 s31.require(result["outcome"] == "PASS", "s46_stage_failed")
-                self.window.statusBar().showMessage(
-                    "保存と再生を確認しました。次の固定入力を準備してください。" if trial.attempted < len(trial.steps)
-                    else "3件の保存と再生を確認しました。「S46 試用」から終了してください。")
-        self.advance.setEnabled(c.api_access_state == "closed" and not self.selecting
-                                and trial.armed is None and trial.pending is None and c.audio_ready
-                                and c.idle_boundary() and not c.audio.busy and len(trial.results) < len(trial.steps)
-                                and trial._can_arm_at(trial.clock()))
+                if trial.attempted == len(trial.steps):
+                    self.window.trial_notice.setText("3件の保存と再生を確認しました。「試用を終了」を押してください。")
+        self._update_prepare_action()
         self.accept.setEnabled(self._review_ready())
         self.reject.setEnabled(self.accept.isEnabled())
         self.unknown.setEnabled(self.accept.isEnabled())
