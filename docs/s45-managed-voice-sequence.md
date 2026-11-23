@@ -43,3 +43,11 @@ S45専用の当日承認を親子双方で照合する。通常GUIで「メイ�
 最終の関連回帰728件、Windows版Qtでの隔離GUI回帰7件がPASS。Astra / xhighの独立再レビューはGO。独立試験では実コードのPCM再生器に模擬出力をつなぎ、全サンプル処理済みの試験をUNKNOWNとして止め、未再生分がある試験で3つの予約操作が成立することを確認した。実装・検証はSol / xhigh。 [関連回帰](../outputs/s45-sequence-preparation-final.xml) · [Windows版Qtの記録](../outputs/s45-sequence-preparation-windows-final.xml)
 
 初回の計画固定は標準ライブラリキャッシュ3件の追加を検知して停止した。S44で固定したソースからメモリ上で再コンパイルし、3件すべてのバイト一致と、従来336件のキャッシュ集合の一致を確認した。新しい339件の集合はS45の計画固定だけに適用する。 [追加照合の回帰](../outputs/s45-sequence-freeze-followup.xml)
+
+## 限定実機受入の完了
+
+2026-11-23 JSTの実機受入は技術PASS。実行commitは `c579ad8bcfa90e789241eb18374652e8bc1e3eac`、計画SHA-256は `2d202e19182504b8ddaa75f14924f527921a43a8a308acffc2150a52b2412441`。S44と同じ本人の録音を隔離GUIに登録し、固定4件の全文保存と5件の実生成・再生を確認した。初回の2クリップは自然完了し、残り3クリップは切替・停止・終了により途中で停止した。本人はヘッドホンで聞こえ、気になる点はなかったと回答した。
+
+再生開始から各操作まで約1秒、操作からWAV参照解放まで順に31・16・16 ms。値はアプリの観測時刻である。生成WAVは残存0件、Nativeの全4プロセスとGUIは正常終了し、SQLiteの読み取り照合1回でMAIN 3件とSUB 1件の全文と履歴分離を確認した。実LLM 0件・費用USD 0・再試行0。試聴確認後にS45の一時コピー2件を処分し、原本とS44の証拠を照合した。
+
+原証拠は実行worktreeの `outputs/s45-managed-voice-sequence-once/evidence/` に保全する。`result.json` のSHA-256は `91a3f23526889c0a5cc5177a3f96a9aabfbff285d12d9fefd2cbaebe6e18bb44`、`closure.json` は `72770c4976a94ef36a32d78e52e87662c45eb358dd26a9b03a682ff5707f2e05`。関連61件をハッシュ照合した要約の `outputs/s45-managed-voice-sequence-preparation/live-technical-completion.json` は `c9b52e66a8b648d7c09df04615d3ed3e3b945b68328e5f9b5a5abd97d1b77967`。実LLMと録音をつなぐ次の検証には別の承認と隔離先を使う。 [S46の試用計画](s46-llm-registered-voice.md)

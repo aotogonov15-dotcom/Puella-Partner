@@ -60,12 +60,12 @@ def no_live_io(monkeypatch):
 @pytest.fixture
 def gui(qapp, tmp_path):
     controllers, windows, releases, faults = [], [], [], []
-    def make(*, mode="fake", target=None, hook=None, backend_factory=None, runtime=None, empty=False):
+    def make(*, mode="fake", target=None, hook=None, backend_factory=None, runtime=None, managed_voice=None, empty=False):
         target = target or NormalTarget.prepare(tmp_path / ("normal-" + str(len(controllers))), create=True)
         catalog = Catalog(target.root / "characters")
         owner = normal_storage(target, catalog.characters, hook=hook)
         controller = NormalController(target, mode=mode, catalog=catalog, storage=owner,
-            backend_factory=backend_factory, runtime=runtime, close_timeout=.03)
+            backend_factory=backend_factory, runtime=runtime, managed_voice=managed_voice, close_timeout=.03)
         controllers.append(controller)
         wait(qapp, lambda: controller.state == "idle" and controller._pending is None)
         if not empty:

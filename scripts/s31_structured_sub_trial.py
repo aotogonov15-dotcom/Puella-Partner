@@ -220,8 +220,7 @@ class Trial:
         prepare = c.request_preparer
         generate = c.generation_factory
         final = c._generation_final
-        require(c.audio.configure_synthesizer(self._fake, REVISION), "fixture_fake_audio")
-        c.audio.player_factory = self._player_factory()
+        self._install_audio()
 
         def prepare_once(request):
             try:
@@ -260,6 +259,14 @@ class Trial:
     @property
     def step(self):
         return self.steps[min(self.attempted, len(self.steps) - 1)]
+
+    def _install_audio(self):
+        audio = self.controller.audio
+        require(audio.configure_synthesizer(self._fake, REVISION), "fixture_fake_audio")
+        audio.player_factory = self._player_factory()
+
+    def _voice_bound(self):
+        return self.controller.audio.synthesizer_revision == REVISION
 
     def instrument(self, stack):
         """Count and bind the native boundaries without replacing their owners."""
@@ -386,7 +393,7 @@ class Trial:
         step = self.step
         require(c.mode == "openai" and c.api_access_state == "closed" and c.idle_boundary()
                 and c.preferences == self.settings and c.audio_ready and not c.audio.busy
-                and c.audio.synthesizer_revision == REVISION and c.memory_enabled
+                and self._voice_bound() and c.memory_enabled
                 and not c.memory_auto_search and not c.memory_selected_ids and self._selection(step)
                 and self.window.editor.toPlainText() == step["input"] and db_rows(self.target) == self.rows,
                 "arm_preflight")
@@ -404,7 +411,7 @@ class Trial:
         c = self.controller
         require(self.clock() < armed_at + self.limits["arm_to_send_seconds"]
                 and c.api_access_state == "enabled" and c.session_requests_used == n
-                and c.audio_ready and not c.audio.busy and c.audio.synthesizer_revision == REVISION
+                and c.audio_ready and not c.audio.busy and self._voice_bound()
                 and c.preferences == self.settings and self._selection(step), "send_preflight")
         conv = self.plan["conversations"][step["role"]]["id"]
         history = tuple((row[3], row[4]) for row in self.rows if row[0] == conv)
@@ -525,7 +532,7 @@ class Trial:
         self.results.append(report)
         return report
 
-    def _usage(self, report, request, state):
+    def _usage(self, report, request, state, *, settle=True):
         c = self.controller
         records = c.usage_ledger.records
         matching = [item for item in records if item["generation"] == request.generation]
@@ -544,13 +551,15 @@ class Trial:
         cached = (uncached - usage["cached_input_tokens"] * (Decimal(price["input_usd_per_million"])
                   - Decimal(price["cached_input_usd_per_million"])) / 1_000_000)
         report.update(usage=usage, estimated_usd_uncached=str(uncached), estimated_usd_cached_aware=str(cached))
-        self.estimated_uncached += uncached
-        report["cumulative_estimated_usd_uncached"] = str(self.estimated_uncached)
+        prospective_cost = self.estimated_uncached + uncached
+        if settle:
+            self.estimated_uncached = prospective_cost
+        report["cumulative_estimated_usd_uncached"] = str(prospective_cost)
         require(0 < usage["input_tokens"] <= self.limits["planning_input_tokens_per_post"]
                 and 0 < usage["output_tokens"] <= self.settings.llm.max_output_tokens, "token_limit")
         remaining = self.limits["post"] - self.attempted
         reserve = remaining * Decimal(price["planning_total_usd"]) / self.limits["post"]
-        require(self.estimated_uncached + reserve <= Decimal(price["operator_ceiling_usd"]), "budget_stop")
+        require(prospective_cost + reserve <= Decimal(price["operator_ceiling_usd"]), "budget_stop")
 
     def finish(self):
         """Record physical return separately, including after a failed trial."""
