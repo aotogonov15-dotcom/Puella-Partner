@@ -27,6 +27,8 @@ def _record(session, name, **values):
 
 
 class _SequencePlayer(_BoundPlayer):
+    terminals = TERMINALS
+
     def __init__(self, session, inner, binding):
         super().__init__(session, inner, binding)
         self.used_ids = set()
@@ -41,7 +43,7 @@ class _SequencePlayer(_BoundPlayer):
     def play(self, path, *, playback_id, start_authorized):
         session = self.session
         index = session.counts.get("playback", 0) + 1
-        if (index > len(TERMINALS) or len(self.receipts) != index - 1
+        if (index > len(self.terminals) or len(self.receipts) != index - 1
                 or session.counts["generate"] != index or not playback_id or playback_id in self.used_ids):
             session.fail("s45_playback_admission_refused")
             return False
@@ -84,7 +86,7 @@ class _SequencePlayer(_BoundPlayer):
                 continue
             self._event(kind, playback_id, outcome, observed_at=session.clock())
             self.sequence.append((kind, outcome))
-            expected = [("started", ""), ("terminal", TERMINALS[index - 1]), ("released", "")]
+            expected = [("started", ""), ("terminal", self.terminals[index - 1]), ("released", "")]
             if (self.sequence != expected[:len(self.sequence)]
                     or (kind == "terminal" and outcome == "cancelled" and self.action_id != playback_id)):
                 session.fail("s45_playback_outcome_unconfirmed")

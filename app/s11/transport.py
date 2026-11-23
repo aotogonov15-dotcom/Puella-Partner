@@ -64,7 +64,10 @@ class RestrictedPeer:
         try:
             self.session.phase(frame)
             wire = getattr(self.session, "wire_frame", None)
-            reply = self.inner.request(frame if wire is None else wire(frame), _Cancellation(self.session, cancel_event))
+            request = frame if wire is None else wire(frame)
+            cancellation = _Cancellation(self.session, cancel_event)
+            self.session.check_admission(cleanup=frame["type"] == "shutdown")
+            reply = self.inner.request(request, cancellation)
             self.session.check()
             if reply.get("ok") is not True:
                 refused("s11_worker_failed")
@@ -130,6 +133,7 @@ def _close_observer(session):
 def _allocate(session):
     with session._lock:
         session.check()
+        session.check_admission()
         if getattr(session, "_peer_allocated", False):
             refused("s11_trial_consumed")
         session._peer_allocated = True
@@ -137,6 +141,7 @@ def _allocate(session):
         write_once(Path(session.plan.root) / "evidence" / "worker.json",
                    dict(plan=session.plan.fingerprint, consumed=True))
         session.counts["worker"] = 1
+        session.check_admission()
 
 
 def trial_peer_factory(session, spec):
@@ -154,6 +159,7 @@ def trial_peer_factory(session, spec):
             require_live(session)
             if monotonic() >= start_deadline:
                 refused("s11_start_deadline")
+            session.check_admission()
             return True
         validate_launch_layout(spec)
         from app.normal.native_peer import _load_win32_primitives

@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, MANAGED_REFERENCE_GUI_PROOF_SCHEMA, MANAGED_SEQUENCE_PROOF_SCHEMA, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+from app.s11.gate import (MAX_PLAN, MANAGED_REFERENCE_GUI_PROOF_SCHEMA, MANAGED_SEQUENCE_PROOF_SCHEMA,
+                   PAID_VOICE_PROOF_SCHEMA, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
                    TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -41,8 +42,15 @@ def child_session(stream, *, clock=monotonic, today=None):
     reference = proof["schema"] == REFERENCE_GUI_PROOF_SCHEMA
     managed = proof["schema"] == MANAGED_REFERENCE_GUI_PROOF_SCHEMA
     sequence = proof["schema"] == MANAGED_SEQUENCE_PROOF_SCHEMA
+    paid_voice = proof["schema"] == PAID_VOICE_PROOF_SCHEMA
+    approval_day = date.today
     gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
-    if sequence:
+    if paid_voice:
+        from app.s11.paid_voice_gate import (ApprovedPaidVoice, PaidVoicePlan, PaidVoiceSession,
+                                             check_paid_voice_fields, jst_day)
+        plan_type, approval_type, session_type = PaidVoicePlan, ApprovedPaidVoice, PaidVoiceSession
+        approval_day = jst_day
+    elif sequence:
         from app.s11.managed_sequence_gate import (ApprovedManagedSequence, ManagedSequencePlan,
                                                    ManagedSequenceSession, check_managed_sequence_fields)
         plan_type, approval_type, session_type = ManagedSequencePlan, ApprovedManagedSequence, ManagedSequenceSession
@@ -90,12 +98,14 @@ def child_session(stream, *, clock=monotonic, today=None):
         check_managed_reference_fields(plan, approval)
     if sequence:
         check_managed_sequence_fields(plan, approval)
+    if paid_voice:
+        check_paid_voice_fields(plan, approval)
     if multi:
         check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
     # inventory and the parent's single-use durable handoff.
     if (approval.plan_sha256 != plan.fingerprint
-            or approval.approved_on != (date.today() if today is None else today)
+            or approval.approved_on != (approval_day() if today is None else today)
             or any(v is not True for v in (approval.sony_personal_risk_accepted,
                 approval.gpu_metadata_confirmed, approval.runtime_inventory_reviewed,
                 approval.local_runtime_network_trust_accepted, approval.independent_review_passed))):
@@ -109,11 +119,14 @@ def child_session(stream, *, clock=monotonic, today=None):
     write_once(root / "evidence" / "child-start.json",
                dict(plan=plan.fingerprint, nonce=proof["nonce"]))
     plan.verify_pins()
-    if managed or sequence:
+    if managed or sequence or paid_voice:
         plan.verify_registered()
     session = session_type(plan, live=True, clock=clock)
     session.deadline = proof["deadline"]
     session.counts["start"] = 1
+    if paid_voice:
+        session.proof = proof
+        session.check_admission()
     return session
 
 
@@ -216,10 +229,12 @@ class TrialBindings(_LocalRuntimeBindings):
                     write_once(Path(plan.root) / "evidence" / "worker-debug-heap.json",
                         dict(schema="puella-s27-worker-debug-heap-v1", plan=plan.fingerprint, **heap))
                     self.session.check()
+                self.session.check_admission()
                 check_cuda(spec, plan.gpu_record,
                     importer=super(TrialBindings, self).import_module,
                     record=lambda value: write_once(Path(self.session.plan.root) /
                         "evidence" / "cuda.json", value))
+                self.session.check_admission()
                 yield
         return scope()
 
@@ -229,6 +244,7 @@ class TrialBindings(_LocalRuntimeBindings):
             return module
         def run_worker(input_stream, output_stream, error_stream, *, engine_factory):
             limited = LimitedInput(input_stream, self.session, tail_observer=self.tail_observer)
+            self.session.check_admission()
             return module.run_worker(limited,
                 output_stream, error_stream, engine_factory=engine_factory)
         return SimpleNamespace(run_worker=run_worker,

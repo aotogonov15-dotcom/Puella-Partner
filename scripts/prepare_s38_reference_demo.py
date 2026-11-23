@@ -34,6 +34,10 @@ ADDED_CACHES = dict(byte_identical_recompile=300, pytest_tagged=36)
 # from the S44-pinned source bytes with the fixed CPython 3.11 interpreter.
 SEQUENCE_ADDED_CACHE_SET_SHA = "9bd990fdb3f06cbf3d297c58efbfea0cca25f57443c1aa0bb9180176d020c7e1"
 SEQUENCE_ADDED_CACHES = dict(byte_identical_recompile=303, pytest_tagged=36)
+# S46 adds pkgutil and unittest.mock, recompiled in memory from S45-pinned
+# source. All 429 cache files in the S45 inventory matched before rebinding.
+PAID_VOICE_ADDED_CACHE_SET_SHA = "193bd76c0c1d0730bfc39cab5d81a46d2f71b9622bb86b71ef245103a1867db1"
+PAID_VOICE_ADDED_CACHES = dict(byte_identical_recompile=305, pytest_tagged=36)
 INBOX = ANCHOR.parent / "Tools/PuellaTTS/incoming-reference"
 ROOT = reference_gate.invocation_root()
 PREPARATION = ROOT.with_name("s38-reference-demo-preparation")
@@ -56,7 +60,7 @@ def clean_execution(execution):
         gate.refused("s38_preparation_binding")
 
 
-def rebound_inventory(prior, execution, *, sequence=False):
+def rebound_inventory(prior, execution, *, cache_fingerprint, cache_checks):
     app, old_app = REPO / "app", OLD / "app"
     paths = {REPO / name.decode("utf-8") for name in subprocess.check_output(
         ["git", "-C", str(REPO), "ls-files", "-z", "--", "app"], stderr=subprocess.DEVNULL).split(b"\0") if name}
@@ -67,22 +71,21 @@ def rebound_inventory(prior, execution, *, sequence=False):
     cache_roots = (Path(sys._base_executable).parent, ANCHOR / ".venv")
     if not all(str(path) in prior["roots"] for path in cache_roots):
         gate.refused("s38_inventory_unconfirmed")
-    files.extend(pin_added_cache_set(cache_roots, {Path(row["path"]) for row in files}, sequence=sequence))
+    files.extend(pin_added_cache_set(cache_roots, {Path(row["path"]) for row in files}, cache_fingerprint))
     return dict(prior, schema=INVENTORY_SCHEMA, execution_sha=execution,
                 roots=[str(app) if root == str(old_app) else root for root in prior["roots"]],
                 files=sorted(files, key=lambda row: row["path"]),
-                added_cache_checks=SEQUENCE_ADDED_CACHES if sequence else ADDED_CACHES)
+                added_cache_checks=cache_checks)
 
 
-def pin_added_cache_set(roots, expected, *, sequence=False):
+def pin_added_cache_set(roots, expected, fingerprint):
     rows = [dict(stamp(path), links=1) for root in roots for path in root.rglob("*.pyc") if path not in expected]
-    fingerprint = SEQUENCE_ADDED_CACHE_SET_SHA if sequence else ADDED_CACHE_SET_SHA
     if sha256(canonical(sorted(rows, key=lambda row: row["path"]))).hexdigest() != fingerprint:
         gate.refused("s38_cache_source_unconfirmed")
     return rows
 
 
-def rebound_tts(baseline, *, root=ROOT, required_pins=()):
+def rebound_tts(baseline, *, root=ROOT, required_pins=(), required_repository_pins=()):
     pins = []
     for prior in baseline.pins:
         path = Path(prior.path)
@@ -91,8 +94,9 @@ def rebound_tts(baseline, *, root=ROOT, required_pins=()):
         elif not path.is_relative_to(OLD):
             pins.append(prior)
     present = {Path(item.path) for item in pins}
-    for name in ("s11/reference_gate.py", *required_pins):
-        path = REPO / "app" / name
+    paths = [REPO / "app" / name for name in ("s11/reference_gate.py", *required_pins)]
+    paths.extend(REPO / name for name in required_repository_pins)
+    for path in paths:
         if path not in present:
             pins.append(pin(path))
             present.add(path)
@@ -118,21 +122,35 @@ def copy_reference(fingerprint, target):
         return local, fmt
 
 
-def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, managed=False, sequence=False):
+def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *,
+           managed=False, sequence=False, paid_voice=False):
     from app.services.emergency_files import WindowsPrivacy
-    if managed and sequence:
+    if sum((managed, sequence, paid_voice)) > 1:
         gate.refused("s38_preparation_mode_refused")
     clean_execution(execution)
     reference_gate.check_retention(keep_until)
     root, preparation_root = ROOT, PREPARATION
     plan_type = reference_gate.ReferenceGuiPlan
     required_pins = ()
-    if sequence:
+    required_repository_pins = ()
+    cache_fingerprint, cache_checks = ADDED_CACHE_SET_SHA, ADDED_CACHES
+    if paid_voice:
+        from app.s11 import paid_voice_gate
+        root = paid_voice_gate.invocation_root()
+        preparation_root = root.with_name("s46-llm-registered-voice-preparation")
+        plan_type = paid_voice_gate.PaidVoicePlan
+        required_pins = (*managed_reference_gate.REQUIRED_PINS, *paid_voice_gate.REQUIRED_PINS)
+        required_repository_pins = paid_voice_gate.REQUIRED_REPOSITORY_PINS
+        cache_fingerprint, cache_checks = PAID_VOICE_ADDED_CACHE_SET_SHA, PAID_VOICE_ADDED_CACHES
+        if type(source_bytes) is not int or source_bytes > managed_reference_gate.MAX_BYTES:
+            gate.refused("s46_reference_size_refused")
+    elif sequence:
         from app.s11 import managed_sequence_gate
         root = managed_sequence_gate.invocation_root()
         preparation_root = root.with_name("s45-managed-voice-sequence-preparation")
         plan_type = managed_sequence_gate.ManagedSequencePlan
         required_pins = (*managed_reference_gate.REQUIRED_PINS, *managed_sequence_gate.REQUIRED_PINS)
+        cache_fingerprint, cache_checks = SEQUENCE_ADDED_CACHE_SET_SHA, SEQUENCE_ADDED_CACHES
         if type(source_bytes) is not int or source_bytes > managed_sequence_gate.MAX_BYTES:
             gate.refused("s45_reference_size_refused")
     elif managed:
@@ -148,11 +166,13 @@ def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, m
                 (root, private_root, preparation_root)):
         gate.refused("s38_preparation_occupied")
     selected = gate.FilePin(str(source), source_bytes, source_sha256)
-    reference_gate.reference_format(source)
-    selected.verify()
+    if not paid_voice:
+        reference_gate.reference_format(source)
+        selected.verify()
     baseline, prior = approved_baseline()
-    tts = rebound_tts(baseline, root=root, required_pins=required_pins)
-    inventory = rebound_inventory(prior, execution, sequence=sequence)
+    tts = rebound_tts(baseline, root=root, required_pins=required_pins,
+                      required_repository_pins=required_repository_pins)
+    inventory = rebound_inventory(prior, execution, cache_fingerprint=cache_fingerprint, cache_checks=cache_checks)
     privacy = WindowsPrivacy(strict_release=True)
     with privacy.fresh_directory(preparation_root) as preparation:
         manifest = preparation / "frozen-runtime.json"
@@ -198,6 +218,7 @@ def main(argv=None):
     mode = prepare.add_mutually_exclusive_group()
     mode.add_argument("--managed", action="store_true", help="Prepare the S44 registered-reference plan.")
     mode.add_argument("--sequence", action="store_true", help="Prepare the S45 registered-reference sequence plan.")
+    mode.add_argument("--paid-voice", action="store_true", help="Prepare the S46 paid chat and registered-reference plan.")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-base":
@@ -205,7 +226,7 @@ def main(argv=None):
             print("Baseline binding PASS")
         else:
             result = freeze(args.execution_sha, args.source_name, args.source_sha256, args.source_bytes,
-                            args.keep_until, managed=args.managed, sequence=args.sequence)
+                            args.keep_until, managed=args.managed, sequence=args.sequence, paid_voice=args.paid_voice)
             print("Preparation PASS; plan SHA-256 " + result["plan_sha256"])
         return 0
     except (OSError, RuntimeError, SyntaxError, ValueError, subprocess.SubprocessError):

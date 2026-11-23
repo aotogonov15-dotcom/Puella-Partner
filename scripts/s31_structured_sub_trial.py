@@ -27,6 +27,7 @@ from app.normal.session_runtime import SessionRuntime
 from app.normal.settings import AppSettings, Preferences
 from app.normal.storage import NormalStore, NormalTarget
 from app.s1.model import MAX_TEXT_BYTES, digest
+from app.services.store_exclusive import canonical_database_path
 from app.services.streaming_text_chunker import StreamingTextChunker
 
 
@@ -90,9 +91,20 @@ def seed(root, *, expected_plan_hash=None, plan_path=PLAN):
     root = Path(root).absolute()
     require(root.parent.resolve() == root.parent and root.parent.is_dir(), "fixture_parent")
     root.mkdir(exist_ok=False)
+    (root / "evidence").mkdir()
+    return _seed_fixture(plan, plan_hash, root, root / "PuellaPartner")
+
+
+def _seed_fixture(plan, plan_hash, root, target_dir):
+    """Seed a fresh chat target after the caller reserves the root and evidence."""
+    root = Path(root).absolute()
     evidence = root / "evidence"
-    evidence.mkdir()
-    target = NormalTarget.prepare(root / "PuellaPartner", create=True)
+    target_dir = root / target_dir
+    require(target_dir.parent == root and target_dir != evidence, "fixture_target")
+    require(evidence.is_dir() and canonical_database_path(evidence) == evidence, "fixture_evidence")
+    receipt = evidence / "fixture.json"
+    require(not receipt.exists() and not receipt.is_symlink(), "fixture_receipt_exists")
+    target = NormalTarget.prepare(target_dir, create=True)
     settings = app_settings(plan)
     Preferences(target.root).save(settings)
     profile = CharacterProfile(**plan["profile"])
@@ -118,7 +130,7 @@ def seed(root, *, expected_plan_hash=None, plan_path=PLAN):
     note_item = dict(kind="user_note", id=note.id, revision=note.revision,
                      updated_at_us=note.updated_at_us, title=note.title, text=note.body)
     target = NormalTarget.prepare(target.root)
-    publish(evidence / "fixture.json",
+    publish(receipt,
             dict(plan_sha256=plan_hash, store_id=target.store_id,
                  profile_sha256=digest(profile.to_persistent_dict()),
                  note_sha256=digest(note_item), settings_sha256=digest(settings.record()),
@@ -190,6 +202,11 @@ def db_rows(target):
 
 class Trial:
     """One window, a single active arm and body-free receipts."""
+
+    # Paid trials can opt in to both a fixed wire tier and its provider confirmation.
+    _required_service_tier = None
+    _audio_report_prefix = "fake"
+
     def __init__(self, window, fixture, *, rehearsal=False, clock=monotonic):
         self.plan, self.target, self.evidence, self.note = fixture
         self.window, self.controller, self.clock = window, window.controller, clock
@@ -208,6 +225,7 @@ class Trial:
         self.started = clock()
         self.armed = self.pending = self.failed = self.canonical_reply = self.typed_speech = None
         self.dispatch = self.body_binding = self.provider_model_matches = self.result = None
+        self._required_wire_body = self.provider_tier_matches = None
         self.document_format = "NOT_EVALUATED"
         self.key_reads = 0
         self.dispatch_count = 0
@@ -280,6 +298,7 @@ class Trial:
         if self.execution == "synthetic_http":
             require(factory is not None and runtime._backend_factory is not None, "rehearsal_requires_mock_io")
         trial = self
+        required_tier = self._required_service_tier
 
         def registry():
             if factory is None:
@@ -315,13 +334,17 @@ class Trial:
                         and trial.dispatch is None and trial._send_window()
                         and request.method == "POST" and str(request.url) == trial.plan["endpoint"],
                         "wire_boundary")
-                actual = (len(request.content), sha256(request.content).hexdigest())
-                require(actual == trial.body_binding, "wire_body_mismatch")
+                body = request.content
+                actual = (len(body), sha256(body).hexdigest())
+                require(actual == trial.body_binding
+                        and (required_tier is None or body == trial._required_wire_body),
+                        "wire_body_mismatch")
                 publish(trial.evidence / f"{n}-post-dispatch.json",
                         dict(ordinal=n, body_bytes=actual[0], body_sha256=actual[1]))
                 require(trial._send_window(), "wire_boundary")
                 trial.dispatch = self
                 trial.dispatch_count += 1
+                trial._required_wire_body = None
                 return super().handle_request(request)
 
         class ObservedUsage(UsageCollector):
@@ -329,6 +352,9 @@ class Trial:
                 super().observe(event)
                 if type(event) is dict and event.get("type") == "response.completed":
                     response = event.get("response")
+                    if required_tier is not None:
+                        trial.provider_tier_matches = (type(response) is dict
+                                                       and response.get("service_tier") == required_tier)
                     if type(response) is dict and type(response.get("model")) is str:
                         trial.provider_model_matches = response["model"] == trial.settings.llm.model
 
@@ -345,6 +371,12 @@ class Trial:
         stack.enter_context(patch.object(controller, "NormalTransport", CountedTransport))
         stack.enter_context(patch.object(controller, "UsageCollector", ObservedUsage))
         stack.enter_context(patch.object(generation, "project_reply", observe_document))
+        if required_tier is not None:
+            class TierBoundClient(controller.OwnedClient):
+                def create(self, **payload):
+                    return super().create(**payload, service_tier=required_tier)
+
+            stack.enter_context(patch.object(controller, "OwnedClient", TierBoundClient))
 
     def _send_window(self):
         return (not self.failed and 0 < self.attempted <= self.limits["post"] and self.pending is not None
@@ -425,7 +457,10 @@ class Trial:
                 and request.structured_reply is True and len(history) == step["pairs"]
                 and c.memory_last_counts == (1, 0, 0)
                 and json.loads(request.memory_context) == memory, "request_scope")
-        body = _body(build_payload(request), self.settings.llm.read_timeout_seconds, structured_reply=True)
+        payload = build_payload(request)
+        if self._required_service_tier is not None:
+            payload["service_tier"] = self._required_service_tier
+        body = _body(payload, self.settings.llm.read_timeout_seconds, structured_reply=True)
         self.body_binding = len(body), sha256(body).hexdigest()
         require(len(body) <= self.limits["request_body_bytes"], "wire_limit")
         context_hash = digest((request.provider, request.max_output_bytes, asdict(request.llm_settings),
@@ -438,6 +473,8 @@ class Trial:
         self.attempted += 1
         self.pending = (request, context_hash, offset, armed_at)
         self.canonical_reply = self.typed_speech = self.provider_model_matches = self.dispatch = None
+        self._required_wire_body = body if self._required_service_tier is not None else None
+        self.provider_tier_matches = None
         self.document_format = "NOT_EVALUATED"
         return request
 
@@ -463,9 +500,11 @@ class Trial:
             self.rows = rows
             report.update(turn_id=turn_id, stored_status=state, request_history_pairs=len(request.history),
                           completed_model_matches=self.provider_model_matches)
+            if self._required_service_tier is not None:
+                report["completed_service_tier_matches"] = self.provider_tier_matches
             with self.lock:
                 spoken = self.generated[offset:]
-            report["fake_chunks"] = len(spoken)
+            report[f"{self._audio_report_prefix}_chunks"] = len(spoken)
             played, completed, released = self.played[offset:], self.completed[offset:], self.released[offset:]
             require(self.key_reads == self.dispatch_count == n and self.dispatch is not None and self.dispatch.closed
                     and self.dispatch._requests == 1, "dispatch_unknown")
@@ -487,6 +526,8 @@ class Trial:
             self._usage(report, request, state)
             require(self.provider_model_matches is not None, "provider_model_unknown")
             require(self.provider_model_matches, "provider_model_mismatch")
+            if self._required_service_tier is not None:
+                require(self.provider_tier_matches is True, "provider_service_tier_mismatch")
             expected_history = "\n\n".join(
                 f"あなた [保存済み]\n{row[3]}\n\nキャラクター\n{row[4]}" for row in rows if row[0] == conv)
             require(self._selection(step) and self.window.history.toPlainText() == expected_history, "gui_reply")
@@ -498,8 +539,8 @@ class Trial:
             require(len(played) == len(spoken) and played == released
                     and completed == [(playback, "completed") for playback in played], "playback_return")
             require(not list(self.target.root.glob("audio/**/*.wav")), "wav_return")
-            report.update(technical="PASS", speech_sha256=[digest(text) for text in spoken],
-                          fake_completed_and_released=len(completed))
+            report.update(technical="PASS", speech_sha256=[digest(text) for text in spoken])
+            report[f"{self._audio_report_prefix}_completed_and_released"] = len(completed)
             try:
                 check_quality(reply, roles, step)
                 if "choose" in step:
@@ -528,6 +569,7 @@ class Trial:
             self.failed = "evidence_unknown"
             raise TrialError(self.failed) from None
         self.pending = None
+        self._required_wire_body = None
         self.result = report
         self.results.append(report)
         return report

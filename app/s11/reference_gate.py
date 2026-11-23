@@ -154,6 +154,7 @@ def approved_reference_run(plan, approval):
 
 @contextmanager
 def _approved_reference_run(plan, approval, session_type):
+    approval_day = None
     if session_type is ReferenceSession:
         check_reference_fields(plan, approval)
     else:
@@ -162,16 +163,21 @@ def _approved_reference_run(plan, approval, session_type):
             check_managed_reference_fields(plan, approval)
         else:
             from .managed_sequence_gate import ManagedSequenceSession, check_managed_sequence_fields
-            if session_type is not ManagedSequenceSession:
-                gate.refused("s38_reference_not_authorized")
-            check_managed_sequence_fields(plan, approval)
+            if session_type is ManagedSequenceSession:
+                check_managed_sequence_fields(plan, approval)
+            else:
+                from .paid_voice_gate import PaidVoiceSession, check_paid_voice_fields, jst_day
+                if session_type is not PaidVoiceSession:
+                    gate.refused("s38_reference_not_authorized")
+                check_paid_voice_fields(plan, approval)
+                approval_day = jst_day
     from app.services.emergency_files import WindowsPrivacy
     from .quality_players import _WindowsWavLease
     from .session_gate import HOST, _verify_inventory
     if (os.environ.get("COMPUTERNAME") != HOST or Path(sys.executable) != Path(plan.parent_python)
             or not sys.flags.isolated or not sys.dont_write_bytecode or sys.flags.optimize):
         gate.refused("s38_reference_not_authorized")
-    _validate_gui_fields(plan, approval)
+    _validate_gui_fields(plan, approval, today=None if approval_day is None else approval_day())
     _verify_inventory(plan, approval.execution_sha)
     with ExitStack() as inputs:
         for pin in (plan.reference_file, plan.rights_record):
@@ -181,7 +187,7 @@ def _approved_reference_run(plan, approval, session_type):
         privacy.check(Path(plan.reference_file.path).parent, directory=True)
         for pin in (plan.reference_file, plan.rights_record):
             privacy.check(pin.path, directory=False)
-        _validate_gui_fields(plan, approval)
+        _validate_gui_fields(plan, approval, today=None if approval_day is None else approval_day())
         with _gui_session(plan, approval, session_type) as session:
             session.release_inputs = inputs.close
             yield session

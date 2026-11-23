@@ -29,6 +29,7 @@ QUALITY_TAIL_PROOF_SCHEMA = "puella-audio-tail-quality-proof-v1"
 REFERENCE_GUI_PROOF_SCHEMA = "puella-s38-reference-proof-v1"
 MANAGED_REFERENCE_GUI_PROOF_SCHEMA = "puella-s44-managed-reference-proof-v1"
 MANAGED_SEQUENCE_PROOF_SCHEMA = "puella-s45-managed-sequence-proof-v1"
+PAID_VOICE_PROOF_SCHEMA = "puella-s46-paid-voice-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -362,6 +363,9 @@ class TrialSession:
         if self.closed or (not cleanup and (self.failure is not None or self.expired)):
             refused("s11_deadline" if self.expired else "s11_stopped")
 
+    def check_admission(self, *, cleanup=False):
+        """Additional admission bounds for a specialized trial."""
+
     def initialize(self, approval=None):
         root = safe_path(self.plan.root)
         with self._create_root(root):
@@ -396,6 +400,7 @@ class TrialSession:
                 self.check(cleanup=kind == "shutdown")
                 if kind not in self._worker_phases or side not in ("parent", "child"):
                     refused("s11_request_refused")
+                self.check_admission(cleanup=kind == "shutdown")
                 if self.counts[kind] >= self._phase_limit(kind):
                     refused("s11_trial_consumed")
                 if not self._phase_ready(kind):
@@ -409,6 +414,7 @@ class TrialSession:
                 self.check(cleanup=kind == "shutdown")
                 if kind == "claim_character":
                     self._runtime = frame["runtime_generation"]
+                self.check_admission(cleanup=kind == "shutdown")
             except BaseException:
                 # An unexpected request is terminal, even if rejected before
                 # generation starts. It cannot be corrected and resubmitted.
@@ -429,6 +435,9 @@ class TrialSession:
     def _generation_speech(self):
         return self.plan.speech
 
+    def _matches_generation_speech(self, text):
+        return text == self._generation_speech()
+
     def _validate_frame(self, f, *, side="parent"):
         kind = f["type"]
         if type(f.get("id")) is not str or not f["id"]:
@@ -442,13 +451,13 @@ class TrialSession:
         elif kind == "claim_character":
             if (set(f) != common | {"runtime_generation", "character_session_id", "character_voice"}
                     or type(f["runtime_generation"]) is not str or not f["runtime_generation"]
-                    or f["character_session_id"] != CHARACTER or f["character_voice"] != {"kind": "base"}):
+                    or f["character_session_id"] != self.plan.character_id or f["character_voice"] != {"kind": "base"}):
                 refused("s11_request_refused")
         elif kind == "generate":
             if (set(f) != common | {"runtime_generation", "character_session_id", "text",
                     "output_path", "settings", "no_ref"}
                     or f["runtime_generation"] != self._runtime
-                    or f["character_session_id"] != CHARACTER or f["text"] != self._generation_speech()
+                    or f["character_session_id"] != self.plan.character_id or not self._matches_generation_speech(f["text"])
                     or canonical(f["settings"]) != canonical(self.plan.settings)
                     or f["no_ref"] is not True):
                 refused("s11_request_refused")
@@ -503,7 +512,9 @@ def require_live(session):
                 if type(session) is not ManagedReferenceSession:
                     from .managed_sequence_gate import ManagedSequenceSession
                     if type(session) is not ManagedSequenceSession:
-                        refused()
+                        from .paid_voice_gate import PaidVoiceSession
+                        if type(session) is not PaidVoiceSession:
+                            refused()
     with _lock:
         if session is not _active or not session.live:
             refused()

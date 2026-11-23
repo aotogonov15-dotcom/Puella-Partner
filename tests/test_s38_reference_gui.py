@@ -158,8 +158,7 @@ def test_rights_bind_the_exact_reference_and_exact_record_bytes(reference_plan):
 
 
 @pytest.mark.parametrize("pytest_cache", [False, True])
-@pytest.mark.parametrize("sequence", [False, True])
-def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache, sequence, monkeypatch):
+def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache):
     source = tmp_path / "fixture.py"
     source.write_text("assert (7 + 10) == 17\n", encoding="ascii")
     cache = Path(util.cache_from_source(str(source), optimization=""))
@@ -168,65 +167,134 @@ def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache
     cache.parent.mkdir()
     cache.write_bytes(b"opaque preverified cache fixture")
     expected_rows = [dict(_pin(cache).record(), links=1)]
-    constant = "SEQUENCE_ADDED_CACHE_SET_SHA" if sequence else "ADDED_CACHE_SET_SHA"
-    monkeypatch.setattr(preparation, constant, sha256(canonical(expected_rows)).hexdigest())
-    assert preparation.pin_added_cache_set([tmp_path], set(), sequence=sequence) == expected_rows
-    if sequence:
-        with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
-            preparation.pin_added_cache_set([tmp_path], set())
+    fingerprint = sha256(canonical(expected_rows)).hexdigest()
+    assert preparation.pin_added_cache_set([tmp_path], set(), fingerprint) == expected_rows
+    with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
+        preparation.pin_added_cache_set([tmp_path], {cache}, fingerprint)
+    with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
+        preparation.pin_added_cache_set([tmp_path], set(), sha256(canonical([])).hexdigest())
     data = cache.read_bytes()
     cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
-        preparation.pin_added_cache_set([tmp_path], set(), sequence=sequence)
+        preparation.pin_added_cache_set([tmp_path], set(), fingerprint)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Reference copy uses Windows read custody")
-def test_sequence_freeze_binds_separate_invocation_and_rights(tmp_path, reference_plan, monkeypatch):
-    from app.s11 import managed_sequence_gate
+@pytest.mark.parametrize("mode", ["reference", "managed", "sequence", "paid_voice"])
+def test_freeze_binds_separate_invocation_and_rights(tmp_path, reference_plan, monkeypatch, mode):
+    from app.s11 import managed_reference_gate, managed_sequence_gate
     from app.services import emergency_files
 
-    root = tmp_path / managed_sequence_gate.INVOCATION
+    required_pins = ()
+    required_repository_pins = ()
+    if mode == "paid_voice":
+        from app.s11 import paid_voice_gate
+        gate_module, plan_type = paid_voice_gate, paid_voice_gate.PaidVoicePlan
+        preparation_name = "s46-llm-registered-voice-preparation"
+        required_pins = (*managed_reference_gate.REQUIRED_PINS, *paid_voice_gate.REQUIRED_PINS)
+        required_repository_pins = paid_voice_gate.REQUIRED_REPOSITORY_PINS
+    elif mode == "sequence":
+        gate_module, plan_type = managed_sequence_gate, managed_sequence_gate.ManagedSequencePlan
+        preparation_name = "s45-managed-voice-sequence-preparation"
+        required_pins = (*managed_reference_gate.REQUIRED_PINS, *managed_sequence_gate.REQUIRED_PINS)
+    elif mode == "managed":
+        gate_module, plan_type = managed_reference_gate, managed_reference_gate.ManagedReferenceGuiPlan
+        preparation_name = "s44-managed-reference-preparation"
+        required_pins = managed_reference_gate.REQUIRED_PINS
+    else:
+        gate_module, plan_type = reference_gate, reference_gate.ReferenceGuiPlan
+        preparation_name = "s38-reference-demo-preparation"
+    root = tmp_path / gate_module.INVOCATION
+    frozen = root.with_name(preparation_name)
     inbox = tmp_path / "synthetic-inbox"
     inbox.mkdir()
     source = inbox / "reference.wav"
     _wave(source)
     fingerprint = _pin(source)
-    monkeypatch.setattr(managed_sequence_gate, "invocation_root", lambda: root)
+    monkeypatch.setattr(gate_module, "invocation_root", lambda: root)
+    monkeypatch.setattr(preparation, "ROOT", tmp_path / reference_gate.INVOCATION)
+    monkeypatch.setattr(preparation, "PREPARATION", tmp_path / "s38-reference-demo-preparation")
     monkeypatch.setattr(preparation, "INBOX", inbox)
     monkeypatch.setattr(preparation, "clean_execution", lambda _: None)
     monkeypatch.setattr(preparation, "approved_baseline", lambda: (reference_plan, None))
-    monkeypatch.setattr(preparation, "rebound_inventory", lambda *_, **__: dict(added_cache_checks={}))
-    monkeypatch.setattr(preparation, "_verify_inventory", lambda *_: 1)
     monkeypatch.setattr(gui_gate.GuiPlaybackPlan, "verify_pins", lambda _: None)
     monkeypatch.setattr(emergency_files, "WindowsPrivacy", privacy_for_root(tmp_path))
+    expected_cache_fingerprint, expected_cache_checks = {
+        "sequence": (preparation.SEQUENCE_ADDED_CACHE_SET_SHA, preparation.SEQUENCE_ADDED_CACHES),
+        "paid_voice": (preparation.PAID_VOICE_ADDED_CACHE_SET_SHA, preparation.PAID_VOICE_ADDED_CACHES),
+    }.get(mode, (preparation.ADDED_CACHE_SET_SHA, preparation.ADDED_CACHES))
+
+    def rebound_inventory(_, execution, *, cache_fingerprint, cache_checks):
+        assert execution == "a" * 40
+        assert cache_fingerprint == expected_cache_fingerprint and cache_checks == expected_cache_checks
+        return dict(added_cache_checks=cache_checks)
+
+    inventory_verified = False
+
+    def verify_inventory(*_):
+        nonlocal inventory_verified
+        inventory_verified = True
+        return 1
+
+    inspect_source = reference_gate.reference_format
+
+    def reference_format(path):
+        if mode == "paid_voice" and Path(path) == source:
+            assert inventory_verified
+        return inspect_source(path)
+
+    verify_pin = gate.FilePin.verify
+
+    def verify_file(pin):
+        if mode == "paid_voice" and Path(pin.path) == source:
+            assert inventory_verified
+        return verify_pin(pin)
+
+    monkeypatch.setattr(preparation, "rebound_inventory", rebound_inventory)
+    monkeypatch.setattr(preparation, "_verify_inventory", verify_inventory)
+    monkeypatch.setattr(reference_gate, "reference_format", reference_format)
+    monkeypatch.setattr(gate.FilePin, "verify", verify_file)
 
     keep_until = "2099-01-01"
     args = ("a" * 40, source.name, fingerprint.sha256, fingerprint.bytes, keep_until)
-    result = preparation.freeze(*args, sequence=True)
-    frozen = root.with_name("s45-managed-voice-sequence-preparation")
-    plan = managed_sequence_gate.ManagedSequencePlan.from_record(gate.decode(
-        gate.read_bounded(frozen / "trial-plan.json")))
+    options = {} if mode == "reference" else {mode: True}
+    result = preparation.freeze(*args, **options)
+    record = gate.decode(gate.read_bounded(frozen / "trial-plan.json"))
+    plan = plan_type.from_record(record)
     assert Path(plan.root) == root and not root.exists()
     assert Path(plan.reference_file.path).parent == root.with_name(root.name + "-inputs")
     assert Path(plan.reference_file.path).read_bytes() == source.read_bytes()
-    required_pins = {str(preparation.REPO / "app" / name) for name in managed_sequence_gate.REQUIRED_PINS}
-    assert required_pins <= {item.path for item in plan.pins}
+    pinned_paths = {str(preparation.REPO / "app" / name) for name in (*required_pins, "s11/reference_gate.py")}
+    pinned_paths.update(str(preparation.REPO / name) for name in required_repository_pins)
+    assert pinned_paths == {item.path for item in plan.pins}
+    for item in plan.pins:
+        item.verify()
     assert gate.decode(gate.read_bounded(frozen / "binding.json")) == result
     assert result["plan_sha256"] == plan.fingerprint and result["user_approval_recorded"] is False
+    assert result["added_cache_checks"] == expected_cache_checks
     rights = gate.decode(gate.read_bounded(plan.rights_record.path))
     assert rights == dict(reference_sha256=fingerprint.sha256, permission_confirmed=True,
                           scope=plan.reference_scope, keep_until=keep_until)
-    assert rights["scope"] != reference_gate.ReferenceGuiPlan.reference_scope
+    previous_plans = (reference_gate.ReferenceGuiPlan, managed_reference_gate.ManagedReferenceGuiPlan,
+                      managed_sequence_gate.ManagedSequencePlan)
+    if mode == "paid_voice":
+        assert rights["scope"] not in {previous.reference_scope for previous in previous_plans}
+        for previous in previous_plans:
+            with pytest.raises(TtsWorkerError):
+                previous.from_record(record)
     plan.verify_pins()
     with pytest.raises(TtsWorkerError, match="s38_preparation_occupied"):
-        preparation.freeze(*args, sequence=True)
+        preparation.freeze(*args, **options)
 
 
 @pytest.mark.parametrize(("options", "error"), [
     (["--permission-confirmed", "--managed", "--sequence"], "not allowed with argument --managed"),
+    (["--permission-confirmed", "--managed", "--paid-voice"], "not allowed with argument --managed"),
+    (["--permission-confirmed", "--sequence", "--paid-voice"], "not allowed with argument --sequence"),
     (["--sequence"], "arguments are required: --permission-confirmed"),
+    (["--paid-voice"], "arguments are required: --permission-confirmed"),
 ])
-def test_sequence_freeze_requires_exclusive_mode_and_permission(capsys, options, error):
+def test_freeze_requires_exclusive_mode_and_permission(capsys, options, error):
     argv = ["freeze", "--execution-sha", "a" * 40, "--source-name", "reference.wav",
             "--source-sha256", "b" * 64, "--source-bytes", "42", "--keep-until", "2099-01-01"]
     with pytest.raises(SystemExit) as stopped:

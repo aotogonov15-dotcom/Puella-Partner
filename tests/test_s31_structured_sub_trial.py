@@ -30,7 +30,8 @@ def read(evidence, name):
     return json.loads((evidence / name).read_bytes())
 
 
-def synthetic_runtime(monkeypatch, raw=GOOD, *, input_tokens=900, model="gpt-5.4-mini-2026-03-17", split_document=False):
+def synthetic_runtime(monkeypatch, raw=GOOD, *, input_tokens=900, model="gpt-5.4-mini-2026-03-17",
+                      split_document=False, service_tier=None):
     backends, reads = [], []
 
     class Registry(_SyntheticRegistry):
@@ -45,6 +46,8 @@ def synthetic_runtime(monkeypatch, raw=GOOD, *, input_tokens=900, model="gpt-5.4
                 event["response"].update(
                     model=model, usage=dict(input_tokens=input_tokens, output_tokens=72,
                                             total_tokens=input_tokens + 72))
+                if service_tier is not None:
+                    event["response"]["service_tier"] = service_tier
                 if split_document:
                     content = event["response"]["output"][0]["content"]
                     content.append({**content[0], "text": ""})
@@ -89,6 +92,123 @@ def settled(qapp, c, w):
     if c.api_enabled:
         w.api_button.click()
     assert c.api_access_state == "closed"
+
+
+def test_seed_fixture_populates_fresh_chat_inside_reserved_scope(tmp_path):
+    root = tmp_path / "reserved"
+    evidence = root / "evidence"
+    evidence.mkdir(parents=True)
+    start = evidence / "start.json"
+    start.write_bytes(b"{}")
+    plan, plan_hash = runner.load_plan(runner.PRODUCT_SEQUENCE_PLAN)
+
+    actual_plan, target, actual_evidence, note = runner._seed_fixture(plan, plan_hash, root, "chat")
+
+    assert actual_plan == plan and actual_evidence == evidence
+    assert start.read_bytes() == b"{}" and sorted(p.name for p in evidence.iterdir()) == ["fixture.json", "start.json"]
+    assert target.root == root / "chat" and runner.db_rows(target) == []
+    assert note["text"] == plan["note"]["body"]
+    assert read(evidence, "fixture.json")["plan_sha256"] == plan_hash
+    with pytest.raises(runner.TrialError, match="fixture_receipt_exists"):
+        runner._seed_fixture(plan, plan_hash, root, "unrelated")
+    assert not (root / "unrelated").exists()
+
+
+def test_seed_fixture_does_not_create_evidence_or_reuse_a_chat_target(tmp_path):
+    root = tmp_path / "reserved"
+    root.mkdir()
+    chat = root / "chat"
+    plan, plan_hash = runner.load_plan(runner.PRODUCT_SEQUENCE_PLAN)
+    with pytest.raises(runner.TrialError, match="fixture_evidence"):
+        runner._seed_fixture(plan, plan_hash, root, chat)
+    assert list(root.iterdir()) == []
+
+    evidence = root / "evidence"
+    evidence.mkdir()
+    chat.mkdir()
+    with pytest.raises(FileExistsError):
+        runner._seed_fixture(plan, plan_hash, root, chat)
+    assert list(chat.iterdir()) == [] and list(evidence.iterdir()) == []
+    with pytest.raises(runner.TrialError, match="fixture_target"):
+        runner._seed_fixture(plan, plan_hash, root, tmp_path / "out-of-scope")
+    assert not (tmp_path / "out-of-scope").exists()
+
+
+@pytest.mark.parametrize("required_tier,reported_tier,fault,outcome", [
+    (None, None, None, "PASS"),
+    ("default", "default", None, "PASS"),
+    ("default", None, None, "FAIL"),
+    ("default", "priority", None, "FAIL"),
+    ("default", "default", "url", "UNKNOWN"),
+    ("default", "default", "body", "UNKNOWN"),
+], ids=["normal", "default-confirmed", "tier-absent", "tier-mismatch", "url-mismatch", "wire-tier-absent"])
+def test_paid_tier_binds_post_and_checks_completed_metadata(
+        qapp, gui, tmp_path, monkeypatch, required_tier, reported_tier, fault, outcome):
+    fixture = runner.seed(tmp_path / "synthetic-only")
+    _, target, evidence, _ = fixture
+    runtime, reads, backends = synthetic_runtime(monkeypatch, service_tier=reported_tier)
+    c, w = gui(mode="openai", target=target, empty=True, runtime=runtime)
+
+    class Probe(runner.Trial):
+        _required_service_tier = required_tier
+
+        def _install_audio(self):
+            # Keep all speech and playback observations in memory.
+            monkeypatch.setattr(type(c.audio), "ready", property(lambda _audio: True))
+            monkeypatch.setattr(c.audio, "complete_speech", self._complete_speech)
+
+        def _voice_bound(self):
+            return True
+
+        def _complete_speech(self, _generation, speech):
+            if self._required_service_tier is not None and self.provider_tier_matches is not True:
+                return
+            self.generated.extend(runner.speech_chunks(speech))
+            self.played.extend(range(len(self.generated)))
+            self.released.extend(self.played)
+            self.completed.extend((playback, "completed") for playback in self.played)
+
+    if fault == "url":
+        monkeypatch.setattr("app.llm.http_client.ENDPOINT", "https://api.openai.com/v1/result")
+    elif fault == "body":
+        def omit_tier(payload, timeout, **kwargs):
+            return runner._body({key: value for key, value in payload.items() if key != "service_tier"},
+                                timeout, **kwargs)
+
+        monkeypatch.setattr("app.llm.http_client._body", omit_tier)
+
+    with ExitStack() as stack:
+        trial = Probe(w, fixture, rehearsal=True)
+        trial.instrument(stack)
+        w.show()
+        w.editor.setPlainText(trial.step["input"])
+        trial.arm()
+        w.api_consent.setChecked(True)
+        w.api_button.click()
+        send(w, trial.step["input"])
+        settled(qapp, c, w)
+        result = trial.assess(semantic_ok=True)
+        assert result["outcome"] == outcome and len(reads) == len(backends) == 1
+        if fault:
+            assert result["code"] == "dispatch_unknown" and not trial.dispatch_count
+            assert not backends[0].streams and not (evidence / "1-post-dispatch.json").exists()
+            assert not trial.generated
+        else:
+            body = b"".join(backends[0].streams[0].writes).split(b"\r\n\r\n", 1)[1]
+            assert len(body) == read(evidence, "1-attempt.json")["body_bytes"]
+            assert sha256(body).hexdigest() == read(evidence, "1-post-dispatch.json")["body_sha256"]
+            payload = json.loads(body)
+            if required_tier is None:
+                assert "service_tier" not in payload and "completed_service_tier_matches" not in result
+            else:
+                assert payload["service_tier"] == required_tier
+                assert result["completed_service_tier_matches"] is (reported_tier == required_tier)
+                if outcome == "FAIL":
+                    assert result["code"] == "provider_service_tier_mismatch" and not trial.generated
+        w.close_button.click()
+        wait(qapp, lambda: c.state == "closed")
+        assert trial.finish() == outcome
+    assert not list(target.root.rglob("*.wav"))
 
 
 def test_normal_operator_runs_fixed_sub_once_through_gui_menu_and_releases_all_owners(qapp, tmp_path, monkeypatch):

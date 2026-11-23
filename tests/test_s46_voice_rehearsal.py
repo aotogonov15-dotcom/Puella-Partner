@@ -12,7 +12,7 @@ from app.normal.native_peer import offline_native_peer_factory
 from app.normal.reference_audio import DIRECTORY
 from app.s1.model import digest
 from scripts import s31_structured_sub_trial as s31
-from s46_voice_rehearsal import VoiceRehearsal
+from scripts.s46_paid_voice_trial import PaidVoiceTrial
 from test_normal_window import gui, no_live_io
 from test_s1_gui import wait
 from test_s27_gui import no_physical_player
@@ -66,7 +66,7 @@ def test_paid_sequence_releases_only_saved_reviewed_speech(qapp, gui, tmp_path, 
         def enforce(frame, cancellation=None):
             if frame["type"] == "generate":
                 text = "異なる発話です。" if case == "mismatch_at_peer" else frame["text"]
-                trial.consume_mock_clip(text)
+                trial.consume_clip(text)
             reply = request(frame, cancellation)
             frames.append((frame, reply))
             return reply
@@ -85,7 +85,7 @@ def test_paid_sequence_releases_only_saved_reviewed_speech(qapp, gui, tmp_path, 
     assert not c.api_enabled and not w.send_button.isEnabled() and not c.audio.enabled
 
     with ExitStack() as instrumentation:
-        trial = VoiceRehearsal(w, fixture, player_factory=lambda **_: player)
+        trial = PaidVoiceTrial(w, fixture, player_factory=lambda **_: player)
         trial.instrument(instrumentation)
         poll = player.poll
 
