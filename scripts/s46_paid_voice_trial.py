@@ -27,11 +27,39 @@ from app.s11.paid_voice_gate import (CLOSE_START_SECONDS, INVOCATION, MAX_CLIP_B
 from app.s11.session_verify import _closed_record, _record
 from app.s11.transport import modelled_peer_factory, trial_peer_factory
 from app.s1.model import digest
+from app.services.streaming_text_chunker import StreamingTextChunker
 from scripts import s31_structured_sub_trial as s31
+
+
+def _paid_speech_chunks(speech):
+    """Keep the normal clips when possible. Coalesce only inside a typed speech segment."""
+    segments = []
+    for text in speech:
+        chunker = StreamingTextChunker(min_chars=1)
+        segments.append([chunk for chunk in chunker.feed(text) + chunker.finish() if chunk.is_speakable])
+    clips = [chunk.speech_text for segment in segments for chunk in segment]
+    if len(clips) <= MAX_CLIPS_PER_TURN:
+        return clips
+
+    combined = []
+    for text, segment in zip(speech, segments, strict=True):
+        if not segment:
+            continue
+        start, end = segment[0].start, segment[0].end
+        for chunk in segment[1:]:
+            joined = text[start:chunk.end].strip()
+            if len(joined.encode("utf-8")) > MAX_CLIP_BYTES:
+                combined.append(text[start:end].strip())
+                start = chunk.start
+            end = chunk.end
+        combined.append(text[start:end].strip())
+    return combined
 
 
 class PaidVoiceTrial(s31.Trial):
     """Hold the final document until the same saved turn is reviewed on the GUI owner."""
+
+    _expected_speech_chunks = staticmethod(_paid_speech_chunks)
 
     def __init__(self, window, fixture, *, player_factory, session=None, player=None):
         plan, *_ = fixture
@@ -79,7 +107,6 @@ class PaidVoiceTrial(s31.Trial):
         s31.require(c.configure_audio_backend("managed-irodori"), "s46_registered_audio")
         self.voice_revision = c.audio.synthesizer_revision
         c.audio.player_factory = self.player_factory
-        self._complete_speech = c.audio.complete_speech
         c.audio.complete_speech = self._hold_speech
 
     def _voice_bound(self):
@@ -170,17 +197,17 @@ class PaidVoiceTrial(s31.Trial):
         except s31.TrialError:
             self.review_failed = True
             raise
-        chunks = tuple(chunk for part in speech for chunk in AudioPipeline._speech_chunks(part))
+        chunks = tuple(self._expected_speech_chunks(speech))
         s31.require(0 < len(chunks) <= MAX_CLIPS_PER_TURN and len(chunks) + audio_offset <= MAX_CLIPS
                     and all(len(chunk.encode("utf-8")) <= MAX_CLIP_BYTES for chunk in chunks), "s46_speech_cap")
         s31.require(not self.allowed and len(self.generated) == len(self.released) == audio_offset, "s46_audio_return")
-        return conv, turn, generation, speech, chunks
+        return conv, turn, generation, chunks
 
     def release_after_review(self, *, semantic_ok):
         """Record the independently checked native grant before exposing the speech."""
         confirmed_at = self.clock()
         try:
-            conv, turn, generation, speech, chunks = self._verified_speech(semantic_ok)
+            conv, turn, generation, chunks = self._verified_speech(semantic_ok)
             if self.session is None:
                 s31.publish(self.evidence / f"{self.attempted}-speech-release.json", dict(
                     execution=self.execution, conversation_id=conv, turn_id=turn, generation=generation,
@@ -203,7 +230,7 @@ class PaidVoiceTrial(s31.Trial):
             self.held = None
             self.released_turn = self.attempted
             self.review_confirmed_at = confirmed_at
-            self._complete_speech(generation, speech)
+            s31.require(self.controller.audio._complete_speech_chunks(generation, chunks), "s46_release_boundary")
         except Exception as error:
             self.failed = self.failed or (str(error) if type(error) is s31.TrialError else "s46_release_unknown")
             self.held = None

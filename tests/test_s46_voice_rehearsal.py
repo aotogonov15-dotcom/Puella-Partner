@@ -28,6 +28,7 @@ CASES = {
     "invalid_document": (1, "s46_review_required"),
     "quote_as_speech": (2, "quote_role_or_duplication"),
     "speech_cap": (1, "s46_speech_cap"),
+    "speech_byte_cap": (1, "s46_speech_cap"),
     "usage_unknown": (1, "usage_unknown"),
     "unapproved_reply": (1, "s46_review_required"),
     "changed_view": (1, "s46_gui_reply"),
@@ -46,6 +47,8 @@ def test_paid_sequence_releases_only_saved_reviewed_speech(qapp, gui, tmp_path, 
     first_speech = (("speech", "北門広場でお会いしましょう。青い双眼鏡がよさそうです。"),)
     if case == "speech_cap":
         first_speech += (("speech", "星を見ましょう。"), ("speech", "一緒に行きましょう。"))
+    if case == "speech_byte_cap":
+        first_speech = (("speech", first_speech[0][1].replace("。", "、", 1) + "あ" * 81 + "。"),)
     first = envelope(("narration", "地図を開く。"), *first_speech)
     if case == "invalid_document":
         first = first[:-1]

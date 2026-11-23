@@ -206,6 +206,7 @@ class Trial:
     # Paid trials can opt in to both a fixed wire tier and its provider confirmation.
     _required_service_tier = None
     _audio_report_prefix = "fake"
+    _expected_speech_chunks = staticmethod(speech_chunks)
 
     def __init__(self, window, fixture, *, rehearsal=False, clock=monotonic):
         self.plan, self.target, self.evidence, self.note = fixture
@@ -538,7 +539,7 @@ class Trial:
             dialogue, quotes, descriptions = roles
             report["role_counts"] = dict(speech=len(dialogue), quote=len(quotes), narration_runs=len(descriptions))
             require(self.typed_speech == [digest(text) for text in dialogue]
-                    and spoken == speech_chunks(dialogue) and c.audio_ready, "audio_order")
+                    and spoken == self._expected_speech_chunks(dialogue) and c.audio_ready, "audio_order")
             require(len(played) == len(spoken) and played == released
                     and completed == [(playback, "completed") for playback in played], "playback_return")
             require(not list(self.target.root.glob("audio/**/*.wav")), "wav_return")

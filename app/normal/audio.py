@@ -712,9 +712,18 @@ class AudioPipeline:
             self._cancel_operation(operation)
             self._touch("音声抽出に失敗しました。テキスト本文・保存は維持します。")
             return
+        self._complete_speech_chunks(generation, chunks)
+
+    def _complete_speech_chunks(self, generation, chunks):
+        """Queue the exact clips for the active, unfinished generation."""
+        self._owner()
+        operation = self._operation(generation)
+        if operation is None or operation.finished:
+            return False
         operation.finished = True
         operation.pending.extend(chunks)
         self.poll()
+        return True
 
     def failed(self, generation):
         self._owner()

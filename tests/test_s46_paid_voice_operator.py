@@ -23,13 +23,15 @@ from test_s8_audio import Player
     "arm_expired_closed", "arm_expired_enable_click", "arm_expired_send_click", "arm_expired_memory",
     "arm_expired_memory_failed", "arm_expired_too_late_to_prepare",
     "sub_complete_without_time_to_prepare", "prepare_click_at_cutoff", "first_audio_not_ready_at_cutoff",
+    "fragmented_sub",
 ])
 def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io, no_physical_player, fault):
     plan, _ = runner.s31.load_plan(runner.s31.PRODUCT_SEQUENCE_PLAN)
+    sub_speech = "そうですね。" + SPEECH if fault == "fragmented_sub" else SPEECH
     replies = (
         envelope(("narration", "地図を開く。"),
                  ("speech", "北門広場でお会いしましょう。青い双眼鏡がよさそうです。")),
-        envelope(("speech", SPEECH), ("narration", PROSE), ("quote", QUOTE)),
+        envelope(("speech", sub_speech), ("narration", PROSE), ("quote", QUOTE)),
         envelope(("speech", "北門広場へ青い双眼鏡をお持ちください。ほうじ茶は温かくし、合言葉はまだ聞いていません。")),
     )
     by_input = dict(zip((step["input"] for step in plan["steps"]), replies, strict=True))
@@ -244,14 +246,20 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
     assert operator.controller.audio.physically_closed and not list(operator.fixture[1].root.glob("audio/**/*.wav"))
     if fault in expiry_cases:
         assert expiry_checked
-    if fault is None or fault in recovered_cases:
+    if fault is None or fault in recovered_cases or fault == "fragmented_sub":
         assert result["outcome"] == "PASS", result
-        assert result["verified_clips"] == 6 and len(reads) == len(backends) == 3
+        clips = [2, 1, 2] if fault == "fragmented_sub" else [2, 2, 2]
+        assert result["verified_clips"] == sum(clips) and len(reads) == len(backends) == 3
         assert seen == ["MAIN", "SUB", "MAIN"]
         assert len(result["paid_receipt_sha256"]) == 21
         assert [stage["request_history_pairs"] for stage in operator.trial.results] == [0, 0, 1]
-        assert [stage["registered_chunks"] for stage in operator.trial.results] == [2, 2, 2]
+        assert [stage["registered_chunks"] for stage in operator.trial.results] == clips
         assert all(read(operator.evidence, f"{step}-timing.json")["review_seconds"] >= 0 for step in range(1, 4))
+        if fault == "fragmented_sub":
+            assert len(runner.s31.speech_chunks([sub_speech])) == 3
+            grant = read(operator.evidence, "voice-grant-2.json")
+            assert grant["chunk_sha256"] == [runner.digest(sub_speech)]
+            assert operator.trial.generated[2:3] == [sub_speech]
     elif fault == "missing_dispatch_receipt":
         assert result["outcome"] == "UNKNOWN" and result["stop_code"] == "s46_final_evidence_unknown"
         assert len(reads) == len(backends) == 3
@@ -275,3 +283,16 @@ def test_dedicated_paid_voice_operator(qapp, paid_plan, monkeypatch, no_live_io,
             assert result["outcome"] == result["stage_reports"][0]["conversation_quality"] == "FAIL"
         if fault == "http_close":
             assert not close_fault[0]
+
+
+def test_paid_speech_keeps_whitespace_and_speaker_boundaries():
+    voice = ["Hello!  Still here? Yes.", "次の台詞です。"]
+    assert len(runner.s31.speech_chunks(voice)) == 4
+    assert runner._paid_speech_chunks(voice) == voice
+
+
+def test_paid_speech_combines_up_to_the_utf8_cap():
+    first, second, third = [char * 39 + "。" for char in "あいう"]
+    speech = [first + second + third]
+    assert runner._paid_speech_chunks(speech) == [first + second, third]
+    assert len((first + second).encode("utf-8")) == runner.MAX_CLIP_BYTES
