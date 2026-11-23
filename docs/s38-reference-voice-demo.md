@@ -13,7 +13,7 @@
 
 `scripts/prepare_s38_reference_demo.py` の `check-base` は保全済みのS27計画・インベントリを照合する。`freeze` は本人が音源の利用とローカル保管条件を確認した後、同じ音源のSHA-256とbytes、クリーンな準備commitを指定して実施する。専用のクリーンなworktreeから既存のアプリvenvを使い、アプリの追跡外ファイルを実行インベントリへ混ぜない。参照WAVの形式・ハッシュ、元ファイルと試験用コピーの一致、現行アプリと専用runtimeの完全インベントリを検証し、二つの未使用のアクセス制限付きフォルダーに計画と入力を固定する。実行先 `outputs/s38-reference-demo-once` はこの段階では作成しない。
 
-S27以降に共用Pythonとアプリvenvへ追加されたキャッシュは、S27と一致する元ソースを確認する。通常のキャッシュはCPythonで、pytest固有のキャッシュは固定pytestのassertion rewriteを通して再コンパイルし、それぞれ全バイトの一致を必須とする。一致したファイルも一式に含めてハッシュを固定する。これら以外の増減・変更や既存のruntime資産の差異で停止する。
+S27以降に共用Pythonとアプリvenvへ追加されたキャッシュ336件は、S27と一致する元ソースから、通常300件はCPythonで、pytest固有36件は固定pytestのassertion rewriteで再生成し、全バイトの一致を確認した。再生成手順は `0b4cc4f3c3be7b2fae697b5b4541fee2f797164a` の準備器に保存されている。今回の準備器はその一覧のハッシュに一致する場合のみ完成インベントリに組み込む。キャッシュや既存runtimeの追加・欠落・変更で停止する。
 
 - 計画・照合記録は `outputs/s38-reference-demo-preparation/`、参照WAVと用途の記録は `outputs/s38-reference-demo-once-inputs/` に保管する。原本・参照WAVをGitや通常の会話バックアップに含めない。
 - 実行の別承認には、準備commit・計画SHA-256・実施日、音源1本の使用、GPUモデルロードと短文合成各1、実再生1、SilentCipher許諾UNKNOWNを踏まえたこの限定使用、既定出力と本人が確認した低音量、透かし・保持条件が必要。準備スクリプトから実合成や再生は開始できない。
