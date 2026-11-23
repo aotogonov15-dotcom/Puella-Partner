@@ -5,8 +5,9 @@
 
 ## 準備済み環境で起動する
 
-利用する版のrepository rootを作業フォルダーにして、既存環境のPythonを指定します。
-そのrootに準備済みの `.venv` がある場合の例です。
+準備済みの `.venv` があるフォルダーをエクスプローラーで開き、`PuellaPartner.cmd` をダブルクリックします。初回は通常GUIのホームが開きます。次に使うときも同じファイルから起動できます。
+
+PowerShellから起動する場合は、利用する版のrepository rootで次を実行します。
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.normal

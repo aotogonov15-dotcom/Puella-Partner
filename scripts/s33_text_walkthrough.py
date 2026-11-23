@@ -13,7 +13,8 @@ from app.services.store_exclusive import canonical_database_path
 
 
 REPO = Path(__file__).resolve().parents[1]
-RUNS = {"smoke": "s33-windows-native-smoke", "participant": "s33-windows-offline-walkthrough"}
+RUNS = {"smoke": "s33-windows-native-smoke", "participant": "s33-windows-offline-walkthrough",
+        "daily-startup": "s37-windows-normal-startup"}
 DIRECTORIES = ("conversation", "backup", "restored")
 
 
