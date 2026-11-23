@@ -396,6 +396,8 @@ class _GuiWindow(NormalWindow):
 class _GuiOperator(_Operator):
     result_schema = "puella-s27-gui-result-v1"
     closure_schema = "puella-s27-gui-closure-v1"
+    player_type = None
+    window_type = None
 
     def __init__(self, session, peer_factory, player_factory, device_reader):
         super().__init__(session, peer_factory)
@@ -407,7 +409,7 @@ class _GuiOperator(_Operator):
             self.closure_schema = prefix + "-closure-v1"
             self.expected_counts["prepare_voice"] = 1
         self.binding = _DeviceBinding(session, device_reader)
-        self.sink = _BoundPlayer(session, player_factory(self.binding), self.binding)
+        self.sink = (self.player_type or _BoundPlayer)(session, player_factory(self.binding), self.binding)
         self.window = None
 
     def _reference_result_prefix(self):
@@ -475,7 +477,7 @@ class _GuiOperator(_Operator):
             return AudioPipeline(root, player_factory=lambda **_: self.sink, max_clips=1, **kwargs)
         self.controller = self._controller(target, audio_factory)
         try:
-            self.window = _GuiWindow(self.controller)
+            self.window = (self.window_type or _GuiWindow)(self.controller)
             self.window.editor.setPlainText(self.plan.user)
             self.window.show()
         except BaseException:

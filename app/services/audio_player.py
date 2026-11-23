@@ -867,6 +867,14 @@ class AudioPlayer(QObject):
             and attempt.operation_generation > self._stop_generation
         )
 
+    def unplayed_pcm(self, playback_id: str) -> tuple[int, int] | None:
+        """Observe the exact live attempt without altering playback or settle."""
+        attempt = self._current
+        if (attempt is None or attempt.playback_id != playback_id or not attempt.started
+                or not self._attempt_is_current(attempt) or not isinstance(attempt.backend, PcmPlayback)):
+            return None
+        return attempt.backend.unplayed_progress()
+
     def _attempt_can_start(self, attempt: _Attempt) -> bool:
         if not self._attempt_is_startable(attempt):
             self._request_terminal(

@@ -268,6 +268,9 @@ class _QtPlayer:
         if self.player is not None:
             self.player.stop()
 
+    def unplayed_pcm(self, playback_id):
+        return None if self.player is None else self.player.unplayed_pcm(playback_id)
+
     def poll(self):
         if self._shutdown and self.player is not None and self.player.is_quiescent():
             self._release_failed = False

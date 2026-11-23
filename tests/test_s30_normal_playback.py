@@ -109,6 +109,8 @@ def test_normal_main_plays_stops_and_reopens_with_selected_backend(
         wav = attempt.path
         assert wav.is_file()
         assert isinstance(backend, PcmPlayback if expected_backend == "pcm" else Media)
+        assert adapter.unplayed_pcm("other-attempt") is None
+        assert adapter.unplayed_pcm(attempt.playback_id) == ((0, 100_000) if expected_backend == "pcm" else None)
         assert controller.audio._worker.thread is worker and worker.is_alive()
         assert controller.snapshot.selected == main.id and controller.active is None
 
@@ -125,6 +127,8 @@ def test_normal_main_plays_stops_and_reopens_with_selected_backend(
         elif expected_backend == "pcm":
             sink = fake_audio_output["raw"]
             sink._finish(sink.buffer)
+            # The sink already consumed the WAV, before the settle terminal.
+            assert adapter.unplayed_pcm(attempt.playback_id) is None
         else:
             assert backend.calls.count("play") == 1
             backend.mediaStatusChanged.emit(media_type.MediaStatus.EndOfMedia)

@@ -28,6 +28,7 @@ S28_PROOF_SCHEMA = "puella-s28-audio-session-proof-v1"
 QUALITY_TAIL_PROOF_SCHEMA = "puella-audio-tail-quality-proof-v1"
 REFERENCE_GUI_PROOF_SCHEMA = "puella-s38-reference-proof-v1"
 MANAGED_REFERENCE_GUI_PROOF_SCHEMA = "puella-s44-managed-reference-proof-v1"
+MANAGED_SEQUENCE_PROOF_SCHEMA = "puella-s45-managed-sequence-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -395,15 +396,17 @@ class TrialSession:
                 self.check(cleanup=kind == "shutdown")
                 if kind not in self._worker_phases or side not in ("parent", "child"):
                     refused("s11_request_refused")
-                if self.counts[kind]:
+                if self.counts[kind] >= self._phase_limit(kind):
                     refused("s11_trial_consumed")
                 if not self._phase_ready(kind):
                     refused("s11_sequence_refused")
                 self._validate_frame(frame, side=side)
+                index = self.counts[kind] + 1
+                receipt, record = self._phase_receipt(frame, index, side)
                 # Spend before I/O. Failures never restore this count or marker.
-                self.counts[kind] = 1
-                write_once(Path(self.plan.root) / "evidence" / (side + "-" + kind + ".json"),
-                           dict(plan=self.plan.fingerprint, kind=kind))
+                self.counts[kind] = index
+                write_once(Path(self.plan.root) / "evidence" / (side + "-" + receipt + ".json"), record)
+                self.check(cleanup=kind == "shutdown")
                 if kind == "claim_character":
                     self._runtime = frame["runtime_generation"]
             except BaseException:
@@ -412,9 +415,19 @@ class TrialSession:
                 self.failure = self.failure or "s11_request_refused"
                 raise
 
+    def _phase_limit(self, kind):
+        return 1
+
+    def _phase_receipt(self, frame, index, side):
+        kind = frame["type"]
+        return kind, dict(plan=self.plan.fingerprint, kind=kind)
+
     def _phase_ready(self, kind):
         return not (kind == "claim_character" and not self.counts["preload"]
                     or kind == "generate" and not self.counts["claim_character"])
+
+    def _generation_speech(self):
+        return self.plan.speech
 
     def _validate_frame(self, f, *, side="parent"):
         kind = f["type"]
@@ -435,7 +448,7 @@ class TrialSession:
             if (set(f) != common | {"runtime_generation", "character_session_id", "text",
                     "output_path", "settings", "no_ref"}
                     or f["runtime_generation"] != self._runtime
-                    or f["character_session_id"] != CHARACTER or f["text"] != self.plan.speech
+                    or f["character_session_id"] != CHARACTER or f["text"] != self._generation_speech()
                     or canonical(f["settings"]) != canonical(self.plan.settings)
                     or f["no_ref"] is not True):
                 refused("s11_request_refused")
@@ -488,7 +501,9 @@ def require_live(session):
             if type(session) is not ReferenceSession:
                 from .managed_reference_gate import ManagedReferenceSession
                 if type(session) is not ManagedReferenceSession:
-                    refused()
+                    from .managed_sequence_gate import ManagedSequenceSession
+                    if type(session) is not ManagedSequenceSession:
+                        refused()
     with _lock:
         if session is not _active or not session.live:
             refused()

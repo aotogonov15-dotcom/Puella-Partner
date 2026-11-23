@@ -123,6 +123,18 @@ class PcmPlayback(QObject):
                 raise RuntimeError("PCM audio output release is unconfirmed")
             self._needs_reset = False
 
+    def unplayed_progress(self):
+        """Return exact active PCM progress, excluding the post-output settle."""
+        if (self._output is None or not self._started or not self._needs_reset or self._idle_at is not None
+                or not self._poll_timer.isActive() or self._sink.state() != QtAudio.State.ActiveState
+                or self._sink.error() != QtAudio.Error.NoError
+                or bytes(self._output.device().id()) != self._device_id):
+            return None
+        processed = self._sink.processedUSecs()
+        if type(processed) is int and 0 <= processed < self._duration_us:
+            return processed, self._duration_us
+        return None
+
     def _poll(self):
         if not self._needs_reset or not self._poll_timer.isActive():
             return

@@ -62,6 +62,7 @@ class ReferenceGuiPlan(GuiPlaybackPlan):
     parent_python: str = field(kw_only=True)
 
     proof_schema = gate.REFERENCE_GUI_PROOF_SCHEMA
+    reference_scope = "local_one_line_generate_and_play_once"
 
     def __post_init__(self):
         private = Path(self.root).with_name(Path(self.root).name + "-inputs")
@@ -114,7 +115,7 @@ class ReferenceGuiPlan(GuiPlaybackPlan):
         data = gate.decode(raw)
         if (type(data) is not dict or set(data) != {"reference_sha256", "permission_confirmed", "scope", "keep_until"}
                 or data["reference_sha256"] != self.reference_file.sha256 or data["permission_confirmed"] is not True
-                or data["scope"] != "local_one_line_generate_and_play_once" or type(data["keep_until"]) is not str):
+                or data["scope"] != self.reference_scope or type(data["keep_until"]) is not str):
             gate.refused("s38_reference_rights_unconfirmed")
         check_retention(data["keep_until"])
 
@@ -136,8 +137,8 @@ def check_reference_fields(plan, approval):
     _check_reference_approval(plan, approval, invocation_root())
 
 
-def _check_reference_approval(plan, approval, root):
-    if (type(approval) is not ApprovedReferenceGui
+def _check_reference_approval(plan, approval, root, *, approval_type=ApprovedReferenceGui):
+    if (type(approval) is not approval_type
             or not plan.disable_debug_heap or os.name != "nt"
             or Path(plan.root) != root
             or not _hex(approval.execution_sha, 40) or any(value is not True for value in
@@ -157,9 +158,13 @@ def _approved_reference_run(plan, approval, session_type):
         check_reference_fields(plan, approval)
     else:
         from .managed_reference_gate import ManagedReferenceSession, check_managed_reference_fields
-        if session_type is not ManagedReferenceSession:
-            gate.refused("s38_reference_not_authorized")
-        check_managed_reference_fields(plan, approval)
+        if session_type is ManagedReferenceSession:
+            check_managed_reference_fields(plan, approval)
+        else:
+            from .managed_sequence_gate import ManagedSequenceSession, check_managed_sequence_fields
+            if session_type is not ManagedSequenceSession:
+                gate.refused("s38_reference_not_authorized")
+            check_managed_sequence_fields(plan, approval)
     from app.services.emergency_files import WindowsPrivacy
     from .quality_players import _WindowsWavLease
     from .session_gate import HOST, _verify_inventory
@@ -258,9 +263,12 @@ class ReferenceSession(gate.TrialSession):
         elif (self._prepared != (handle, revision) or reply.get("cache_hit") is not True
                 or reply.get("cached") is not True):
             gate.refused("s38_reference_unconfirmed")
-        gate.write_once(Path(self.plan.root) / "evidence" / ("reference-" + frame["type"] + ".json"),
-                        dict(plan=self.plan.fingerprint, reference_sha256=self.plan.reference_file.sha256,
-                             reference_revision=revision))
+        name, record = self._reference_reply_receipt(frame, reply)
+        gate.write_once(Path(self.plan.root) / "evidence" / (name + ".json"), record)
+
+    def _reference_reply_receipt(self, frame, reply):
+        return "reference-" + frame["type"], dict(plan=self.plan.fingerprint,
+            reference_sha256=self.plan.reference_file.sha256, reference_revision=reply["reference_revision"])
 
 
 def _hex(value, size):

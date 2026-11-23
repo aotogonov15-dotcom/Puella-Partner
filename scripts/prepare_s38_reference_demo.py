@@ -31,7 +31,6 @@ ADDED_CACHE_SET_SHA = "792404151d77416f02927c453dfdcb55ab5d809d4e9393d88285f8610
 ADDED_CACHES = dict(byte_identical_recompile=300, pytest_tagged=36)
 INBOX = ANCHOR.parent / "Tools/PuellaTTS/incoming-reference"
 ROOT = reference_gate.invocation_root()
-PRIVATE = ROOT.with_name(ROOT.name + "-inputs")
 PREPARATION = ROOT.with_name("s38-reference-demo-preparation")
 
 
@@ -76,7 +75,7 @@ def pin_added_cache_set(roots, expected):
     return rows
 
 
-def rebound_tts(baseline, *, root=ROOT, managed=False):
+def rebound_tts(baseline, *, root=ROOT, required_pins=()):
     pins = []
     for prior in baseline.pins:
         path = Path(prior.path)
@@ -84,9 +83,12 @@ def rebound_tts(baseline, *, root=ROOT, managed=False):
             pins.append(pin(REPO / path.relative_to(OLD)))
         elif not path.is_relative_to(OLD):
             pins.append(prior)
-    pins.append(pin(REPO / "app/s11/reference_gate.py"))
-    if managed:
-        pins.extend(pin(REPO / "app" / name) for name in managed_reference_gate.REQUIRED_PINS)
+    present = {Path(item.path) for item in pins}
+    for name in ("s11/reference_gate.py", *required_pins):
+        path = REPO / "app" / name
+        if path not in present:
+            pins.append(pin(path))
+            present.add(path)
     launch = replace(baseline.launch, work_root=str(root / "runtime"), output_root=str(root / "chat/audio"))
     return gate.TrialPlan(launch, str(root), tuple(pins), baseline.gpu_record)
 
@@ -109,19 +111,31 @@ def copy_reference(fingerprint, target):
         return local, fmt
 
 
-def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, managed=False):
+def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, managed=False, sequence=False):
     from app.services.emergency_files import WindowsPrivacy
+    if managed and sequence:
+        gate.refused("s38_preparation_mode_refused")
     clean_execution(execution)
     reference_gate.check_retention(keep_until)
-    root, private_root, preparation_root = ROOT, PRIVATE, PREPARATION
+    root, preparation_root = ROOT, PREPARATION
     plan_type = reference_gate.ReferenceGuiPlan
-    if managed:
+    required_pins = ()
+    if sequence:
+        from app.s11 import managed_sequence_gate
+        root = managed_sequence_gate.invocation_root()
+        preparation_root = root.with_name("s45-managed-voice-sequence-preparation")
+        plan_type = managed_sequence_gate.ManagedSequencePlan
+        required_pins = (*managed_reference_gate.REQUIRED_PINS, *managed_sequence_gate.REQUIRED_PINS)
+        if type(source_bytes) is not int or source_bytes > managed_sequence_gate.MAX_BYTES:
+            gate.refused("s45_reference_size_refused")
+    elif managed:
         root = managed_reference_gate.invocation_root()
-        private_root = root.with_name(root.name + "-inputs")
         preparation_root = root.with_name("s44-managed-reference-preparation")
         plan_type = managed_reference_gate.ManagedReferenceGuiPlan
+        required_pins = managed_reference_gate.REQUIRED_PINS
         if type(source_bytes) is not int or source_bytes > managed_reference_gate.MAX_BYTES:
             gate.refused("s44_reference_size_refused")
+    private_root = root.with_name(root.name + "-inputs")
     source = INBOX / source_name
     if source_name not in ("reference.wav", "reference.wav.wav") or any(gate.safe_path(p).exists() for p in
                 (root, private_root, preparation_root)):
@@ -130,7 +144,7 @@ def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, m
     reference_gate.reference_format(source)
     selected.verify()
     baseline, prior = approved_baseline()
-    tts = rebound_tts(baseline, root=root, managed=managed)
+    tts = rebound_tts(baseline, root=root, required_pins=required_pins)
     inventory = rebound_inventory(prior, execution)
     privacy = WindowsPrivacy(strict_release=True)
     with privacy.fresh_directory(preparation_root) as preparation:
@@ -147,7 +161,7 @@ def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, m
             voice, fmt = copy_reference(selected, private / "reference.wav")
             rights = private / "rights.json"
             gate.write_once(rights, dict(reference_sha256=voice.sha256, permission_confirmed=True,
-                scope="local_one_line_generate_and_play_once", keep_until=keep_until))
+                scope=plan_type.reference_scope, keep_until=keep_until))
             privacy.check(voice.path, directory=False)
             privacy.check(rights, directory=False)
             plan = plan_type(tts, baseline.device_id_hex,
@@ -174,7 +188,9 @@ def main(argv=None):
     prepare.add_argument("--source-bytes", type=int, required=True)
     prepare.add_argument("--keep-until", required=True)
     prepare.add_argument("--permission-confirmed", action="store_true", required=True)
-    prepare.add_argument("--managed", action="store_true", help="Prepare the S44 registered-reference plan.")
+    mode = prepare.add_mutually_exclusive_group()
+    mode.add_argument("--managed", action="store_true", help="Prepare the S44 registered-reference plan.")
+    mode.add_argument("--sequence", action="store_true", help="Prepare the S45 registered-reference sequence plan.")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-base":
@@ -182,7 +198,7 @@ def main(argv=None):
             print("Baseline binding PASS")
         else:
             result = freeze(args.execution_sha, args.source_name, args.source_sha256, args.source_bytes,
-                            args.keep_until, managed=args.managed)
+                            args.keep_until, managed=args.managed, sequence=args.sequence)
             print("Preparation PASS; plan SHA-256 " + result["plan_sha256"])
         return 0
     except (OSError, RuntimeError, SyntaxError, ValueError, subprocess.SubprocessError):

@@ -61,6 +61,9 @@ class _ManagedGuiOperator(_GuiOperator):
 
     def poll(self):
         super().poll()
+        self._register_if_ready()
+
+    def _register_if_ready(self):
         controller = self.controller
         if (controller is None or self.registration_started or not controller._admitted()
                 or not controller.can_protect_data):

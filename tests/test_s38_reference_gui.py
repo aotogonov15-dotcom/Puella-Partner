@@ -5,6 +5,7 @@ from hashlib import sha256
 from importlib import util
 import io
 from pathlib import Path
+import sys
 import wave
 
 import pytest
@@ -14,6 +15,7 @@ from app.normal.tts_worker import TtsWorkerError
 from app.s11 import evidence, gate, gui_gate, gui_operator, reference_gate
 from app.s11.entry import child_session
 from scripts import prepare_s38_reference_demo as preparation
+from synthetic_windows_privacy import privacy_for_root
 from test_s11_operator import no_live_io, rows
 from test_s27_gui import approval, drive, no_physical_player
 
@@ -171,3 +173,58 @@ def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache
     cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
         preparation.pin_added_cache_set([tmp_path], set())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Reference copy uses Windows read custody")
+def test_sequence_freeze_binds_separate_invocation_and_rights(tmp_path, reference_plan, monkeypatch):
+    from app.s11 import managed_sequence_gate
+    from app.services import emergency_files
+
+    root = tmp_path / managed_sequence_gate.INVOCATION
+    inbox = tmp_path / "synthetic-inbox"
+    inbox.mkdir()
+    source = inbox / "reference.wav"
+    _wave(source)
+    fingerprint = _pin(source)
+    monkeypatch.setattr(managed_sequence_gate, "invocation_root", lambda: root)
+    monkeypatch.setattr(preparation, "INBOX", inbox)
+    monkeypatch.setattr(preparation, "clean_execution", lambda _: None)
+    monkeypatch.setattr(preparation, "approved_baseline", lambda: (reference_plan, None))
+    monkeypatch.setattr(preparation, "rebound_inventory", lambda *_: dict(added_cache_checks={}))
+    monkeypatch.setattr(preparation, "_verify_inventory", lambda *_: 1)
+    monkeypatch.setattr(gui_gate.GuiPlaybackPlan, "verify_pins", lambda _: None)
+    monkeypatch.setattr(emergency_files, "WindowsPrivacy", privacy_for_root(tmp_path))
+
+    keep_until = "2099-01-01"
+    args = ("a" * 40, source.name, fingerprint.sha256, fingerprint.bytes, keep_until)
+    result = preparation.freeze(*args, sequence=True)
+    frozen = root.with_name("s45-managed-voice-sequence-preparation")
+    plan = managed_sequence_gate.ManagedSequencePlan.from_record(gate.decode(
+        gate.read_bounded(frozen / "trial-plan.json")))
+    assert Path(plan.root) == root and not root.exists()
+    assert Path(plan.reference_file.path).parent == root.with_name(root.name + "-inputs")
+    assert Path(plan.reference_file.path).read_bytes() == source.read_bytes()
+    required_pins = {str(preparation.REPO / "app" / name) for name in managed_sequence_gate.REQUIRED_PINS}
+    assert required_pins <= {item.path for item in plan.pins}
+    assert gate.decode(gate.read_bounded(frozen / "binding.json")) == result
+    assert result["plan_sha256"] == plan.fingerprint and result["user_approval_recorded"] is False
+    rights = gate.decode(gate.read_bounded(plan.rights_record.path))
+    assert rights == dict(reference_sha256=fingerprint.sha256, permission_confirmed=True,
+                          scope=plan.reference_scope, keep_until=keep_until)
+    assert rights["scope"] != reference_gate.ReferenceGuiPlan.reference_scope
+    plan.verify_pins()
+    with pytest.raises(TtsWorkerError, match="s38_preparation_occupied"):
+        preparation.freeze(*args, sequence=True)
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    (["--permission-confirmed", "--managed", "--sequence"], "not allowed with argument --managed"),
+    (["--sequence"], "arguments are required: --permission-confirmed"),
+])
+def test_sequence_freeze_requires_exclusive_mode_and_permission(capsys, options, error):
+    argv = ["freeze", "--execution-sha", "a" * 40, "--source-name", "reference.wav",
+            "--source-sha256", "b" * 64, "--source-bytes", "42", "--keep-until", "2099-01-01"]
+    with pytest.raises(SystemExit) as stopped:
+        preparation.main([*argv, *options])
+    assert stopped.value.code == 2
+    assert error in capsys.readouterr().err

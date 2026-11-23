@@ -31,3 +31,13 @@ MAINの再送信時にSUBの履歴が渡らないこと、登録済みの同一�
 途中操作は各送信時に予約し、S28の再受入で成立した方法を使う。SQLite保存、対象再生IDの開始、生成処理の帰還がそろってから1秒後以降に、同じGUIの切替・停止・終了を各1回受理する。自然完了が先なら途中停止を立証できないため、その段階を未成立として残りを止める。S28初回ではクリックの観測だけで途中停止を確認できず、正式判定をUNKNOWNとした。全体期限は600秒を候補とし、期限超過後も既存ownerによる物理回収を続ける。 [S28の完了記録](s28-completion-handoff.md)
 
 実行前に、固定した本文・最大回数・出力・終了期限を新しい計画に結び、親子双方の生成回数・参照音源と再生ID・保存先を検証できる入口と証拠を用意する。S44は単回、S28は同一MAINの参照音源なしに限定するため、それぞれの実行枠を往復試験に流用できない。本人の録音を使う場合は新規一時コピーの許可と保持期限、実GPU・実生成・実再生を含む承認をまとめて確認する。実LLMと音声を組み合わせた会話は別の検証範囲とする。
+
+## 実機用の隔離経路
+
+S45専用の当日承認を親子双方で照合する。通常GUIで「メイン会話を作成」、「登録音源を準備」を各1回押してから、表示された固定入力を順に4回送信する。1件目が完了するとSUBを作成する。残り3件の送信に結び付いた予約が、再生中のMAIN切替、停止、終了を順に実行する。途中操作には、現在の再生IDとPCMの未再生分を正に確認する。全サンプルの処理後に出力が落ち着くのを待っている場合は途中停止の証拠にならない。出力先の変更、音源や証拠の不一致、操作前の自然完了、期限超過を検知した時点で追加受付を閉じる。 [親子のゲート](../app/s11/managed_sequence_gate.py) · [GUI](../app/s11/managed_sequence_operator.py)
+
+終了後のSQLite読み取りは1回。MAIN・SUBの全文、5回それぞれの準備済みハンドルと再生ID、予約時刻、参照解放、物理帰還を検証し、保存済みの正式判定と閉鎖記録を照合する。生成WAVは解放後に処分する。録音の一時コピーと隔離保存先の登録コピーは試聴と結果確認が終わるまで保持する。 [検証器](../app/s11/managed_sequence_verify.py)
+
+`scripts/prepare_s38_reference_demo.py freeze --sequence` は新しいworktreeの固定commit、ローカルruntime、承認済みの録音コピー、出力先を結び付ける。成果物は `outputs/s45-managed-voice-sequence-preparation/` と `outputs/s45-managed-voice-sequence-once-inputs/`。実行先と証拠は未使用の `outputs/s45-managed-voice-sequence-once/`。実機試聴は `binding.json` の実行commitと計画SHA-256を明示して承認を得た後、出力と低音量を直前に照合する。
+
+最終の関連回帰728件、Windows版Qtでの隔離GUI回帰7件がPASS。Astra / xhighの独立再レビューはGO。独立試験では実コードのPCM再生器に模擬出力をつなぎ、全サンプル処理済みの試験をUNKNOWNとして止め、未再生分がある試験で3つの予約操作が成立することを確認した。実装・検証はSol / xhigh。 [関連回帰](../outputs/s45-sequence-preparation-final.xml) · [Windows版Qtの記録](../outputs/s45-sequence-preparation-windows-final.xml)

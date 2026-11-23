@@ -63,13 +63,14 @@ class _ImmediateGeneration:
 
 
 class SyntheticController(NormalController):
-    def __init__(self, target, plan, **kwargs):
+    def __init__(self, target, plan, *, use_mock_http=False, **kwargs):
         self.plan = plan
         self.generation_count = 0
         self.send_count = 0
         self.audio_observer_failed = False
         self.owner_failure_observed = False
-        super().__init__(target, mode="fake", catalog=SyntheticCatalog(plan), **kwargs)
+        mode = "http-offline" if use_mock_http else "fake"
+        super().__init__(target, mode=mode, catalog=SyntheticCatalog(plan), **kwargs)
 
     def _announce(self, state, message):
         self.owner_failure_observed |= state in _OWNER_FAILURE_STATES
