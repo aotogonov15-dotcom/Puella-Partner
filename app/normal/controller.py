@@ -91,9 +91,19 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
     memory_completed = Signal(str, object)
 
     def __init__(self,target,*,mode="fake",runtime=None,catalog=None,storage=None,
-                 backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None):
+                 backend_factory=None,close_timeout=2.0,parent=None,audio_factory=None,
+                 managed_voice=None):
         if mode not in ("fake","http-offline","openai"):
             raise ValueError("mode")
+        if managed_voice is not None:
+            from .managed_voice import ManagedVoiceConnection
+            if type(managed_voice) is not ManagedVoiceConnection:
+                raise ValueError("managed_voice_connection_refused")
+            self._managed_voice_factory=managed_voice.factory(target.root)
+            self._managed_voice_model=managed_voice.launch.model_id
+        else:
+            self._managed_voice_factory=None
+            self._managed_voice_model=None
         self._conversation_init()
         self._protection_init()
         self._memory_init()
@@ -137,11 +147,25 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
 
     @property
     def audio_message(self):
-        return self._audio_fault or (self.audio.message if self.audio is not None else "音声なし")
+        message=self._audio_fault or (self.audio.message if self.audio is not None else "音声なし")
+        if self.audio_backend=="managed-irodori":
+            if self.audio is not None and self.audio.ready and not self.audio_ready:
+                return "選択キャラクターの音声は次の返答で準備します。"
+            message=(message.replace("（実TTSではありません）", "")
+                    .replace("Fake確認音", "キャラクター音声").replace("Fake音声", "キャラクター音声"))
+        return message
 
     @property
     def audio_ready(self):
-        return bool(not self._audio_fault and self.audio is not None and self.audio.ready)
+        if self._audio_fault or self.audio is None:
+            return False
+        if self.audio_backend=="managed-irodori":
+            return self.audio.ready_for(self.selected_character_id)
+        return self.audio.ready
+
+    @property
+    def managed_voice_available(self):
+        return self._managed_voice_factory is not None
 
     @property
     def audio_cleanup_unconfirmed(self):
@@ -181,11 +205,16 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
 
     def configure_audio_backend(self, backend, model_id="synthetic-a"):
         self._owner()
-        if (backend not in ("fake","worker-offline")
-                or model_id not in ("synthetic-a","synthetic-b")
-                or not self.can_configure_audio):
+        if not self.can_configure_audio:
             return False
-        if backend=="fake":
+        if backend=="managed-irodori":
+            if not self.managed_voice_available:
+                return False
+            model_id=self._managed_voice_model
+            factory,revision=self._managed_voice_factory,"managed-irodori:"+model_id
+        elif backend not in ("fake","worker-offline") or model_id not in ("synthetic-a","synthetic-b"):
+            return False
+        elif backend=="fake":
             from .audio import FakeSynthesizer
             factory, revision, model_id=FakeSynthesizer, "default-fake", "synthetic-a"
         else:

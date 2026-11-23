@@ -33,7 +33,7 @@ import wave
 
 from app.services.streaming_text_chunker import StreamingTextChunker
 from app.services.trial_wav import inspect_wave
-from .tts_worker import close_failure_code
+from .tts_worker import AudioReturnUnconfirmed, close_failure_code
 
 MAX_TEXT_BYTES = 32768
 # 30 s of 44.1 kHz mono FLOAT32 is about 5.3 MB. Keep realistic
@@ -126,7 +126,9 @@ class _Worker:
                                 prepared = ticket
                             else:
                                 outcome = "prepare_failed"
-                except Exception:
+                except Exception as error:
+                    if isinstance(error, AudioReturnUnconfirmed):
+                        self.events.put(("return_unconfirmed", close_failure_code(error)))
                     if not ticket.cancelled.is_set():
                         outcome = "prepare_failed"
                 finally:
@@ -145,7 +147,9 @@ class _Worker:
                         if not ticket.cancelled.is_set():
                             ticket.fingerprint = _inspect(ticket.path)
                             outcome = "generated"
-                except Exception:
+                except Exception as error:
+                    if isinstance(error, AudioReturnUnconfirmed):
+                        self.events.put(("return_unconfirmed", close_failure_code(error)))
                     if not ticket.cancelled.is_set():
                         outcome = "generation_failed"
                 # Readiness must be invalidated before releasing the GUI's job
@@ -379,6 +383,9 @@ class AudioPipeline:
         return (self._enabled and self._ready and not self._worker_closing
                 and not self._closing and not self._player_unknown)
 
+    def ready_for(self, character_id):
+        return self.ready and self._character == character_id
+
     @property
     def can_stop(self):
         return bool(self._prepare_jobs or self._job or self._playing or self._clips or
@@ -534,8 +541,7 @@ class AudioPipeline:
                 self._player_unknown = True
                 self._touch("音声の再生停止を確認できません。")
 
-    def cancel(self):
-        self._owner()
+    def _cancel_operations(self):
         self._cancel_preparation()
         self._cancel_operation(self._current)
         for operation in self._drains:
@@ -544,6 +550,10 @@ class AudioPipeline:
         self._current = None
         self._format_warning = ""
         self._touch("音声を停止しました。")
+
+    def cancel(self):
+        self._owner()
+        self._cancel_operations()
         self.poll()
 
     def _close_worker(self):
@@ -552,17 +562,20 @@ class AudioPipeline:
             self._worker.commands.put(("close", None))
             self._wait_started = monotonic()
 
-    def disable(self):
-        self._owner()
-        self._enabled = self._ready = False
-        self.cancel()
-        self._close_worker()
+    def _shutdown_player(self):
         if self._player is not None:
             try:
                 self._player.shutdown()
             except Exception:
                 self._player_unknown = True
                 self._touch("音声の再生資源終了を確認できません。")
+
+    def disable(self):
+        self._owner()
+        self._enabled = self._ready = False
+        self.cancel()
+        self._close_worker()
+        self._shutdown_player()
         self._touch("音声：無効（終了確認中）" if not self.physically_closed else "音声：無効")
         self.poll()
 
@@ -790,7 +803,14 @@ class AudioPipeline:
                     if kind == "generation_failed" and operation.mode == "active":
                         self._cancel_operation(operation)
                         self._touch("Fake音声の生成・検査に失敗しました。テキスト会話は維持します。")
-            elif kind == "close_failed":
+            elif kind in ("close_failed", "return_unconfirmed"):
+                if kind == "return_unconfirmed":
+                    # The worker still owns the old peer/lease. Do not queue a
+                    # fresh prepare or silently retry an uncertain return.
+                    self._enabled = self._ready = False
+                    self._worker_closing = True
+                    self._cancel_operations()
+                    self._shutdown_player()
                 self.last_close_failure = value
                 self._worker_cleanup = True
                 self._retry_pending = False

@@ -2,7 +2,7 @@
 import sys
 
 
-def main(argv=None):
+def main(argv=None, *, managed_voice=None):
     from app.s4.__main__ import _Parser
     parser = _Parser(description="Puella Partner — キャラクター会話")
     parser.add_argument("--data-dir", help="新しい通常会話の保存先。旧データは指定しない")
@@ -38,7 +38,8 @@ def main(argv=None):
     from .controller import NormalController
     from .session_runtime import SessionRuntime
     from .window import NormalWindow
-    controller = NormalController(target, mode=args.mode, runtime=SessionRuntime(), parent=app)
+    voice_options = {"managed_voice": managed_voice} if managed_voice is not None else {}
+    controller = NormalController(target, mode=args.mode, runtime=SessionRuntime(), parent=app, **voice_options)
     window = NormalWindow(controller, data_destination_guard=(
         startup_preferences.check_target if startup_preferences is not None else None),
         startup_preferences=startup_preferences, startup_destination=startup_destination)

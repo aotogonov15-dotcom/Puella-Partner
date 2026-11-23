@@ -111,10 +111,12 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         # Explicit typed composition can bind a candidate; this item is status,
         # not a launch switch or a configuration/authorization file picker.
         self.audio_source_box.model().item(2).setEnabled(False)
-        self.audio_source_box.setAccessibleName("音声の接続方式（オフラインのみ）")
+        if controller.managed_voice_available:
+            self.audio_source_box.addItem("キャラクター音声（登録音源）", "managed-irodori")
+        self.audio_source_box.setAccessibleName("音声の接続方式")
         self.audio_source_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.audio_source_box.setMinimumContentsLength(10)
-        self.audio_source_box.setToolTip("音声を無効化し、終了確認後に切り替えます。実TTSの起動機能ではありません。")
+        self.audio_source_box.setToolTip("音声を無効化し、終了確認後に切り替えます。")
         self.audio_source_box.activated.connect(self._change_audio_source)
         source_row.addWidget(self.audio_source_box, 1)
         self.audio_model_box = QComboBox()
@@ -429,13 +431,14 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                 except (OSError, ValueError):
                     self.reference_status.setText("参照音源を確認できません。保存先の状態を確認してください。")
                 else:
+                    usage = ("キャラクター音声で使用できます" if self.controller.managed_voice_available
+                             else "この音源の合成・再生は無効")
                     if info is None:
-                        self.reference_status.setText("未登録 ／ この音源の合成・再生は無効")
+                        self.reference_status.setText("未登録 ／ WAVを選んでください。")
                     else:
                         channels = "モノラル" if info.channels == 1 else "ステレオ"
                         self.reference_status.setText(
-                            f"登録済み：{info.seconds:.2f}秒 · {info.sample_rate:,} Hz · {channels}\n"
-                            "この音源の合成・再生は無効")
+                            f"登録済み：{info.seconds:.2f}秒 · {info.sample_rate:,} Hz · {channels}\n{usage}")
                         self.reference_button.setText("参照音源を差し替え…")
                     self._reference_available = True
         self.reference_button.setEnabled(self._can_choose_reference_audio())
@@ -657,10 +660,19 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         if c.audio_backend=="irodori":
             detail=c.irodori_status+"\n"+detail
             self.audio_source_box.setItemText(2,"Irodori-TTS / "+c.audio_model+"（実起動CLOSED）")
-        self.audio_status.setText("Fake音声（確認音）：" + state +
-            ("。有効化すると確認音が鳴ります。" if not audio.enabled else "") +
+        managed = c.audio_backend == "managed-irodori"
+        label = "キャラクター音声" if managed else "確認音"
+        status_label = label if managed else "Fake音声（確認音）"
+        if managed:
+            self.audio_toggle_button.setToolTip("登録した音源を使って、キャラクター本人のセリフを読み上げます。起動時は無効です。")
+        else:
+            self.audio_toggle_button.setToolTip("声を合成せず、発話ごとに確認音が鳴ります。有効化はこの起動中だけです。")
+        self.audio_toggle_button.setAccessibleName((label if managed else "Fake音声") + "の有効化・無効化")
+        self.audio_status.setAccessibleName(status_label + "の状態")
+        self.audio_status.setText(status_label+"：" + state +
+            ("。有効化すると確認音が鳴ります。" if not audio.enabled and not managed else "") +
             ("\n" + detail if detail else ""))
-        self.audio_toggle_button.setText("確認音を無効化" if audio.enabled else "確認音を有効化")
+        self.audio_toggle_button.setText(label + ("を無効化" if audio.enabled else "を有効化"))
         self.audio_toggle_button.setEnabled(not self.controller.closing and
             (audio.enabled or (self._idle() and not self.controller.audio_cleanup_unconfirmed)))
         self.audio_retry_button.setVisible(self.controller.audio_cleanup_unconfirmed)

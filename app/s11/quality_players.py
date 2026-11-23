@@ -12,6 +12,7 @@ from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSink, QMediaD
 from app.normal.audio import MAX_WAV_BYTES, _inspect
 from app.services.audio_player import AudioPlayer
 from app.services.pcm_playback import PcmPlayback, make_pcm_playback
+from app.services.windows_read_lease import ReadLeaseError, WindowsReadLease
 
 from .gate import refused, safe_path
 from .quality_gate import CLEANUP_SECONDS, GAIN, REFERENCE_IDLE_SECONDS, ROUTES, SAMPLE_RATE
@@ -20,51 +21,27 @@ from .quality_gate import CLEANUP_SECONDS, GAIN, REFERENCE_IDLE_SECONDS, ROUTES,
 EVENTS = (("started", ""), ("terminal", "completed"), ("released", ""))
 
 
-class _WindowsWavLease:
+class _WindowsWavLease(WindowsReadLease):
     """Keep the checked name and bytes stable while Qt owns its path source."""
     def __init__(self, path):
         if os.name != "nt":
             refused("s29_player_platform_refused")
-        import ctypes
-
-        from app.services.emergency_files import _native_path
-        from app.smoke.paths import _FileAttributeTagInfo, _kernel32
-
-        self._handles = []
-        self._kernel = _kernel32
+        super().__init__()
         self.retained = False
-        invalid = ctypes.c_void_p(-1).value
         try:
-            # FILE_LIST_DIRECTORY makes each ancestor participate in the
-            # no-delete sharing check. Opening only the WAV is insufficient
-            # to bind the directory name under every Windows rename path.
-            for item in (*reversed(path.parents), path):
-                directory = item != path
-                access = 0x81 if directory else 0x80000000  # LIST_DIRECTORY | READ_ATTRIBUTES / GENERIC_READ
-                share = 3 if directory else 1  # FILE_SHARE_READ, plus FILE_SHARE_WRITE for directories
-                flags = 0x02200000 if directory else 0x00200000  # OPEN_REPARSE_POINT; BACKUP_SEMANTICS for directories
-                handle = self._kernel.CreateFileW(_native_path(item), access, share, None, 3, flags, None)
-                if handle in (None, invalid):
-                    refused("s29_player_source_lease_refused")
-                self._handles.append(handle)
-                attrs = _FileAttributeTagInfo()
-                if (not self._kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(attrs), ctypes.sizeof(attrs))
-                        or attrs.attributes & 0x400 or bool(attrs.attributes & 0x10) != directory):
-                    refused("s29_player_source_lease_refused")
-                name = ctypes.create_unicode_buffer(32768)
-                length = self._kernel.GetFinalPathNameByHandleW(handle, name, len(name), 0)
-                if (not 4 < length < len(name) or not name.value.startswith("\\\\?\\")
-                        or Path(name.value[4:]) != item):
-                    refused("s29_player_source_lease_refused")
+            self.acquire(path)
+        except ReadLeaseError:
+            self.close()
+            refused("s29_player_source_lease_refused")
         except BaseException:
             self.close()
             raise
 
     def close(self):
-        while self._handles:
-            handle = self._handles.pop()
-            if not self._kernel.CloseHandle(handle):
-                refused("s29_player_return_unconfirmed")
+        try:
+            super().close()
+        except ReadLeaseError:
+            refused("s29_player_return_unconfirmed")
 
 
 def _read_clip(path, checksum):

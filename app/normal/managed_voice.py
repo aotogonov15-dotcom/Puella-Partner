@@ -1,0 +1,102 @@
+"""Bind a registered reference to the existing worker on its owning lane."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+
+from app.services.windows_read_lease import WindowsReadLease
+
+from .irodori_launch import LaunchSpec, VoiceSnapshot
+from .reference_audio import _path, reference_audio
+from .tts_worker import AudioReturnUnconfirmed, TtsWorkerError, WorkerSynthesizer
+
+
+@dataclass(frozen=True)
+class ManagedVoiceConnection:
+    """Typed composition input. The supplied peer owns its own launch admission."""
+
+    launch: LaunchSpec
+    peer_factory: Callable
+
+    def __post_init__(self):
+        if type(self.launch) is not LaunchSpec or not callable(self.peer_factory):
+            raise ValueError("managed_voice_connection_refused")
+
+    def factory(self, root):
+        if Path(self.launch.output_root) != root / "audio":
+            raise ValueError("managed_voice_output_refused")
+        return partial(_ManagedVoiceSynthesizer, self, root)
+
+
+class _ManagedVoiceSynthesizer:
+    def __init__(self, connection, root):
+        self._connection = connection
+        self._root = root
+        self._lease = None
+        self._worker = None
+        self._character = None
+        self._identity = None
+        self._return_unconfirmed = False
+
+    @property
+    def ready(self):
+        return self._worker is not None and self._worker.ready
+
+    def prepare_cancellable(self, character_id, cancel_event):
+        if self._return_unconfirmed:
+            raise AudioReturnUnconfirmed()
+        if self._character == character_id and self.ready:
+            return
+        self.close()
+        if cancel_event is not None and cancel_event.is_set():
+            raise TtsWorkerError("audio_cancelled")
+        try:
+            # Check availability before opening any platform handles, then
+            # verify the exact file again while its pathname and bytes are held.
+            if reference_audio(self._root, character_id) is None:
+                raise TtsWorkerError("audio_voice_unavailable")
+            path = _path(self._root, character_id)
+            launch = self._connection.launch
+            if any(path.is_relative_to(base) for base in (Path(launch.output_root), Path(launch.work_root))):
+                raise TtsWorkerError("audio_voice_unavailable")
+            self._lease = WindowsReadLease()
+            self._lease.acquire(path)
+            reference = reference_audio(self._root, character_id, confirm=True)
+            if reference is None:
+                raise TtsWorkerError("audio_voice_unavailable")
+            voice = VoiceSnapshot(reference={"files": [str(path)]}, revision=reference.digest)
+            self._worker = WorkerSynthesizer(model_id=launch.model_id, output_dir=launch.output_root,
+                voices={character_id: voice}, peer_factory=lambda _: self._connection.peer_factory(launch),
+                prepared_reference_only=True)
+            self._worker.prepare_cancellable(character_id, cancel_event)
+            self._character, self._identity = character_id, reference.identity
+        except Exception:
+            self.close()
+            raise
+
+    def generate_cancellable(self, text, output_path, cancel_event):
+        if not self.ready:
+            raise TtsWorkerError("audio_worker_not_ready")
+        try:
+            reference = reference_audio(self._root, self._character)
+            if reference is None or reference.identity != self._identity:
+                raise TtsWorkerError("audio_voice_unavailable")
+            self._worker.generate_cancellable(text, output_path, cancel_event)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        self._character = self._identity = None
+        try:
+            if self._worker is not None:
+                self._worker.close()
+                self._worker = None
+            if self._lease is not None:
+                self._lease.close()
+                self._lease = None
+        except Exception:
+            self._return_unconfirmed = True
+            raise AudioReturnUnconfirmed() from None
+        self._return_unconfirmed = False

@@ -32,12 +32,13 @@ def connected(qapp,tmp_path,monkeypatch):
         return original_import(name,*args,**kwargs)
     monkeypatch.setattr(builtins,'__import__',imported)
     made,peers,releases=[],[],[]
-    def make(root=None, *, mode="fake", backend_factory=None):
+    def make(root=None, *, mode="fake", backend_factory=None, managed_voice_factory=None):
         target=NormalTarget.prepare(root or tmp_path/str(len(made)),create=root is None)
         player=Player()
         def audio_factory(root,**kwargs):
             return AudioPipeline(root,player_factory=lambda **kw:player,**kwargs)
-        c=NormalController(target,mode=mode,backend_factory=backend_factory,
+        managed_voice = None if managed_voice_factory is None else managed_voice_factory(target)
+        c=NormalController(target,mode=mode,backend_factory=backend_factory,managed_voice=managed_voice,
                            audio_factory=audio_factory,close_timeout=.03)
         w=NormalWindow(c)
         made.append((c,w,player))

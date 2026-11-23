@@ -37,6 +37,13 @@ class TtsWorkerError(RuntimeError):
         super().__init__(code)
 
 
+class AudioReturnUnconfirmed(TtsWorkerError):
+    """Preparation or generation could not return its previous resources."""
+
+    def __init__(self):
+        super().__init__("audio_worker_return_unknown")
+
+
 def close_failure_code(error):
     """Keep cleanup evidence finite and independent of exception text."""
     codes = {"audio_worker_close_failed", "audio_worker_timeout", "audio_worker_eof",
@@ -323,13 +330,14 @@ def offline_synthesizer_factory(model_id="synthetic-a", *, output_dir=None):
 class WorkerSynthesizer:
     """S8 synthesizer interface; all operations belong to its single worker."""
     def __init__(self, *, peer_factory=None, model_id="synthetic-a", settings=None,
-                 references=None, output_dir=None, voices=None):
+                 references=None, output_dir=None, voices=None, prepared_reference_only=False):
         self.model_id = _model(model_id)
         self._factory = peer_factory if peer_factory is not None else real_peer_factory
         self._settings = normalize_settings(settings)
         self._references = deepcopy(references or {})
         from .irodori_launch import freeze_voices
         self._voices = freeze_voices(voices)
+        self._prepared_reference_only = prepared_reference_only
         self._active_settings = None
         self._output_dir = Path(os.path.abspath(output_dir)) if output_dir is not None else None
         self._peer = None
@@ -397,6 +405,8 @@ class WorkerSynthesizer:
             if voice.lora is not None:
                 raise TtsWorkerError("audio_lora_unsupported")
             settings, reference = voice.settings, voice.reference
+        if self._prepared_reference_only and reference is None:
+            raise TtsWorkerError("audio_voice_unavailable")
         if reference is not None:
             # Prepare and generation must share one effective reference identity.
             # Validate contradictions before creating or retiring any peer.
@@ -486,8 +496,9 @@ class WorkerSynthesizer:
         if self._handle is None:
             frame["no_ref"] = True
         else:
-            frame.update(prepared_voice_id=self._handle, reference=deepcopy(self._reference),
-                         reference_revision=self._revision)
+            frame["prepared_voice_id"] = self._handle
+            if not self._prepared_reference_only:
+                frame.update(reference=deepcopy(self._reference), reference_revision=self._revision)
         frame = normalize_payload(dict(type="generate", **frame))
         frame.pop("type")
         try:
@@ -514,7 +525,9 @@ class WorkerSynthesizer:
                     raise TtsWorkerError("audio_protocol_error")
             elif (not _hex(response.get("prepared_voice_id"), 32)
                   or response.get("reference_revision") != self._revision
-                  or response["cached"] is not True):
+                  or response["cached"] is not True
+                  or (self._prepared_reference_only and (response.get("prepared_voice_id") != self._handle
+                      or response["cache_hit"] is not True))):
                 raise TtsWorkerError("audio_protocol_error")
             else:
                 # v4 fallback can reacquire a new or already-resident handle.
