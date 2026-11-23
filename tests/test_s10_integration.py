@@ -27,17 +27,18 @@ def connected(qapp,tmp_path,monkeypatch):
     monkeypatch.setattr(native_module,'_load_win32_primitives',denied)
     original_import=builtins.__import__
     def imported(name,*args,**kwargs):
-        if name.split('.')[0] in {'irodori_tts','torch','transformers','huggingface_hub','silentcipher'}:
+        if name.split('.')[0] in {'irodori_tts','torch','transformers','huggingface_hub','silentcipher','audioseal'}:
             raise AssertionError('real TTS dependency prohibited')
         return original_import(name,*args,**kwargs)
     monkeypatch.setattr(builtins,'__import__',imported)
     made,peers,releases=[],[],[]
-    def make(root=None):
+    def make(root=None, *, mode="fake", backend_factory=None):
         target=NormalTarget.prepare(root or tmp_path/str(len(made)),create=root is None)
         player=Player()
         def audio_factory(root,**kwargs):
             return AudioPipeline(root,player_factory=lambda **kw:player,**kwargs)
-        c=NormalController(target,audio_factory=audio_factory,close_timeout=.03)
+        c=NormalController(target,mode=mode,backend_factory=backend_factory,
+                           audio_factory=audio_factory,close_timeout=.03)
         w=NormalWindow(c)
         made.append((c,w,player))
         wait(qapp,c.idle_boundary)
