@@ -2,8 +2,10 @@
 from dataclasses import replace
 from datetime import date
 from hashlib import sha256
+from importlib import util
 import io
 from pathlib import Path
+import py_compile
 import wave
 
 import pytest
@@ -12,6 +14,7 @@ from app.normal.irodori_launch import canonical, synthetic_launch_spec
 from app.normal.tts_worker import TtsWorkerError
 from app.s11 import evidence, gate, gui_gate, gui_operator, reference_gate
 from app.s11.entry import child_session
+from scripts.prepare_s38_reference_demo import checked_added_caches
 from test_s11_operator import no_live_io, rows
 from test_s27_gui import approval, drive, no_physical_player
 
@@ -151,3 +154,28 @@ def test_rights_bind_the_exact_reference_and_exact_record_bytes(reference_plan):
     path.write_bytes(path.read_bytes().replace(b"2099-01-01", b"2099-01-02"))
     with pytest.raises(TtsWorkerError, match="s38_reference_rights_unconfirmed"):
         reference_plan.verify_rights()
+
+
+@pytest.mark.parametrize("pytest_cache", [False, True])
+def test_added_cache_requires_byte_identical_pinned_source(tmp_path, pytest_cache):
+    source = tmp_path / "fixture.py"
+    source.write_text("assert (7 + 10) == 17\n", encoding="ascii")
+    expected = {source: _pin(source).record()}
+    cache = Path(util.cache_from_source(str(source), optimization=""))
+    if pytest_cache:
+        from _pytest.assertion.rewrite import _rewrite_test, _write_pyc_fp
+
+        cache = cache.with_name(cache.stem + "-pytest-9.1.1.pyc")
+        cache.parent.mkdir()
+        metadata, code = _rewrite_test(source, None)
+        with cache.open("wb") as handle:
+            _write_pyc_fp(handle, metadata, code)
+    else:
+        py_compile.compile(str(source), str(cache), doraise=True, optimize=0)
+    records, counts = checked_added_caches([tmp_path], expected)
+    assert records == [dict(_pin(cache).record(), links=1)]
+    assert counts == dict(byte_identical_recompile=int(not pytest_cache), pytest_tagged=int(pytest_cache))
+    data = cache.read_bytes()
+    cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
+        checked_added_caches([tmp_path], expected)
