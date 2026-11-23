@@ -85,6 +85,7 @@ class _Job:
 
 class NormalController(ConversationControls, DataProtectionControls, MemoryControls, ConversationController):
     protection_completed = Signal(object)
+    reference_completed = Signal(object)
     management_finished = Signal(str, str, object)
     memory_changed = Signal()
     memory_completed = Signal(str, object)

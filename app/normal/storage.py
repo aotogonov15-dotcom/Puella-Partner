@@ -525,9 +525,13 @@ class NormalStore(MemoryStoreMixin, Store):
         except Exception:
             return self._conversation_rejected("selection_repair_unavailable")
 
-    def create_backup(self, destination):
+    def save_reference_audio(self, character_id, source, expected):
+        from .reference_audio import save_reference
+        return save_reference(self, character_id, source, expected)
+
+    def create_backup(self, destination, include_references=False):
         from .backup import create_backup
-        return create_backup(self, destination)
+        return create_backup(self, destination, include_references)
 
     def restore_backup(self, source, destination):
         from .backup import BackupResult, _Invalid, _absolute, _require, _store_ready, restore_backup

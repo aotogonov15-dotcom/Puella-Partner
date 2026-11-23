@@ -5,7 +5,7 @@ from threading import Thread
 from time import monotonic
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QVBoxLayout)
 
 from .backup import BackupResult, verify_backup, restore_backup
@@ -35,10 +35,14 @@ class DataProtectionDialog(QDialog):
         layout.addWidget(text)
         scope = QLabel(
             "未送信入力・未保存の設定、APIキー、有料接続の同意、モデル・外部の参照音声、音声キャッシュは含めません。\n"
+            "登録した参照音源入りのバックアップを復元すると、その音源も復元先にコピーされます。\n"
             "このアプリの通常会話と、記憶機能追加前の通常データに対応します。"
             "旧経路・未知の形式・破損したデータは自動変換や初期化をしません。")
         scope.setWordWrap(True)
         layout.addWidget(scope)
+        self.include_references = QCheckBox("登録した参照音源も含める（WAVをそのまま保存）")
+        self.include_references.setVisible(controller is not None)
+        layout.addWidget(self.include_references)
         actions = QHBoxLayout()
         self.backup_button = QPushButton("新しくバックアップ")
         self.verify_button = QPushButton("バックアップを検証")
@@ -103,6 +107,7 @@ class DataProtectionDialog(QDialog):
     def _refresh(self):
         allowed = not self.busy and (self.controller is None or self.controller.can_protect_data)
         self.backup_button.setEnabled(allowed and self.controller is not None)
+        self.include_references.setEnabled(allowed and self.controller is not None)
         self.verify_button.setEnabled(allowed)
         self.restore_button.setEnabled(allowed)
         self.close_button.setEnabled(not self.busy)
@@ -125,7 +130,8 @@ class DataProtectionDialog(QDialog):
     def _choose_backup(self):
         path = self._new_destination("「ファイル名」欄に新しいバックアップフォルダー名を入力（拡張子不要）")
         if path:
-            self.start("create_backup", path)
+            option = (True,) if self.include_references.isChecked() else ()
+            self.start("create_backup", path, *option)
 
     def _choose_verify(self):
         source = QFileDialog.getExistingDirectory(self, "バックアップフォルダーを選択")
@@ -205,6 +211,8 @@ class DataProtectionDialog(QDialog):
             self.result_path.end(False)
         if result.outcome == "complete":
             self.status.setText(_MESSAGES.get(result.code, "検証が完了しました。"))
+            if result.code in _MESSAGES:
+                self.status.setText(self.status.text() + f"\n参照音源 {result.reference_count}件")
             if result.code == "restore_complete":
                 self.result_path_label.setText("新しい復元先")
                 if self.controller is None:

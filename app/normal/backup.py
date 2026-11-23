@@ -18,7 +18,9 @@ from uuid import uuid4
 from app.services import conversation_schema_v2 as schema
 from app.services.character_profile_loader import CharacterProfileLoader
 from app.services.store_exclusive import canonical_database_path
+from app.s1.model import CHARACTERS
 from .catalog import MAX_FILE_BYTES, _decode, _valid_id
+from .reference_audio import DIRECTORY as REFERENCES, MAX_BYTES as MAX_REFERENCE_BYTES, inspect_reference_bytes
 from .memory import MEMORY_DDL, MemoryStoreMixin
 from .conversations import CONVERSATION_DDL, extension_ddl, verify_conversations
 from .metering import UsageLedger
@@ -27,6 +29,7 @@ from .settings import AppSettings
 
 FORMAT = "puella-normal-backup"
 VERSION = 1
+REFERENCE_VERSION = 2
 MAX_FILES = 100000
 MAX_DATABASE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
@@ -44,6 +47,7 @@ class BackupResult:
     outcome: str
     code: str
     path: Path | None = None
+    reference_count: int = 0
 
 
 class _Invalid(ValueError):
@@ -161,10 +165,12 @@ def _copy(source, destination, expected):
 
 
 def _limit(name):
+    if name.startswith(REFERENCES + "/"):
+        return MAX_REFERENCE_BYTES
     return MAX_DATABASE_BYTES if name == DATABASE else 32768 if name.startswith("usage/") else MAX_FILE_BYTES
 
 
-def _allowed(name):
+def _allowed(name, *, include_references=False):
     if type(name) is not str or "\\" in name or ":" in name:
         return False
     parts = PurePosixPath(name).parts
@@ -172,29 +178,37 @@ def _allowed(name):
         return False
     if name in _FIXED:
         return True
+    if include_references and len(parts) == 2 and parts[0] == REFERENCES and parts[1].endswith(".wav"):
+        return _valid_id(parts[1][:-4])
     if len(parts) != 2 or parts[0] not in ("characters", "usage") or not parts[1].endswith(".json"):
         return False
     stem = parts[1][:-5]
     return _valid_id(stem) if parts[0] == "characters" else re.fullmatch("[0-9a-f]{32}", stem) is not None
 
 
-def _data_files(root, *, strict, require_marker=True):
+def _data_files(root, *, strict, require_marker=True, include_references=False):
     _safe(root)
     _require(root.is_dir(), "backup_file_invalid")
     found, folded = [], set()
     def add(name):
-        _require(_allowed(name) and name.casefold() not in folded, "backup_file_invalid")
+        _require(_allowed(name, include_references=include_references)
+                 and name.casefold() not in folded, "backup_file_invalid")
         folded.add(name.casefold())
         found.append(name)
         _require(len(found) <= MAX_FILES, "backup_size_limit")
     for entry in root.iterdir():
         name = entry.name
-        if name in _DIRECTORIES:
+        if include_references and name.casefold() == REFERENCES:
+            _require(name == REFERENCES, "backup_reference_invalid")
+        if name in _DIRECTORIES or (include_references and name == REFERENCES):
             _safe(entry)
             _require(entry.is_dir(), "backup_file_invalid")
             for item in entry.iterdir():
+                if name == REFERENCES and item.name.casefold().endswith(".pending"):
+                    raise _Invalid("backup_reference_unconfirmed")
                 child = name + "/" + item.name
-                if strict or name == "conversations" or item.suffix.lower() == ".json":
+                suffix = ".wav" if name == REFERENCES else ".json"
+                if strict or name == "conversations" or item.suffix.lower() == suffix:
                     if not strict and name == "conversations" and item.name != "conversations.sqlite3":
                         # A sidecar is never a portable snapshot.
                         _require(item.name not in ("conversations.sqlite3-wal", "conversations.sqlite3-shm",
@@ -279,22 +293,61 @@ def _validate_data(root, names, *, marker_raw=None):
             AppSettings.from_record(settings)
         except (TypeError, ValueError):
             raise _Invalid("backup_settings_invalid") from None
-    folded = {"s1-akari": "s1-akari", "s1-hikari": "s1-hikari"}
+    _validate_reference_bindings(root, names, _validate_profiles(root, names))
+    for name in names:
+        if name.startswith("usage/"):
+            # _parse is pure; UsageLedger() would mkdir and interrupt pending receipts.
+            raw = _read(root / name, 32768)
+            _decode(raw)  # Also reject NaN/Infinity and duplicate keys.
+            UsageLedger._parse(raw, PurePosixPath(name).stem)
+    return store_id
+
+
+def _validate_profiles(root, names, records=None):
+    folded = {cid.casefold(): cid for cid, _, _ in CHARACTERS}
     for name in names:
         if name.startswith("characters/"):
-            value = _decode(_read(root / name, MAX_FILE_BYTES))
+            raw = _read(root / name, MAX_FILE_BYTES)
+            if records is not None:
+                _require({"size": len(raw), "sha256": sha256(raw).hexdigest()} == records[name],
+                         "backup_source_changed")
+            value = _decode(raw)
             cid = PurePosixPath(name).stem
             _require(value.get("character_id") == cid and folded.get(cid.casefold(), cid) == cid,
                      "backup_profile_invalid")
             profile = CharacterProfileLoader.from_data(value, Path("character.json"))
             profile.build_instructions().encode("utf-8")
             folded[cid.casefold()] = cid
-        elif name.startswith("usage/"):
-            # _parse is pure; UsageLedger() would mkdir and interrupt pending receipts.
-            raw = _read(root / name, 32768)
-            _decode(raw)  # Also reject NaN/Infinity and duplicate keys.
-            UsageLedger._parse(raw, PurePosixPath(name).stem)
-    return store_id
+    return set(folded.values())
+
+
+def _reference_names(names):
+    return tuple(name for name in names if name.startswith(REFERENCES + "/"))
+
+
+def _validate_reference_bindings(root, names, character_ids, records=None):
+    for name in _reference_names(names):
+        _require(PurePosixPath(name).stem in character_ids, "backup_reference_invalid")
+        _reference_payload(root / name, None if records is None else records[name])
+
+
+def _reference_payload(path, record):
+    raw = _read(path, MAX_REFERENCE_BYTES)
+    if record is not None:
+        _require({"size": len(raw), "sha256": sha256(raw).hexdigest()} == record, "backup_source_changed")
+    try:
+        inspect_reference_bytes(raw)
+    except ValueError:
+        raise _Invalid("backup_reference_invalid") from None
+    return raw
+
+
+def _copy_payload(source, destination, name, record):
+    if name.startswith(REFERENCES + "/"):
+        # Check the same buffer that becomes portable outside the store.
+        _write(destination / name, _reference_payload(source / name, record))
+    else:
+        _copy(source / name, destination / name, record)
 
 
 def _read_header(database):
@@ -315,23 +368,26 @@ def _verify(source):
     raw = _read(source / "manifest.json", MAX_MANIFEST_BYTES)
     manifest = _decode(raw)
     _require(set(manifest) == {"type", "version", "store_id", "created_at_us", "files", "excluded"}
-             and manifest["type"] == FORMAT and type(manifest["version"]) is int and manifest["version"] == VERSION
+             and manifest["type"] == FORMAT and type(manifest["version"]) is int
+             and manifest["version"] in (VERSION, REFERENCE_VERSION)
              and type(manifest["created_at_us"]) is int and manifest["created_at_us"] > 0
              and manifest["excluded"] == list(EXCLUDED) and type(manifest["files"]) is dict
              and 2 <= len(manifest["files"]) <= MAX_FILES, "backup_manifest_invalid")
     files = manifest["files"]
+    include_references = manifest["version"] == REFERENCE_VERSION
     for name, record in files.items():
-        _require(_allowed(name) and type(record) is dict and set(record) == {"size", "sha256"}
+        _require(_allowed(name, include_references=include_references)
+                 and type(record) is dict and set(record) == {"size", "sha256"}
                  and type(record["size"]) is int and 0 <= record["size"] <= _limit(name)
                  and type(record["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", record["sha256"]) is not None,
                  "backup_manifest_invalid")
-    names = _data_files(source / "data", strict=True)
+    names = _data_files(source / "data", strict=True, include_references=include_references)
     _require(set(names) == set(files), "backup_manifest_invalid")
     _require(_records(source / "data", names) == files, "backup_hash_mismatch")
     store_id = _validate_data(source / "data", names)
     _require(manifest["store_id"] == store_id, "backup_store_identity")
     _require(_read(source / "manifest.json", MAX_MANIFEST_BYTES) == raw
-             and _data_files(source / "data", strict=True) == names
+             and _data_files(source / "data", strict=True, include_references=include_references) == names
              and _records(source / "data", names) == files, "backup_source_changed")
     return manifest
 
@@ -339,8 +395,8 @@ def _verify(source):
 def verify_backup(source):
     try:
         source = _absolute(source)
-        _verify(source)
-        return BackupResult("complete", "backup_verified", source)
+        manifest = _verify(source)
+        return BackupResult("complete", "backup_verified", source, len(_reference_names(manifest["files"])))
     except _Invalid as error:
         return BackupResult("rejected", error.code)
     except Exception:
@@ -396,20 +452,23 @@ def _snapshot_database(store, database, expected):
     store.hook("backup_after_snapshot", None, store.connection)
 
 
-def create_backup(store, destination):
+def create_backup(store, destination, include_references=False):
     """The existing storage owner keeps the committed source DB quiescent."""
     created, publishing, path = False, False, None
     try:
         _store_ready(store)
+        _require(type(include_references) is bool, "backup_manifest_invalid")
         path = _absolute(destination)
         source = _absolute(store.target.root)
-        names = _data_files(source, strict=False)
+        names = _data_files(source, strict=False, include_references=include_references)
         _read_header(source / DATABASE)
         marker = _read(source / MARKER, MAX_FILE_BYTES)
         _require(_marker(marker) == store.target.store_id, "backup_store_identity")
         # Record every source, including DB bytes, before exclusive-create copy.
         auxiliary = tuple(name for name in names if name != DATABASE)
         records = _records(source, names)
+        if _reference_names(names):
+            _validate_reference_bindings(source, names, _validate_profiles(source, names, records), records)
         _require(store.connection.execute("SELECT 1 FROM turns WHERE status='PENDING' LIMIT 1").fetchone() is None,
                  "backup_pending_turn")
         identity = _new_destination(path, (source,))
@@ -422,19 +481,22 @@ def create_backup(store, destination):
         _snapshot_database(store, database, records[DATABASE])
         for name in auxiliary:
             _destination_same(path, identity)
-            _copy(source / name, data / name, records[name])
+            _copy_payload(source, data, name, records[name])
         _validate_data(data, names)
-        _require(_data_files(source, strict=False) == names and _records(source, names) == records,
+        _require(_data_files(source, strict=False, include_references=include_references) == names
+                 and _records(source, names) == records,
                  "backup_source_changed")
         store.hook("backup_before_publish", None, store.connection)
         _store_ready(store)
-        _require(_data_files(source, strict=False) == names and _records(source, names) == records,
+        _require(_data_files(source, strict=False, include_references=include_references) == names
+                 and _records(source, names) == records,
                  "backup_source_changed")
         _destination_same(path, identity)
         _require(_records(data, names) == records, "backup_copy_unconfirmed")
         _require(sum(record["size"] for record in records.values()) <= MAX_TOTAL_BYTES,
                  "backup_size_limit")
-        manifest = {"type": FORMAT, "version": VERSION, "store_id": store.target.store_id,
+        manifest = {"type": FORMAT, "version": REFERENCE_VERSION if include_references else VERSION,
+                    "store_id": store.target.store_id,
                     "created_at_us": time_ns() // 1000, "files": records, "excluded": list(EXCLUDED)}
         raw = (json.dumps(manifest, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         _require(len(raw) <= MAX_MANIFEST_BYTES, "backup_size_limit")
@@ -443,7 +505,7 @@ def create_backup(store, destination):
         _publish(path / "manifest.json", raw)
         _verify(path)
         store.hook("backup_after_publish", None, store.connection)
-        return BackupResult("complete", "backup_complete", path)
+        return BackupResult("complete", "backup_complete", path, len(_reference_names(names)))
     except _Invalid as error:
         return BackupResult("unknown" if publishing else "partial" if created else "rejected", error.code, path if created else None)
     except Exception:
@@ -457,6 +519,7 @@ def restore_backup(source, destination):
     try:
         source, path = _absolute(source), _absolute(destination)
         manifest = _verify(source)
+        include_references = manifest["version"] == REFERENCE_VERSION
         identity = _new_destination(path, (source,))
         created = True
         files = manifest["files"]
@@ -466,11 +529,11 @@ def restore_backup(source, destination):
             if name == MARKER:
                 continue
             _destination_same(path, identity)
-            _copy(source / "data" / name, path / name, record)
+            _copy_payload(source / "data", path, name, record)
         marker = _read(source / "data" / MARKER, MAX_FILE_BYTES)
         _require({"size": len(marker), "sha256": sha256(marker).hexdigest()} == files[MARKER], "backup_source_changed")
         _validate_data(path, files, marker_raw=marker)
-        _require(_data_files(path, strict=True, require_marker=False)
+        _require(_data_files(path, strict=True, require_marker=False, include_references=include_references)
                  == tuple(sorted(name for name in files if name != MARKER)), "backup_copy_unconfirmed")
         _require(_records(path, tuple(name for name in files if name != MARKER))
                  == {name: record for name, record in files.items() if name != MARKER}, "backup_copy_unconfirmed")
@@ -479,9 +542,9 @@ def restore_backup(source, destination):
         _destination_same(path, identity)
         publishing = True
         _publish(path / MARKER, marker)
-        _require(_data_files(path, strict=True) == tuple(sorted(files))
+        _require(_data_files(path, strict=True, include_references=include_references) == tuple(sorted(files))
                  and _records(path, tuple(sorted(files))) == files, "backup_copy_unconfirmed")
-        return BackupResult("complete", "restore_complete", path)
+        return BackupResult("complete", "restore_complete", path, len(_reference_names(files)))
     except _Invalid as error:
         return BackupResult("unknown" if publishing else "partial" if created else "rejected", error.code, path if created else None)
     except Exception:

@@ -1,9 +1,10 @@
 """Normal character conversation view over the S1 save/stop/close controls."""
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
@@ -11,6 +12,7 @@ from app.models.character_profile import CharacterProfile
 from app.s1.window import ConversationWindow
 from .conversation_window import ConversationNavigation
 from .navigation import WindowNavigation
+from .reference_audio import reference_audio
 
 
 class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow):
@@ -32,6 +34,8 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self._memory_dialog = None
         self._data_dialog = None
         self._management_dialog = None
+        self._reference_character = None
+        self._reference_available = False
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
@@ -394,12 +398,83 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         actions.addWidget(self.new_character_button)
         actions.addWidget(self.save_character_button)
         layout.addLayout(actions)
+        reference = QGroupBox("参照音源")
+        reference_layout = QHBoxLayout(reference)
+        self.reference_status = QLabel("キャラクターを選択してください。")
+        self.reference_status.setTextFormat(Qt.PlainText)
+        self.reference_status.setWordWrap(True)
+        reference_layout.addWidget(self.reference_status, 1)
+        self.reference_button = QPushButton("参照音源を登録…")
+        self.reference_button.clicked.connect(self._choose_reference_audio)
+        reference_layout.addWidget(self.reference_button)
+        layout.addWidget(reference)
+        self.controller.reference_completed.connect(self._reference_completed)
         self.character_scroll = QScrollArea()
         self.character_scroll.setWidgetResizable(True)
         self.character_scroll.setWidget(self.character_group)
         layout.addWidget(self.character_scroll, 1)
         layout.addWidget(self.character_status)
         self.tabs.addTab(tab, "キャラクター設定")
+
+    def _render_reference_audio(self, character_id, *, refresh=False):
+        if refresh or character_id != self._reference_character:
+            self._reference_character = character_id
+            self._reference_available = False
+            self.reference_button.setText("参照音源を登録…")
+            if not character_id:
+                self.reference_status.setText("保存済みのキャラクターを選択してください。")
+            else:
+                try:
+                    info = reference_audio(self.controller.storage.target.root, character_id)
+                except (OSError, ValueError):
+                    self.reference_status.setText("参照音源を確認できません。保存先の状態を確認してください。")
+                else:
+                    if info is None:
+                        self.reference_status.setText("未登録 ／ この音源の合成・再生は無効")
+                    else:
+                        channels = "モノラル" if info.channels == 1 else "ステレオ"
+                        self.reference_status.setText(
+                            f"登録済み：{info.seconds:.2f}秒 · {info.sample_rate:,} Hz · {channels}\n"
+                            "この音源の合成・再生は無効")
+                        self.reference_button.setText("参照音源を差し替え…")
+                    self._reference_available = True
+        self.reference_button.setEnabled(self._can_choose_reference_audio())
+
+    def _can_choose_reference_audio(self):
+        return (self._reference_available and self._reference_character == self._selected_character_id()
+                and self._editing_profile is not None and not self._character_dirty
+                and not self._new_character_draft and self._management_dialog is None
+                and self._memory_dialog is None and self._data_dialog is None
+                and self.controller.can_protect_data)
+
+    def _choose_reference_audio(self):
+        if not self._can_choose_reference_audio():
+            return False
+        character_id = self._reference_character
+        try:
+            before = reference_audio(self.controller.storage.target.root, character_id, confirm=True)
+        except (OSError, ValueError):
+            self._render_reference_audio(character_id, refresh=True)
+            return False
+        source, _ = QFileDialog.getOpenFileName(self, "参照音源のWAVを選ぶ", "", "WAV音声 (*.wav)")
+        if not source or not self._can_choose_reference_audio() or self._reference_character != character_id:
+            return False
+        action = "差し替え" if before is not None else "登録"
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("参照音源の" + action)
+        confirm.setTextFormat(Qt.PlainText)
+        confirm.setText(f"{self._editing_profile.display_name} の参照音源を{action}しますか？\n{Path(source).name}")
+        confirm.setInformativeText("使用と保管の許可を得たWAVを選んでください。現在の保存先にWAVをコピーします。"
+            "元のWAVはそのままです。音源は外部へ送信されません。")
+        confirm.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        confirm.setDefaultButton(QMessageBox.Cancel)
+        if confirm.exec() != QMessageBox.Yes or not self._can_choose_reference_audio():
+            return False
+        return self.controller.register_reference_audio(character_id, source, before)
+
+    def _reference_completed(self, result):
+        self._render_reference_audio(self._reference_character, refresh=True)
+        self.reference_status.setText(self.reference_status.text() + "\n" + self.controller.notice)
 
     def _build_usage_tab(self):
         tab = QWidget()
@@ -855,6 +930,8 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             field.setEnabled(editor_allowed)
         self.save_character_button.setEnabled(editor_allowed)
         self.new_character_button.setEnabled(allowed)
+        self._render_reference_audio(character_id if self._editing_profile is not None
+                                     and not self._new_character_draft else None)
         self._refresh_send_availability()
         self._render_usage()
         self._render_audio()

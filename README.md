@@ -293,4 +293,4 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 
 S5の限定実API試験の承認前準備は [S5記録](docs/s5-api-trial.md) を参照。
 
-通常GUIの[バックアップ・復元とDB互換性](docs/s14-data-protection.md)は、保存済みデータを検証して保管し、未作成の別保存先へ一式復元します。APIキーや外部モデル・参照音声は別管理です。
+通常GUIの[バックアップ・復元とDB互換性](docs/s14-data-protection.md)は、保存済みデータを検証して保管し、未作成の別保存先へ一式復元します。キャラクターに登録した参照WAVは任意で同梱できます。APIキーや外部モデル・外部参照音声は別管理です。
