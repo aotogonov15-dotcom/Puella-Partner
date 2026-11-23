@@ -158,7 +158,8 @@ def test_rights_bind_the_exact_reference_and_exact_record_bytes(reference_plan):
 
 
 @pytest.mark.parametrize("pytest_cache", [False, True])
-def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache, monkeypatch):
+@pytest.mark.parametrize("sequence", [False, True])
+def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache, sequence, monkeypatch):
     source = tmp_path / "fixture.py"
     source.write_text("assert (7 + 10) == 17\n", encoding="ascii")
     cache = Path(util.cache_from_source(str(source), optimization=""))
@@ -167,12 +168,16 @@ def test_only_the_preverified_added_cache_set_is_accepted(tmp_path, pytest_cache
     cache.parent.mkdir()
     cache.write_bytes(b"opaque preverified cache fixture")
     expected_rows = [dict(_pin(cache).record(), links=1)]
-    monkeypatch.setattr(preparation, "ADDED_CACHE_SET_SHA", sha256(canonical(expected_rows)).hexdigest())
-    assert preparation.pin_added_cache_set([tmp_path], set()) == expected_rows
+    constant = "SEQUENCE_ADDED_CACHE_SET_SHA" if sequence else "ADDED_CACHE_SET_SHA"
+    monkeypatch.setattr(preparation, constant, sha256(canonical(expected_rows)).hexdigest())
+    assert preparation.pin_added_cache_set([tmp_path], set(), sequence=sequence) == expected_rows
+    if sequence:
+        with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
+            preparation.pin_added_cache_set([tmp_path], set())
     data = cache.read_bytes()
     cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     with pytest.raises(TtsWorkerError, match="s38_cache_source_unconfirmed"):
-        preparation.pin_added_cache_set([tmp_path], set())
+        preparation.pin_added_cache_set([tmp_path], set(), sequence=sequence)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Reference copy uses Windows read custody")
@@ -190,7 +195,7 @@ def test_sequence_freeze_binds_separate_invocation_and_rights(tmp_path, referenc
     monkeypatch.setattr(preparation, "INBOX", inbox)
     monkeypatch.setattr(preparation, "clean_execution", lambda _: None)
     monkeypatch.setattr(preparation, "approved_baseline", lambda: (reference_plan, None))
-    monkeypatch.setattr(preparation, "rebound_inventory", lambda *_: dict(added_cache_checks={}))
+    monkeypatch.setattr(preparation, "rebound_inventory", lambda *_, **__: dict(added_cache_checks={}))
     monkeypatch.setattr(preparation, "_verify_inventory", lambda *_: 1)
     monkeypatch.setattr(gui_gate.GuiPlaybackPlan, "verify_pins", lambda _: None)
     monkeypatch.setattr(emergency_files, "WindowsPrivacy", privacy_for_root(tmp_path))

@@ -41,3 +41,5 @@ S45専用の当日承認を親子双方で照合する。通常GUIで「メイ�
 `scripts/prepare_s38_reference_demo.py freeze --sequence` は新しいworktreeの固定commit、ローカルruntime、承認済みの録音コピー、出力先を結び付ける。成果物は `outputs/s45-managed-voice-sequence-preparation/` と `outputs/s45-managed-voice-sequence-once-inputs/`。実行先と証拠は未使用の `outputs/s45-managed-voice-sequence-once/`。実機試聴は `binding.json` の実行commitと計画SHA-256を明示して承認を得た後、出力と低音量を直前に照合する。
 
 最終の関連回帰728件、Windows版Qtでの隔離GUI回帰7件がPASS。Astra / xhighの独立再レビューはGO。独立試験では実コードのPCM再生器に模擬出力をつなぎ、全サンプル処理済みの試験をUNKNOWNとして止め、未再生分がある試験で3つの予約操作が成立することを確認した。実装・検証はSol / xhigh。 [関連回帰](../outputs/s45-sequence-preparation-final.xml) · [Windows版Qtの記録](../outputs/s45-sequence-preparation-windows-final.xml)
+
+初回の計画固定は標準ライブラリキャッシュ3件の追加を検知して停止した。S44で固定したソースからメモリ上で再コンパイルし、3件すべてのバイト一致と、従来336件のキャッシュ集合の一致を確認した。新しい339件の集合はS45の計画固定だけに適用する。 [追加照合の回帰](../outputs/s45-sequence-freeze-followup.xml)

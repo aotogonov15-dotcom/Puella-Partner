@@ -29,6 +29,11 @@ INVENTORY_SHA = "5659f7b428677c4cafa476116b8f7cb6984f3f81c5bf35fb0873e625b13a9b0
 # S27-pinned source. No later additions or changes inherit that verification.
 ADDED_CACHE_SET_SHA = "792404151d77416f02927c453dfdcb55ab5d809d4e9393d88285f86109cbb165"
 ADDED_CACHES = dict(byte_identical_recompile=300, pytest_tagged=36)
+# S45 has the exact prior set plus three byte-identical stdlib caches.
+# getpass, encodings.ascii and encodings.utf_16_le were recompiled in memory
+# from the S44-pinned source bytes with the fixed CPython 3.11 interpreter.
+SEQUENCE_ADDED_CACHE_SET_SHA = "9bd990fdb3f06cbf3d297c58efbfea0cca25f57443c1aa0bb9180176d020c7e1"
+SEQUENCE_ADDED_CACHES = dict(byte_identical_recompile=303, pytest_tagged=36)
 INBOX = ANCHOR.parent / "Tools/PuellaTTS/incoming-reference"
 ROOT = reference_gate.invocation_root()
 PREPARATION = ROOT.with_name("s38-reference-demo-preparation")
@@ -51,7 +56,7 @@ def clean_execution(execution):
         gate.refused("s38_preparation_binding")
 
 
-def rebound_inventory(prior, execution):
+def rebound_inventory(prior, execution, *, sequence=False):
     app, old_app = REPO / "app", OLD / "app"
     paths = {REPO / name.decode("utf-8") for name in subprocess.check_output(
         ["git", "-C", str(REPO), "ls-files", "-z", "--", "app"], stderr=subprocess.DEVNULL).split(b"\0") if name}
@@ -62,15 +67,17 @@ def rebound_inventory(prior, execution):
     cache_roots = (Path(sys._base_executable).parent, ANCHOR / ".venv")
     if not all(str(path) in prior["roots"] for path in cache_roots):
         gate.refused("s38_inventory_unconfirmed")
-    files.extend(pin_added_cache_set(cache_roots, {Path(row["path"]) for row in files}))
+    files.extend(pin_added_cache_set(cache_roots, {Path(row["path"]) for row in files}, sequence=sequence))
     return dict(prior, schema=INVENTORY_SCHEMA, execution_sha=execution,
                 roots=[str(app) if root == str(old_app) else root for root in prior["roots"]],
-                files=sorted(files, key=lambda row: row["path"]), added_cache_checks=ADDED_CACHES)
+                files=sorted(files, key=lambda row: row["path"]),
+                added_cache_checks=SEQUENCE_ADDED_CACHES if sequence else ADDED_CACHES)
 
 
-def pin_added_cache_set(roots, expected):
+def pin_added_cache_set(roots, expected, *, sequence=False):
     rows = [dict(stamp(path), links=1) for root in roots for path in root.rglob("*.pyc") if path not in expected]
-    if sha256(canonical(sorted(rows, key=lambda row: row["path"]))).hexdigest() != ADDED_CACHE_SET_SHA:
+    fingerprint = SEQUENCE_ADDED_CACHE_SET_SHA if sequence else ADDED_CACHE_SET_SHA
+    if sha256(canonical(sorted(rows, key=lambda row: row["path"]))).hexdigest() != fingerprint:
         gate.refused("s38_cache_source_unconfirmed")
     return rows
 
@@ -145,7 +152,7 @@ def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, m
     selected.verify()
     baseline, prior = approved_baseline()
     tts = rebound_tts(baseline, root=root, required_pins=required_pins)
-    inventory = rebound_inventory(prior, execution)
+    inventory = rebound_inventory(prior, execution, sequence=sequence)
     privacy = WindowsPrivacy(strict_release=True)
     with privacy.fresh_directory(preparation_root) as preparation:
         manifest = preparation / "frozen-runtime.json"
