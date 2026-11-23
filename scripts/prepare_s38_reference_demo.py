@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO))
 from app.normal.irodori_launch import canonical
 from app.s11 import gate, reference_gate
 from app.s11.gui_gate import GuiPlaybackPlan
-from app.s11.session_gate import HOST, INVENTORY_SCHEMA, _verify_inventory
+from app.s11.session_gate import HOST, INVENTORY_SCHEMA, _file_identity, _verify_inventory
 from scripts.prepare_s29_pcm_comparison import pin, stamp
 
 
@@ -64,15 +64,30 @@ def rebound_inventory(prior, execution):
     if not all(str(path) in prior["roots"] for path in cache_roots):
         gate.refused("s38_inventory_unconfirmed")
     expected = {Path(row["path"]): row for row in files}
-    rewrite = expected.get(ANCHOR / ".venv/Lib/site-packages/_pytest/assertion/rewrite.py")
+    rewrite_path = ANCHOR / ".venv/Lib/site-packages/_pytest/assertion/rewrite.py"
+    rewrite = expected.get(rewrite_path)
     if rewrite is None:
         gate.refused("s38_inventory_unconfirmed")
-    gate.FilePin(rewrite["path"], rewrite["bytes"], rewrite["sha256"]).verify()
+    pinned_source(rewrite_path, rewrite)
     caches, cache_checks = checked_added_caches(cache_roots, expected)
     files.extend(caches)
     return dict(prior, schema=INVENTORY_SCHEMA, execution_sha=execution,
                 roots=[str(app) if root == str(old_app) else root for root in prior["roots"]],
                 files=sorted(files, key=lambda row: row["path"]), added_cache_checks=cache_checks)
+
+
+def pinned_source(path, row):
+    path = gate.safe_path(path, exists=True)
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        raw = source.read(row["bytes"] + 1)
+        if (_file_identity(before) != _file_identity(os.fstat(source.fileno()))
+                or before.st_nlink != row.get("links", 1)):
+            gate.refused("s38_cache_source_unconfirmed")
+    if (_file_identity(before) != _file_identity(path.lstat()) or len(raw) != row["bytes"]
+            or sha256(raw).hexdigest() != row["sha256"]):
+        gate.refused("s38_cache_source_unconfirmed")
+    return raw
 
 
 def pytest_code(source, raw):
@@ -88,49 +103,49 @@ def checked_added_caches(roots, expected):
     """Re-pin only byte-identical CPython caches and separately tagged pytest caches."""
     files = []
     counts = dict(byte_identical_recompile=0, pytest_tagged=0)
-    for root in roots:
-        for path in root.rglob("*.pyc"):
-            if path in expected:
-                continue
-            match = re.fullmatch(r"(.+)\.cpython-311-pytest-9\.1\.1\.pyc", path.name)
-            if match and path.parent.name == "__pycache__":
-                category = "pytest_tagged"
-                source = path.parent.parent / (match[1] + ".py")
-            else:
-                category = "byte_identical_recompile"
-                source = Path(util.source_from_cache(str(path)))
-                if path != Path(util.cache_from_source(str(source), optimization="")):
-                    gate.refused("s38_cache_source_unconfirmed")
-            row = expected.get(source)
-            if row is None:
-                gate.refused("s38_cache_source_unconfirmed")
-            raw = gate.safe_path(source, exists=True).read_bytes()
-            if len(raw) != row["bytes"] or sha256(raw).hexdigest() != row["sha256"]:
-                gate.refused("s38_cache_source_unconfirmed")
-            record = stamp(path)
-            data = path.read_bytes()
-            if (len(data) != record["bytes"] or sha256(data).hexdigest() != record["sha256"]
-                    or len(data) < 16 or data[:4] != util.MAGIC_NUMBER):
-                gate.refused("s38_cache_source_unconfirmed")
-            if category == "pytest_tagged":
-                from _pytest.assertion.rewrite import _write_pyc_fp
 
-                buffer = BytesIO()
-                _write_pyc_fp(buffer, source.stat(), pytest_code(source, raw))
-                rebuilt = buffer.getvalue()
-            else:
-                code = compile(raw, str(source), "exec", dont_inherit=True, optimize=0)
-                flags = int.from_bytes(data[4:8], "little")
-                if flags == 0:
-                    rebuilt = _bootstrap_external._code_to_timestamp_pyc(code, int(source.stat().st_mtime), len(raw))
-                elif flags in (1, 3):
-                    rebuilt = _bootstrap_external._code_to_hash_pyc(code, util.source_hash(raw), checked=flags == 3)
-                else:
-                    gate.refused("s38_cache_source_unconfirmed")
-            if rebuilt != data:
+    def is_test_cache(path):
+        return "-pytest-" in path.name
+
+    paths = [path for root in roots for path in root.rglob("*.pyc") if path not in expected]
+    for path in sorted(paths, key=is_test_cache):
+        match = re.fullmatch(r"(.+)\.cpython-311-pytest-9\.1\.1\.pyc", path.name)
+        if match and path.parent.name == "__pycache__":
+            category = "pytest_tagged"
+            source = path.parent.parent / (match[1] + ".py")
+        else:
+            category = "byte_identical_recompile"
+            source = Path(util.source_from_cache(str(path)))
+            if path != Path(util.cache_from_source(str(source), optimization="")):
                 gate.refused("s38_cache_source_unconfirmed")
-            counts[category] += 1
-            files.append(dict(record, links=1))
+        row = expected.get(source)
+        if row is None:
+            gate.refused("s38_cache_source_unconfirmed")
+        raw = pinned_source(source, row)
+        record = stamp(path)
+        data = path.read_bytes()
+        if (len(data) != record["bytes"] or sha256(data).hexdigest() != record["sha256"]
+                or len(data) < 16 or data[:4] != util.MAGIC_NUMBER):
+            gate.refused("s38_cache_source_unconfirmed")
+        if category == "pytest_tagged":
+            from _pytest.assertion.rewrite import _write_pyc_fp
+
+            buffer = BytesIO()
+            _write_pyc_fp(buffer, source.stat(), pytest_code(source, raw))
+            rebuilt = buffer.getvalue()
+        else:
+            code = compile(raw, str(source), "exec", dont_inherit=True, optimize=0)
+            flags = int.from_bytes(data[4:8], "little")
+            if flags == 0:
+                rebuilt = _bootstrap_external._code_to_timestamp_pyc(code, int(source.stat().st_mtime), len(raw))
+            elif flags in (1, 3):
+                rebuilt = _bootstrap_external._code_to_hash_pyc(code, util.source_hash(raw), checked=flags == 3)
+            else:
+                gate.refused("s38_cache_source_unconfirmed")
+        if rebuilt != data:
+            gate.refused("s38_cache_source_unconfirmed")
+        counts[category] += 1
+        files.append(dict(record, links=1))
     return files, counts
 
 
@@ -230,7 +245,7 @@ def main(argv=None):
             result = freeze(args.execution_sha, args.source_name, args.source_sha256, args.source_bytes, args.keep_until)
             print("Preparation PASS; plan SHA-256 " + result["plan_sha256"])
         return 0
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, SyntaxError, ValueError, subprocess.SubprocessError):
         # Local evidence and the exact exception can contain private paths.
         print("Reference trial preparation stopped; preserve any partial outputs.", file=sys.stderr)
         return 2
