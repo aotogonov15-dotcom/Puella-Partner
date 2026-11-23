@@ -27,6 +27,7 @@ MAX_PLAN = 65536
 S28_PROOF_SCHEMA = "puella-s28-audio-session-proof-v1"
 QUALITY_TAIL_PROOF_SCHEMA = "puella-audio-tail-quality-proof-v1"
 REFERENCE_GUI_PROOF_SCHEMA = "puella-s38-reference-proof-v1"
+MANAGED_REFERENCE_GUI_PROOF_SCHEMA = "puella-s44-managed-reference-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -485,7 +486,9 @@ def require_live(session):
             from .reference_gate import ReferenceSession
 
             if type(session) is not ReferenceSession:
-                refused()
+                from .managed_reference_gate import ManagedReferenceSession
+                if type(session) is not ManagedReferenceSession:
+                    refused()
     with _lock:
         if session is not _active or not session.live:
             refused()

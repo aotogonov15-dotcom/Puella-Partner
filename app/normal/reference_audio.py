@@ -8,7 +8,6 @@ import re
 import stat
 
 from app.services.trial_wav import inspect_wave
-from .catalog import _valid_id
 
 
 DIRECTORY = "reference_audio"
@@ -46,6 +45,8 @@ def inspect_reference_bytes(raw):
 
 
 def _path(root, character_id):
+    from .catalog import _valid_id
+
     if not _valid_id(character_id):
         raise ValueError("character id")
     return root / DIRECTORY / (character_id + ".wav")

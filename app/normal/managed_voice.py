@@ -1,7 +1,7 @@
 """Bind a registered reference to the existing worker on its owning lane."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -18,9 +18,12 @@ class ManagedVoiceConnection:
 
     launch: LaunchSpec
     peer_factory: Callable
+    voice_options: VoiceSnapshot = field(default_factory=VoiceSnapshot, repr=False)
 
     def __post_init__(self):
-        if type(self.launch) is not LaunchSpec or not callable(self.peer_factory):
+        if (type(self.launch) is not LaunchSpec or not callable(self.peer_factory)
+                or type(self.voice_options) is not VoiceSnapshot or self.voice_options.reference is not None
+                or self.voice_options.lora is not None):
             raise ValueError("managed_voice_connection_refused")
 
     def factory(self, root):
@@ -65,7 +68,8 @@ class _ManagedVoiceSynthesizer:
             reference = reference_audio(self._root, character_id, confirm=True)
             if reference is None:
                 raise TtsWorkerError("audio_voice_unavailable")
-            voice = VoiceSnapshot(reference={"files": [str(path)]}, revision=reference.digest)
+            voice = VoiceSnapshot(self._connection.voice_options.settings,
+                                  reference={"files": [str(path)]}, revision=reference.digest)
             self._worker = WorkerSynthesizer(model_id=launch.model_id, output_dir=launch.output_root,
                 voices={character_id: voice}, peer_factory=lambda _: self._connection.peer_factory(launch),
                 prepared_reference_only=True)

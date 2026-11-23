@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+from app.s11.gate import (MAX_PLAN, MANAGED_REFERENCE_GUI_PROOF_SCHEMA, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
                    TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -39,8 +39,14 @@ def child_session(stream, *, clock=monotonic, today=None):
     quality = proof["schema"] == QUALITY_TAIL_PROOF_SCHEMA
     multi = proof["schema"] == S28_PROOF_SCHEMA
     reference = proof["schema"] == REFERENCE_GUI_PROOF_SCHEMA
+    managed = proof["schema"] == MANAGED_REFERENCE_GUI_PROOF_SCHEMA
     gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
-    if reference:
+    if managed:
+        from app.s11.managed_reference_gate import (ManagedReferenceGuiPlan, ManagedReferenceSession,
+                                                    check_managed_reference_fields)
+        from app.s11.reference_gate import ApprovedReferenceGui
+        plan_type, approval_type, session_type = ManagedReferenceGuiPlan, ApprovedReferenceGui, ManagedReferenceSession
+    elif reference:
         from app.s11.reference_gate import ApprovedReferenceGui, ReferenceGuiPlan, ReferenceSession, check_reference_fields
         plan_type, approval_type, session_type = ReferenceGuiPlan, ApprovedReferenceGui, ReferenceSession
     elif multi:
@@ -75,6 +81,8 @@ def child_session(stream, *, clock=monotonic, today=None):
         check_generation_scope(plan, approval)
     if reference:
         check_reference_fields(plan, approval)
+    if managed:
+        check_managed_reference_fields(plan, approval)
     if multi:
         check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
@@ -94,6 +102,8 @@ def child_session(stream, *, clock=monotonic, today=None):
     write_once(root / "evidence" / "child-start.json",
                dict(plan=plan.fingerprint, nonce=proof["nonce"]))
     plan.verify_pins()
+    if managed:
+        plan.verify_registered()
     session = session_type(plan, live=True, clock=clock)
     session.deadline = proof["deadline"]
     session.counts["start"] = 1

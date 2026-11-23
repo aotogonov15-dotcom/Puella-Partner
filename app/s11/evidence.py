@@ -8,7 +8,8 @@ import re
 from app.normal.irodori_launch import canonical
 from app.normal.tts_worker import TtsWorkerError
 
-from .gate import MAX_PLAN, REFERENCE_GUI_PROOF_SCHEMA, TrialPlan, decode, is_tail_plan, read_bounded, refused, safe_path
+from .gate import (MANAGED_REFERENCE_GUI_PROOF_SCHEMA, MAX_PLAN, REFERENCE_GUI_PROOF_SCHEMA, TrialPlan,
+                   decode, is_tail_plan, read_bounded, refused, safe_path)
 
 
 PLAYBACK_COMPLETION = (("started", ""), ("terminal", "completed"), ("released", ""))
@@ -95,8 +96,14 @@ def verify_pass_evidence(plan, operator_result):
     """Return a committed result and its closure, or refuse incomplete evidence."""
     from .gui_gate import GuiPlaybackPlan
     code = "s11_final_evidence_unconfirmed"
-    reference = getattr(plan, "proof_schema", None) == REFERENCE_GUI_PROOF_SCHEMA
-    if reference:
+    schema = getattr(plan, "proof_schema", None)
+    managed = schema == MANAGED_REFERENCE_GUI_PROOF_SCHEMA
+    reference = schema in (REFERENCE_GUI_PROOF_SCHEMA, MANAGED_REFERENCE_GUI_PROOF_SCHEMA)
+    if managed:
+        from .managed_reference_gate import RESULT_PREFIX, ManagedReferenceGuiPlan
+        if type(plan) is not ManagedReferenceGuiPlan:
+            refused(code)
+    elif reference:
         from .reference_gate import ReferenceGuiPlan
         if type(plan) is not ReferenceGuiPlan:
             refused(code)
@@ -109,7 +116,7 @@ def verify_pass_evidence(plan, operator_result):
     if gui:
         counts["playback"] = 1
     if reference:
-        prefix = "puella-s38-reference-gui"
+        prefix = RESULT_PREFIX if managed else "puella-s38-reference-gui"
         counts["prepare_voice"] = 1
 
     try:
@@ -164,6 +171,11 @@ def verify_pass_evidence(plan, operator_result):
             bound = dict(plan=plan.fingerprint, reference_sha256=plan.reference_file.sha256, reference_revision=revision)
             if records != [bound, bound] or type(revision) is not str or re.fullmatch("[0-9a-f]{64}", revision) is None:
                 refused(code)
+        if managed:
+            stored = decode(read_bounded(evidence / "registered-source.json"))
+            if canonical(stored) != canonical(plan.registered_evidence()):
+                refused(code)
+            plan.verify_registered()
 
         receipts = result["wav_metadata"]
         if type(receipts) is not list or len(receipts) != 1:

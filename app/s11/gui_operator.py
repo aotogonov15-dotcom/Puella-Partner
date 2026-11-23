@@ -272,22 +272,25 @@ class _GuiController(SyntheticController):
                 or self.selected_conversation.role != "MAIN"):
             return False
         self.prepare_count = 1
-        self._binding_irodori = True
-        try:
-            voice = VoiceSnapshot(self.plan.settings, reference=getattr(self.plan, "reference", None),
-                                  revision=self.plan.fingerprint)
-            if not self.configure_irodori(self.plan.launch, {self.plan.character_id: voice},
-                                          peer_factory=self.peer_factory):
-                self.session.fail("s11_configuration_failed")
-                return False
-        finally:
-            self._binding_irodori = False
+        if not self._bind_trial_voice():
+            self.session.fail("s11_configuration_failed")
+            return False
         self.irodori_status = ("S27当日承認済み・この試験の固定1件のみ。" if self.session.live
                               else "無音Fake・模擬Nativeのみ。実TTS/実再生は未承認。")
         accepted = super().enable_audio()
         if not accepted:
             self.session.fail("s11_prepare_failed")
         return accepted
+
+    def _bind_trial_voice(self):
+        self._binding_irodori = True
+        try:
+            voice = VoiceSnapshot(self.plan.settings, reference=getattr(self.plan, "reference", None),
+                                  revision=self.plan.fingerprint)
+            return self.configure_irodori(self.plan.launch, {self.plan.character_id: voice},
+                                          peer_factory=self.peer_factory)
+        finally:
+            self._binding_irodori = False
 
     @property
     def audio_message(self):
@@ -356,15 +359,17 @@ class _GuiWindow(NormalWindow):
             self.editor.setPlainText(c.plan.user)
         self.main_button.setEnabled(c._admitted() and c.main_count == 0 and c.can_manage_conversations)
         self.send_button.setEnabled(c.can_send and c.send_count == 0)
-        series = "S38 参照音源" if getattr(c.plan, "reference", None) is not None else "S27"
+        managed = c.managed_voice_available
+        series = ("S44 登録音源" if managed else "S38 参照音源" if getattr(c.plan, "reference", None) is not None else "S27")
         self.audio_toggle_button.setEnabled(not c.closing and (c.audio.enabled or
             (c._admitted() and not c.prepare_count and c.main_count == 1 and c.idle_boundary())))
         self.audio_toggle_button.setText("音声を無効化" if c.audio.enabled else "限定音声を準備（1回）")
         self.audio_toggle_button.setAccessibleName(series + "限定音声の準備・無効化")
         self.audio_toggle_button.setToolTip("固定短文1件のみ。Fake限定起動は無音で、実TTSは別の明示承認が必要です。")
-        self.audio_source_box.setItemText(2, series + "限定接続（この試験のみ）")
+        source = "managed-irodori" if managed else "irodori"
+        self.audio_source_box.setItemText(self.audio_source_box.findData(source), series + "限定接続（この試験のみ）")
         self.audio_source_box.setAccessibleName(series + "限定音声の接続方式（固定）")
-        self.audio_status.setText(self.audio_status.text().replace("Fake音声（確認音）",
+        self.audio_status.setText(self.audio_status.text().replace("キャラクター音声" if managed else "Fake音声（確認音）",
             series + "限定音声" if c.session.live else "無音Fake").replace(
                 "。有効化すると確認音が鳴ります。", "。準備中の確認音はありません。"))
         mode = "当日承認済み限定実再生" if c.session.live else "無音Fake / 実TTS・実再生は未承認"
@@ -397,12 +402,16 @@ class _GuiOperator(_Operator):
         self.expected_counts = dict(start=1, worker=1, preload=1, claim_character=1, generate=1,
                                     playback=1, shutdown=1)
         if getattr(self.plan, "reference", None) is not None:
-            self.result_schema = "puella-s38-reference-gui-result-v1"
-            self.closure_schema = "puella-s38-reference-gui-closure-v1"
+            prefix = self._reference_result_prefix()
+            self.result_schema = prefix + "-result-v1"
+            self.closure_schema = prefix + "-closure-v1"
             self.expected_counts["prepare_voice"] = 1
         self.binding = _DeviceBinding(session, device_reader)
         self.sink = _BoundPlayer(session, player_factory(self.binding), self.binding)
         self.window = None
+
+    def _reference_result_prefix(self):
+        return "puella-s38-reference-gui"
 
     def result(self, state, *, deadline_exceeded, closure_details=None):
         result = super().result(state, deadline_exceeded=deadline_exceeded)
@@ -464,7 +473,7 @@ class _GuiOperator(_Operator):
         self.session.create_layout()
         def audio_factory(root, **kwargs):
             return AudioPipeline(root, player_factory=lambda **_: self.sink, max_clips=1, **kwargs)
-        self.controller = _GuiController(target, self.session, self.peer_factory, audio_factory=audio_factory)
+        self.controller = self._controller(target, audio_factory)
         try:
             self.window = _GuiWindow(self.controller)
             self.window.editor.setPlainText(self.plan.user)
@@ -486,13 +495,16 @@ class _GuiOperator(_Operator):
             self.window.deleteLater()
         return dict(self.record, closure=self.closure)
 
+    def _controller(self, target, audio_factory):
+        return _GuiController(target, self.session, self.peer_factory, audio_factory=audio_factory)
 
-def _run_gui(session, peer_factory, player_factory, device_reader):
+
+def _run_gui(session, peer_factory, player_factory, device_reader, *, operator_type=_GuiOperator):
     application = QApplication.instance() or QApplication([])
     previous = application.quitOnLastWindowClosed()
     application.setQuitOnLastWindowClosed(False)
     try:
-        return _GuiOperator(session, peer_factory, player_factory, device_reader).run()
+        return operator_type(session, peer_factory, player_factory, device_reader).run()
     finally:
         application.setQuitOnLastWindowClosed(previous)
 

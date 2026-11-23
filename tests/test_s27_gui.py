@@ -56,10 +56,10 @@ def approval(plan, **changes):
         real_playback_approved=True, output_device_confirmed=True) | changes))
 
 
-def drive(qapp, session, *, player=None, peer_factory=None, action=None, devices=None):
+def drive(qapp, session, *, player=None, peer_factory=None, action=None, devices=None, operator_type=gui._GuiOperator):
     player = player or gui.RecordingPlayer()
     devices = devices or ["01", ["01"]]
-    operator = gui._GuiOperator(session,
+    operator = operator_type(session,
         peer_factory or (lambda spec: modelled_peer_factory(session, spec)),
         lambda _: player, lambda: (devices[0], devices[1]))
     stage = [0]
@@ -76,7 +76,7 @@ def drive(qapp, session, *, player=None, peer_factory=None, action=None, devices
                 return
             if c.closing:
                 return
-            if stage[0] == 0 and c.idle_boundary():
+            if stage[0] == 0 and c.idle_boundary() and w.main_button.isEnabled():
                 w.main_button.click()
                 stage[0] = 1
             elif stage[0] == 1 and c.idle_boundary() and c.main_count == 1:

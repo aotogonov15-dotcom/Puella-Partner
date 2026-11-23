@@ -131,9 +131,15 @@ class ApprovedReferenceGui(ApprovedGuiPlayback):
 
 
 def check_reference_fields(plan, approval):
-    if (type(plan) is not ReferenceGuiPlan or type(approval) is not ApprovedReferenceGui
+    if type(plan) is not ReferenceGuiPlan:
+        gate.refused("s38_reference_not_authorized")
+    _check_reference_approval(plan, approval, invocation_root())
+
+
+def _check_reference_approval(plan, approval, root):
+    if (type(approval) is not ApprovedReferenceGui
             or not plan.disable_debug_heap or os.name != "nt"
-            or Path(plan.root) != invocation_root()
+            or Path(plan.root) != root
             or not _hex(approval.execution_sha, 40) or any(value is not True for value in
                 (approval.reference_permission_reviewed, approval.retention_confirmed, approval.windows_volume_confirmed))):
         gate.refused("s38_reference_not_authorized")
@@ -141,7 +147,19 @@ def check_reference_fields(plan, approval):
 
 @contextmanager
 def approved_reference_run(plan, approval):
-    check_reference_fields(plan, approval)
+    with _approved_reference_run(plan, approval, ReferenceSession) as session:
+        yield session
+
+
+@contextmanager
+def _approved_reference_run(plan, approval, session_type):
+    if session_type is ReferenceSession:
+        check_reference_fields(plan, approval)
+    else:
+        from .managed_reference_gate import ManagedReferenceSession, check_managed_reference_fields
+        if session_type is not ManagedReferenceSession:
+            gate.refused("s38_reference_not_authorized")
+        check_managed_reference_fields(plan, approval)
     from app.services.emergency_files import WindowsPrivacy
     from .quality_players import _WindowsWavLease
     from .session_gate import HOST, _verify_inventory
@@ -159,16 +177,17 @@ def approved_reference_run(plan, approval):
         for pin in (plan.reference_file, plan.rights_record):
             privacy.check(pin.path, directory=False)
         _validate_gui_fields(plan, approval)
-        with _gui_session(plan, approval, ReferenceSession) as session:
+        with _gui_session(plan, approval, session_type) as session:
             session.release_inputs = inputs.close
             yield session
 
 
 class ReferenceSession(gate.TrialSession):
     _worker_phases = (*gate.TrialSession._worker_phases, "prepare_voice")
+    plan_type = ReferenceGuiPlan
 
     def __init__(self, plan, *, live=False, clock=gate.monotonic):
-        if type(plan) is not ReferenceGuiPlan:
+        if type(plan) is not self.plan_type:
             gate.refused("s38_reference_plan_refused")
         super().__init__(plan, live=live, clock=clock)
         self.counts["prepare_voice"] = 0

@@ -13,7 +13,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from app.normal.irodori_launch import canonical
-from app.s11 import gate, reference_gate
+from app.s11 import gate, managed_reference_gate, reference_gate
 from app.s11.gui_gate import GuiPlaybackPlan
 from app.s11.session_gate import HOST, INVENTORY_SCHEMA, _verify_inventory
 from scripts.prepare_s29_pcm_comparison import pin, stamp
@@ -76,7 +76,7 @@ def pin_added_cache_set(roots, expected):
     return rows
 
 
-def rebound_tts(baseline):
+def rebound_tts(baseline, *, root=ROOT, managed=False):
     pins = []
     for prior in baseline.pins:
         path = Path(prior.path)
@@ -85,8 +85,10 @@ def rebound_tts(baseline):
         elif not path.is_relative_to(OLD):
             pins.append(prior)
     pins.append(pin(REPO / "app/s11/reference_gate.py"))
-    launch = replace(baseline.launch, work_root=str(ROOT / "runtime"), output_root=str(ROOT / "chat/audio"))
-    return gate.TrialPlan(launch, str(ROOT), tuple(pins), baseline.gpu_record)
+    if managed:
+        pins.extend(pin(REPO / "app" / name) for name in managed_reference_gate.REQUIRED_PINS)
+    launch = replace(baseline.launch, work_root=str(root / "runtime"), output_root=str(root / "chat/audio"))
+    return gate.TrialPlan(launch, str(root), tuple(pins), baseline.gpu_record)
 
 
 def copy_reference(fingerprint, target):
@@ -107,22 +109,31 @@ def copy_reference(fingerprint, target):
         return local, fmt
 
 
-def freeze(execution, source_name, source_sha256, source_bytes, keep_until):
+def freeze(execution, source_name, source_sha256, source_bytes, keep_until, *, managed=False):
     from app.services.emergency_files import WindowsPrivacy
     clean_execution(execution)
     reference_gate.check_retention(keep_until)
+    root, private_root, preparation_root = ROOT, PRIVATE, PREPARATION
+    plan_type = reference_gate.ReferenceGuiPlan
+    if managed:
+        root = managed_reference_gate.invocation_root()
+        private_root = root.with_name(root.name + "-inputs")
+        preparation_root = root.with_name("s44-managed-reference-preparation")
+        plan_type = managed_reference_gate.ManagedReferenceGuiPlan
+        if type(source_bytes) is not int or source_bytes > managed_reference_gate.MAX_BYTES:
+            gate.refused("s44_reference_size_refused")
     source = INBOX / source_name
     if source_name not in ("reference.wav", "reference.wav.wav") or any(gate.safe_path(p).exists() for p in
-                (ROOT, PRIVATE, PREPARATION)):
+                (root, private_root, preparation_root)):
         gate.refused("s38_preparation_occupied")
     selected = gate.FilePin(str(source), source_bytes, source_sha256)
     reference_gate.reference_format(source)
     selected.verify()
     baseline, prior = approved_baseline()
-    tts = rebound_tts(baseline)
+    tts = rebound_tts(baseline, root=root, managed=managed)
     inventory = rebound_inventory(prior, execution)
     privacy = WindowsPrivacy(strict_release=True)
-    with privacy.fresh_directory(PREPARATION) as preparation:
+    with privacy.fresh_directory(preparation_root) as preparation:
         manifest = preparation / "frozen-runtime.json"
         with manifest.open("xb") as stream:
             stream.write(canonical(inventory) + b"\n")
@@ -132,14 +143,14 @@ def freeze(execution, source_name, source_sha256, source_bytes, keep_until):
         parent_python = str(Path(sys.executable))
         files = _verify_inventory(SimpleNamespace(inventory=inventory_pin, launch=tts.launch,
                                                    parent_python=parent_python), execution)
-        with privacy.fresh_directory(PRIVATE) as private:
+        with privacy.fresh_directory(private_root) as private:
             voice, fmt = copy_reference(selected, private / "reference.wav")
             rights = private / "rights.json"
             gate.write_once(rights, dict(reference_sha256=voice.sha256, permission_confirmed=True,
                 scope="local_one_line_generate_and_play_once", keep_until=keep_until))
             privacy.check(voice.path, directory=False)
             privacy.check(rights, directory=False)
-            plan = reference_gate.ReferenceGuiPlan(tts, baseline.device_id_hex,
+            plan = plan_type(tts, baseline.device_id_hex,
                 disable_debug_heap=baseline.disable_debug_heap, reference_file=voice, rights_record=pin(rights),
                 inventory=inventory_pin, parent_python=parent_python)
             plan.verify_pins()
@@ -163,13 +174,15 @@ def main(argv=None):
     prepare.add_argument("--source-bytes", type=int, required=True)
     prepare.add_argument("--keep-until", required=True)
     prepare.add_argument("--permission-confirmed", action="store_true", required=True)
+    prepare.add_argument("--managed", action="store_true", help="Prepare the S44 registered-reference plan.")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-base":
             approved_baseline()
             print("Baseline binding PASS")
         else:
-            result = freeze(args.execution_sha, args.source_name, args.source_sha256, args.source_bytes, args.keep_until)
+            result = freeze(args.execution_sha, args.source_name, args.source_sha256, args.source_bytes,
+                            args.keep_until, managed=args.managed)
             print("Preparation PASS; plan SHA-256 " + result["plan_sha256"])
         return 0
     except (OSError, RuntimeError, SyntaxError, ValueError, subprocess.SubprocessError):
