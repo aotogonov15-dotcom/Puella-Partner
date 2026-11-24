@@ -33,7 +33,7 @@ from scripts.s47_daily_voice_trial import ANCHOR, JST, _audio_enumeration_app, _
 
 BASE = "1459599884cd907a57a2bce8cd008f8415cd8f08"
 BRANCH = "codex/s48-normal-voice-output-recovery"
-EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s48-output-recovery-r2-execution/Puella-Partner"
+EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s48-output-recovery-r3-execution/Puella-Partner"
 SCOPE = ANCHOR / SCOPE_PATH
 PREPARATION = SCOPE.parent
 RUN_ROOT = ANCHOR / "outputs" / INVOCATION

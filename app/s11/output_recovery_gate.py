@@ -15,9 +15,9 @@ from .gui_gate import _gui_trial_latch, _validate_gui_fields
 from .reference_gate import _hex
 
 
-SCOPE_SHA256 = "fe8476331f03f8eecdfc825788fc320c307dd6f855b1f4475f837493124e697f"
-SCOPE_PATH = "outputs/s48-output-recovery-pilot-preparation/fixed-plan-r2.json"
-INVOCATION = "s48-output-recovery-pilot-20261124-r2-once"
+SCOPE_SHA256 = "5bb23002ca31282fedb9a9f58e6d5fc5a222c7f02df3e24537cb1a7c0ab44d6b"
+SCOPE_PATH = "outputs/s48-output-recovery-pilot-preparation/fixed-plan-r3.json"
+INVOCATION = "s48-output-recovery-pilot-20261124-r3-once"
 LANES = MappingProxyType({"1-A": (1, "A", (1,)), "3-A": (1, "A", (3,))})
 REQUIRED_PINS = ("s11/daily_voice_gate.py", "s11/output_recovery_gate.py", "s11/output_recovery_ledger.py",
                  "s11/output_recovery_operator.py", "s11/session_verify.py", "s11/managed_sequence_verify.py",
