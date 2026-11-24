@@ -40,7 +40,7 @@ DISCONNECT_CONFIRM_SECONDS = 2.0
 _LANES = ("1-A", "3-A")
 _CHARACTER = "s1-akari"
 _OFF_STATES = ("disconnected", "offline_turn")
-_RESTORE_STATES = ("wait_restore", "off_window")
+_RESTORE_STATES = ("wait_restore", "off_window", "third_enable")
 _DISCONNECTED_COUNTS = dict(gui_launches=1, mock_posts=2, native_launches=1, synth_attempts=1, playback_attempts=1)
 
 
@@ -327,7 +327,9 @@ class _Controller(NormalController):
         try:
             pilot.check_action()
             pilot.observe_route()
-            _require(pilot.can_enable, "s48_enable_route_unconfirmed")
+            # A route snapshot can withdraw readiness before its Qt notification arrives.
+            if not pilot.can_enable or (pilot.state == "third_enable" and not pilot.record_restore()):
+                return False
             pilot.set_state("prepare_first" if pilot.state == "first_enable" else "prepare_third",
                             "登録音声を準備しています。")
             _require(super().enable_audio(), "s48_enable_refused")
@@ -457,7 +459,7 @@ class _Pilot:
         self.disconnect = self.disconnected_save = self.reconnect_off = self.off_since = None
         self.pending_disconnect = None
         self.endpoint_seen_at = None
-        self.registering = self.restored = self.completed = False
+        self.registering = self.completed = False
         self.state = "starting"
         self.notice = "音声OFFで起動しました。会話と登録用の参照音源を確認しています。"
         self.inputs, self.saved, self.players, self.playbacks = [], [], [], []
@@ -528,9 +530,8 @@ class _Pilot:
                                        endpoint_absent=True, alternate_default=True)
             return
         if self.state in _RESTORE_STATES:
-            _require(route == "connected" or (route in ("absent", "waiting_default") and not self.restored),
-                     "s48_restored_route_changed")
-            self.restored |= route == "connected"
+            if route != "connected":
+                self.reset_restore_window()
             return
         if route == "connected":
             if self.state == "first_turn" and self.players:
@@ -571,11 +572,12 @@ class _Pilot:
         c = self.controller
         if not self.failure and not self.completed and c is not None and not c.closing:
             try:
-                # A queued change can report the same snapshot after a short
-                # excursion. It cannot prove either interval stayed continuous.
+                # A queued change can report the same snapshot after a short excursion.
                 _require(self.state not in _OFF_STATES, "s48_required_absence_lost")
-                _require(self.state not in ("off_window", "third_enable"), "s48_off_route_interval_unconfirmed")
-                self.observe_route()
+                if self.state in _RESTORE_STATES:
+                    self.reset_restore_window()
+                else:
+                    self.observe_route()
             except TtsWorkerError as error:
                 self.fail(error.code)
             except Exception:
@@ -763,22 +765,36 @@ class _Pilot:
     def _after_restore(self):
         if not self._old_returned():
             return
-        if not self.restored:
+        if self.route() != "connected":
+            self.reset_restore_window()
             return
         if self.off_since is None:
             _require(self.ledger.counts() == _DISCONNECTED_COUNTS, "s48_offline_admission_count")
             self.off_since = self.clock()
             self.set_state("off_window", "AW920H が既定出力に戻りました。音声OFFのまま3秒間、再生が始まらないことを確認します。")
-            return
-        elapsed = self.clock() - self.off_since
-        if elapsed >= _OFF_SECONDS:
-            _require(self.ledger.counts() == _DISCONNECTED_COUNTS, "s48_offline_admission_count")
-            self.reconnect_off = dict(device_id_sha256=self.device_sha, elapsed_us=int(elapsed * 1_000_000),
-                                      old_wav_absent=True, old_source_released=True, old_player_closed=True,
-                                      old_worker_returned=True, playbacks_at_start=1, playbacks_at_end=1)
-            gate.write_once(self.evidence / "reconnect-off.json", self.reconnect_off)
+        elif self.state == "off_window" and self.clock() - self.off_since >= _OFF_SECONDS:
             self.set_state("third_enable", "復帰後も音声OFFで、前の音声は再生されませんでした。"
                            "「キャラクター音声を有効化」を押してください。")
+
+    def reset_restore_window(self):
+        self.off_since = None
+        if self.state != "wait_restore":
+            self.set_state("wait_restore", "音声はOFFです。AW920H が既定出力で3秒間安定するまで待っています。")
+
+    def record_restore(self):
+        # The ready button is provisional. Persist only the interval used by a manual action.
+        _require(self._old_returned(), "s48_old_returns_unconfirmed")
+        _require(self.ledger.counts() == _DISCONNECTED_COUNTS, "s48_offline_admission_count")
+        self.observe_route()
+        if not self.can_enable:
+            return False
+        elapsed = self.clock() - self.off_since
+        _require(elapsed >= _OFF_SECONDS, "s48_off_route_interval_unconfirmed")
+        self.reconnect_off = dict(device_id_sha256=self.device_sha, elapsed_us=int(elapsed * 1_000_000),
+                                  old_wav_absent=True, old_source_released=True, old_player_closed=True,
+                                  old_worker_returned=True, playbacks_at_start=1, playbacks_at_end=1)
+        gate.write_once(self.evidence / "reconnect-off.json", self.reconnect_off)
+        return True
 
     def _after_third(self):
         c = self.controller

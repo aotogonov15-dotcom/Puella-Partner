@@ -29,10 +29,11 @@ from test_s40_reference_audio import make_wav
 
 @pytest.mark.parametrize("fault", [None, "terminal_first", "endpoint_after_poll", "terminal_only",
                                    "terminal_other", "early", "wrong_endpoint", "during_post",
-                                   "offline_notification", "before_offline_send", "off_notification", "stale", "format"])
+                                   "offline_notification", "before_offline_send", "off_notification",
+                                   "off_route_change", "stale", "format"])
 def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monkeypatch, audio_leaves, no_live_io, fault):
     devices = audio_leaves
-    success = fault in (None, "terminal_first", "endpoint_after_poll")
+    success = fault in (None, "terminal_first", "endpoint_after_poll", "off_notification", "off_route_change")
     if fault == "terminal_only":
         monkeypatch.setattr(operator, "DISCONNECT_CONFIRM_SECONDS", .25, raising=False)
     monkeypatch.setattr(QtMultimedia, "QMediaDevices", quality_players.QMediaDevices)
@@ -185,6 +186,7 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
         sink._finish(sink.buffer)
 
     checked, errors = set(), []
+    last_reset = None
     sent = ("  今日の予定は？  ", "切断中にも送れますか？", "復帰を確認します。")
 
     if fault == "endpoint_after_poll":
@@ -210,6 +212,7 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
         allow_post.set()
 
     def drive():
+        nonlocal last_reset
         window = next((w for w in qapp.topLevelWidgets() if isinstance(w, operator._Window) and w.isVisible()), None)
         if window is None:
             return
@@ -220,6 +223,24 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
                 return_sources()
             elif window.audio_toggle_button.isEnabled():
                 assert not c.audio.enabled and c.audio.physically_closed
+                if p.state == "third_enable":
+                    assert not (evidence / "reconnect-off.json").exists()
+                    assert ledger.counts()["playback_attempts"] == 1 and len(native_objects[0].peers) == 1
+                    if fault in ("off_notification", "off_route_change") and "ready_reset" not in checked:
+                        checked.add("ready_reset")
+                        last_reset = p.clock()
+                        if fault == "off_notification":
+                            # Qt can report the same default again after the button appeared.
+                            set_route(exact, [exact, alternate])
+                        else:
+                            # The click must recheck even if Qt hasn't delivered the signal.
+                            devices.update(reported_id=alternate, available_ids=[exact, alternate])
+                            window.audio_toggle_button.click()
+                        assert not p.failure and not c.audio.enabled and not window.audio_toggle_button.isEnabled()
+                        assert p.off_since is None and not (evidence / "reconnect-off.json").exists()
+                        return
+                    if last_reset is not None:
+                        assert p.clock() - last_reset >= 3
                 window.audio_toggle_button.click()
             elif c.can_send and p.state in ("first_ready", "disconnected", "third_ready"):
                 if p.state == "disconnected" and fault == "before_offline_send":
@@ -270,20 +291,26 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
                 if "restored" not in checked:
                     checked.add("restored")
                     set_route(alternate, [exact, alternate])
-                    assert not p.failure and not p.restored and p.off_since is None
+                    assert not p.failure and p.off_since is None
                     set_route(exact, [exact, alternate])
                     if fault is None:
                         assert not c.audio.physically_closed and p.off_since is None
                     return_sources()
+                elif fault == "off_route_change" and "ready_reset" in checked and "default_restored" not in checked:
+                    checked.add("default_restored")
+                    set_route(exact, [exact, alternate])
             elif p.state == "off_window":
                 assert not c.audio.enabled and not window.audio_toggle_button.isEnabled() and not c.can_send
+                assert not (evidence / "reconnect-off.json").exists()
                 if fault == "stale" and "injected" not in checked:
                     checked.add("injected")
                     old = p.players[0]
                     old.inner.events.append(("started", old.playback_id, ""))
                 elif fault == "off_notification" and "injected" not in checked:
                     checked.add("injected")
+                    last_reset = p.clock()
                     set_route(exact, [exact, alternate])
+                    assert not p.failure and p.off_since is None
             elif p.state == "third_turn" and p.players[-1].events == [("started", "")] and "third" not in checked:
                 checked.add("third")
                 finish_sink()
@@ -322,7 +349,7 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
                         "terminal_other": "s48_first_playback_ended_before_disconnect",
                         "during_post": "s48_required_absence_lost", "offline_notification": "s48_required_absence_lost",
                         "before_offline_send": "s48_required_absence_lost",
-                        "off_notification": "s48_off_route_interval_unconfirmed", "stale": "s48_playback_outcome_unconfirmed",
+                        "stale": "s48_playback_outcome_unconfirmed",
                         "format": "s48_play_format_unconfirmed"}[fault]
             with pytest.raises(TtsWorkerError, match=expected):
                 run()
@@ -344,8 +371,11 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
             elif fault == "terminal_first":
                 assert "terminal_wait" in checked and proof["disconnect"]["confirmation_delay_us"] >= 120_000
                 assert proof["disconnect"]["observation_order"] == "terminal_first"
-            else:
+            elif fault == "endpoint_after_poll":
                 assert "endpoint_seen" in checked and proof["disconnect"]["observation_order"] == "endpoint_first"
+            else:
+                assert "ready_reset" in checked
+                assert ("injected" if fault == "off_notification" else "default_restored") in checked
             assert [item["clip"] for item in proof["playbacks"]] == [1, 3]
             assert [item["terminal"] for item in proof["playbacks"]] == [
                 "failed" if fault == "terminal_first" else "cancelled", "completed"]
