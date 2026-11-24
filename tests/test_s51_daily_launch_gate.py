@@ -28,7 +28,7 @@ def _pin(path):
 def trial(tmp_path, monkeypatch):
     day = s51.jst_day()
     scope = gate.decode(gate.read_bounded(Path(__file__).resolve().parents[1] / s51.SCOPE_PATH))
-    root = tmp_path / "outputs" / s51.invocation_name(day)
+    root = tmp_path / "outputs" / s51.invocation_name(day, "1" * 12)
     private = root.with_name(root.name + "-inputs")
     evidence = root / "evidence"
     for directory in (private, root / "workers", evidence):

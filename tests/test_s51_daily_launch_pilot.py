@@ -16,10 +16,12 @@ from scripts import s51_daily_launch_pilot as pilot
 
 
 DAY = date(2026, 11, 24)
+RUN_ID = "a" * 12
 
 
 def approval():
-    return pilot.ApprovedS51DailyLaunchPilot("a" * 40, pilot.SCOPE_SHA256, DAY, **dict.fromkeys(pilot.GUI_CONDITIONS, True))
+    return pilot.ApprovedS51DailyLaunchPilot(
+        "a" * 40, pilot.SCOPE_SHA256, DAY, RUN_ID, **dict.fromkeys(pilot.GUI_CONDITIONS, True))
 
 
 @pytest.mark.parametrize("problem", [None, "child", "receipt", "publish", "deadline", "output_changed"])
@@ -116,8 +118,17 @@ def test_static_plan_and_jst_cutoff_are_checked(monkeypatch):
             pilot.run_approved_s51_daily_launch(replace(approval(), **{flag: False}))
 
 
-def test_failed_preparation_retains_evidence_and_does_not_allow_retry(tmp_path, monkeypatch):
-    root = tmp_path / pilot.invocation_name(DAY)
+def test_run_is_single_use_and_separate_runs_are_allowed_on_the_same_day(tmp_path, monkeypatch):
+    (tmp_path / "outputs").mkdir()
+    monkeypatch.setattr(pilot, "ANCHOR", tmp_path)
+    first_run = approval()
+    next_run = replace(first_run, run_id="b" * 12)
+    root = pilot._root(DAY, first_run.run_id)
+    next_root = pilot._root(DAY, next_run.run_id)
+    assert pilot.invocation_id(root) == first_run.run_id and next_root != root
+
+    def unavailable_runtime(*_):
+        pilot.gate.refused("s51_test_runtime_failure")
 
     class FixturePrivacy:
         def __init__(self, *, strict_release):
@@ -129,11 +140,9 @@ def test_failed_preparation_retains_evidence_and_does_not_allow_retry(tmp_path, 
             yield
 
     def fail_preparation(root_arg, *_):
-        assert root_arg == root and (root / "plans").is_dir()
+        assert root_arg in (root, next_root) and (root_arg / "plans").is_dir()
         pilot.gate.refused("s51_test_preparation_failure")
 
-    monkeypatch.setattr(pilot, "ANCHOR", tmp_path)
-    monkeypatch.setattr(pilot, "_root", lambda day: root if day == DAY else None)
     monkeypatch.setattr(pilot, "_host", lambda _: None)
     monkeypatch.setattr(pilot, "_window", lambda *_, **__: None)
     monkeypatch.setattr(pilot, "_source", lambda _: (None, "aa"))
@@ -141,15 +150,58 @@ def test_failed_preparation_retains_evidence_and_does_not_allow_retry(tmp_path, 
     monkeypatch.setattr(pilot, "_device", lambda _: None)
     monkeypatch.setattr(pilot, "WindowsPrivacy", FixturePrivacy)
     monkeypatch.setattr(pilot, "_build_plans", fail_preparation)
+    with monkeypatch.context() as checks:
+        checks.setattr(pilot, "_runtime", unavailable_runtime)
+        with pytest.raises(TtsWorkerError, match="s51_test_runtime_failure"):
+            pilot.run_approved_s51_daily_launch(first_run)
+    assert not root.exists()
+    monkeypatch.setattr(pilot, "_runtime", lambda *_: ())
     with pytest.raises(TtsWorkerError, match="s51_test_preparation_failure"):
-        pilot.run_approved_s51_daily_launch(approval())
+        pilot.run_approved_s51_daily_launch(first_run)
     result = root / "evidence" / "result.json"
     receipt, first = pilot._canonical_receipt(result)
     assert (receipt["outcome"], receipt["launch_2"], receipt["real_api_posts"]) == ("UNKNOWN", "NOT_RUN", 0)
     assert not (root / "evidence" / "gui-authority-1.json").exists()
     with pytest.raises(TtsWorkerError, match="s51_trial_consumed"):
-        pilot.run_approved_s51_daily_launch(approval())
+        pilot.run_approved_s51_daily_launch(first_run)
+    with pytest.raises(TtsWorkerError, match="s51_test_preparation_failure"):
+        pilot.run_approved_s51_daily_launch(next_run)
+    other, _ = pilot._canonical_receipt(next_root / "evidence" / "result.json")
+    assert receipt["run_id"] == first_run.run_id and other["run_id"] == next_run.run_id
     assert result.read_bytes() == first
+
+
+@pytest.mark.parametrize("run_id", ["../x", "A" * 12, "a" * 11, True])
+def test_run_id_cannot_escape_or_alias_a_path(run_id):
+    with pytest.raises(TtsWorkerError, match="s51_run_id_invalid"):
+        pilot._root(DAY, run_id)
+
+
+def test_gui_proof_cannot_be_reused_in_another_run_on_the_same_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot, "ANCHOR", tmp_path)
+    monkeypatch.setattr(pilot, "_host", lambda _: None)
+    monkeypatch.setattr(pilot, "_window", lambda *_, **__: None)
+    monkeypatch.setattr(pilot, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(pilot, "WindowsPrivacy", lambda **_: SimpleNamespace(check=lambda *_args, **_kwargs: None))
+    original, other = [pilot._root(DAY, letter * 12) for letter in ("a", "b")]
+    for root in (original, other):
+        for path in (root / "evidence", root / "plans", pilot._private(root)):
+            path.mkdir(parents=True)
+    execution = approval().execution_sha
+    pins = [dict(path=str(original / "plans" / f"lane-{lane}.json"), bytes=1, sha256="c" * 64)
+            for lane in pilot.LANES]
+    binding = dict(schema=pilot.GUI_SCHEMA, execution_sha=execution, scope_sha256=pilot.SCOPE_SHA256, lanes=pins)
+    for root in (original, other):
+        pilot.gate.write_once(root / "plans" / "binding.json", binding)
+    bundle_hash = sha256((original / "plans" / "binding.json").read_bytes()).hexdigest()
+    proof = dict(schema=pilot.GUI_SCHEMA, execution_sha=execution, scope_sha256=pilot.SCOPE_SHA256,
+                 bundle_sha256=bundle_hash, launch=1, deadline=900.0, slot="d" * 32, approved_on=DAY.isoformat(),
+                 lane_fingerprints=["e" * 64], conditions=approval().conditions())
+    for root in (original, other):
+        pilot.gate.write_once(root / "evidence" / "gui-authority-1.json", proof)
+    with pytest.raises(TtsWorkerError, match="s51_binding_changed"):
+        pilot._child(proof, pilot.invocation_id(other))
+    assert not (other / "evidence" / "gui-started-1.json").exists()
 
 
 def test_real_isolated_store_receipts_and_usage_across_open_close(tmp_path):

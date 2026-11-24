@@ -28,7 +28,7 @@ from app.s11.reference_gate import _hex, check_retention
 from app.s11.s51_daily_launch_gate import (
     ApprovedS51DailyLaunchLane, GUI_CONDITIONS, GUI_SCHEMA, LANES, REQUIRED_PINS, REQUIRED_REPO_PINS,
     SCOPE_PATH, SCOPE_SHA256, S51DailyLaunchDescriptor, S51DailyLaunchLanePlan,
-    approved_s51_daily_launch_native, invocation_name, reference_character,
+    approved_s51_daily_launch_native, invocation_id, invocation_name, reference_character,
 )
 from app.s11.s51_daily_launch_ledger import S51DailyLaunchLedger
 from app.s11.session_gate import HOST, _verify_inventory
@@ -104,9 +104,8 @@ def _projection(phase):
     return project_reply(canonical({"segments": phase["segments"]}).decode("utf-8"))
 
 
-def _build_plans(root, scope, scope_pin, execution, device, original, privacy, day):
-    previous, old_repo, inventory_data = _runtime(
-        dict(runtime_basis=RUNTIME_BASIS, output={"device_id_hex": device}), execution)
+def _build_plans(root, scope, scope_pin, execution, device, original, privacy, day, runtime):
+    previous, old_repo, inventory_data = runtime
     inventory_path = root / "plans" / "frozen-runtime.json"
     # The full existing Windows runtime inventory is larger than a proof frame.
     with inventory_path.open("xb") as output:
@@ -206,10 +205,11 @@ def _bundle(root, execution, binding_hash):
 
 @dataclass(frozen=True)
 class ApprovedS51DailyLaunchPilot:
-    """Construct only after the participant authorizes this exact date and candidate."""
+    """Construct only after the participant authorizes this exact run and candidate."""
     execution_sha: str
     scope_sha256: str
     approved_on: date
+    run_id: str
     reference_approved: bool
     retention_confirmed: bool
     local_runtime_accepted: bool
@@ -365,14 +365,14 @@ def _verify_receipt(root, scope, plan, proof, result, ledger, prior):
     _verify_native(plan, result["playbacks"][0], result["saved_turns"][-1], ledger.admissions(), prior)
 
 
-def _root(day):
-    return gate.safe_path(ANCHOR / "outputs" / invocation_name(day))
+def _root(day, run_id):
+    return gate.safe_path(ANCHOR / "outputs" / invocation_name(day, run_id))
 
 
 def _launch_gui(root, proof):
     allowed = ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "COMPUTERNAME", "PROGRAMFILES", "PROGRAMW6432")
     environment = {name: os.environ[name] for name in allowed if name in os.environ}
-    with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).absolute()), "--gui-child"],
+    with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).absolute()), "--gui-child", invocation_id(root)],
                           cwd=REPO, env=environment, stdin=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as process:
         try:
@@ -388,7 +388,7 @@ def _launch_gui(root, proof):
         _require(process.returncode == 0, "s51_gui_process_not_returned")
 
 
-def _child(proof):
+def _child(proof, run_id):
     from functools import partial
     from app.s11.s51_daily_launch_operator import run_gui
     from scripts.s49_free_input_voice_operator import _aw920h_snapshot
@@ -396,7 +396,7 @@ def _child(proof):
     day = _proof_day(proof)
     execution, launch, deadline = proof["execution_sha"], proof["launch"], proof["deadline"]
     _host(execution)
-    root = _root(day)
+    root = _root(day, run_id)
     scope, _ = _scope()
     _window(scope, day, start=launch == 1)
     _require(CLOSE_RESERVE < deadline - monotonic() <= scope["timing"]["overall_seconds"],
@@ -459,21 +459,24 @@ def run_approved_s51_daily_launch(approval):
     _host(approval.execution_sha)
     scope, scope_pin = _scope()
     _window(scope, approval.approved_on, start=True)
-    root = _root(approval.approved_on)
+    root = _root(approval.approved_on, approval.run_id)
     _require(not root.exists() and not gate.safe_path(_private(root)).exists(), "s51_trial_consumed")
     original, device = _source(scope)
     enumerator = _audio_enumeration_app()
     _device(device)
+    runtime = _runtime(dict(runtime_basis=RUNTIME_BASIS, output={"device_id_hex": device}), approval.execution_sha)
+    _window(scope, approval.approved_on, start=True)
     privacy = WindowsPrivacy(strict_release=True)
     with (privacy.fresh_directory(root), privacy.fresh_directory(root / "evidence"),
           privacy.fresh_directory(root / "plans"), privacy.fresh_directory(root / "workers")):
         ledger = S51DailyLaunchLedger(root, SCOPE_SHA256)
         result = dict(schema=GUI_SCHEMA, scope_sha256=SCOPE_SHA256, execution_sha=approval.execution_sha,
-                      approved_on=approval.approved_on.isoformat(), real_api_posts=0, actual_credential_reads=0,
+                      approved_on=approval.approved_on.isoformat(), run_id=approval.run_id,
+                      real_api_posts=0, actual_credential_reads=0,
                       estimated_api_usd="0", retries=0)
         try:
             binding = _build_plans(root, scope, scope_pin, approval.execution_sha, device, original, privacy,
-                                   approval.approved_on)
+                                   approval.approved_on, runtime)
             result["bundle_sha256"] = binding
             plans = _bundle(root, approval.execution_sha, binding)
             _host(approval.execution_sha)
@@ -496,13 +499,13 @@ def run_approved_s51_daily_launch(approval):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--gui-child"]:
+    if len(sys.argv) != 3 or sys.argv[1] != "--gui-child":
         raise SystemExit(2)
     try:
         raw = sys.stdin.buffer.readline(gate.MAX_PLAN + 1)
         proof = gate.decode(raw)
         _require(len(raw) <= gate.MAX_PLAN and raw == canonical(proof) + b"\n", "s51_gui_authority_invalid")
-        _child(proof)
+        _child(proof, sys.argv[2])
     except Exception as error:
         print(_error_code(error), file=sys.stderr)
         raise SystemExit(3) from None

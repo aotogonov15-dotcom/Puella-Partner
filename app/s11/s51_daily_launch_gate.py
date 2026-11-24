@@ -33,12 +33,22 @@ REQUIRED_REPO_PINS = (SCOPE_PATH, "scripts/s51_daily_launch_pilot.py")
 GUI_SCHEMA = "puella-s51-daily-launch-execution-v1"
 GUI_CONDITIONS = ("reference_approved", "retention_confirmed", "local_runtime_accepted",
                   "mocked_daily_launch_passed", "independent_review_passed")
+_INVOCATION = re.compile(r"s51-daily-launch-voice-[0-9]{8}-([0-9a-f]{12})-once")
 
 
-def invocation_name(approved_on):
+def invocation_name(approved_on, run_id):
     if type(approved_on) is not date:
         gate.refused("s51_approval_day_changed")
-    return "s51-daily-launch-voice-" + approved_on.isoformat().replace("-", "") + "-once"
+    if not _hex(run_id, 12):
+        gate.refused("s51_run_id_invalid")
+    return f"s51-daily-launch-voice-{approved_on:%Y%m%d}-{run_id}-once"
+
+
+def invocation_id(root):
+    match = _INVOCATION.fullmatch(root.name)
+    if match is None:
+        gate.refused("s51_scope_mismatch")
+    return match[1]
 
 
 def _reference_binding(scope, anchor):
@@ -122,7 +132,8 @@ class S51DailyLaunchLanePlan(DailyVoiceLanePlan):
     def verify_scope(self):
         root = self.group_root
         anchor = root.parent.parent
-        if (root.parent.name != "outputs" or re.fullmatch(r"s51-daily-launch-voice-[0-9]{8}-once", root.name) is None
+        invocation_id(root)
+        if (root.parent.name != "outputs"
                 or self.scope_file.path != str(_repository() / SCOPE_PATH)
                 or self.parent_python != str(anchor / ".venv/Scripts/python.exe")):
             gate.refused("s51_scope_mismatch")
@@ -162,7 +173,7 @@ def check_s51_daily_launch_fields(plan, approval):
             or any(value is not True for value in (
                 approval.daily_voice_approved, approval.reference_permission_reviewed, approval.retention_confirmed))):
         gate.refused("s51_lane_not_authorized")
-    if plan.group_root.name != invocation_name(approval.approved_on):
+    if plan.group_root.name != invocation_name(approval.approved_on, invocation_id(plan.group_root)):
         gate.refused("s51_approval_day_changed")
     plan.verify_scope()
 
