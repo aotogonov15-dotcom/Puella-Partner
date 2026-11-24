@@ -11,6 +11,10 @@ def main(argv=None, *, managed_voice=None):
     args = parser.parse_args(argv)
     if args.create and args.data_dir is None:
         parser.error("create_requires_data_dir")
+    if managed_voice is not None:
+        from .managed_voice import ManagedVoiceConnection
+        if type(managed_voice) is not ManagedVoiceConnection:
+            raise ValueError("managed_voice_connection_refused")
     target = None
     startup_preferences = None
     startup_destination = "conversation"
@@ -34,6 +38,13 @@ def main(argv=None, *, managed_voice=None):
         target, startup_destination = choose_initial_target(preferences=startup_preferences)
         if target is None:
             return 0
+    registered_voice_notice = ""
+    if managed_voice is not None and (not managed_voice.matches_target(target.root, target.store_id)
+            or (args.data_dir is None and managed_voice.store_id is None)):
+        # Startup navigation can choose a backup or an unrelated store. Keep the
+        # caller's process-local connection bound to its original destination.
+        managed_voice = None
+        registered_voice_notice = "この保存先の登録音声接続を確認できません。テキスト会話は利用できます。"
     from app.s1.window import SleepFilter
     from .controller import NormalController
     from .session_runtime import SessionRuntime
@@ -43,7 +54,7 @@ def main(argv=None, *, managed_voice=None):
     window = NormalWindow(controller, data_destination_guard=(
         startup_preferences.check_target if startup_preferences is not None else None),
         startup_preferences=startup_preferences, startup_destination=startup_destination,
-        distinguish_audio_stop=True, direct_registered_voice=True)
+        distinguish_audio_stop=True, direct_registered_voice=True, registered_voice_notice=registered_voice_notice)
     if startup_preferences is not None:
         from .startup import remember_when_ready
         remember_when_ready(controller, startup_preferences)

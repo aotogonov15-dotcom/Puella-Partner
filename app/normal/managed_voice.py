@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+import re
 
 from app.services.windows_read_lease import WindowsReadLease
 
@@ -19,15 +20,26 @@ class ManagedVoiceConnection:
     launch: LaunchSpec
     peer_factory: Callable
     voice_options: VoiceSnapshot = field(default_factory=VoiceSnapshot, repr=False)
+    store_id: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if (type(self.launch) is not LaunchSpec or not callable(self.peer_factory)
                 or type(self.voice_options) is not VoiceSnapshot or self.voice_options.reference is not None
                 or self.voice_options.lora is not None):
             raise ValueError("managed_voice_connection_refused")
+        if self.store_id is not None and (type(self.store_id) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", self.store_id) is None):
+            raise ValueError("managed_voice_store_refused")
 
-    def factory(self, root):
-        if Path(self.launch.output_root) != root / "audio":
+    def matches_target(self, root, store_id):
+        output, expected = Path(self.launch.output_root), root / "audio"
+        if self.store_id is None:
+            return output == expected
+        # Windows path equality folds case even where the directory does not.
+        return self.store_id == store_id and str(output) == str(expected)
+
+    def factory(self, root, *, store_id=None):
+        if not self.matches_target(root, store_id):
             raise ValueError("managed_voice_output_refused")
         return partial(_ManagedVoiceSynthesizer, self, root)
 

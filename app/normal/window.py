@@ -18,9 +18,11 @@ from .reference_audio import reference_audio
 class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
     def __init__(self, controller, *, data_destination_guard=None, startup_preferences=None,
-                 startup_destination="conversation", distinguish_audio_stop=False, direct_registered_voice=False):
+                 startup_destination="conversation", distinguish_audio_stop=False, direct_registered_voice=False,
+                 registered_voice_notice=""):
         controller.presentation_ready = False
         self._distinguish_audio_stop = distinguish_audio_stop
+        self._registered_voice_notice = registered_voice_notice
         self._data_destination_guard = data_destination_guard
         self._drafts = {}
         self._draft_context = None
@@ -698,6 +700,8 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         else:
             state = "無効"
         detail = str(getattr(self.controller, "audio_message", "") or audio.message or "")
+        if self._registered_voice_notice:
+            detail = "\n".join(part for part in (self._registered_voice_notice, detail) if part)
         if c.audio_backend=="irodori":
             detail=c.irodori_status+"\n"+detail
             self.audio_source_box.setItemText(2,"Irodori-TTS / "+c.audio_model+"（実起動CLOSED）")

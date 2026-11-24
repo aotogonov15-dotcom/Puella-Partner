@@ -99,7 +99,7 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
             from .managed_voice import ManagedVoiceConnection
             if type(managed_voice) is not ManagedVoiceConnection:
                 raise ValueError("managed_voice_connection_refused")
-            self._managed_voice_factory=managed_voice.factory(target.root)
+            self._managed_voice_factory=managed_voice.factory(target.root, store_id=target.store_id)
             self._managed_voice_model=managed_voice.launch.model_id
         else:
             self._managed_voice_factory=None

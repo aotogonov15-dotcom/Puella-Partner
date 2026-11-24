@@ -16,6 +16,8 @@ from app.normal.irodori_launch import synthetic_launch_spec
 from app.normal.managed_voice import ManagedVoiceConnection
 from app.normal.native_peer import offline_native_peer_factory
 from app.normal.reference_audio import DIRECTORY
+from app.normal.startup import StartupPreferences
+from app.normal.storage import NormalTarget
 from app.normal.window import NormalWindow
 from test_audio_tail_quality_players import install_mock_audio
 from test_s1_gui import wait
@@ -37,9 +39,11 @@ def full_reply(index):
     return f"{PROSE}『{QUOTE}』「{SPEECH[index]}」"
 
 
-def run_daily_voice(main, target, *, restart):
+def run_daily_voice(main, target, *, restart, voice_case="matched"):
     frames, peers, requests, windows, errors = [], [], [], [], []
     return_old_worker = Event()
+    startup_path = target.parent / "normal-startup.json"
+    refused = voice_case != "matched"
 
     def reply(request):
         requests.append(request)
@@ -73,10 +77,21 @@ def run_daily_voice(main, target, *, restart):
         windows.append(window)
         c = window.controller
         try:
-            wait(app, c.idle_boundary)
+            wait(app, lambda: c.idle_boundary() and not window.navigation_pending)
             assert c.api_access_state == "closed" and not runtime.enabled and not window.api_consent.isChecked()
             assert not c.audio.enabled and c.audio.physically_closed and not c.session_requests_used
             assert not any((reads, backends, frames, peers, endpoints["monitors"]))
+            if restart:
+                assert window.startup_preferences.path == startup_path and window.page == "conversation"
+                assert (c.selected_conversation.character_id, c.selected_conversation.id) == (
+                    window.startup_preferences.last.character_id, window.startup_preferences.last.conversation_id)
+            if refused:
+                assert not c.managed_voice_available and window.registered_audio_button is None
+                assert window.audio_source_box.findData("managed-irodori") < 0
+                assert ("登録音声接続を確認できません" in window.audio_status.text()) == (voice_case != "absent")
+                assert c.can_send and window.page == "conversation"
+                window.close()
+                return
             assert "CLOSED" in window.connection_status.text() and not window.send_button.isEnabled()
             assert "無効" in window.audio_status.text() and window.registered_audio_button.isVisible()
             if c.selected_conversation is None and not restart:
@@ -235,10 +250,26 @@ def run_daily_voice(main, target, *, restart):
         mock.setattr("app.normal.native_peer._load_win32_primitives", deny)
         mock.setattr("subprocess.Popen", deny)
         mock.setattr(QtWidgets, "QApplication", DrivenApplication)
-        args = ["--data-dir", str(target), "--mode", "openai"]
-        if not restart:
-            args.append("--create")
-        connection = ManagedVoiceConnection(synthetic_launch_spec(output_root=target / "audio"), peer_factory)
+        if restart:
+            original = NormalTarget.prepare(target)
+            prefs = StartupPreferences(startup_path)
+            assert prefs.recent.root == str(target) and prefs.recent.store_id == original.store_id
+            assert prefs.destination == "last_conversation" and prefs.last is not None
+            mock.setattr("app.normal.startup.default_startup_path", lambda: startup_path)
+            mock.setattr("app.normal.launch.LaunchDialog.exec", deny)
+            args = ["--mode", "fake" if refused else "openai"]
+        else:
+            args = ["--data-dir", str(target), "--create", "--mode", "openai"]
+        output = target
+        if voice_case == "other-root":
+            output = target.with_name("another-store")
+        elif voice_case == "case-alias":
+            output = target.with_name(target.name.upper())
+        store_id = original.store_id if restart and voice_case not in ("unbound", "absent") else None
+        if voice_case == "other-id":
+            store_id = ("1" if store_id[0] == "0" else "0") + store_id[1:]
+        connection = None if voice_case == "absent" else ManagedVoiceConnection(
+            synthetic_launch_spec(output_root=output / "audio"), peer_factory, store_id=store_id)
         assert main(args, managed_voice=connection) == 0
     if errors:
         raise errors[0]
@@ -246,12 +277,21 @@ def run_daily_voice(main, target, *, restart):
     assert c.state == "closed" and c.storage.physically_closed and c.audio.physically_closed
     assert c.api_access_state == "closed" and not runtime.enabled
     assert all(peer.returned for peer in peers) and not list((target / "audio").rglob("*.wav"))
-    assert len(reads) == len(backends) == (3 if restart else 2)
+    assert len(reads) == len(backends) == (0 if refused else 3 if restart else 2)
+    if voice_case == "other-root":
+        assert not output.exists()
     for backend in backends:
         stream, = backend.streams
         assert stream.closed and stream.writes[0].startswith(b"POST /v1/responses HTTP/1.1\r\n")
     usage_hashes = {path.name: sha256(path.read_bytes()).hexdigest() for path in (target / "usage").glob("*.json")}
     reference = target / DIRECTORY / f"{c.selected_conversation.character_id}.wav"
+    if not restart:
+        prefs = StartupPreferences(startup_path)
+        prefs.remember_conversation(c.storage.target, c.selected_conversation.character_id, c.selected_conversation.id)
+        prefs.set_destination("last_conversation")
+    startup_record = json.loads(startup_path.read_bytes())
+    assert set(startup_record) == {"schema", "recent", "destination", "last"}
     return dict(pid=os.getpid(), normal_exit=True, main_id=c.selected_conversation.id,
                 synthetic_posts=len(backends), playbacks=len(endpoints["media"]), usage_hashes=usage_hashes,
-                reference_sha256=sha256(reference.read_bytes()).hexdigest())
+                reference_sha256=sha256(reference.read_bytes()).hexdigest(), startup_resume=restart,
+                registered_voice_available=c.managed_voice_available)

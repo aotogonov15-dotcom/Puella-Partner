@@ -67,10 +67,18 @@ def test_normal_daily_voice_resumes_usage_and_recovers_output_across_process_res
     first = run_probe(tmp_path, "daily-voice")
     assert first["normal_exit"] and (first["synthetic_posts"], first["playbacks"]) == (2, 1)
     resumed = run_probe(tmp_path, "restart-daily-voice")
-    assert resumed["normal_exit"] and (resumed["synthetic_posts"], resumed["playbacks"]) == (3, 2)
+    assert resumed["normal_exit"] and resumed["startup_resume"] and resumed["registered_voice_available"]
+    assert (resumed["synthetic_posts"], resumed["playbacks"]) == (3, 2)
     assert resumed["main_id"] == first["main_id"] and resumed["reference_sha256"] == first["reference_sha256"]
     assert len(first["usage_hashes"]) == 2 and len(resumed["usage_hashes"]) == 5
     assert first["usage_hashes"].items() <= resumed["usage_hashes"].items()
+    for case in ("absent", "unbound", "other-id", "other-root", "case-alias"):
+        unopened = run_probe(tmp_path, f"restart-daily-voice-{case}")
+        assert unopened["normal_exit"] and unopened["startup_resume"] and not unopened["registered_voice_available"]
+        assert unopened["synthetic_posts"] == unopened["playbacks"] == 0
+        assert unopened["main_id"] == resumed["main_id"]
+        assert unopened["usage_hashes"] == resumed["usage_hashes"]
+        assert unopened["reference_sha256"] == resumed["reference_sha256"]
 
 
 @pytest.mark.parametrize("scenario",["stop","switch-stop","resume"])

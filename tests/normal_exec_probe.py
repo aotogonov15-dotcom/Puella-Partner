@@ -18,7 +18,9 @@ parser=argparse.ArgumentParser()
 parser.add_argument("scenario")
 parser.add_argument("data_dir")
 args=parser.parse_args()
-daily_voice=args.scenario in ("daily-voice", "restart-daily-voice")
+VOICE_STARTUP_REFUSALS = {f"restart-daily-voice-{case}": case
+                          for case in ("absent", "unbound", "other-id", "other-root", "case-alias")}
+daily_voice=args.scenario in ("daily-voice", "restart-daily-voice") or args.scenario in VOICE_STARTUP_REFUSALS
 registered_voice=daily_voice or args.scenario in ("registered-voice", "restart-registered-voice")
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo))
@@ -297,7 +299,8 @@ def run():
     if daily_voice:
         from s50_daily_voice_probe import run_daily_voice
 
-        proof = run_daily_voice(main, target, restart=args.scenario.startswith("restart"))
+        proof = run_daily_voice(main, target, restart=args.scenario.startswith("restart"),
+                                voice_case=VOICE_STARTUP_REFUSALS.get(args.scenario, "matched"))
         assert not any(state.values())
         return {**proof, **state, "pass": True}
     if registered_voice:

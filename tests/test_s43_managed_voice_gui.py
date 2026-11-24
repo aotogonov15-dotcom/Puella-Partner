@@ -366,9 +366,16 @@ def test_previous_reference_is_held_until_its_peer_really_returns(qapp, connecte
     for item, sample in ((controller.selected_conversation, "a.wav"), (other, "b.wav")):
         select(qapp, controller, item)
         register(qapp, controller, make_wav(tmp_path / sample))
-    root = controller.storage.target.root
+    target = controller.storage.target
+    root = target.root
     spec = synthetic_launch_spec(output_root=root / "audio")
-    synth = ManagedVoiceConnection(spec, connected.peer_factory).factory(root)()
+    connection = ManagedVoiceConnection(spec, connected.peer_factory, store_id=target.store_id)
+    with pytest.raises(ValueError, match="managed_voice_output_refused"):
+        connection.factory(root)
+    with pytest.raises(ValueError, match="managed_voice_output_refused"):
+        connection.factory(root.with_name("another-store"), store_id=target.store_id)
+    assert not connected.peers
+    synth = connection.factory(root, store_id=target.store_id)()
     try:
         synth.prepare_cancellable(first, None)
         first_peer = connected.peers[0]
