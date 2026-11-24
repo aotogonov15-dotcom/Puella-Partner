@@ -37,9 +37,9 @@ from scripts.s47_daily_voice_trial import (ANCHOR, JST, _audio_enumeration_app, 
                                           _error_code, _hex)
 
 
-BASE = "82f2f0c4e049366d61eca636186c9f73b149e3ed"
+BASE = "ec95325d30799520fde290a5a71e66be90a02471"
 BRANCH = "codex/s50-daily-voice-entry"
-EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s50-daily-voice-r2-execution/Puella-Partner"
+EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s50-daily-voice-r3-execution/Puella-Partner"
 SCOPE = ANCHOR / SCOPE_PATH
 RUN_ROOT = ANCHOR / "outputs" / INVOCATION
 PRIVATE = RUN_ROOT.with_name(RUN_ROOT.name + "-inputs")
