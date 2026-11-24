@@ -62,6 +62,17 @@ def test_daily_registered_voice_in_normal_gui_across_process_restart(tmp_path):
     assert resumed["synthetic_posts"] == 1 and resumed["playbacks"] == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows registered WAV custody")
+def test_normal_daily_voice_resumes_usage_and_recovers_output_across_process_restart(tmp_path):
+    first = run_probe(tmp_path, "daily-voice")
+    assert first["normal_exit"] and (first["synthetic_posts"], first["playbacks"]) == (2, 1)
+    resumed = run_probe(tmp_path, "restart-daily-voice")
+    assert resumed["normal_exit"] and (resumed["synthetic_posts"], resumed["playbacks"]) == (3, 2)
+    assert resumed["main_id"] == first["main_id"] and resumed["reference_sha256"] == first["reference_sha256"]
+    assert len(first["usage_hashes"]) == 2 and len(resumed["usage_hashes"]) == 5
+    assert first["usage_hashes"].items() <= resumed["usage_hashes"].items()
+
+
 @pytest.mark.parametrize("scenario",["stop","switch-stop","resume"])
 def test_stop_switch_and_synthetic_resume_do_not_save_partial_or_replay(tmp_path,scenario):
     proof=run_probe(tmp_path,scenario)

@@ -43,7 +43,7 @@ def main(argv=None, *, managed_voice=None):
     window = NormalWindow(controller, data_destination_guard=(
         startup_preferences.check_target if startup_preferences is not None else None),
         startup_preferences=startup_preferences, startup_destination=startup_destination,
-        distinguish_audio_stop=True)
+        distinguish_audio_stop=True, direct_registered_voice=True)
     if startup_preferences is not None:
         from .startup import remember_when_ready
         remember_when_ready(controller, startup_preferences)

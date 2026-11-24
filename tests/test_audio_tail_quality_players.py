@@ -26,6 +26,10 @@ def clip(tmp_path):
 
 @pytest.fixture
 def no_live_io(monkeypatch):
+    return install_mock_audio(monkeypatch)
+
+
+def install_mock_audio(monkeypatch):
     data = dict(starts=[], stops=[], outputs=[], monitors=[], opened=[], reported_id=b"trial-device",
                 available_ids=None,
                 supported=True, lose_endpoint=False, sink_delete=True, media_delete_delay=0, raw_mode=None,

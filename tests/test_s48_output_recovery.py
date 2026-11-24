@@ -27,8 +27,7 @@ from test_s40_reference_audio import make_wav
 from test_s43_managed_voice_gui import choose_managed, register
 
 
-@pytest.fixture
-def endpoints(monkeypatch, fake_audio_output, gui):
+def install_mock_endpoints(monkeypatch, fake_audio_output):
     monkeypatch.setattr(QtMultimedia, "QMediaDevices", quality_players.QMediaDevices)
     monkeypatch.setattr(QtMultimedia, "QAudioOutput", quality_players.QAudioOutput)
     state = fake_audio_output
@@ -50,6 +49,12 @@ def endpoints(monkeypatch, fake_audio_output, gui):
                 QObject.deleteLater(self)
 
     monkeypatch.setattr(audio_player, "QMediaPlayer", Media)
+    return state
+
+
+@pytest.fixture
+def endpoints(monkeypatch, fake_audio_output, gui):
+    state = install_mock_endpoints(monkeypatch, fake_audio_output)
     yield state
     state["defer_release"] = False
     # Release any test-held backend before the normal GUI fixture closes.

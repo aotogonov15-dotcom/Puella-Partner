@@ -18,7 +18,8 @@ parser=argparse.ArgumentParser()
 parser.add_argument("scenario")
 parser.add_argument("data_dir")
 args=parser.parse_args()
-registered_voice=args.scenario in ("registered-voice", "restart-registered-voice")
+daily_voice=args.scenario in ("daily-voice", "restart-daily-voice")
+registered_voice=daily_voice or args.scenario in ("registered-voice", "restart-registered-voice")
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo))
 target=Path(args.data_dir)
@@ -182,6 +183,7 @@ def make_driver():
                 if self.probe_phase=="startup":
                     if not c.idle_boundary():
                         return
+                    assert w.registered_audio_button is None
                     profiles=c.catalog.profiles
                     assert len(profiles)>=2
                     missing=next((p.character_id for p in profiles if not any(
@@ -292,6 +294,12 @@ def make_driver():
 
 def run():
     from app.normal.__main__ import main
+    if daily_voice:
+        from s50_daily_voice_probe import run_daily_voice
+
+        proof = run_daily_voice(main, target, restart=args.scenario.startswith("restart"))
+        assert not any(state.values())
+        return {**proof, **state, "pass": True}
     if registered_voice:
         from s47_registered_voice_probe import run_registered_voice
 

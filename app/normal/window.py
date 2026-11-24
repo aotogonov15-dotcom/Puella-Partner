@@ -18,7 +18,7 @@ from .reference_audio import reference_audio
 class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
     def __init__(self, controller, *, data_destination_guard=None, startup_preferences=None,
-                 startup_destination="conversation", distinguish_audio_stop=False):
+                 startup_destination="conversation", distinguish_audio_stop=False, direct_registered_voice=False):
         controller.presentation_ready = False
         self._distinguish_audio_stop = distinguish_audio_stop
         self._data_destination_guard = data_destination_guard
@@ -38,6 +38,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self._management_dialog = None
         self._reference_character = None
         self._reference_available = False
+        self._reference_registered = False
         super().__init__(controller)
         available = self.screen().availableGeometry()
         self.resize(min(980, max(320, available.width()-40)),
@@ -127,6 +128,11 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.audio_model_box.setAccessibleName("Worker模擬モデル")
         self.audio_model_box.activated.connect(self._change_audio_source)
         source_row.addWidget(self.audio_model_box, 1)
+        self.registered_audio_button = None
+        if direct_registered_voice and controller.managed_voice_available:
+            self.registered_audio_button = QPushButton("登録音源の音声を有効化")
+            self.registered_audio_button.clicked.connect(self._enable_registered_audio)
+            source_row.addWidget(self.registered_audio_button)
         row.addLayout(source_row)
         audio_row = QHBoxLayout()
         self.audio_toggle_button = QPushButton("確認音を有効化")
@@ -424,6 +430,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         if refresh or character_id != self._reference_character:
             self._reference_character = character_id
             self._reference_available = False
+            self._reference_registered = False
             self.reference_button.setText("参照音源を登録…")
             if not character_id:
                 self.reference_status.setText("保存済みのキャラクターを選択してください。")
@@ -442,6 +449,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
                         self.reference_status.setText(
                             f"登録済み：{info.seconds:.2f}秒 · {info.sample_rate:,} Hz · {channels}\n{usage}")
                         self.reference_button.setText("参照音源を差し替え…")
+                        self._reference_registered = True
                     self._reference_available = True
         self.reference_button.setEnabled(self._can_choose_reference_audio())
 
@@ -624,6 +632,24 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.render()
         return bool(ok)
 
+    def _enable_registered_audio(self):
+        c = self.controller
+        if self.registered_audio_button is None or self._new_character_draft or not c.can_configure_audio:
+            return False
+        character = c.selected_character_id
+        self._render_reference_audio(character, refresh=True)
+        if not self._reference_registered:
+            self._render_audio()
+            return False
+        if not c.configure_audio_backend("managed-irodori"):
+            return False
+        # Changing the source emits callbacks. Recheck the selection and audio
+        # ownership before enabling the newly configured backend.
+        if (self._new_character_draft or not c.can_configure_audio or c.selected_character_id != character
+                or c.audio_backend != "managed-irodori"):
+            return False
+        return c.enable_audio()
+
     def _retry_audio_cleanup(self):
         audio = getattr(self.controller, "audio", None)
         if audio is None or not self.controller.can_retry_audio_cleanup:
@@ -643,6 +669,13 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.audio_source_box.setEnabled(c.can_configure_audio)
         self.audio_model_box.setVisible(c.audio_backend=="worker-offline")
         self.audio_model_box.setEnabled(c.can_configure_audio)
+        if self.registered_audio_button is not None:
+            registered = self._reference_character == c.selected_character_id and self._reference_registered
+            self.registered_audio_button.setVisible(c.audio_backend != "managed-irodori")
+            self.registered_audio_button.setEnabled(registered and c.can_configure_audio and not self._new_character_draft)
+            self.registered_audio_button.setToolTip(
+                "選択中のキャラクターの登録音声を、この起動中だけ有効にします。" if registered
+                else "先にキャラクター設定で、選択中のキャラクターの参照音源を登録・確認してください。")
         audio = getattr(self.controller, "audio", None)
         if audio is None:
             self.audio_toggle_button.setEnabled(False)
