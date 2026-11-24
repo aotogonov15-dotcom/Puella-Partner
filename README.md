@@ -13,7 +13,7 @@ Puella PartnerはPartnerアプリ本体です。音声合成には、外部のup
 HTTP接続のLLM設定で「構造化返答を使う」を有効にすると、検証済みの発話・描写・他者引用から全文を組み立て、返答全体の検証後に本人発話だけを音声へ渡します。構造化設定の既定値はOFFです。
 [S31の処理と制約](docs/s31-dialogue-speech.md) · [限定実LLM受入と完了引継ぎ](docs/s31-completion-handoff.md)
 
-キャラクターごとに参照音源を登録し、必要に応じてバックアップへ同梱できます。実LLMと登録音源を組み合わせたS46の隔離試用は正式PASSです。通常起動での実音声はCLOSEDです。 [参照音源の管理](docs/text-first-guide.md#キャラクターの参照音源を登録する) · [S46の完了記録](docs/s46-llm-registered-voice.md#限定総合受入の完了)
+キャラクターごとに参照音源を登録し、必要に応じてバックアップへ同梱できます。S49 r2の隔離試用では、実LLMへの自由入力3件と登録音源での本人発話の再生が正式PASSです。通常起動での実音声はCLOSEDです。 [参照音源の管理](docs/text-first-guide.md#キャラクターの参照音源を登録する) · [S49の完了記録](docs/s49-free-input-voice-pilot.md#r2実機の正式記録) · [S46の完了記録](docs/s46-llm-registered-voice.md#限定総合受入の完了)
 
 ## S18 起動先と会話への移動
 
