@@ -2,7 +2,7 @@
 import sys
 
 
-def main(argv=None, *, managed_voice=None):
+def main(argv=None, *, managed_voice=None, _composition=None):
     from app.s4.__main__ import _Parser
     parser = _Parser(description="Puella Partner — キャラクター会話")
     parser.add_argument("--data-dir", help="新しい通常会話の保存先。旧データは指定しない")
@@ -11,6 +11,9 @@ def main(argv=None, *, managed_voice=None):
     args = parser.parse_args(argv)
     if args.create and args.data_dir is None:
         parser.error("create_requires_data_dir")
+    if _composition is not None and (args.data_dir is not None or args.mode != "http-offline"
+                                     or managed_voice is None):
+        raise ValueError("normal_composition_refused")
     if managed_voice is not None:
         from .managed_voice import ManagedVoiceConnection
         if type(managed_voice) is not ManagedVoiceConnection:
@@ -30,12 +33,17 @@ def main(argv=None, *, managed_voice=None):
     if target is None:
         from .launch import choose_initial_target
         from .startup import StartupPreferences, default_startup_path
-        try:
-            startup_preferences = StartupPreferences(default_startup_path())
-        except Exception:
-            # Optional convenience state never prevents explicit data selection.
-            startup_preferences = None
-        target, startup_destination = choose_initial_target(preferences=startup_preferences)
+        if _composition is None:
+            try:
+                startup_preferences = StartupPreferences(default_startup_path())
+            except Exception:
+                # Optional convenience state never prevents explicit data selection.
+                startup_preferences = None
+            target, startup_destination = choose_initial_target(preferences=startup_preferences)
+        else:
+            startup_preferences = StartupPreferences(_composition.startup_path)
+            _composition.check_startup(startup_preferences)
+            target, startup_destination = choose_initial_target(preferences=startup_preferences, allow_manual=False)
         if target is None:
             return 0
     registered_voice_notice = ""
@@ -50,19 +58,27 @@ def main(argv=None, *, managed_voice=None):
     from .session_runtime import SessionRuntime
     from .window import NormalWindow
     voice_options = {"managed_voice": managed_voice} if managed_voice is not None else {}
-    controller = NormalController(target, mode=args.mode, runtime=SessionRuntime(), parent=app, **voice_options)
-    window = NormalWindow(controller, data_destination_guard=(
-        startup_preferences.check_target if startup_preferences is not None else None),
-        startup_preferences=startup_preferences, startup_destination=startup_destination,
-        distinguish_audio_stop=True, direct_registered_voice=True, registered_voice_notice=registered_voice_notice)
+    controller_factory = NormalController if _composition is None else _composition.make_controller
+    window_factory = NormalWindow if _composition is None else _composition.make_window
+    controller = controller_factory(target, mode=args.mode, runtime=SessionRuntime(), parent=app, **voice_options)
     if startup_preferences is not None:
         from .startup import remember_when_ready
         remember_when_ready(controller, startup_preferences)
     sleep_filter = SleepFilter(controller)
     app.installNativeEventFilter(sleep_filter)
     controller.closed.connect(app.quit)
-    window.show()
     try:
+        try:
+            window = window_factory(controller, data_destination_guard=(
+                startup_preferences.check_target if startup_preferences is not None else None),
+                startup_preferences=startup_preferences, startup_destination=startup_destination,
+                distinguish_audio_stop=True, direct_registered_voice=True, registered_voice_notice=registered_voice_notice)
+            window.show()
+        except Exception:
+            if _composition is None:
+                raise
+            _composition.fail("s51_window_unconfirmed")
+            controller.begin_close()
         return app.exec()
     finally:
         app.removeNativeEventFilter(sleep_filter)

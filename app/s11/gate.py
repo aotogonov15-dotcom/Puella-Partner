@@ -34,6 +34,7 @@ DAILY_VOICE_PROOF_SCHEMA = "puella-s47-daily-voice-lane-proof-v1"
 OUTPUT_RECOVERY_PROOF_SCHEMA = "puella-s48-output-recovery-lane-proof-v1"
 FREE_INPUT_VOICE_PROOF_SCHEMA = "puella-s49-free-input-voice-proof-v2"
 S50_DAILY_VOICE_PROOF_SCHEMA = "puella-s50-daily-voice-lane-proof-v1"
+S51_DAILY_LAUNCH_PROOF_SCHEMA = "puella-s51-daily-launch-lane-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -520,9 +521,11 @@ def require_live(session):
         from .daily_voice_gate import DailyVoiceNativeAuthority, DailyVoiceSession
         from .output_recovery_gate import OutputRecoveryNativeAuthority, OutputRecoverySession
         from .s50_daily_voice_gate import S50DailyVoiceNativeAuthority, S50DailyVoiceSession
+        from .s51_daily_launch_gate import S51DailyLaunchNativeAuthority, S51DailyLaunchSession
         if ((type(active), type(session)) not in ((DailyVoiceNativeAuthority, DailyVoiceSession),
                                                  (OutputRecoveryNativeAuthority, OutputRecoverySession),
-                                                 (S50DailyVoiceNativeAuthority, S50DailyVoiceSession))
+                                                 (S50DailyVoiceNativeAuthority, S50DailyVoiceSession),
+                                                 (S51DailyLaunchNativeAuthority, S51DailyLaunchSession))
                 or not active.authorizes(session)):
             refused()
         session.check()

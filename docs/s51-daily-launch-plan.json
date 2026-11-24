@@ -1,0 +1,66 @@
+{
+  "schema": "puella-s51-daily-launch-plan-v1",
+  "execution_authority": false,
+  "source": {
+    "alias": "A",
+    "reviewed_scope": "outputs/s48-output-recovery-pilot-preparation/fixed-plan-r4.json",
+    "reviewed_scope_sha256": "d6362dac12e494ab354175a2f43cd66919e67e17f111b3c085c00790cb452039",
+    "keep_until": "after_review"
+  },
+  "output": {"label": "AW920H Bluetooth", "gain": 0.05},
+  "timing": {"overall_seconds": 1200, "latest_first_start_jst": "23:40:00"},
+  "limits": {
+    "gui_launches": 2,
+    "mock_posts": 3,
+    "native_launches": 2,
+    "reference_preparations": 2,
+    "synth_attempts": 2,
+    "playback_attempts": 2,
+    "clip_utf8_bytes": 240,
+    "real_api_posts": 0,
+    "actual_credential_reads": 0,
+    "estimated_api_usd": "0",
+    "retries": 0
+  },
+  "phases": [
+    {
+      "index": 1,
+      "launch": 1,
+      "user": "起動確認です。",
+      "audio": false,
+      "audio_action": "KEEP_AUDIO_OFF",
+      "input_tokens": 120,
+      "output_tokens": 24,
+      "segments": [
+        {"kind": "narration", "text": "HTTP模擬応答。成功履歴は0往復。"},
+        {"kind": "speech", "text": "受け取りました。"}
+      ]
+    },
+    {
+      "index": 2,
+      "launch": 1,
+      "user": "最初の音声確認です。",
+      "audio": true,
+      "audio_action": "PLAY_NEW_REPLY_AFTER_SQLITE_COMMIT",
+      "input_tokens": 160,
+      "output_tokens": 24,
+      "segments": [
+        {"kind": "narration", "text": "HTTP模擬応答。成功履歴は1往復。"},
+        {"kind": "speech", "text": "受け取りました。"}
+      ]
+    },
+    {
+      "index": 3,
+      "launch": 2,
+      "user": "再開後の音声確認です。",
+      "audio": true,
+      "audio_action": "PLAY_NEW_REPLY_AFTER_SQLITE_COMMIT",
+      "input_tokens": 200,
+      "output_tokens": 24,
+      "segments": [
+        {"kind": "narration", "text": "HTTP模擬応答。成功履歴は2往復。"},
+        {"kind": "speech", "text": "受け取りました。"}
+      ]
+    }
+  ]
+}

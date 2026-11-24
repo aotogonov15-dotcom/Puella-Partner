@@ -2,3 +2,4 @@
 app/smoke/stage_b_notices/* -text -whitespace
 docs/s49-free-input-voice-plan.json -text
 docs/s49-free-input-voice-r2-plan.json -text
+docs/s51-daily-launch-plan.json -text

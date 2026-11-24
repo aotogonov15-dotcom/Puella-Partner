@@ -160,16 +160,17 @@ def choose_target(parent=None, *, preferences=None):
             QMessageBox.warning(parent, "保存先を開けません", _TARGET_ERROR)
 
 
-def choose_initial_target(parent=None, *, preferences=None):
+def choose_initial_target(parent=None, *, preferences=None, allow_manual=True):
     """Resolve the configured initial route; never substitute another chat."""
-    if preferences is None:
+    if preferences is None and allow_manual:
         return choose_target(parent, preferences=None), "conversation"
-    destination = preferences.destination
-    if preferences.available and not preferences.warning and destination == "home":
+    destination = preferences.destination if preferences is not None else "home"
+    usable = preferences is not None and preferences.available and not preferences.warning
+    if usable and destination == "home" and allow_manual:
         # HOME keeps the explicit S15 launcher actions. Saving a new destination
         # here affects the next launch, not this already chosen startup route.
         return choose_target(parent, preferences=preferences), "conversation"
-    if preferences.available and not preferences.warning and preferences.recent is not None:
+    if usable and destination != "home" and preferences.recent is not None:
         recent = preferences.recent
         try:
             preferences.check_target(recent.root)
@@ -179,6 +180,8 @@ def choose_initial_target(parent=None, *, preferences=None):
             return target, destination
         except Exception:
             pass
+    if not allow_manual:
+        raise ValueError("startup_target_unconfirmed")
     QMessageBox.warning(parent, "起動先を確認できません",
         "設定した起動先の保存先を確認できません。会話を自動では開かず、保存先を選び直します。"
         "会話データの作成・置換は行いません。")
