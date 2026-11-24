@@ -27,10 +27,14 @@ from test_s11_operator import no_live_io
 from test_s40_reference_audio import make_wav
 
 
-@pytest.mark.parametrize("fault", [None, "early", "wrong_endpoint", "during_post", "offline_notification",
-                                   "before_offline_send", "off_notification", "stale", "format"])
+@pytest.mark.parametrize("fault", [None, "terminal_first", "endpoint_after_poll", "terminal_only",
+                                   "terminal_other", "early", "wrong_endpoint", "during_post",
+                                   "offline_notification", "before_offline_send", "off_notification", "stale", "format"])
 def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monkeypatch, audio_leaves, no_live_io, fault):
     devices = audio_leaves
+    success = fault in (None, "terminal_first", "endpoint_after_poll")
+    if fault == "terminal_only":
+        monkeypatch.setattr(operator, "DISCONNECT_CONFIRM_SECONDS", .25, raising=False)
     monkeypatch.setattr(QtMultimedia, "QMediaDevices", quality_players.QMediaDevices)
     monkeypatch.setattr(QtMultimedia, "QAudioOutput", quality_players.QAudioOutput)
 
@@ -183,6 +187,19 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
     checked, errors = set(), []
     sent = ("  今日の予定は？  ", "切断中にも送れますか？", "復帰を確認します。")
 
+    if fault == "endpoint_after_poll":
+        normal_poll = operator.NormalController.poll
+
+        def disappear_after_audio_poll(controller):
+            normal_poll(controller)
+            if isinstance(controller, operator._Controller) and "first" in checked and "endpoint_seen" not in checked:
+                assert controller.audio.enabled
+                checked.add("endpoint_seen")
+                # The pilot's observation sees the loss before Qt's next audio poll.
+                devices.update(reported_id=alternate, available_ids=[alternate])
+
+        monkeypatch.setattr(operator.NormalController, "poll", disappear_after_audio_poll)
+
     def return_sources():
         holds["backend"] = False
         for backend in delayed_backends:
@@ -226,8 +243,22 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
                     finish_sink()
                 elif fault == "wrong_endpoint":
                     set_route(alternate, [exact, alternate])
-                else:
+                elif fault in ("terminal_first", "terminal_only"):
+                    # The sink stops before Windows removes AW920H from the list.
+                    devices["raw"]._set_state(QtMultimedia.QtAudio.State.StoppedState)
+                elif fault == "terminal_other":
+                    owner = p.players[0].inner.player
+                    owner._request_terminal(owner._current, "failed", "synthetic watchdog failure")
+                elif fault != "endpoint_after_poll":
                     set_route(alternate, [alternate])
+            elif p.state == "confirm_disconnect" and fault in ("terminal_first", "terminal_only"):
+                assert not c.audio.enabled and not c.can_send and not window.audio_toggle_button.isEnabled()
+                assert ledger.counts()["playback_attempts"] == 1
+                if "terminal_wait" not in checked:
+                    checked.add("terminal_wait")
+                    if fault == "terminal_first":
+                        # Later than the freshness bound for sampling active PCM.
+                        QTimer.singleShot(200, lambda: set_route(alternate, [alternate]))
             elif post_blocked.is_set() and "post_checked" not in checked:
                 checked.add("post_checked")
                 if fault == "during_post":
@@ -285,8 +316,10 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
                 native_factory=native_factory, device_reader=operator._qt_device_snapshot,
                 player_factory=operator._QtPlayer, monitor_factory=QtMultimedia.QMediaDevices)
 
-        if fault:
+        if not success:
             expected = {"early": "s48_first_playback_ended_before_disconnect", "wrong_endpoint": "s48_unexpected_output",
+                        "terminal_only": "s48_disconnect_confirmation_timeout",
+                        "terminal_other": "s48_first_playback_ended_before_disconnect",
                         "during_post": "s48_required_absence_lost", "offline_notification": "s48_required_absence_lost",
                         "before_offline_send": "s48_required_absence_lost",
                         "off_notification": "s48_off_route_interval_unconfirmed", "stale": "s48_playback_outcome_unconfirmed",
@@ -296,15 +329,26 @@ def test_s48_ordinary_gui_with_stock_qt_and_isolated_leaves(qapp, tmp_path, monk
             assert (evidence / "ledger" / "fault.json").is_file()
             assert len(native_objects[0].peers) == 1 and devices["starts"] == (["pcm"] if fault != "format" else [])
             assert not (evidence / "saved-3.json").exists()
+            if fault == "terminal_only":
+                assert "terminal_wait" in checked and not (evidence / "saved-2.json").exists()
         else:
             proof = run()
             assert proof["fixture_posts"] == 3 and proof["native_closed"] and proof["listener_heard_new_speech"]
             assert proof["listener_heard_initial_speech"] and proof["old_speech_absent_while_off"]
+            assert proof["disconnect_initiated_during_playback"]
             assert proof["disconnected_save"]["endpoint_absent_from_acceptance_to_commit"]
             assert proof["reconnect_off"]["elapsed_us"] >= 3_000_000
-            assert "send_while_old_returns" in checked and "restored" in checked
+            assert "restored" in checked
+            if fault is None:
+                assert "send_while_old_returns" in checked
+            elif fault == "terminal_first":
+                assert "terminal_wait" in checked and proof["disconnect"]["confirmation_delay_us"] >= 120_000
+                assert proof["disconnect"]["observation_order"] == "terminal_first"
+            else:
+                assert "endpoint_seen" in checked and proof["disconnect"]["observation_order"] == "endpoint_first"
             assert [item["clip"] for item in proof["playbacks"]] == [1, 3]
-            assert [item["terminal"] for item in proof["playbacks"]] == ["cancelled", "completed"]
+            assert [item["terminal"] for item in proof["playbacks"]] == [
+                "failed" if fault == "terminal_first" else "cancelled", "completed"]
             generated = [frame["text"] for frame in native_objects[0].frames if frame["type"] == "generate"]
             assert generated == [scope["phases"][i]["segments"][-1]["text"] for i in (0, 2)]
             assert devices["starts"] == ["pcm", "pcm"] and set(devices["outputs"]) == {.05}

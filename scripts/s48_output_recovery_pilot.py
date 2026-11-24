@@ -318,9 +318,11 @@ def _launch_gui(proof):
 
 
 def _verify_receipt(scope, proof, receipt, counts, admissions):
+    from app.s11.output_recovery_operator import DISCONNECT_CONFIRM_SECONDS
+
     flags = ("storage_closed", "audio_closed", "player_closed", "native_closed",
              "generated_wavs_absent", "off_at_start", "listener_heard_initial_speech",
-             "listener_heard_new_speech", "old_speech_absent_while_off")
+             "listener_heard_new_speech", "disconnect_initiated_during_playback", "old_speech_absent_while_off")
     _require(receipt["schema"] == SCHEMA and receipt["scope_sha256"] == SCOPE_SHA256
              and receipt["bundle_sha256"] == proof["bundle_sha256"] and receipt["slot"] == proof["slot"]
              and all(receipt.get(flag) is True for flag in flags)
@@ -329,6 +331,10 @@ def _verify_receipt(scope, proof, receipt, counts, admissions):
     plays = receipt["playbacks"]
     lost = receipt["disconnect"]
     quiet = receipt["reconnect_off"]
+    delay = lost["confirmation_delay_us"]
+    _require(type(delay) is int and 0 <= delay < DISCONNECT_CONFIRM_SECONDS * 1_000_000
+             and lost["observation_order"] in ("endpoint_first", "terminal_first"),
+             "s48_output_recovery_unknown")
     _require([row["index"] for row in saved] == [1, 2, 3]
              and [row["clip"] for row in plays] == [1, 3]
              and len({row["generation"] for row in saved}) == 3
@@ -351,6 +357,7 @@ def _verify_receipt(scope, proof, receipt, counts, admissions):
     evidence = gate.safe_path(scope["paths"]["evidence"], exists=True)
     for name, record in (("disconnect", lost), ("disconnected-save", receipt["disconnected_save"]),
                          ("reconnect-off", quiet), ("listener", dict(initial_speech=True, new_speech=True,
+                                                                   disconnect_initiated_during_playback=True,
                                                                    old_speech_absent_while_off=True))):
         _require(gate.read_bounded(evidence / (name + ".json")) == canonical(record) + b"\n",
                  "s48_evidence_mismatch")

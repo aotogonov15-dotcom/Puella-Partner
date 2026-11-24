@@ -35,6 +35,8 @@ from .operator import _OWNER_FAILURE_STATES
 
 _OFF_SECONDS = 3.0
 _PROGRESS_MAX_AGE = .12
+# Windows can report the sink stopping before its output list reflects the loss.
+DISCONNECT_CONFIRM_SECONDS = 2.0
 _LANES = ("1-A", "3-A")
 _CHARACTER = "s1-akari"
 _OFF_STATES = ("disconnected", "offline_turn")
@@ -104,6 +106,7 @@ class _Player:
         self.release_event = None
         self.pcm_backend = None
         self.pcm_drained = False
+        self.pcm_output_failed = False
         self.events = []
         self.requires_lease = pilot.native.live or os.name == "nt"
 
@@ -153,6 +156,7 @@ class _Player:
                         if self.pcm_backend is None:
                             self.pcm_backend = attempt.backend
                             self.pcm_backend.outputIdle.connect(self._pcm_drained)
+                            self.pcm_backend.errorOccurred.connect(self._pcm_failed)
                 return start_authorized()
             except TtsWorkerError as error:
                 pilot.fail(error.code)
@@ -194,6 +198,9 @@ class _Player:
     def _pcm_drained(self, _at):
         self.pcm_drained = True
 
+    def _pcm_failed(self, _error, _message):
+        self.pcm_output_failed = True
+
     def _return_lease(self):
         if self.lease is not None:
             try:
@@ -231,8 +238,11 @@ class _Player:
                 pilot.fail("s48_playback_identity_unconfirmed")
                 break
             if self.phase.index == 1 and kind == "terminal" and pilot.disconnect is None:
-                pilot.fail("s48_first_playback_ended_before_disconnect")
-                break
+                try:
+                    pilot.first_terminal(self, outcome)
+                except TtsWorkerError as error:
+                    pilot.fail(error.code)
+                    break
             wanted_terminal = self.metadata.get("terminal", "cancelled" if self.phase.index == 1 else "completed")
             if self.phase.index == 1 and kind == "terminal" and outcome == "failed":
                 wanted_terminal = "failed"
@@ -379,8 +389,8 @@ class _Window(NormalWindow):
         self.pilot_notice = QLabel()
         self.pilot_notice.setWordWrap(True)
         self.pilot_notice.setAccessibleName("S48 試用の操作案内")
-        self.heard_button = QPushButton("初回と復帰後は聞こえ、OFF中の再生なし")
-        self.unconfirmed_button = QPushButton("聞こえなかった・確認できない")
+        self.heard_button = QPushButton("すべて確認できた")
+        self.unconfirmed_button = QPushButton("確認できない項目があった")
         self.heard_button.clicked.connect(lambda: controller.pilot.listen(True))
         self.unconfirmed_button.clicked.connect(lambda: controller.pilot.listen(False))
         layout = self.conversation_page.layout()
@@ -445,6 +455,8 @@ class _Pilot:
         self.native = self.controller = self.window = self.monitor = None
         self.failure = self.main = self.held = self.grant = None
         self.disconnect = self.disconnected_save = self.reconnect_off = self.off_since = None
+        self.pending_disconnect = None
+        self.endpoint_seen_at = None
         self.registering = self.restored = self.completed = False
         self.state = "starting"
         self.notice = "音声OFFで起動しました。会話と登録用の参照音源を確認しています。"
@@ -501,8 +513,19 @@ class _Pilot:
 
     def observe_route(self):
         route = self.route()
-        if self.state in _OFF_STATES or (self.state == "first_turn" and self.disconnect is not None):
+        if (self.state in _OFF_STATES
+                or (self.state in ("first_turn", "confirm_disconnect") and self.disconnect is not None)):
             _require(route == "absent", "s48_required_absence_lost")
+            return
+        if self.state == "confirm_disconnect":
+            witness, terminal_at = self.pending_disconnect
+            delay = self.clock() - terminal_at
+            _require(0 <= delay < DISCONNECT_CONFIRM_SECONDS, "s48_disconnect_confirmation_timeout")
+            _require(route in ("connected", "waiting_default", "absent"), "s48_unexpected_output")
+            if route == "absent":
+                self.disconnect = dict(witness, observation_order="terminal_first",
+                                       confirmation_delay_us=int(delay * 1_000_000),
+                                       endpoint_absent=True, alternate_default=True)
             return
         if self.state in _RESTORE_STATES:
             _require(route == "connected" or (route in ("absent", "waiting_default") and not self.restored),
@@ -514,19 +537,35 @@ class _Pilot:
                 self.players[0].sample()
             return
         _require(route == "absent" and self.state == "first_turn" and bool(self.players), "s48_unexpected_output")
-        old = self.players[0]
+        self.endpoint_seen_at = self.clock()
+        witness = self._disconnect_witness(self.players[0], self.endpoint_seen_at)
+        self.disconnect = dict(witness, observation_order="endpoint_first", endpoint_absent=True, alternate_default=True)
+
+    def first_terminal(self, player, outcome):
+        _require(outcome in ("cancelled", "failed"), "s48_first_playback_ended_before_disconnect")
+        _require(self.state == "first_turn" and self.pending_disconnect is None, "s48_playback_outcome_unconfirmed")
+        _require((outcome == "failed" and player.pcm_output_failed)
+                 or (outcome == "cancelled" and player.output_problem == OUTPUT_LOST),
+                 "s48_first_playback_ended_before_disconnect")
+        terminal_at = self.clock()
+        self.pending_disconnect = (self._disconnect_witness(player, terminal_at), terminal_at)
+        self.grant = None
+        # This is called inside the audio poll, before source release can clear the clip.
+        self.state = "confirm_disconnect"
+        self.notice = "音声が停止しました。Windowsの出力一覧でAW920Hの切断を確認しています。"
+
+    def _disconnect_witness(self, old, observed_at):
         c = self.controller
         progress = old.last_progress
         _require(old.events == [("started", "")] and progress is not None and not old.pcm_drained
                  and c.audio._playing is not None
                  and c.audio._playing.id == old.playback_id, "s48_active_playback_unconfirmed")
         processed, duration, at = progress
-        age = self.clock() - at
+        age = observed_at - at
         age_us = int(age * 1_000_000)
         _require(0 <= age <= _PROGRESS_MAX_AGE and processed + age_us < duration, "s48_unplayed_pcm_unconfirmed")
-        self.disconnect = dict(clip=1, playback_id=old.playback_id, pcm_processed_us=processed,
-                               pcm_duration_us=duration, progress_age_us=age_us,
-                               endpoint_absent=True, alternate_default=True)
+        return dict(clip=1, playback_id=old.playback_id, pcm_processed_us=processed,
+                    pcm_duration_us=duration, progress_age_us=age_us)
 
     def device_changed(self):
         c = self.controller
@@ -687,15 +726,27 @@ class _Pilot:
         c, old = self.controller, self.players[0]
         if old.events == [("started", "")] and self.disconnect is None:
             self.notice = "最初の音声を再生中です。聞こえ始めたら、再生が終わる前に AW920H を切断してください。"
-        if self.disconnect is None:
+        if self.disconnect is None and self.pending_disconnect is None:
             _require(c.audio.enabled and c.audio.busy, "s48_first_playback_missing")
             return
-        _require(not c.audio.enabled and c.audio._output_notice in (OUTPUT_LOST, PLAYBACK_FAILED)
-                 and len(old.events) >= 2 and old.events[1][0] == "terminal", "s48_standard_output_stop_unconfirmed")
+        stopped = (not c.audio.enabled and c.audio._output_notice in (OUTPUT_LOST, PLAYBACK_FAILED)
+                   and len(old.events) >= 2 and old.events[1][0] == "terminal")
+        if self.endpoint_seen_at is not None:
+            delay = self.clock() - self.endpoint_seen_at
+            _require(0 <= delay < DISCONNECT_CONFIRM_SECONDS, "s48_standard_output_stop_unconfirmed")
+            if not stopped:
+                self.notice = "AW920Hの切断を検知しました。音声の停止を確認しています。"
+                return
+            self.disconnect["confirmation_delay_us"] = int(delay * 1_000_000)
+        _require(stopped, "s48_standard_output_stop_unconfirmed")
+        if self.disconnect is None:
+            return
         gate.write_once(self.evidence / "disconnect.json", self.disconnect)
+        self.pending_disconnect = None
+        self.endpoint_seen_at = None
         self.grant = None
         self.set_state("disconnected", "AW920H の切断と音声OFFを確認しました。"
-                       "接続を戻す前に、2件目を入力して送信してください。")
+                       "音声が聞こえている間に切断した場合は、再接続する前に2件目を送信してください。")
 
     def _old_returned(self):
         c, old = self.controller, self.players[0]
@@ -739,8 +790,9 @@ class _Pilot:
                  and old.playback_id != new.playback_id and self.saved[0]["generation"] != self.saved[2]["generation"],
                  "s48_third_playback_return_unconfirmed")
         self.grant = None
-        self.set_state("listen", "初回と再有効化後には AW920H から台詞が聞こえ、"
-                       "再接続して音声OFFの間には初回の台詞が再生されなかったことを確認してください。")
+        self.set_state("listen", "初回の台詞が聞こえている間にAW920Hを切断したこと、"
+                       "再接続後の音声OFF中に前の台詞が流れなかったこと、"
+                       "再有効化後に新しい台詞が聞こえたことを確認してください。")
 
     def listen(self, heard):
         if self.state != "listen" or self.failure:
@@ -749,6 +801,7 @@ class _Pilot:
             self.check_action()
             self.observe_route()
             gate.write_once(self.evidence / "listener.json", dict(initial_speech=heard, new_speech=heard,
+                                                                  disconnect_initiated_during_playback=heard,
                                                                   old_speech_absent_while_off=heard))
             _require(heard, "s48_listener_unconfirmed")
             self.completed = True
@@ -812,6 +865,8 @@ class _Pilot:
                 self._after_first()
             elif self.state == "third_turn":
                 self._after_third()
+        elif self.state == "confirm_disconnect":
+            self._after_first()
         elif self.state in _RESTORE_STATES:
             self._after_restore()
 
@@ -861,6 +916,7 @@ class _Pilot:
                         saved_turns=self.saved, playbacks=self.playbacks, disconnect=self.disconnect,
                         disconnected_save=self.disconnected_save, reconnect_off=self.reconnect_off,
                         listener_heard_initial_speech=True, listener_heard_new_speech=True,
+                        disconnect_initiated_during_playback=True,
                         old_speech_absent_while_off=True, storage_closed=True,
                         audio_closed=True, player_closed=True, generated_wavs_absent=True)
         finally:

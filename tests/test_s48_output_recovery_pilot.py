@@ -71,11 +71,12 @@ def receipts(tmp_path):
                   slot=proof["slot"], fixture_posts=3, saved_turns=saved, playbacks=plays,
                   storage_closed=True, audio_closed=True, player_closed=True, native_closed=True,
                   generated_wavs_absent=True, off_at_start=True, listener_heard_initial_speech=True,
-                  listener_heard_new_speech=True, old_speech_absent_while_off=True,
+                  listener_heard_new_speech=True, disconnect_initiated_during_playback=True, old_speech_absent_while_off=True,
                   disconnected_save=dict(step=2, endpoint_absent_from_acceptance_to_commit=True,
                                          synth_attempts=1, playback_attempts=1),
                   disconnect=dict(clip=1, playback_id=plays[0]["playback_id"], endpoint_absent=True, alternate_default=True,
-                                  pcm_processed_us=500, pcm_duration_us=1500, progress_age_us=200),
+                                  pcm_processed_us=500, pcm_duration_us=1500, progress_age_us=200,
+                                  observation_order="endpoint_first", confirmation_delay_us=0),
                   reconnect_off=dict(device_id_sha256=scope["output"]["device_id_sha256"], elapsed_us=3_005_000,
                                      old_wav_absent=True, old_source_released=True, old_player_closed=True,
                                      old_worker_returned=True, playbacks_at_start=1, playbacks_at_end=1))
@@ -83,6 +84,7 @@ def receipts(tmp_path):
                           ("reconnect-off", "reconnect_off")):
         gate.write_once(evidence / (filename + ".json"), closed[key])
     gate.write_once(evidence / "listener.json", dict(initial_speech=True, new_speech=True,
+                                                     disconnect_initiated_during_playback=True,
                                                      old_speech_absent_while_off=True))
     return scope, proof, closed, admissions
 
@@ -99,6 +101,8 @@ def test_receipt_requires_matching_isolated_database_and_phase_evidence(receipts
 
 @pytest.mark.parametrize(("section", "key", "value"),
                          [("disconnect", "pcm_processed_us", 1500),
+                          ("disconnect", "confirmation_delay_us", 2_000_000),
+                          ("disconnect", "observation_order", "unobserved"),
                           ("reconnect_off", "playbacks_at_end", 2),
                           ("reconnect_off", "elapsed_us", 2_999_999),
                           ("disconnected_save", "endpoint_absent_from_acceptance_to_commit", False)])
@@ -135,3 +139,10 @@ def test_native_and_listener_witnesses_are_required(receipts):
 def test_unknown_attempts_never_masquerade_as_not_run():
     assert trial._phase_status([("native", 1, {})]) == {"1": "UNKNOWN", "2": "NOT_RUN", "3": "NOT_RUN"}
     assert trial._phase_status(None) == dict.fromkeys(("1", "2", "3"), "UNKNOWN")
+
+
+def test_listener_must_confirm_cutting_while_speech_was_audible(receipts):
+    scope, proof, receipt, admissions = receipts
+    receipt["disconnect_initiated_during_playback"] = False
+    with pytest.raises(TtsWorkerError, match="gui_close_unknown"):
+        trial._verify_receipt(scope, proof, receipt, trial.COUNTS, admissions)
