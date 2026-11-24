@@ -1,6 +1,6 @@
 # S46 実LLMと登録音声の限定試用
 
-S31は同じキャラクターのMAIN → SUB → MAINを構造化返答・模擬音声で、S45は同じ往復を固定返答・登録音源による実音声で確認済み。S46では、構造化返答が毎回変わる状態で、会話の自然さ、文脈、読み上げの自然さを一緒に確認する。 [S31の判定基準](s31-structured-product-sequence-acceptance.md) · [S45の完了記録](s45-managed-voice-sequence.md#限定実機受入の完了)
+S31は同じキャラクターのMAIN → SUB → MAINを構造化返答・模擬音声で、S45は固定返答・登録音源による実音声で確認済み。S46は、実LLMの構造化返答、文脈、本人発話の読み上げを一緒に確認する。2026-11-24 JSTの4回目の限定総合受入は**正式PASS**。 [S31の判定基準](s31-structured-product-sequence-acceptance.md) · [S45の完了記録](s45-managed-voice-sequence.md#限定実機受入の完了) · [S46の結果](#限定総合受入の完了)
 
 ## 試用条件
 
@@ -74,3 +74,40 @@ S46専用の入口は、実行commit、計画のハッシュ、録音、検証�
 S46では、既存の分割で候補が3件以上になったとき、同じ本人発話区間内の隣接候補を240 UTF-8 bytesまでまとめる。元の文字列の区間を使い、文の順序と途中の空白・句読点を保つ。別の発話区間、引用、描写はまたがない。確認済みのクリップ列をそのまま音声処理に渡し、段の記録ではSQLiteの全文と実際に処理した順序を再照合する。応答あたり2・試用全体6クリップの上限、既存の親子プロセスの照合と終了期限を維持する。3回目のSUBの保存済み返答は読取専用のオフライン確認で150 bytesの1クリップになった。通常GUIとS31では従来の分割を使う。修正後の音声の聞こえ方と最後のMAINは次の限定実機確認の対象とする。
 
 模擬GUIで、短い3文のSUBを1クリップで処理し、最後のMAINまで保存・再生・解放することを確認した。別々の発話区間から3件が必要な返答や、1件240 bytesを超える候補は合成前に停止した。音声・関連回帰132件、S31の52件、Windows版Qtで対象3件がPASS。Astra / xhighの独立レビューはGO。実装はSol / xhigh。過去3回の原証拠158ファイルを再照合した。 [関連回帰](../outputs/s46-bounded-clips-regression.xml) · [S31](../outputs/s46-bounded-clips-s31.xml) · [Windows版Qt](../outputs/s46-bounded-clips-windows.xml)
+
+## 限定総合受入の完了
+
+2026-11-24 JSTの実行commitは `fb5bcfa87865748ea5aaad0e50642dc2a4f059dc`、計画SHA-256は `000f87da80897995bf425f827bebe6fb563091fa73399566f4d53d16cefa56d5`。実行はAW920H Bluetooth、Windows音量10%、アプリゲイン0.05の隔離GUIに限る。各送信と再生判断は本人が操作した。
+
+| 段階 | 構造・会話品質・技術 | 履歴と保存 | 本人発話 |
+| --- | --- | --- | --- |
+| 最初のMAIN | PASS | 送信履歴0件、GUIとSQLiteの全文が一致 | 2クリップを再生・解放 |
+| SUB | PASS | 送信履歴0件、別会話に全文を保存 | 案内係の引用1区間と描写を除き、2クリップを再生・解放 |
+| 最後のMAIN | PASS | MAINの成功履歴1件を送信し、最初に選んだ持ち物が一致。SUBの合言葉の非混入と全文保存を確認 | 従来の3クリップを2クリップにまとめ、再生・解放 |
+
+実APIは3 POST、HKCU値読取3回、再試行0。全体で入力2,017・出力293 tokens、推計USD 0.00283125。音声生成・再生開始は各6件で、生成WAVの残存は0件。SQLiteの整合性、音声workerを含むNativeプロセス4件の物理帰還、GUIとNativeの終了コード0を照合した。全体231.531秒。
+
+本人の聴感は「すべて聞こえた。気になる点はなかった」。この報告は実行器の技術判定と分けて照合記録に残した。まとめ処理が実機で発生したのは最後のMAIN。3回目に停止したSUBの同じ返答は読取専用のオフライン照合で確認済み。
+
+## 正式判定と原証拠の一覧
+
+各実行worktreeの `outputs/s46-llm-registered-voice-once/evidence/` に `result.json`・`closure.json` などの原証拠を保管する。表の照合記録は同じworktreeの `outputs/s46-llm-registered-voice-preparation/` にある。
+
+| worktree名 | 正式判定 | MAIN → SUB → MAIN | 照合記録 | 原証拠 |
+| --- | --- | --- | --- | ---: |
+| `puella-s46-llm-registered-voice` | UNKNOWN | PASS → NOT_RUN → NOT_RUN | `live-partial-run-audit.json` | 46件 |
+| `puella-s46-llm-registered-voice-r2` | UNKNOWN | PASS → PASS → NOT_RUN | `live-r2-audit.json` | 62件 |
+| `puella-s46-llm-registered-voice-r3` | UNKNOWN | PASS → UNKNOWN → NOT_RUN | `live-r3-audit.json` | 50件 |
+| `puella-s46-llm-registered-voice-r4` | PASS | PASS → PASS → PASS | `live-r4-audit.json` | 78件 |
+
+4回目の `result.json` のSHA-256は `483c04b395428f9105d86f587c51236114bb9c1d64e96a77aad101b78b7c16ea`、`closure.json` は `920d5d14a5a910bf1c26b7351bb0d28bb6e2f5b871be348a954080d9da1b745a`、`live-r4-audit.json` は `98b5bf921468316d00e7c01939131fe6f20badf5d2cf5fd0d211f4144acf70f9`。全4回の236ファイルと各正式判定を再照合した。一時録音コピーは各回2件の処分と原本の保全を記録しており、会話本文・録音・認証情報はGitの外に保管する。
+
+## main統合候補と日常利用への次のTask
+
+統合前のローカル `main` と追跡参照 `origin/main` は `8973722de7058fff276629026b9229f25648d0e8`。統合差分に含まれるのは、S40〜S46の登録音源管理と保存・復元、透かし候補の調査、通常GUIから使う接続部品、限定試用と回帰、文書。最後の実機検証済みcommitに続く完了整理は文書だけ。基準の `main` は候補の祖先にあり、ローカルの履歴上はff-only統合が可能。統合とpushは別承認で行う。
+
+統合準備の関連回帰は、参照音源管理、標準起動の実音声CLOSED、S44の子起動、S45の再生・停止・終了、S46の有料接続と音声の許可境界を含め114件PASS。Astra / xhighの独立確認で累積差分と標準起動の権限境界を確認し、判定はGO。完了整理はSol / xhigh。 [統合候補の回帰](../outputs/s46-main-candidate-regression.xml)
+
+このPASSの範囲は、固定3入力、1キャラクター、1台のWindows PCと1出力先、1起動中の限定会話。自由入力による長時間利用、複数キャラクターの実音声切替、音声を使った翌日再開、出力の切断・復旧は実機未検証。途中停止の実機確認は固定応答のS45で実施した。S46での透かしの独立検出は未実施。通常RealTTSはNO-GO、SilentCipher正式許諾はUNKNOWN、S30有線比較はINCOMPLETE。S7の過去6 FAILや他の既知失敗は別記録として保管する。
+
+次の優先Taskは**通常GUIで登録音声を使う日常運用の受入準備**。S46の固定入力・試聴用UIを外した普段の導線で、起動時の音声OFF、本人の明示有効化、音声だけの停止、キャラクター切替、終了・再起動後の会話再開を、まず模擬HTTP・模擬音声と隔離保存先で通す。保存に成功した返答は音声が使えない場合も保持し、物理帰還が未確認なら追加生成を閉じて既存の終了再確認を使う。通常起動に実音声の接続を渡す承認と利用条件を設計し、実機パイロットの範囲・停止条件を別途固定する。

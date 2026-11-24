@@ -52,6 +52,8 @@ S27の終了証拠は、同じcreatorによるJob・プロセスハンドル・�
 
 [S31 全文保存とセリフ音声連携](s31-dialogue-speech.md)の平文モードは、全文表示・保存と閉じた `「…」` の逐次音声を分離する。HTTP接続で選択できる構造化モードは、確定した発話・描写・引用の区間列を全体検証し、レンダリング全文をGUI・SQLite・次回履歴の正本にする。検証後に本人発話のみを従来のchunkerへ渡す。不正・未完の応答は失敗記録を保存し、本文を履歴や音声に渡さない。既存の保存責任、MAIN／SUB切替のgeneration照合、WAV参照帰還待ちを使う。改訂済み固定計画で構造化モードのMAIN → SUB → MAINを実LLM・Fake音声で限定受入した。結果と適用範囲は[S31 完了引継ぎ](s31-completion-handoff.md)を参照。
 
+登録参照WAVは通常GUIの保存担当が保存先・キャラクターに対応付ける。音声接続が明示的に供給された場合、既存の音声担当が現在の参照WAVを読み取り保護し、準備済みハンドルを検証して使う。通常起動の既定では実音声の接続を渡さない。[S45の限定実機受入](s45-managed-voice-sequence.md#限定実機受入の完了)で固定返答の再生中の切替・停止・終了を、[S46の限定総合受入](s46-llm-registered-voice.md#限定総合受入の完了)で実LLMのMAIN → SUB → MAIN、本人発話の生成・解放、全文保存を確認した。各実行は固定計画と当日承認を使う。
+
 [Long Character Prompt v2](long-character-prompt-v2.md)／[ADR-0009](decisions/0009-long-character-prompt-v2.md)
 が新規 Turn の現在契約である。recent-pairs-v1／schema 1 の本文は凍結契約として保持し、
 新規送信は独立 v2、fresh DB は schema 2 を使う。R5 は隔離 fixture の限定1→2として実装し、
