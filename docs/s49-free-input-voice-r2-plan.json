@@ -1,0 +1,79 @@
+{
+  "trial": "s49-free-input-voice-r2-once",
+  "product_base": "2e6ce547adbf175ad8d17045df1cc7902a121253",
+  "branch": "codex/s49-free-input-paid-voice",
+  "endpoint": "https://api.openai.com/v1/responses",
+  "output_root": "outputs/s49-free-input-voice-r2-once",
+  "settings": {
+    "model": "gpt-5.4-mini-2026-03-17",
+    "reasoning_effort": "none",
+    "max_output_tokens": 512,
+    "max_input_bytes": 8192,
+    "read_timeout_seconds": 10,
+    "total_timeout_seconds": 30
+  },
+  "limits": {
+    "post": 3,
+    "credential_reads": 3,
+    "retry": 0,
+    "request_body_bytes": 8192,
+    "completed_reply_bytes": 4096,
+    "planning_input_tokens_per_post": 10240,
+    "close_start_seconds": 540,
+    "session_seconds": 600
+  },
+  "pricing": {
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+    "checked_on_jst": "2026-11-24",
+    "input_usd_per_million": "0.75",
+    "cached_input_usd_per_million": "0.075",
+    "output_usd_per_million": "4.50",
+    "planning_total_usd": "0.029952",
+    "operator_ceiling_usd": "0.05"
+  },
+  "profile": {
+    "character_id": "s31-synthetic-mio",
+    "display_name": "澪",
+    "first_person": "わたし",
+    "personality": [
+      "慎重で穏やかな架空の星見会の案内役。分からないことは推測しない。"
+    ],
+    "speaking_style": [
+      "落ち着いたやわらかい敬体。会話の流れに合わせて自然に話す。"
+    ],
+    "relationship": "利用者と一緒に架空の星見会を準備している。",
+    "response_rules": [
+      "質問に直接答え、相手に分かりやすい長さで返す。知らないことは推測で埋めない。"
+    ]
+  },
+  "note": {
+    "title": "星見会の飲み物",
+    "body": "架空の星見会では温かいほうじ茶を用意する。"
+  },
+  "conversations": {
+    "MAIN": {
+      "id": "6169a51f41244a138cc82d72feefd205",
+      "title": "S49 自由入力・メイン"
+    }
+  },
+  "steps": [
+    {
+      "role": "MAIN",
+      "pairs": 0
+    },
+    {
+      "role": "MAIN",
+      "pairs": 1
+    },
+    {
+      "role": "MAIN",
+      "pairs": 2
+    }
+  ],
+  "voice_limits": {
+    "clips_per_turn": 3,
+    "clip_utf8_bytes": 240,
+    "generate": 9,
+    "playback": 9
+  }
+}

@@ -24,6 +24,9 @@ from test_s46_paid_voice_gate import APPROVAL_FLAGS, CHUNKS, HANDLE, NONCE, REVI
 from test_s46_paid_voice_gate import _finish, _generation, _paid_approval, _record
 
 
+THREE_CLIPS = (*CHUNKS, "星" * 79 + "。")
+
+
 @pytest.fixture
 def plan(reference_plan, tmp_path, monkeypatch):
     path = Path(reference_plan.rights_record.path)
@@ -55,6 +58,12 @@ def test_s49_scope_requires_fresh_reference_and_output_approval(plan, monkeypatc
     assert free.FreeInputVoicePlan.from_record(plan.record()).fingerprint == plan.fingerprint
     assert plan.record()["limits"]["prepare_voice"] == 1
     assert plan.record()["limits"]["sub"] == 0
+    record = plan.record()
+    assert {key: record["limits"][key] for key in ("clips_per_turn", "generate", "playback", "clip_utf8_bytes")} == {
+        "clips_per_turn": 3, "generate": 9, "playback": 9, "clip_utf8_bytes": 240}
+    record["limits"].update(clips_per_turn=2, generate=6, playback=6, real_playback=6)
+    with pytest.raises(TtsWorkerError):
+        free.FreeInputVoicePlan.from_record(record)
     assert plan.record()["output"]["listening_volume_control"] == "participant"
     assert "windows_volume_percent" not in plan.record()["output"]
     with pytest.raises(TtsWorkerError):
@@ -109,17 +118,17 @@ def _grant(parent, turn, *, role="MAIN", chunks=CHUNKS):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Live reference checks require Windows")
-def test_s49_child_bound_to_three_main_grants_and_six_released_clips(plan, monkeypatch):
+def test_s49_child_bound_to_three_main_grants_and_nine_released_clips(plan, monkeypatch):
     parent, frames, now = _start(plan)
     for turn in range(1, 4):
-        _grant(parent, turn)
-        for text in CHUNKS:
+        _grant(parent, turn, chunks=THREE_CLIPS)
+        for text in THREE_CLIPS:
             frame = _generation(plan, parent.counts["generate"] + 1, text)
             parent.phase(frame)
             frames.append(parent.wire_frame(frame))
             _finish(parent, frame, now)
-        assert parent.verify_playback() == turn * 2
-    excess = _generation(plan, 7, CHUNKS[0])
+        assert parent.verify_playback() == turn * 3
+    excess = _generation(plan, 10, CHUNKS[0])
     with pytest.raises(TtsWorkerError, match="s11_trial_consumed"):
         parent.phase(excess)
     proof = dict(schema=plan.proof_schema, plan=plan.record(), approval=_approval(plan).record(),
@@ -131,9 +140,9 @@ def test_s49_child_bound_to_three_main_grants_and_six_released_clips(plan, monke
     monkeypatch.setattr(free, "invocation_root", lambda: Path(plan.root))
     monkeypatch.setattr(free.FreeInputVoicePlan, "verify_pins", lambda self: self.verify_reference())
 
-    with pytest.raises(TtsWorkerError):
-        child_session(io.BytesIO(canonical(dict(proof, schema=gate.PAID_VOICE_PROOF_SCHEMA)) + b"\n"),
-                      clock=parent.clock)
+    for previous_schema in (gate.PAID_VOICE_PROOF_SCHEMA, "puella-s49-free-input-voice-proof-v1"):
+        with pytest.raises(TtsWorkerError):
+            child_session(io.BytesIO(canonical(dict(proof, schema=previous_schema)) + b"\n"), clock=parent.clock)
     with pytest.raises(TtsWorkerError):
         child_session(io.BytesIO(canonical(proof) + b" \n"), clock=parent.clock)
     child = child_session(io.BytesIO(canonical(proof) + b"\n"), clock=parent.clock)
@@ -141,7 +150,7 @@ def test_s49_child_bound_to_three_main_grants_and_six_released_clips(plan, monke
     for frame in frames:
         child.phase(frame, side="child")
     assert child.counts["prepare_voice"] == 1
-    assert child.verify_playback() == 6
+    assert child.verify_playback() == 9
     with pytest.raises(TtsWorkerError, match="s11_trial_consumed"):
         child.phase(excess, side="child")
     with pytest.raises(FileExistsError):
@@ -154,8 +163,8 @@ def test_s49_child_bound_to_three_main_grants_and_six_released_clips(plan, monke
 
 @pytest.mark.parametrize(("role", "chunks", "failure"), [
     ("SUB", CHUNKS, "s46_saved_turn_mismatch"),
-    ("MAIN", (*CHUNKS, "三つ目です。"), "s46_grant_refused"),
-    ("MAIN", ("待" * 81,), "s46_grant_refused"),
+    ("MAIN", (*THREE_CLIPS, "四つ目です。"), "s46_grant_refused"),
+    ("MAIN", ("待" * 80 + "a",), "s46_grant_refused"),
 ])
 def test_s49_rejects_wrong_conversation_or_clip_overflow(plan, role, chunks, failure):
     parent, _, _ = _start(plan)

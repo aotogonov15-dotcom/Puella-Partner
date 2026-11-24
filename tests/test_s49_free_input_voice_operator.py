@@ -22,12 +22,15 @@ from test_s8_audio import Player
 
 MESSAGES = ("天体観測に小さな遠眼鏡を持っていきます。", "それはどこに置きましょうか。", "では帰るときはどうしましょう。")
 CLIPS = ("小さな遠眼鏡ですね。", "先ほどの遠眼鏡は荷物台に置きましょう。", "帰る前に遠眼鏡を忘れずに持ち帰りましょう。")
+# Reproduce the three saved segment sizes of the original run with synthetic text.
+THIRD_SPEECH = ("星" * 30 + "。", "月" * 31 + "。" + "雲" * 34 + "。", "空" * 36 + "。")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows registered WAV custody")
 @pytest.mark.parametrize("fault", [
     None, "quality", "quote_only", "receipt", "route", "playback_receipt", "meter_receipt",
     "registered_missing", "deadline", "http_close",
+    "three_speech", "nine_clips", "clip_overflow",
 ])
 def test_free_input_uses_normal_send_and_holds_audio(qapp, reference_plan, monkeypatch, no_live_io,
                                                       no_physical_player, fault):
@@ -38,13 +41,23 @@ def test_free_input_uses_normal_send_and_holds_audio(qapp, reference_plan, monke
     plan = scope.FreeInputVoicePlan(**vars(replace(reference_plan, rights_record=gate.FilePin(
         str(rights_path), len(raw), sha256(raw).hexdigest()))))
     requests = []
+    speech_by_turn = tuple((clip,) for clip in CLIPS)
+    if fault in {"three_speech", "nine_clips", "clip_overflow"}:
+        first_two = (
+            (CLIPS[0], "荷札をつけておきましょう。"),
+            (CLIPS[1], "荷札も見えるように置いてください。"),
+        )
+        if fault == "nine_clips":
+            first_two = tuple((*parts, "準備を続けましょう。") for parts in first_two)
+        third = (*THIRD_SPEECH, "四つ目の発話です。") if fault == "clip_overflow" else THIRD_SPEECH
+        speech_by_turn = (*first_two, third)
 
     def respond(request):
         requests.append(request)
-        segments = [("narration", PROSE), ("quote", QUOTE)]
-        if fault != "quote_only":
-            segments.insert(1, ("speech", CLIPS[MESSAGES.index(request.user)]))
-        return envelope(*segments)
+        speech = tuple(("speech", part) for part in speech_by_turn[MESSAGES.index(request.user)])
+        if fault == "quote_only":
+            speech = ()
+        return envelope(("narration", PROSE), *speech[:1], ("quote", QUOTE), *speech[1:])
 
     runtime, reads, backends = synthetic_runtime(monkeypatch, respond, service_tier="default")
     close_fault = [fault == "http_close"]
@@ -117,10 +130,12 @@ def test_free_input_uses_normal_send_and_holds_audio(qapp, reference_plan, monke
                 return
             if operator.accept.isEnabled():
                 index = trial.attempted - 1
-                assert len(player.started) == index and c.api_access_state == "closed"
+                assert len(player.started) == sum(len(parts) for parts in speech_by_turn[:index])
+                assert c.api_access_state == "closed"
                 assert not w.api_consent.isChecked() and not w.send_button.isEnabled()
                 committed = c.snapshot.turns[-1]
-                assert committed.status == "SUCCEEDED" and QUOTE in committed.assistant and CLIPS[index] in committed.assistant
+                assert committed.status == "SUCCEEDED" and QUOTE in committed.assistant and PROSE in committed.assistant
+                assert all(part in committed.assistant for part in speech_by_turn[index])
                 if fault == "quality":
                     w.trial_buttons[operator.reject].click()
                 else:
@@ -175,15 +190,16 @@ def test_free_input_uses_normal_send_and_holds_audio(qapp, reference_plan, monke
 
     assert not failures, failures
     assert result == read(operator.evidence, "result.json")
-    assert result["schema"] == "puella-s49-result-v1" and result["live"] is False
+    assert result["schema"] == "puella-s49-result-v2" and result["live"] is False
     assert operator.controller.storage.physically_closed and operator.controller.audio.physically_closed
     assert not list(operator.fixture[1].root.glob("audio/**/*.wav"))
-    if fault is None:
+    if fault in {None, "three_speech", "nine_clips"}:
         assert result["outcome"] == "PASS", result
-        assert len(reads) == len(backends) == len(player.started) == 3
+        assert len(reads) == len(backends) == 3
+        assert result["verified_clips"] == len(player.started) == sum(len(parts) for parts in speech_by_turn)
         assert [request.user for request in requests] == list(MESSAGES)
         assert [len(request.history) for request in requests] == [0, 1, 2]
-        assert operator.trial.generated == list(CLIPS)
+        assert operator.trial.generated == [part for parts in speech_by_turn for part in parts]
         assert len({request.conversation_id for request in requests}) == 1
         assert len(result["paid_receipt_sha256"]) == 21
         for step in range(1, 4):
@@ -192,6 +208,12 @@ def test_free_input_uses_normal_send_and_holds_audio(qapp, reference_plan, monke
             assert timing["send_to_save_seconds"] >= 0 and timing["review_seconds"] >= 0
             assert timing["clips"][0]["generate_request_to_return_seconds"] >= 0
             assert timing["clips"][0]["returned_to_playback_seconds"] >= 0
+    elif fault == "clip_overflow":
+        assert result["stages"] == ["PASS", "PASS", "UNKNOWN"]
+        assert result["stop_code"] == "s46_speech_cap" and result["counts"]["generate"] == 4
+        assert len(reads) == len(backends) == 3 and len(player.started) == 4
+        assert not (operator.evidence / "voice-grant-3.json").exists()
+        assert runner.s31.db_rows(operator.fixture[1])[-1][4].endswith("「四つ目の発話です。」")
     elif fault == "registered_missing":
         assert result["outcome"] == "UNKNOWN" and len(reads) == len(backends) == len(player.started) == 3
     elif fault == "deadline":

@@ -51,6 +51,8 @@ class PaidVoicePlan(ManagedReferenceGuiPlan):
     required_repository_pins = REQUIRED_REPOSITORY_PINS
     turn_roles = TURN_ROLES
     conversations = CONVERSATIONS
+    clips_per_turn = MAX_CLIPS_PER_TURN
+    max_clips = MAX_CLIPS
 
     @property
     def character_id(self):
@@ -67,8 +69,8 @@ class PaidVoicePlan(ManagedReferenceGuiPlan):
         turns = len(self.turn_roles)
         record["limits"].update(main=1, sub=len(self.conversations) - 1, send=turns, post=turns,
                                 credential_reads=turns, external_api=turns,
-                                generate=MAX_CLIPS, playback=MAX_CLIPS, real_playback=MAX_CLIPS,
-                                clips_per_turn=MAX_CLIPS_PER_TURN, clip_utf8_bytes=MAX_CLIP_BYTES,
+                                generate=self.max_clips, playback=self.max_clips, real_playback=self.max_clips,
+                                clips_per_turn=self.clips_per_turn, clip_utf8_bytes=MAX_CLIP_BYTES,
                                 overall_seconds=OVERALL_SECONDS, close_start_seconds=CLOSE_START_SECONDS)
         return record
 
@@ -130,7 +132,7 @@ class PaidVoiceSession(ManagedReferenceSession):
         return self.proof["nonce"] if self.proof is not None else None
 
     def _phase_limit(self, kind):
-        return MAX_CLIPS if kind == "generate" else super()._phase_limit(kind)
+        return self.plan.max_clips if kind == "generate" else super()._phase_limit(kind)
 
     def _matches_generation_speech(self, text):
         return type(text) is str and bool(text.strip()) and len(text.encode("utf-8")) <= MAX_CLIP_BYTES
@@ -194,8 +196,8 @@ class PaidVoiceSession(ManagedReferenceSession):
                 if (self._side != "parent" or not self.counts["prepare_voice"] or self.counts["shutdown"]
                         or type(index) is not int or not 1 <= index <= len(self.plan.turn_roles)
                         or index != len(self._grants) + 1
-                        or type(chunks) not in (tuple, list) or not 0 < len(chunks) <= MAX_CLIPS_PER_TURN
-                        or len(self._clips) + len(chunks) > MAX_CLIPS
+                        or type(chunks) not in (tuple, list) or not 0 < len(chunks) <= self.plan.clips_per_turn
+                        or len(self._clips) + len(chunks) > self.plan.max_clips
                         or not all(self._matches_generation_speech(chunk) for chunk in chunks)):
                     gate.refused("s46_grant_refused")
                 previous_release = self._verify_playback() if index > 1 else None
@@ -240,7 +242,7 @@ class PaidVoiceSession(ManagedReferenceSession):
                 or not self._trial_time(approved) or approved < saved["observed_at"]
                 or approved >= self.deadline - (OVERALL_SECONDS - CLOSE_START_SECONDS)
                 or type(hashes) is not list or type(lengths) is not list
-                or not 0 < len(hashes) == len(lengths) <= MAX_CLIPS_PER_TURN
+                or not 0 < len(hashes) == len(lengths) <= self.plan.clips_per_turn
                 or not all(_hex(value, 64) for value in hashes)
                 or not all(type(size) is int and 0 < size <= MAX_CLIP_BYTES for size in lengths)
                 or (self._side == "parent" and previous is None)

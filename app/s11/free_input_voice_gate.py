@@ -12,10 +12,10 @@ from .output_recovery_gate import SCOPE_PATH as S48_SCOPE_PATH, SCOPE_SHA256 as 
 from .reference_gate import _approved_reference_run, _check_reference_approval
 
 
-SCHEMA = "puella-s49-free-input-voice-v1"
-INVOCATION = "s49-free-input-voice-once"
-SCOPE_PATH = "docs/s49-free-input-voice-plan.json"
-SCOPE_SHA256 = "5cd84e03c35d1d82d135993c631d4e7a9c9cda924d932ae5469af58ce739050c"
+SCHEMA = "puella-s49-free-input-voice-v2"
+INVOCATION = "s49-free-input-voice-r2-once"
+SCOPE_PATH = "docs/s49-free-input-voice-r2-plan.json"
+SCOPE_SHA256 = "c4cf61eb56bf212a74f7401021d24c1c2a9705fe5eb12b60b78bcc37319995c2"
 TURN_ROLES = ("MAIN", "MAIN", "MAIN")
 CONVERSATIONS = MappingProxyType(dict(MAIN=paid.CONVERSATIONS["MAIN"]))
 REQUIRED_PINS = (*paid.REQUIRED_PINS, "s11/free_input_voice_gate.py")
@@ -44,12 +44,14 @@ def reviewed_reference_scope(path):
 class FreeInputVoicePlan(paid.PaidVoicePlan):
     schema = SCHEMA
     proof_schema = gate.FREE_INPUT_VOICE_PROOF_SCHEMA
-    reference_scope = "s49_local_a_single_main_conversation_paid_voice_once"
+    reference_scope = "s49_r2_local_a_single_main_conversation_paid_voice_once"
     scope_path = SCOPE_PATH
     scope_sha256 = SCOPE_SHA256
     required_repository_pins = REQUIRED_REPOSITORY_PINS
     turn_roles = TURN_ROLES
     conversations = CONVERSATIONS
+    clips_per_turn = 3
+    max_clips = clips_per_turn * len(TURN_ROLES)
 
     def _output_record(self, value):
         return dict(value, device_label="AW920H Bluetooth", listening_volume_control="participant")

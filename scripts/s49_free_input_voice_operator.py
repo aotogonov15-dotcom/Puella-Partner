@@ -55,7 +55,7 @@ class _FreeVoiceController(_PaidVoiceController):
 
 class _FreeVoiceOperator(_PaidVoiceOperator):
     controller_type = _FreeVoiceController
-    result_schema = "puella-s49-result-v1"
+    result_schema = "puella-s49-result-v2"
     stage_roles = ("MAIN",) * 3
     retain_draft = False
     recovery_text = ""

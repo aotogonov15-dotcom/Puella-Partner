@@ -9,7 +9,7 @@ from app.normal.irodori_launch import canonical
 from app.s1.model import MAX_TEXT_BYTES
 from app.s11 import free_input_voice_gate as scope, gate
 from app.s11.managed_sequence_verify import _check_generated_absent
-from app.s11.paid_voice_gate import CHARACTER, CLOSE_START_SECONDS, CONVERSATIONS, OVERALL_SECONDS
+from app.s11.paid_voice_gate import CHARACTER, CLOSE_START_SECONDS, CONVERSATIONS, MAX_CLIP_BYTES, OVERALL_SECONDS
 from scripts import s31_structured_sub_trial as s31
 from scripts.s46_paid_voice_trial import PaidVoiceTrial
 
@@ -21,12 +21,16 @@ def load_plan():
     plan = json.loads(raw)
     limits, price, settings = (plan[key] for key in ("limits", "pricing", "settings"))
     steps = [dict(role="MAIN", pairs=pairs) for pairs in range(3)]
+    voice_plan = scope.FreeInputVoicePlan
+    voice_limits = dict(clips_per_turn=voice_plan.clips_per_turn, clip_utf8_bytes=MAX_CLIP_BYTES,
+                        generate=voice_plan.max_clips, playback=voice_plan.max_clips)
     estimate = (limits["planning_input_tokens_per_post"] * Decimal(price["input_usd_per_million"])
                 + settings["max_output_tokens"] * Decimal(price["output_usd_per_million"])) * len(steps) / 1_000_000
     s31.require(plan["trial"] == scope.INVOCATION and plan["output_root"] == f"outputs/{scope.INVOCATION}"
                 and plan["steps"] == steps and set(plan["conversations"]) == {"MAIN"}
                 and plan["conversations"]["MAIN"]["id"] == CONVERSATIONS["MAIN"]
                 and plan["profile"]["character_id"] == CHARACTER
+                and plan["voice_limits"] == voice_limits
                 and limits["close_start_seconds"] == CLOSE_START_SECONDS and limits["session_seconds"] == OVERALL_SECONDS
                 and (limits["post"], limits["credential_reads"], limits["retry"]) == (len(steps), len(steps), 0)
                 and estimate == Decimal(price["planning_total_usd"]) < Decimal(price["operator_ceiling_usd"])

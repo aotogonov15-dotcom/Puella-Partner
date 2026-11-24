@@ -17,7 +17,7 @@ from app.s11.session_gate import _verify_inventory
 from scripts.prepare_s29_pcm_comparison import pin
 
 
-SCHEMA = "puella-s49-preparation-v1"
+SCHEMA = "puella-s49-preparation-v2"
 CACHE_SET_SHA256 = "1f692a5e58366cfee3c23c04196e3da137b6dbedf4e63b42ee6337d79346897b"
 CACHE_CHECKS = dict(byte_identical_recompile=336, pytest_tagged=36)
 

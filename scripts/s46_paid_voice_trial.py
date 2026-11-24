@@ -31,14 +31,14 @@ from app.services.streaming_text_chunker import StreamingTextChunker
 from scripts import s31_structured_sub_trial as s31
 
 
-def _paid_speech_chunks(speech):
+def _paid_speech_chunks(speech, *, clips_per_turn=MAX_CLIPS_PER_TURN):
     """Keep the normal clips when possible. Coalesce only inside a typed speech segment."""
     segments = []
     for text in speech:
         chunker = StreamingTextChunker(min_chars=1)
         segments.append([chunk for chunk in chunker.feed(text) + chunker.finish() if chunk.is_speakable])
     clips = [chunk.speech_text for segment in segments for chunk in segment]
-    if len(clips) <= MAX_CLIPS_PER_TURN:
+    if len(clips) <= clips_per_turn:
         return clips
 
     combined = []
@@ -59,8 +59,14 @@ def _paid_speech_chunks(speech):
 class PaidVoiceTrial(s31.Trial):
     """Hold the final document until the same saved turn is reviewed on the GUI owner."""
 
-    _expected_speech_chunks = staticmethod(_paid_speech_chunks)
     _session_type = PaidVoiceSession
+
+    @property
+    def _clips_per_turn(self):
+        return MAX_CLIPS_PER_TURN if self.session is None else self.session.plan.clips_per_turn
+
+    def _expected_speech_chunks(self, speech):
+        return _paid_speech_chunks(speech, clips_per_turn=self._clips_per_turn)
 
     def _pinned_plan(self, session):
         pinned, _ = s31.load_plan(s31.PRODUCT_SEQUENCE_PLAN)
@@ -200,7 +206,8 @@ class PaidVoiceTrial(s31.Trial):
             self.review_failed = True
             raise
         chunks = tuple(self._expected_speech_chunks(speech))
-        s31.require(0 < len(chunks) <= MAX_CLIPS_PER_TURN and len(chunks) + audio_offset <= MAX_CLIPS
+        max_clips = MAX_CLIPS if self.session is None else self.session.plan.max_clips
+        s31.require(0 < len(chunks) <= self._clips_per_turn and len(chunks) + audio_offset <= max_clips
                     and all(len(chunk.encode("utf-8")) <= MAX_CLIP_BYTES for chunk in chunks), "s46_speech_cap")
         s31.require(not self.allowed and len(self.generated) == len(self.released) == audio_offset, "s46_audio_return")
         return conv, turn, generation, chunks
@@ -326,7 +333,9 @@ class PaidVoiceTrial(s31.Trial):
 
 
 class _PaidVoicePlayer(_SequencePlayer):
-    terminals = ("completed",) * MAX_CLIPS
+    def __init__(self, session, inner, binding):
+        super().__init__(session, inner, binding)
+        self.terminals = ("completed",) * session.plan.max_clips
 
     def _authorized(self, upstream):
         return (self._permitted() and super()._authorized(upstream) and self._permitted())
@@ -712,7 +721,7 @@ class _PaidVoiceOperator:
             if trial_verdict == "PASS":
                 trial.verify_paid_evidence()
                 verified_clips = self.session.verify_playback()
-                s31.require(3 <= verified_clips <= MAX_CLIPS
+                s31.require(len(self.plan.turn_roles) <= verified_clips <= self.plan.max_clips
                             and self.session.counts == dict(start=1, worker=1, preload=1, claim_character=1,
                                     prepare_voice=1, generate=verified_clips, playback=verified_clips, shutdown=1)
                             and self.sink.physically_closed and not self.sink.evidence_failed
