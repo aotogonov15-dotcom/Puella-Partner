@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject
 from app.llm.http_offline import SyntheticBackend
 from app.normal.audio import FakeSynthesizer, _QtPlayer
 from app.normal.storage import NormalTarget
+from app.s11 import quality_players
 from app.services import audio_player
 from app.services.pcm_playback import PcmPlayback
 from test_audio_player import FakeMediaPlayer
@@ -30,7 +31,8 @@ def test_normal_main_plays_stops_and_reopens_with_selected_backend(
     qapp, gui, monkeypatch, fake_audio_output, rate, supported, expected_backend,
 ):
     fake_audio_output.update(supported=supported, pcm_mode=True, raw_mode="held_active")
-    monkeypatch.setattr(QtMultimedia, "QAudioOutput", lambda: fake_audio_output["make_output"](None))
+    monkeypatch.setattr(QtMultimedia, "QMediaDevices", quality_players.QMediaDevices)
+    monkeypatch.setattr(QtMultimedia, "QAudioOutput", quality_players.QAudioOutput)
     media_instances = []
     media_type = QtMultimedia.QMediaPlayer
 

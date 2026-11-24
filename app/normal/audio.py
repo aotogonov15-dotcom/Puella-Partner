@@ -13,7 +13,9 @@ ready: bool is observed only on the worker; losing readiness never replays old
 work and requires preparation before a later operation can generate.
 
 player_factory(parent=...) returns a GUI adapter with play/stop/poll/is_quiescent/
-shutdown/retry_cleanup and the cleanup properties used by _QtPlayer below. This
+shutdown/retry_cleanup and the cleanup properties used by _QtPlayer below.
+An adapter can bind an output at enable time with arm_output() and report a
+failure through output_problem. An explicit output_factory owns its own route policy. This
 module keeps the confirmation-tone default and has no real model, credential,
 network, or backend launch entry.
 """
@@ -39,6 +41,11 @@ MAX_TEXT_BYTES = 32768
 # 30 s of 44.1 kHz mono FLOAT32 is about 5.3 MB. Keep realistic
 # Irodori segments finite without inheriting S8's short-tone-only bound.
 MAX_WAV_BYTES = 8 * 1024 * 1024
+OUTPUT_LOST = "音声出力の切断または変更を検知しました。会話は続けられます。出力先を確認し、音声をもう一度有効にしてください。"
+OUTPUT_UNAVAILABLE = "音声出力先を確認できません。出力先を確認し、音声をもう一度有効にしてください。"
+PLAYBACK_FAILED = "音声の再生に失敗したため無効にしました。会話は続けられます。出力先を確認し、音声をもう一度有効にしてください。"
+DISABLED = "音声：無効"
+DISABLED_WAITING = "音声：無効（終了確認中）"
 
 
 class FakeSynthesizer:
@@ -221,48 +228,131 @@ class _QtPlayer:
     def __init__(self, *, parent=None, output_factory=None):
         self.parent = parent
         self.output_factory = output_factory
+        self._owner_id = get_ident()
         self.player = None
         self.events = deque()
         self._shutdown = False
         self._destroy_requested = False
-        self._destroyed = False
         self._release_failed = False
+        self._monitor = self._output = None
+        self._device_id = b""
+        self._output_problem = ""
+
+    def arm_output(self):
+        if self.output_factory is not None:
+            return True
+        from PySide6.QtMultimedia import QMediaDevices
+        self._monitor = QMediaDevices(self.parent)
+        self._monitor.destroyed.connect(self._monitor_destroyed)
+        self._device_id = bytes(self._monitor.defaultAudioOutput().id())
+        self._monitor.audioOutputsChanged.connect(self._output_changed)
+        return self._check_device() is not None
+
+    def _check_device(self):
+        if self._shutdown or self._output_problem:
+            return None
+        try:
+            monitor = self._monitor
+            selected = bytes(monitor.defaultAudioOutput().id())
+            matches = [device for device in monitor.audioOutputs()
+                       if bytes(device.id()) == self._device_id]
+            if (selected and selected == self._device_id and len(matches) == 1
+                    and (self._output is None or bytes(self._output.device().id()) == selected)):
+                return matches[0]
+        except Exception:
+            # Unobservable output identity means the armed route is no longer safe.
+            pass
+        self._output_problem = OUTPUT_LOST
+        return None
+
+    @property
+    def output_problem(self):
+        if self._monitor is not None:
+            self._check_device()
+        return self._output_problem
+
+    def _monitor_destroyed(self, *args):
+        self._monitor = None
+        if not self._shutdown:
+            self._output_changed()
+
+    def _output_changed(self):
+        # Notifications can reach the GUI after the same endpoint has returned.
+        if not self._shutdown and not self._output_problem:
+            self._output_problem = OUTPUT_LOST
+            if self.player is not None and get_ident() == self._owner_id:
+                try:
+                    self.player.stop()
+                except Exception:
+                    # The pipeline still owns cleanup and will retry shutdown.
+                    self._release_failed = True
 
     def _ensure(self):
         if self.player is not None:
-            return
+            return True
         from PySide6.QtCore import QCoreApplication
         from PySide6.QtMultimedia import QAudioOutput
         from app.services.audio_player import AudioPlayer
         parent = self.parent or QCoreApplication.instance()
         if parent is None:
             raise RuntimeError("audio_gui_required")
-        output = self.output_factory() if self.output_factory is not None else QAudioOutput()
+        if self.output_factory is not None:
+            output = self.output_factory()
+        else:
+            device = self._check_device()
+            if device is None:
+                return False
+            # The monitor also owns an output whose player construction fails.
+            output = self._output = QAudioOutput(device, self._monitor)
+            output.deviceChanged.connect(self._output_changed)
+            if self.output_problem:
+                return False
         output.setVolume(0.05)
         self.player = AudioPlayer(audio_output=output, parent=parent)
         output.setParent(self.player)
         self.player.playback_attempt_started.connect(
             lambda e: self.events.append(("started", e.playback_id, "")))
-        self.player.playback_terminal.connect(
-            lambda e: self.events.append(("terminal", e.playback_id, e.outcome)))
+        self.player.playback_terminal.connect(self._terminal)
         self.player.source_released.connect(
             lambda e: self.events.append(("released", e.playback_id, "")))
         self.player.source_release_failed.connect(self._release_failure)
         self.player.destroyed.connect(self._on_destroyed)
+        return True
+
+    def _terminal(self, event):
+        # A backend can report a disconnected sink even while the device list
+        # still looks intact. Only explicit re-enablement can open a new route.
+        if (self.output_factory is None and not self._shutdown and not self._output_problem
+                and event.outcome == "failed"):
+            self._output_problem = PLAYBACK_FAILED
+        self.events.append(("terminal", event.playback_id, event.outcome))
 
     def _release_failure(self, event):
         self._release_failed = True
         self.events.append(("release_failed", event.playback_id, ""))
 
     def _on_destroyed(self, *args):
-        self._destroyed = True
         self.player = None
+        self._output = None
+        if self.output_factory is None and not self._shutdown:
+            self._output_changed()
 
     def play(self, path, *, playback_id, start_authorized):
-        if self._shutdown:
+        def authorized():
+            return not self._shutdown and not self.output_problem and start_authorized()
+
+        if not authorized():
             return False
-        self._ensure()
-        return self.player.play(path, playback_id=playback_id, start_authorized=start_authorized)
+        try:
+            if not self._ensure():
+                return False
+        except Exception:
+            if self.output_factory is None and not self._output_problem:
+                self._output_problem = PLAYBACK_FAILED
+            raise
+        if not authorized():
+            return False
+        return self.player.play(path, playback_id=playback_id, start_authorized=authorized)
 
     def stop(self):
         if self.player is not None:
@@ -285,7 +375,10 @@ class _QtPlayer:
         return self.player is None or self.player.is_quiescent()
 
     def shutdown(self):
-        self._shutdown = True
+        if not self._shutdown:
+            self._shutdown = True
+            if self._monitor is not None:
+                self._monitor.deleteLater()
         if self.player is not None:
             self.player.shutdown()
 
@@ -305,7 +398,7 @@ class _QtPlayer:
 
     @property
     def physically_closed(self):
-        return self._shutdown and (self._destroyed or self.player is None)
+        return self._shutdown and self.player is None and self._monitor is None
 
 
 class AudioPipeline:
@@ -340,6 +433,7 @@ class AudioPipeline:
         self._revision = 0
         self._message = "音声：無効（Fake確認音）"
         self._warning = ""
+        self._output_notice = ""
 
     def _owner(self):
         if get_ident() != self._owner_id:
@@ -410,8 +504,11 @@ class AudioPipeline:
         warnings = [w for w in (self._format_warning, self._warning) if w]
         suffix = (" / " + " / ".join(warnings)) if warnings else ""
         if self.cleanup_unconfirmed:
-            return "音声の終了未確認：処理・再生参照の帰還を待っています。" + suffix
-        return self._message + suffix
+            message = "音声の終了未確認：処理・再生参照の帰還を待っています。"
+        else:
+            message = self._message
+        notice = ("\n" + self._output_notice) if self._output_notice else ""
+        return message + notice + suffix
 
     @property
     def cleanup_faulted(self):
@@ -513,14 +610,19 @@ class AudioPipeline:
             self._session_dir()
             if self._player is None or self._player_flag("physically_closed"):
                 self._player = self.player_factory(parent=self.parent)
+                arm = getattr(self._player, "arm_output", None)
+                if arm is not None and not arm():
+                    self._disable(output_notice=OUTPUT_UNAVAILABLE)
+                    return False
             if self._worker is None:
                 self._worker = _Worker(self.synthesizer_factory)
+            self._output_notice = ""
             self._enabled = True
             self._prepare(character_id)
             self._touch("Fake確認音を準備しています。")
             return True
         except Exception:
-            self._enabled = self._ready = self._preparing = False
+            self._disable()
             self._touch("Fake音声の準備に失敗しました。テキスト会話は利用できます。")
             return False
 
@@ -573,13 +675,17 @@ class AudioPipeline:
                 self._player_unknown = True
                 self._touch("音声の再生資源終了を確認できません。")
 
-    def disable(self):
-        self._owner()
+    def _disable(self, *, output_notice=""):
         self._enabled = self._ready = False
-        self.cancel()
+        self._cancel_operations()
         self._close_worker()
         self._shutdown_player()
-        self._touch("音声：無効（終了確認中）" if not self.physically_closed else "音声：無効")
+        self._output_notice = output_notice
+        self._touch(DISABLED if self.physically_closed else DISABLED_WAITING)
+
+    def disable(self):
+        self._owner()
+        self._disable()
         self.poll()
 
     def begin_close(self):
@@ -589,6 +695,7 @@ class AudioPipeline:
 
     def accepted(self, generation, character_id):
         self._owner()
+        self._check_output()
         # A character switch cancels all audio; a new turn in the same
         # character freezes only the already inspected clips for draining.
         changed = character_id != self._character
@@ -910,6 +1017,7 @@ class AudioPipeline:
 
     def poll(self):
         self._owner()
+        self._check_output()
         self._worker_events()
         self._player_events()
         self._drains = [o for o in self._drains if o.clips or
@@ -918,6 +1026,7 @@ class AudioPipeline:
                 and not self._cancelled_preparation_pending()):
             self._wait_started = None
         self._pump()
+        self._check_output()
         operation = self._current
         if (self.ready and self._playing is None and self._job is None and not self._clips
                 and not self._drains and operation is not None and operation.mode == "active"
@@ -926,9 +1035,18 @@ class AudioPipeline:
                     "Fake確認音を順次生成しています。")):
             self._touch("Fake音声：再生完了・READY。" if operation.finished else
                         "Fake音声：次のセリフを待っています。")
-        if (not self._enabled and self._message == "音声：無効（終了確認中）"
-                and self.physically_closed):
-            self._touch("音声：無効")
+        if not self._enabled and self.physically_closed:
+            if self._player is not None:
+                self._player = None
+                self._touch()
+            if self._message == DISABLED_WAITING:
+                self._touch(DISABLED)
+
+    def _check_output(self):
+        problem = getattr(self._player, "output_problem", "") if self._enabled else ""
+        if problem:
+            # Audio is the only authority revoked here. Text still owns the turn.
+            self._disable(output_notice=problem)
 
     def retry_cleanup(self):
         self._owner()

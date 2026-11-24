@@ -618,7 +618,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             self.controller.disable_audio()
             self.render()
             return True
-        if not self._idle() or self.controller.audio_cleanup_unconfirmed:
+        if not self.controller.can_configure_audio:
             return False
         ok = self.controller.enable_audio()
         self.render()
@@ -652,7 +652,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             return
         if self.controller.audio_cleanup_unconfirmed:
             state = "終了未確認（UNKNOWN）"
-        elif self.controller.closing and not audio.physically_closed:
+        elif not audio.enabled and not audio.physically_closed:
             state = "終了待ち"
         elif audio.enabled:
             state = "有効／READY" if self.controller.audio_ready else "有効／準備未完了"
@@ -676,7 +676,7 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
             ("\n" + detail if detail else ""))
         self.audio_toggle_button.setText(label + ("を無効化" if audio.enabled else "を有効化"))
         self.audio_toggle_button.setEnabled(not self.controller.closing and
-            (audio.enabled or (self._idle() and not self.controller.audio_cleanup_unconfirmed)))
+            (audio.enabled or c.can_configure_audio))
         self.audio_retry_button.setVisible(self.controller.audio_cleanup_unconfirmed)
         self.audio_retry_button.setEnabled(self.controller.can_retry_audio_cleanup)
         # The text turn may already be saved while its audio is still playing.

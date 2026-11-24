@@ -27,12 +27,16 @@ def clip(tmp_path):
 @pytest.fixture
 def no_live_io(monkeypatch):
     data = dict(starts=[], stops=[], outputs=[], monitors=[], opened=[], reported_id=b"trial-device",
+                available_ids=None,
                 supported=True, lose_endpoint=False, sink_delete=True, media_delete_delay=0, raw_mode=None,
                 on_source=lambda path: None, pcm_mode=False, reset_fails=False)
 
     class Device:
+        def __init__(self, identity):
+            self.identity = identity
+
         def id(self):
-            return data["reported_id"]
+            return self.identity
 
         def __eq__(self, other):
             return isinstance(other, Device) and self.id() == other.id()
@@ -50,11 +54,12 @@ def no_live_io(monkeypatch):
 
         @staticmethod
         def audioOutputs():
-            return [Device()]
+            available = data["available_ids"]
+            return [Device(value) for value in ([data["reported_id"]] if available is None else available)]
 
         @staticmethod
         def defaultAudioOutput():
-            return Device()
+            return Device(data["reported_id"])
 
     class Output(QObject):
         deviceChanged = Signal()
@@ -194,7 +199,7 @@ def no_live_io(monkeypatch):
     monkeypatch.setattr(quality_players, "QAudioOutput", Output)
     monkeypatch.setattr(quality_players, "QAudioSink", RawSink)
     monkeypatch.setattr(pcm_playback, "QAudioSink", RawSink)
-    data["make_output"] = lambda owner: Output(Device(), owner)
+    data["make_output"] = lambda owner: Output(Devices.defaultAudioOutput(), owner)
     monkeypatch.setattr(quality_players, "QMediaPlayer", Media)
     if os.name != "nt":
         class FakeLease:
