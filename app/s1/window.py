@@ -126,6 +126,10 @@ class ConversationWindow(QMainWindow):
             self.conversation_box.blockSignals(False)
         self.conversation_box.setEnabled(snapshot is not None and not controller.closing
                                          and controller.state not in ("unsaved", "pending", "failed", "loading"))
+
+    def _stop_available(self):
+        return self.controller.active is not None
+
     def render(self):
         controller = self.controller
         snapshot = controller.snapshot
@@ -152,7 +156,7 @@ class ConversationWindow(QMainWindow):
         self.discard_button.setEnabled(controller.can_discard)
         self.retry_button.setEnabled(controller._pending is None and (controller.state in ("unsaved", "pending", "closing_unconfirmed") or controller.can_retry_cleanup))
         self.send_button.setEnabled(controller.can_send)
-        self.stop_button.setEnabled(controller.active is not None)
+        self.stop_button.setEnabled(self._stop_available())
         self.editor.setReadOnly(controller.closing)
         self.force_button.setVisible(controller.shutdown_unconfirmed)
         self.status.setText(controller.message)

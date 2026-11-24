@@ -15,7 +15,7 @@ from s50_daily_voice_operator_probe import modelled_scope
 from test_s40_reference_audio import make_wav
 
 
-@pytest.mark.parametrize("stop_case", ("confirmed", "early", "no_start_ack", "missing_progress", "natural_end",
+@pytest.mark.parametrize("stop_case", ("pointer", "early", "no_start_ack", "missing_progress", "natural_end",
                                        "record_error"))
 def test_s50_processes_verify_stop_before_resuming_same_main(tmp_path, monkeypatch, stop_case):
     root = tmp_path / "pilot"
@@ -40,7 +40,7 @@ def test_s50_processes_verify_stop_before_resuming_same_main(tmp_path, monkeypat
                                   "--tb=short", str(probe)], cwd=probe.parent.parent, env=environment,
                                  capture_output=True, encoding="utf-8", errors="replace", timeout=40)
         assert process.returncode == 0, process.stdout + process.stderr
-        if stop_case != "confirmed":
+        if stop_case != "pointer":
             assert launch == 1 and supervisor.counts() == runner.COUNTS[0]
             assert not (evidence / "gui-closed-1.json").exists()
             assert (evidence / "ledger/fault.json").is_file()

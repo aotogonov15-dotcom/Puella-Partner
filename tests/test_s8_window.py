@@ -3,7 +3,8 @@
 No real player/device, Registry, credentials, network, TTS or GPU is used.
 The audio pipeline's own synthesis/order tests are separate.
 """
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 import pytest
 
 from app.normal.controller import NormalController
@@ -162,7 +163,14 @@ def test_audio_only_tail_can_stop_without_replacing_saved_text(qapp, ui):
     saved = c.snapshot.turns
     assert c.active is None and audio.can_stop and w.stop_button.isEnabled()
     assert c.can_send  # Audio completion is not a text admission barrier.
-    w.stop_button.click()
+    w.show()
+    button = w.stop_button
+    center = button.rect().center()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton, pos=center)
+    assert button.isDown()
+    w.render()
+    assert button.isDown()
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton, pos=center)
     assert not audio.can_stop and not w.stop_button.isEnabled()
     assert c.snapshot.turns == saved and saved[-1].assistant
     assert any(call[0] == "cancel" for call in audio.calls)

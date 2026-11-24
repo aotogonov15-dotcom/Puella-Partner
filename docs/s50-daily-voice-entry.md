@@ -46,3 +46,21 @@ r2では、S50専用GUIから通常GUIの停止処理を呼ぶ際、再生開始
 r2の関連回帰214件PASS。模擬GUIで開始通知の遅延・欠落、再生位置の取得不能、自然終了との競合、証拠書き込み失敗を検証した。Astra / xhighの独立レビューは、開始通知なしでも終了を記録する修正の再確認後にGO。実機で停止ボタンを押したときの聴感はr2試聴で確認する。
 
 r2の固定計画は `outputs/s50-daily-voice-pilot-r2-preparation/fixed-plan.json`、SHA-256は `b26824a91cc7d4300a2a12ab5159b80f7ef9ff71fe5d25fc2406c5242afaa049`。証拠先は `outputs/s50-daily-voice-pilot-20261124-r2-once/evidence`。同じ録音AとAW920Hを対象とし、実API 0件、合成・再生各3回まで、再試行0を維持する。
+
+### Windows実画面での停止ボタン再現と修正
+
+r2の実機では、初回起動で模擬返答2件を保存した。2件目は再生完了と記録され、本人から「押しても停止しなかった」と報告があった。クリックと停止要求の記録はなく、正式判定はUNKNOWN、起動2はNOT_RUN。r1とr2の固定計画・正式結果・本人記録を保持する。
+
+隔離Windows実画面と模擬音声で同じ操作を再現した。修正前は、マウス押下時には停止ボタンが有効だったが、押下と解放の間の画面更新で一度無効になり、Qtがクリックを発行しなかった。テキスト会話の基底画面が返答受付の有無で停止を無効化し、その直後に通常GUIが再生状態を見て有効に戻していた。Qtのボタンをコードから押す旧試験では、この画面更新が押下と解放の間に入らなかった。
+
+修正後はS1・通常GUI・S50がそれぞれの停止可否を描画時に一度だけ適用する。同じWindows操作で押下中の有効状態が維持され、クリック・停止要求・取消を確認した。模擬HTTPと模擬音声を使い、二つの返答全文と使用量を照合した。生成WAVは残らず、終了コードは0。模擬の比較証拠は `outputs/s50-stop-pointer-probe-before-window/pilot/evidence` と `outputs/s50-stop-pointer-probe-after-window/pilot/evidence` にある。
+
+自動回帰ではQtのマウス押下と解放の間に画面更新を挟み、2起動の通し条件を確認する。
+
+```powershell
+.venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider 'tests/test_s50_daily_voice_operator.py::test_s50_processes_verify_stop_before_resuming_same_main[pointer]'
+```
+
+関連回帰はスイートを分けて259件PASS。実画面の確認と並行した初回の一括回帰はWindowsのアクセス違反で中断した。分割した再実行で対象を確認し、基準版の従来GUI・S48比較64件もPASSした。アクセス違反の再現条件は未確定。Astra / xhighの独立レビューはGO。
+
+通常GUIを変更したため、次の実機試用は修正を含む製品基準と新しい固定計画を使う。修正版のAW920Hでの聴感と2起動の実機通し確認は未実施。

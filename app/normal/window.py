@@ -658,6 +658,12 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.render()
         return True
 
+    def _stop_available(self):
+        c = self.controller
+        audio = getattr(c, "audio", None)
+        return (super()._stop_available() or getattr(c, "memory_preparing", False)
+                or (audio is not None and audio.can_stop))
+
     def _render_audio(self):
         c=self.controller
         self.audio_source_box.blockSignals(True)
@@ -716,7 +722,6 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         if self._distinguish_audio_stop:
             audio_only = audio.can_stop and c.active is None and not c.memory_preparing
             self.stop_button.setText("音声を停止" if audio_only else "停止")
-        self.stop_button.setEnabled(self.controller.active is not None or audio.can_stop)
 
     def _selected_character_id(self):
         return self.controller.selected_character_id
@@ -986,8 +991,6 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self._render_usage()
         self._render_audio()
         self._render_memory()
-        if getattr(c, "memory_preparing", False):
-            self.stop_button.setEnabled(True)
         active = c.active
         persistence_pending = (active is not None and active.result is not None
             and active.result.outcome in ("absent", "pending", "conflict"))

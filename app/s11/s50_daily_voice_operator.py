@@ -286,19 +286,20 @@ class _Window(NormalWindow):
         usage_banner.setWordWrap(True)
         self.usage_status.parentWidget().layout().insertWidget(0, usage_banner)
 
+    def _stop_available(self):
+        return self.controller.pilot.can_stop
+
     def render(self):
         super().render()
         if not hasattr(self, "pilot_notice"):
             return
         c = self.controller
         p = c.pilot
-        allowed = {self.send_button, self.close_button, self.usage_button, self.settings_toggle}
+        allowed = {self.send_button, self.stop_button, self.close_button, self.usage_button, self.settings_toggle}
         if p.can_consent:
             allowed.update((self.api_consent, self.api_button))
         if p.can_enable:
             allowed.add(self.audio_toggle_button if p.state == "restore_enable" else self.registered_audio_button)
-        if p.can_stop:
-            allowed.add(self.stop_button)
         if p.state == "listen":
             allowed.update((self.heard_button, self.unconfirmed_button))
         if c.closing:

@@ -11,7 +11,8 @@ import wave
 
 import pytest
 from PySide6 import QtMultimedia
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtTest import QTest
 import shiboken6
 
 from app.normal.audio import _inspect
@@ -57,6 +58,13 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
     root = Path(os.environ["PUELLA_S50_MODELLED_ROOT"])
     launch = int(os.environ["PUELLA_S50_MODELLED_LAUNCH"])
     stop_case = os.environ.get("PUELLA_S50_MODELLED_STOP", "confirmed")
+    desktop = os.environ.get("PUELLA_S50_MODELLED_DESKTOP") == "1"
+    if desktop:
+        class DesktopProbePlayer(audio_player.AudioPlayer):
+            def __init__(self, **kwargs):
+                super().__init__(progress_watchdog_ms=180_000, **kwargs)
+
+        monkeypatch.setattr(audio_player, "AudioPlayer", DesktopProbePlayer)
     deadline = float(os.environ["PUELLA_S50_MODELLED_DEADLINE"])
     evidence = root / "evidence"
     pin, scope, digest = modelled_scope(root, root.parent / "test-reference.wav")
@@ -204,9 +212,40 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
 
         reset_at = None
         pilots = []
+        pointer_trace = None
+
+        class PointerTrace(QObject):
+            def __init__(self, button, pilot):
+                super().__init__(button)
+                self.button, self.pilot = button, pilot
+                self.pressed = self.released = self.clicked = False
+                self.enabled_changes = []
+                button.clicked.connect(self.on_clicked)
+
+            def on_clicked(self):
+                self.clicked = True
+
+            def eventFilter(self, watched, event):
+                kind = event.type()
+                if watched is self.button and kind == QEvent.Type.MouseButtonPress:
+                    self.pressed = self.button.isEnabled()
+                elif watched is self.button and self.pressed and not self.released and kind == QEvent.Type.EnabledChange:
+                    if len(self.enabled_changes) < 12:
+                        self.enabled_changes.append(self.button.isEnabled())
+                elif self.pressed and not self.released and kind == QEvent.Type.MouseButtonRelease:
+                    self.released = True
+                    QTimer.singleShot(150, self.finish)
+                return False
+
+            def finish(self):
+                gate.write_once(evidence / "desktop-pointer.json", dict(
+                    pressed_enabled=self.pressed, released=self.released, clicked=self.clicked,
+                    enabled_changes=self.enabled_changes, stop_requested=self.pilot.stop_request is not None))
+                if not self.clicked:
+                    self.pilot.fail("s50_desktop_click_lost")
 
         def drive():
-            nonlocal hold, reset_at
+            nonlocal hold, reset_at, pointer_trace
             window = next((w for w in qapp.topLevelWidgets() if isinstance(w, operator._Window) and w.isVisible()), None)
             if window is None:
                 return
@@ -255,7 +294,21 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
                     elif stop_case not in ("early", "no_start_ack"):
                         devices["raw"]._progress = 50_000
                     checks.add("stop_clicked")
-                    window.stop_button.click()
+                    if desktop:
+                        pointer_trace = PointerTrace(window.stop_button, p)
+                        qapp.installEventFilter(pointer_trace)
+                        gate.write_once(evidence / "desktop-pointer-ready.json", dict(pid=os.getpid()))
+                    elif stop_case == "pointer":
+                        button = window.stop_button
+                        center = button.rect().center()
+                        QTest.mousePress(button, Qt.MouseButton.LeftButton, pos=center)
+                        assert button.isDown()
+                        window.render()
+                        still_down = button.isDown()
+                        QTest.mouseRelease(button, Qt.MouseButton.LeftButton, pos=center)
+                        assert still_down and p.stop_request is not None, "Redraw interrupted a pressed Stop button"
+                    else:
+                        window.stop_button.click()
                 elif p.state == "turn" and p.players and p.players[-1].events == [("started", "")]:
                     if p.current.index == 3 and not p.disconnect:
                         devices["raw"]._progress = 50_000
@@ -285,7 +338,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
                     assert ledger.counts()["playback_attempts"] == 2 and devices["starts"] == ["pcm"]
                     assert window.audio_toggle_button.isEnabled()
                     window.audio_toggle_button.click()
-                elif p.state == "listen":
+                elif p.state == "listen" and (not desktop or (evidence / "desktop-pointer.json").is_file()):
                     window.heard_button.click()
                 elif p.completed:
                     window.close_button.click()
@@ -309,7 +362,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
                     window.controller.pilot.fail("s50_test_watchdog")
 
         watchdog.timeout.connect(timeout)
-        watchdog.start(12_000)
+        watchdog.start(180_000 if desktop else 12_000)
         try:
             result = operator.run_s50_daily_voice_gui_modelled(scope, plans, ledger, launch=launch, scope_sha256=digest,
                 native_factory=native_factory, device_reader=operator._qt_device_snapshot,
@@ -317,7 +370,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
         except TtsWorkerError as error:
             if errors:
                 raise errors[0]
-            if stop_case == "confirmed":
+            if stop_case in ("confirmed", "pointer"):
                 raise
             expected = {"record_error": "s50_audio_stop_record_unconfirmed",
                         "no_start_ack": "s50_playback_outcome_unconfirmed"}
@@ -342,6 +395,8 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
         finally:
             timer.stop()
             watchdog.stop()
+            if pointer_trace is not None:
+                qapp.removeEventFilter(pointer_trace)
         assert not errors
         gate.write_once(evidence / f"gui-closed-{launch}.json", result)
         ledger.finish_launch()
@@ -350,7 +405,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
         return result
 
     result = run(launch)
-    if stop_case != "confirmed":
+    if stop_case not in ("confirmed", "pointer"):
         assert result is None and not (evidence / "gui-closed-1.json").exists()
         return
     if launch == 1:
