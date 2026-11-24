@@ -32,6 +32,7 @@ MANAGED_SEQUENCE_PROOF_SCHEMA = "puella-s45-managed-sequence-proof-v1"
 PAID_VOICE_PROOF_SCHEMA = "puella-s46-paid-voice-proof-v1"
 DAILY_VOICE_PROOF_SCHEMA = "puella-s47-daily-voice-lane-proof-v1"
 OUTPUT_RECOVERY_PROOF_SCHEMA = "puella-s48-output-recovery-lane-proof-v1"
+FREE_INPUT_VOICE_PROOF_SCHEMA = "puella-s49-free-input-voice-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -536,7 +537,9 @@ def require_live(session):
                     if type(session) is not ManagedSequenceSession:
                         from .paid_voice_gate import PaidVoiceSession
                         if type(session) is not PaidVoiceSession:
-                            refused()
+                            from .free_input_voice_gate import FreeInputVoiceSession
+                            if type(session) is not FreeInputVoiceSession:
+                                refused()
     with _lock:
         if session is not _active or not session.live:
             refused()

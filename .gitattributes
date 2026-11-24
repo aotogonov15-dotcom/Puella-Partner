@@ -1,2 +1,3 @@
 # 固定noticeのSHA-256をcheckout時の改行変換から保護する。
 app/smoke/stage_b_notices/* -text -whitespace
+docs/s49-free-input-voice-plan.json -text

@@ -111,13 +111,15 @@ def _seed_fixture(plan, plan_hash, root, target_dir):
     catalog = Catalog(target.root / "characters")
     catalog.save(profile)
     store = NormalStore(target, characters=catalog.characters)
-    main, sub = (plan["conversations"][role] for role in ("MAIN", "SUB"))
+    main = plan["conversations"]["MAIN"]
+    sub = plan["conversations"].get("SUB")
     try:
         store.open()
         require(store.create_main(profile.character_id, main["title"], main["id"]).outcome
                 == "committed", "fixture_main")
-        require(store.create_sub(profile.character_id, sub["title"], sub["id"]).outcome
-                == "committed", "fixture_sub")
+        if sub is not None:
+            require(store.create_sub(profile.character_id, sub["title"], sub["id"]).outcome
+                    == "committed", "fixture_sub")
         added = store.save_memory(profile.character_id, title=plan["note"]["title"],
                                   body=plan["note"]["body"], conversation_id=main["id"])
         require(added.outcome == "committed" and added.note is not None, "fixture_note")
@@ -130,11 +132,13 @@ def _seed_fixture(plan, plan_hash, root, target_dir):
     note_item = dict(kind="user_note", id=note.id, revision=note.revision,
                      updated_at_us=note.updated_at_us, title=note.title, text=note.body)
     target = NormalTarget.prepare(target.root)
-    publish(receipt,
-            dict(plan_sha256=plan_hash, store_id=target.store_id,
-                 profile_sha256=digest(profile.to_persistent_dict()),
-                 note_sha256=digest(note_item), settings_sha256=digest(settings.record()),
-                 main_id=main["id"], sub_id=sub["id"], turn_count=0))
+    record = dict(plan_sha256=plan_hash, store_id=target.store_id,
+                  profile_sha256=digest(profile.to_persistent_dict()),
+                  note_sha256=digest(note_item), settings_sha256=digest(settings.record()),
+                  main_id=main["id"], turn_count=0)
+    if sub is not None:
+        record["sub_id"] = sub["id"]
+    publish(receipt, record)
     return plan, target, evidence, note_item
 
 
@@ -255,7 +259,7 @@ class Trial:
         def generate_once(request):
             if (self.failed or self.pending is None or request is not self.pending[0]
                     or c.session_requests_used != self.attempted - 1
-                    or self.clock() >= self.pending[3] + self.limits["arm_to_send_seconds"]
+                    or not self._input_active(self.pending[3])
                     or self.clock() + self.settings.llm.total_timeout_seconds
                     >= self.started + self.limits["close_start_seconds"]):
                 self.failed = self.failed or "generation_boundary"
@@ -381,7 +385,7 @@ class Trial:
 
     def _send_window(self):
         return (not self.failed and 0 < self.attempted <= self.limits["post"] and self.pending is not None
-                and self.clock() < self.pending[3] + self.limits["arm_to_send_seconds"]
+                and self._input_active(self.pending[3])
                 and self.clock() < self.started + self.limits["close_start_seconds"])
 
     def _fake(self):
@@ -419,33 +423,41 @@ class Trial:
 
     def arm(self):
         """Arm one fixed send while CLOSED; the ordinary GUI still controls enable and Send."""
-        n = len(self.rows)
+        self._arm(self.step["input"], api_access_state="closed")
+
+    def _arm_ready(self, api_access_state):
         c = self.controller
-        require(not self.failed and self.armed is None and self.pending is None
-                and n == self.attempted == len(self.results) < self.limits["post"], "step_sequence")
-        step = self.step
-        require(c.mode == "openai" and c.api_access_state == "closed" and c.idle_boundary()
+        return (c.mode == "openai" and c.api_access_state == api_access_state and c.idle_boundary()
                 and c.preferences == self.settings and c.audio_ready and not c.audio.busy
                 and self._voice_bound() and c.memory_enabled
-                and not c.memory_auto_search and not c.memory_selected_ids and self._selection(step)
-                and self.window.editor.toPlainText() == step["input"] and db_rows(self.target) == self.rows,
+                and not c.memory_auto_search and not c.memory_selected_ids and self._selection(self.step))
+
+    def _arm(self, text, *, api_access_state):
+        n = len(self.rows)
+        require(not self.failed and self.armed is None and self.pending is None
+                and n == self.attempted == len(self.results) < self.limits["post"], "step_sequence")
+        require(self._arm_ready(api_access_state) and self.window.editor.toPlainText() == text
+                and db_rows(self.target) == self.rows,
                 "arm_preflight")
         now = self.clock()
         require(self._can_arm_at(now), "session_deadline")
-        self.armed = (now, len(self.generated))
+        self.armed = (now, len(self.generated), text)
 
     def _can_arm_at(self, now):
         return (now + self.limits["arm_to_send_seconds"] + self.settings.llm.total_timeout_seconds
                 < self.started + self.limits["close_start_seconds"])
 
+    def _input_active(self, armed_at):
+        return self.clock() < armed_at + self.limits["arm_to_send_seconds"]
+
     def _admit(self, request):
         require(not self.failed and self.armed is not None and self.pending is None, "unarmed")
-        armed_at, offset = self.armed
+        armed_at, offset, text = self.armed
         self.armed = None
         n = self.attempted
         step = self.step
         c = self.controller
-        require(self.clock() < armed_at + self.limits["arm_to_send_seconds"]
+        require(self._input_active(armed_at)
                 and c.api_access_state == "enabled" and c.session_requests_used == n
                 and c.audio_ready and not c.audio.busy and self._voice_bound()
                 and c.preferences == self.settings and self._selection(step), "send_preflight")
@@ -456,7 +468,7 @@ class Trial:
                   "items": [self.note]}
         require((request.provider, request.conversation_id, request.character_id, request.character_name,
                  request.user, request.persona, request.llm_settings, request.max_output_bytes, request.history)
-                == ("openai", conv, self.profile.character_id, self.profile.display_name, step["input"],
+                == ("openai", conv, self.profile.character_id, self.profile.display_name, text,
                     persona, self.settings.llm, MAX_TEXT_BYTES, history)
                 and request.structured_reply is True and len(history) == step["pairs"]
                 and c.memory_last_counts == (1, 0, 0)
@@ -546,7 +558,7 @@ class Trial:
             report.update(technical="PASS", speech_sha256=[digest(text) for text in spoken])
             report[f"{self._audio_report_prefix}_completed_and_released"] = len(completed)
             try:
-                check_quality(reply, roles, step)
+                self._check_quality(reply, roles, step)
                 if "choose" in step:
                     speech_choice(reply, dialogue, step["choose"])
                 if step.get("recall_choice"):
@@ -578,6 +590,14 @@ class Trial:
         self.results.append(report)
         return report
 
+    def _check_quality(self, reply, roles, step):
+        check_quality(reply, roles, step)
+
+    def _remaining_budget_allows(self, prospective_cost, remaining):
+        price = self.plan["pricing"]
+        reserve = remaining * Decimal(price["planning_total_usd"]) / self.limits["post"]
+        return prospective_cost + reserve <= Decimal(price["operator_ceiling_usd"])
+
     def _usage(self, report, request, state, *, settle=True):
         c = self.controller
         records = c.usage_ledger.records
@@ -603,9 +623,7 @@ class Trial:
         report["cumulative_estimated_usd_uncached"] = str(prospective_cost)
         require(0 < usage["input_tokens"] <= self.limits["planning_input_tokens_per_post"]
                 and 0 < usage["output_tokens"] <= self.settings.llm.max_output_tokens, "token_limit")
-        remaining = self.limits["post"] - self.attempted
-        reserve = remaining * Decimal(price["planning_total_usd"]) / self.limits["post"]
-        require(prospective_cost + reserve <= Decimal(price["operator_ceiling_usd"]), "budget_stop")
+        require(self._remaining_budget_allows(prospective_cost, self.limits["post"] - self.attempted), "budget_stop")
 
     def finish(self):
         """Record physical return separately, including after a failed trial."""

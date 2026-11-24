@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, DAILY_VOICE_PROOF_SCHEMA, MANAGED_REFERENCE_GUI_PROOF_SCHEMA,
+from app.s11.gate import (MAX_PLAN, DAILY_VOICE_PROOF_SCHEMA, FREE_INPUT_VOICE_PROOF_SCHEMA,
+                         MANAGED_REFERENCE_GUI_PROOF_SCHEMA,
                          MANAGED_SEQUENCE_PROOF_SCHEMA, OUTPUT_RECOVERY_PROOF_SCHEMA, PAID_VOICE_PROOF_SCHEMA,
                          QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
                          TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
@@ -43,7 +44,8 @@ def child_session(stream, *, clock=monotonic, today=None):
     reference = proof["schema"] == REFERENCE_GUI_PROOF_SCHEMA
     managed = proof["schema"] == MANAGED_REFERENCE_GUI_PROOF_SCHEMA
     sequence = proof["schema"] == MANAGED_SEQUENCE_PROOF_SCHEMA
-    paid_voice = proof["schema"] == PAID_VOICE_PROOF_SCHEMA
+    free_input = proof["schema"] == FREE_INPUT_VOICE_PROOF_SCHEMA
+    paid_voice = free_input or proof["schema"] == PAID_VOICE_PROOF_SCHEMA
     daily_voice = proof["schema"] == DAILY_VOICE_PROOF_SCHEMA
     output_recovery = proof["schema"] == OUTPUT_RECOVERY_PROOF_SCHEMA
     lane_proof = daily_voice or output_recovery
@@ -65,9 +67,19 @@ def child_session(stream, *, clock=monotonic, today=None):
             plan_type, approval_type, session_type = DailyVoiceLanePlan, ApprovedDailyVoiceLane, DailyVoiceSession
         approval_day = jst_day
     elif paid_voice:
-        from app.s11.paid_voice_gate import (ApprovedPaidVoice, PaidVoicePlan, PaidVoiceSession,
-                                             check_paid_voice_fields, jst_day)
-        plan_type, approval_type, session_type = PaidVoicePlan, ApprovedPaidVoice, PaidVoiceSession
+        from app.s11.paid_voice_gate import jst_day
+        if free_input:
+            from app.s11.free_input_voice_gate import (ApprovedFreeInputVoice, FreeInputVoicePlan,
+                                                       FreeInputVoiceSession,
+                                                       check_free_input_voice_fields as check_paid_fields)
+            from app.s11.reference_gate import _hex
+            if raw != canonical(proof) + b"\n" or not _hex(proof["nonce"], 32):
+                refused("s11_record_refused")
+            plan_type, approval_type, session_type = FreeInputVoicePlan, ApprovedFreeInputVoice, FreeInputVoiceSession
+        else:
+            from app.s11.paid_voice_gate import (ApprovedPaidVoice, PaidVoicePlan, PaidVoiceSession,
+                                                check_paid_voice_fields as check_paid_fields)
+            plan_type, approval_type, session_type = PaidVoicePlan, ApprovedPaidVoice, PaidVoiceSession
         approval_day = jst_day
     elif sequence:
         from app.s11.managed_sequence_gate import (ApprovedManagedSequence, ManagedSequencePlan,
@@ -96,12 +108,14 @@ def child_session(stream, *, clock=monotonic, today=None):
             refused()
         plan_type, approval_type = GuiPlaybackPlan, ApprovedGuiPlayback
     plan = plan_type.from_record(proof["plan"])
-    values = dict(proof["approval"])
     try:
+        values = dict(proof["approval"])
         values["approved_on"] = date.fromisoformat(values["approved_on"])
         approval = approval_type(**values)
     except (ValueError, TypeError, KeyError):
         refused()
+    if free_input and canonical(proof["approval"]) != canonical(approval.record()):
+        refused("s11_record_refused")
     if gui and (proof["schema"] != plan.proof_schema
             or approval.real_playback_approved is not True or approval.output_device_confirmed is not True
             or approval.debug_heap_diagnostics_risk_accepted is not plan.disable_debug_heap):
@@ -118,7 +132,7 @@ def child_session(stream, *, clock=monotonic, today=None):
     if sequence:
         check_managed_sequence_fields(plan, approval)
     if paid_voice:
-        check_paid_voice_fields(plan, approval)
+        check_paid_fields(plan, approval)
     if lane_proof:
         check_lane_fields(plan, approval)
     if multi:
@@ -132,7 +146,9 @@ def child_session(stream, *, clock=monotonic, today=None):
                 approval.local_runtime_network_trust_accepted, approval.independent_review_passed))):
         refused()
     root = safe_path(plan.root, exists=True)
-    if canonical(decode(read_bounded(root / "evidence" / "authority.json"))) != canonical(proof):
+    stored_proof = read_bounded(root / "evidence" / "authority.json")
+    if (canonical(decode(stored_proof)) != canonical(proof)
+            or (free_input and stored_proof != raw)):
         refused("s11_plan_mismatch")
     start = decode(read_bounded(root / "evidence" / "start.json"))
     if canonical(start) != canonical(dict(plan=plan.fingerprint, live=True, deadline=proof["deadline"])):

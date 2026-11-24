@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QHBoxLay
 
 from app.normal.audio import AudioPipeline
 from app.normal.controller import NormalController
-from app.normal.irodori_launch import VoiceSnapshot
+from app.normal.irodori_launch import VoiceSnapshot, canonical
 from app.normal.managed_voice import ManagedVoiceConnection
 from app.normal.session_runtime import SessionRuntime
 from app.normal.tts_worker import TtsWorkerError
@@ -60,12 +60,16 @@ class PaidVoiceTrial(s31.Trial):
     """Hold the final document until the same saved turn is reviewed on the GUI owner."""
 
     _expected_speech_chunks = staticmethod(_paid_speech_chunks)
+    _session_type = PaidVoiceSession
+
+    def _pinned_plan(self, session):
+        pinned, _ = s31.load_plan(s31.PRODUCT_SEQUENCE_PLAN)
+        return pinned if session is None else dict(pinned, output_root=f"outputs/{INVOCATION}")
 
     def __init__(self, window, fixture, *, player_factory, session=None, player=None):
         plan, *_ = fixture
-        pinned, _ = s31.load_plan(s31.PRODUCT_SEQUENCE_PLAN)
         runtime = window.controller.runtime
-        s31.require(session is None or type(session) is PaidVoiceSession, "s46_scope")
+        s31.require(session is None or type(session) is self._session_type, "s46_scope")
         live = session is not None and session.live
         if live:
             gate.require_live(session)
@@ -74,9 +78,7 @@ class PaidVoiceTrial(s31.Trial):
         else:
             s31.require(runtime._backend_factory is not None and runtime._registry_factory is not None,
                         "s46_mock_fixture")
-        if session is not None:
-            pinned = dict(pinned, output_root=f"outputs/{INVOCATION}")
-        s31.require(plan == pinned, "s46_paid_plan")
+        s31.require(plan == self._pinned_plan(session), "s46_paid_plan")
         self._required_service_tier = "default" if session is not None else None
         self._audio_report_prefix = "registered" if session is not None else "fake"
         self.session, self.player = session, player
@@ -186,7 +188,7 @@ class PaidVoiceTrial(s31.Trial):
         s31.require(tuple(dialogue) == speech
                     and self.typed_speech == [digest(text) for text in speech], "s46_typed_speech")
         try:
-            s31.check_quality(reply, roles, step)
+            self._check_quality(reply, roles, step)
             if "choose" in step:
                 s31.speech_choice(reply, dialogue, step["choose"])
             if step.get("recall_choice"):
@@ -272,16 +274,18 @@ class PaidVoiceTrial(s31.Trial):
                             <= generated <= started, "s46_timing_unknown")
                 waits.append(dict(generate_request_to_return_seconds=round(generated - requested, 3),
                                   returned_to_playback_seconds=round(started - generated, 3)))
-            self.stage_timing = dict(
-                step=self.attempted, review_seconds=round(self.review_confirmed_at - self.preview["observed_at"], 3),
-                clips=waits)
+            self.stage_timing = self._timing(waits)
             s31.publish(self.evidence / f"{self.attempted}-timing.json", self.stage_timing)
         result = super().assess(semantic_ok=semantic_ok)
         if self.session is not None and result["outcome"] == "PASS":
             self._bind_paid_evidence(pending, result)
         return result
 
-    def _bind_paid_evidence(self, pending, result):
+    def _timing(self, clips):
+        return dict(step=self.attempted, review_seconds=round(self.review_confirmed_at - self.preview["observed_at"], 3),
+                    clips=clips)
+
+    def _current_paid_receipts(self, pending):
         request, context_hash, *_ = pending
         n = self.attempted
         size, body_hash = self.body_binding
@@ -294,16 +298,26 @@ class PaidVoiceTrial(s31.Trial):
                 ordinal=n, execution=self.execution, source="HKCU Environment"),
             self.evidence / f"{n}-post-dispatch.json": dict(ordinal=n, body_bytes=size, body_sha256=body_hash),
             self.evidence / f"{n}-meter.json": self.preview,
-            self.evidence / f"{n}-timing.json": self.stage_timing,
-            self.evidence / f"{n}-result.json": result,
         }
         records = self.controller.usage_ledger.records
         paths[self.controller.usage_ledger.directory / f"{request.generation}.json"] = next(
             row for row in records if row["generation"] == request.generation)
+        return paths
+
+    def _paid_receipt_hashes(self, paths):
+        hashes = {}
         for path, expected in paths.items():
             raw = gate.read_bounded(path)
-            s31.require(gate.decode(raw) == expected, "s46_paid_receipt_unknown")
-            self.paid_evidence[path] = sha256(raw).hexdigest()
+            s31.require(canonical(gate.decode(raw)) == canonical(expected), "s46_paid_receipt_unknown")
+            hashes[path] = sha256(raw).hexdigest()
+        return hashes
+
+    def _bind_paid_evidence(self, pending, result):
+        n = self.attempted
+        paths = self._current_paid_receipts(pending)
+        paths[self.evidence / f"{n}-timing.json"] = self.stage_timing
+        paths[self.evidence / f"{n}-result.json"] = result
+        self.paid_evidence.update(self._paid_receipt_hashes(paths))
 
     def verify_paid_evidence(self):
         s31.require(len(self.paid_evidence) == 7 * len(self.results), "s46_paid_receipts_unknown")
@@ -352,9 +366,18 @@ class _PaidVoiceWindow(NormalWindow):
         super().render()
         if self.operator is None:
             return
+        self._restrict_controls({self.audio_retry_button, self.retry_button})
         trial = self.operator.trial
-        actions = {self.audio_toggle_button, self.audio_retry_button, self.retry_button, self.api_button, self.api_consent,
-                   self.send_button, self.stop_button}
+        if trial.armed is None or trial.failed or self.operator.session.failure:
+            self._disable_paid_entry()
+        self.editor.setReadOnly(True)
+        self.audio_toggle_button.setEnabled(not trial.failed and not self.controller.closing
+                                           and not self.controller.audio.enabled
+                                           and self.audio_toggle_button.isEnabled())
+
+    def _restrict_controls(self, extra_buttons):
+        actions = {self.audio_toggle_button, self.api_button, self.api_consent, self.send_button, self.stop_button}
+        actions.update(extra_buttons)
         actions.update(self.trial_buttons.values())
         if self.controller.closing:
             for action in self.trial_buttons:
@@ -364,15 +387,11 @@ class _PaidVoiceWindow(NormalWindow):
                 widget.setEnabled(False)
         for widget in self.findChildren(QComboBox):
             widget.setEnabled(False)
-        if trial.armed is None or trial.failed or self.operator.session.failure:
-            self.api_consent.setEnabled(False)
-            self.send_button.setEnabled(False)
-            if not self.controller.api_enabled:
-                self.api_button.setEnabled(False)
-        self.editor.setReadOnly(True)
-        self.audio_toggle_button.setEnabled(not trial.failed and not self.controller.closing
-                                           and not self.controller.audio.enabled
-                                           and self.audio_toggle_button.isEnabled())
+    def _disable_paid_entry(self):
+        self.api_consent.setEnabled(False)
+        self.send_button.setEnabled(False)
+        if not self.controller.api_enabled:
+            self.api_button.setEnabled(False)
 
     def _confirm_exit_drafts(self):
         return True  # The only draft in this window is the fixed fixture.
@@ -405,6 +424,11 @@ class _PaidVoiceController(NormalController):
 
 
 class _PaidVoiceOperator:
+    controller_type = _PaidVoiceController
+    result_schema = "puella-s46-result-v1"
+    stage_roles = ("MAIN", "SUB", "MAIN")
+    all_stages_done = "3件の保存と再生を確認しました。「試用を終了」を押してください。"
+
     def __init__(self, session, runtime, player_factory, device_reader):
         self.session, self.plan = session, session.plan
         self.runtime = runtime
@@ -604,6 +628,12 @@ class _PaidVoiceOperator:
                 self.window.trial_notice.setText(
                     f"入力準備から{seconds}秒以内に、送信範囲と費用を確認して同意し、接続を有効にした後で送信してください。")
             self.window.render()
+        self._observe_reply()
+        self._update_prepare_action()
+        self._update_review_actions()
+
+    def _observe_reply(self):
+        trial, c = self.trial, self.controller
         if trial.pending is not None and c.idle_boundary() and not c._jobs:
             if c.api_enabled:
                 c.disable_api()
@@ -612,7 +642,7 @@ class _PaidVoiceOperator:
                 trial.meter_pending()
                 s31.require(trial.provider_model_matches is True and trial.provider_tier_matches is True,
                             "s46_provider_mismatch")
-                self.window.trial_notice.setText(trial.steps[trial.attempted - 1]["semantic_review"])
+                self.window.trial_notice.setText(self._review_notice())
             if trial.held is None and trial.released_turn < trial.attempted:
                 self._abort("s46_document_rejected")
                 return
@@ -620,8 +650,12 @@ class _PaidVoiceOperator:
                 result = trial.assess(semantic_ok=True)
                 s31.require(result["outcome"] == "PASS", "s46_stage_failed")
                 if trial.attempted == len(trial.steps):
-                    self.window.trial_notice.setText("3件の保存と再生を確認しました。「試用を終了」を押してください。")
-        self._update_prepare_action()
+                    self.window.trial_notice.setText(self.all_stages_done)
+
+    def _review_notice(self):
+        return self.trial.steps[self.trial.attempted - 1]["semantic_review"]
+
+    def _update_review_actions(self):
         self.accept.setEnabled(self._review_ready())
         self.reject.setEnabled(self.accept.isEnabled())
         self.unknown.setEnabled(self.accept.isEnabled())
@@ -687,7 +721,7 @@ class _PaidVoiceOperator:
                             "s46_final_counts_unknown")
                 _closed_record(lambda name: _record(self.evidence / (name + ".json")),
                                self.plan, self.session.live, self.session.deadline)
-                _check_generated_absent(Path(self.plan.root), Path(self.plan.registered_pin.path))
+                self._verify_final_audio_files()
             verdict = trial_verdict
         except Exception:
             self.session.fail("s46_final_evidence_unknown")
@@ -709,9 +743,9 @@ class _PaidVoiceOperator:
         stage_reports.extend(dict(step=index, role=trial.steps[index - 1]["role"] if trial else role,
                                   technical="NOT_RUN", conversation_quality="NOT_RUN", format="NOT_RUN",
                                   outcome="NOT_RUN")
-                             for index, role in enumerate(("MAIN", "SUB", "MAIN"), 1) if index > attempts)
+                             for index, role in enumerate(self.stage_roles, 1) if index > attempts)
         stages = [report["outcome"] for report in stage_reports]
-        record = dict(schema="puella-s46-result-v1", plan=self.plan.fingerprint, live=self.session.live,
+        record = dict(schema=self.result_schema, plan=self.plan.fingerprint, live=self.session.live,
                       stages=stages, stage_reports=stage_reports,
                       counts=dict(self.session.counts), verified_clips=verified_clips,
                       attempt_count=attempts, credential_read_count=0 if trial is None else trial.key_reads,
@@ -735,6 +769,14 @@ class _PaidVoiceOperator:
         gate.write_once(path, record)
         return record
 
+    def _verify_final_audio_files(self):
+        _check_generated_absent(Path(self.plan.root), Path(self.plan.registered_pin.path))
+
+    def _seed(self, root):
+        plan, plan_hash = s31.load_plan(s31.PRODUCT_SEQUENCE_PLAN)
+        s31.require(plan_hash == PAID_PLAN_SHA256, "s46_paid_plan")
+        return s31._seed_fixture(dict(plan, output_root=f"outputs/{INVOCATION}"), plan_hash, root, "chat")
+
     def run(self, app):
         if self.session.live:
             gate.require_live(self.session)
@@ -742,9 +784,7 @@ class _PaidVoiceOperator:
             self.session.check()
         root = Path(self.plan.root)
         self.evidence = root / "evidence"
-        plan, plan_hash = s31.load_plan(s31.PRODUCT_SEQUENCE_PLAN)
-        s31.require(plan_hash == PAID_PLAN_SHA256, "s46_paid_plan")
-        self.fixture = s31._seed_fixture(dict(plan, output_root=f"outputs/{INVOCATION}"), plan_hash, root, "chat")
+        self.fixture = self._seed(root)
         self.session.create_layout()
         self.binding = _DeviceBinding(self.session, self.device_reader)
         self.sink = _PaidVoicePlayer(self.session, self.player_factory(self.binding), self.binding)
@@ -753,7 +793,7 @@ class _PaidVoiceOperator:
         def audio_factory(root, **options):
             return AudioPipeline(root, player_factory=lambda **_: self.sink, max_clips=1, **options)
 
-        self.controller = _PaidVoiceController(self.fixture[1], mode="openai", runtime=self.runtime,
+        self.controller = self.controller_type(self.fixture[1], mode="openai", runtime=self.runtime,
                                                managed_voice=connection, audio_factory=audio_factory, parent=app)
         c = self.controller
         c.closed.connect(self.loop.quit)
@@ -782,12 +822,12 @@ class _PaidVoiceOperator:
         return self._final()
 
 
-def _run_session(session, runtime, player_factory, device_reader):
-    app = QApplication.instance() or QApplication([])
+def _run_session(operator, app=None):
+    app = app or QApplication.instance() or QApplication([])
     previous = app.quitOnLastWindowClosed()
     app.setQuitOnLastWindowClosed(False)
     try:
-        return _PaidVoiceOperator(session, runtime, player_factory, device_reader).run(app)
+        return operator.run(app)
     finally:
         app.setQuitOnLastWindowClosed(previous)
 
@@ -795,5 +835,5 @@ def _run_session(session, runtime, player_factory, device_reader):
 def run_approved_paid_voice_trial(plan, approval):
     """Trusted operator entry. No plan file, command option or setting grants live access."""
     with approved_paid_voice(plan, approval) as session:
-        return _run_session(session, SessionRuntime(), lambda binding: _physical_player(session, binding),
-                            _qt_device_snapshot)
+        return _run_session(_PaidVoiceOperator(session, SessionRuntime(),
+                            lambda binding: _physical_player(session, binding), _qt_device_snapshot))

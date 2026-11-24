@@ -141,12 +141,15 @@ def check_reference_fields(plan, approval):
     _check_reference_approval(plan, approval, invocation_root())
 
 
-def _check_reference_approval(plan, approval, root, *, approval_type=ApprovedReferenceGui):
+def _check_reference_approval(plan, approval, root, *, approval_type=ApprovedReferenceGui,
+                              require_windows_volume=True):
     if (type(approval) is not approval_type
             or not plan.disable_debug_heap or os.name != "nt"
             or Path(plan.root) != root
-            or not _hex(approval.execution_sha, 40) or any(value is not True for value in
-                (approval.reference_permission_reviewed, approval.retention_confirmed, approval.windows_volume_confirmed))):
+            or not _hex(approval.execution_sha, 40)
+            or approval.reference_permission_reviewed is not True
+            or approval.retention_confirmed is not True
+            or (require_windows_volume and approval.windows_volume_confirmed is not True)):
         gate.refused("s38_reference_not_authorized")
 
 
@@ -171,9 +174,13 @@ def _approved_reference_run(plan, approval, session_type):
                 check_managed_sequence_fields(plan, approval)
             else:
                 from .paid_voice_gate import PaidVoiceSession, check_paid_voice_fields, jst_day
-                if session_type is not PaidVoiceSession:
-                    gate.refused("s38_reference_not_authorized")
-                check_paid_voice_fields(plan, approval)
+                if session_type is PaidVoiceSession:
+                    check_paid_voice_fields(plan, approval)
+                else:
+                    from .free_input_voice_gate import FreeInputVoiceSession, check_free_input_voice_fields
+                    if session_type is not FreeInputVoiceSession:
+                        gate.refused("s38_reference_not_authorized")
+                    check_free_input_voice_fields(plan, approval)
                 approval_day = jst_day
     from app.services.emergency_files import WindowsPrivacy
     from .quality_players import _WindowsWavLease

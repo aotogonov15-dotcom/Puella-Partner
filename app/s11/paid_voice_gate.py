@@ -1,4 +1,4 @@
-"""Bind each S46 Native request to one saved and reviewed paid-chat turn."""
+"""Bind paid Native requests to saved and reviewed chat turns."""
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -43,20 +43,30 @@ def jst_day():
 
 @dataclass(frozen=True, repr=False)
 class PaidVoicePlan(ManagedReferenceGuiPlan):
+    schema = SCHEMA
     proof_schema = gate.PAID_VOICE_PROOF_SCHEMA
     reference_scope = "local_registered_paid_chat_three_turn_generate_and_play_once"
+    scope_path = PAID_PLAN_PATH
+    scope_sha256 = PAID_PLAN_SHA256
+    required_repository_pins = REQUIRED_REPOSITORY_PINS
+    turn_roles = TURN_ROLES
+    conversations = CONVERSATIONS
 
     @property
     def character_id(self):
         return CHARACTER
 
+    def _output_record(self, value):
+        return dict(value, windows_volume_percent=10)
+
     def record(self):
         record = super().record()
-        record.update(schema=SCHEMA, character_id=self.character_id, reference_scope=self.reference_scope,
-                      paid_chat_plan=dict(path=PAID_PLAN_PATH, sha256=PAID_PLAN_SHA256))
-        record["output"]["windows_volume_percent"] = 10
-        record["limits"].update(main=1, sub=1, send=len(TURN_ROLES), post=len(TURN_ROLES),
-                                credential_reads=len(TURN_ROLES), external_api=len(TURN_ROLES),
+        record.update(schema=self.schema, character_id=self.character_id, reference_scope=self.reference_scope,
+                      paid_chat_plan=dict(path=self.scope_path, sha256=self.scope_sha256),
+                      output=self._output_record(record["output"]))
+        turns = len(self.turn_roles)
+        record["limits"].update(main=1, sub=len(self.conversations) - 1, send=turns, post=turns,
+                                credential_reads=turns, external_api=turns,
                                 generate=MAX_CLIPS, playback=MAX_CLIPS, real_playback=MAX_CLIPS,
                                 clips_per_turn=MAX_CLIPS_PER_TURN, clip_utf8_bytes=MAX_CLIP_BYTES,
                                 overall_seconds=OVERALL_SECONDS, close_start_seconds=CLOSE_START_SECONDS)
@@ -65,9 +75,10 @@ class PaidVoicePlan(ManagedReferenceGuiPlan):
     def verify_pins(self):
         repo = Path(__file__).absolute().parents[2]
         required = {str(repo / "app" / name) for name in REQUIRED_PINS}
-        required.update(str(repo / name) for name in REQUIRED_REPOSITORY_PINS)
+        required.update(str(repo / name) for name in self.required_repository_pins)
         pins = {pin.path: pin for pin in self.pins}
-        if not required <= pins.keys() or pins[str(repo / PAID_PLAN_PATH)].sha256 != PAID_PLAN_SHA256:
+        if (not required <= pins.keys() or str(repo / self.scope_path) not in pins
+                or pins[str(repo / self.scope_path)].sha256 != self.scope_sha256):
             gate.refused("s11_inventory_incomplete")
         super().verify_pins()
 
@@ -163,11 +174,11 @@ class PaidVoiceSession(ManagedReferenceSession):
         self._prepared = handle, revision
 
     def _saved(self, index):
-        role = TURN_ROLES[index - 1]
+        role = self.plan.turn_roles[index - 1]
         saved = self._read(f"saved-{index}")
         if (set(saved) != {"plan", "nonce", *IDENTITY_FIELDS, "role", "observed_at"}
                 or saved["nonce"] != self.nonce or type(saved["index"]) is not int or saved["index"] != index
-                or saved["role"] != role or saved["conversation_id"] != CONVERSATIONS[role]
+                or saved["role"] != role or saved["conversation_id"] != self.plan.conversations[role]
                 or not _hex(saved["turn_id"], 32) or not _hex(saved["generation"], 32)
                 or not _hex(saved["reply_sha256"], 64) or not self._trial_time(saved["observed_at"])
                 or canonical(saved) != canonical(self._saved_turns.get(index, saved))):
@@ -181,7 +192,7 @@ class PaidVoiceSession(ManagedReferenceSession):
             try:
                 self.check_admission()
                 if (self._side != "parent" or not self.counts["prepare_voice"] or self.counts["shutdown"]
-                        or type(index) is not int or not 1 <= index <= len(TURN_ROLES)
+                        or type(index) is not int or not 1 <= index <= len(self.plan.turn_roles)
                         or index != len(self._grants) + 1
                         or type(chunks) not in (tuple, list) or not 0 < len(chunks) <= MAX_CLIPS_PER_TURN
                         or len(self._clips) + len(chunks) > MAX_CLIPS
@@ -214,7 +225,7 @@ class PaidVoiceSession(ManagedReferenceSession):
             gate.refused("s46_grant_mismatch")
 
     def _grant(self, index):
-        if not 1 <= index <= len(TURN_ROLES):
+        if not 1 <= index <= len(self.plan.turn_roles):
             gate.refused("s46_grant_mismatch")
         record = self._read(f"voice-grant-{index}")
         saved = self._saved(index)
