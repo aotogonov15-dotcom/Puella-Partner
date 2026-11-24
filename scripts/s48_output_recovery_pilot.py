@@ -22,6 +22,7 @@ from app.llm.structured_reply import project_reply
 from app.normal.irodori_launch import canonical
 from app.s11 import gate
 from app.s11.daily_voice_gate import DailyVoiceLanePlan
+from app.s11.output_recovery_gate import INVOCATION, SCOPE_PATH, SCOPE_SHA256
 from app.s11.reference_gate import check_retention
 from app.s11.session_gate import HOST, _read_inventory, _verify_inventory
 from app.services.emergency_files import WindowsPrivacy
@@ -32,11 +33,10 @@ from scripts.s47_daily_voice_trial import ANCHOR, JST, _audio_enumeration_app, _
 
 BASE = "1459599884cd907a57a2bce8cd008f8415cd8f08"
 BRANCH = "codex/s48-normal-voice-output-recovery"
-SCOPE_SHA256 = "7cdd9680378088a84ab853081003ed286ddfe6a110750f53a3da30179576072f"
-EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s48-output-recovery-execution/Puella-Partner"
-PREPARATION = ANCHOR / "outputs/s48-output-recovery-pilot-preparation"
-SCOPE = PREPARATION / "fixed-plan.json"
-RUN_ROOT = ANCHOR / "outputs/s48-output-recovery-pilot-20261124-once"
+EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s48-output-recovery-r2-execution/Puella-Partner"
+SCOPE = ANCHOR / SCOPE_PATH
+PREPARATION = SCOPE.parent
+RUN_ROOT = ANCHOR / "outputs" / INVOCATION
 PRIVATE = RUN_ROOT.with_name(RUN_ROOT.name + "-inputs")
 EVIDENCE = RUN_ROOT / "evidence"
 SCHEMA = "puella-s48-execution-v1"
