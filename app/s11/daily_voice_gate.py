@@ -241,6 +241,11 @@ def _read_gui_handoff(plan, approval, deadline, *, schema, conditions, pid=None)
 def _gui_handoff(plan, approval, deadline, *, pid=None):
     binding, proof = _read_gui_handoff(plan, approval, deadline, schema=_GUI_SCHEMA,
                                      conditions=_GUI_CONDITIONS, pid=pid)
+    _require_previous_gui_return(plan, proof, _GUI_SCHEMA)
+    return binding, proof["lane_fingerprints"]
+
+
+def _require_previous_gui_return(plan, proof, schema):
     if plan.launch_number == 2:
         evidence = plan.group_root / "evidence"
         previous, _ = _canonical_receipt(evidence / "gui-authority-1.json")
@@ -255,11 +260,10 @@ def _gui_handoff(plan, approval, deadline, *, pid=None):
                 or closure.get("slot") != previous["slot"]
                 or closure.get("bundle_sha256") != proof["bundle_sha256"]
                 or closure.get("scope_sha256") != proof["scope_sha256"]
-                or closure.get("schema") != _GUI_SCHEMA or closure.get("launch") != 1
+                or closure.get("schema") != schema or closure.get("launch") != 1
                 or any(closure.get(key) is not True for key in
                        ("storage_closed", "audio_closed", "player_closed", "native_closed", "generated_wavs_absent"))):
             gate.refused("s47_first_launch_not_returned")
-    return binding, proof["lane_fingerprints"]
 
 
 class DailyVoiceSession(ManagedReferenceSession):
@@ -543,11 +547,14 @@ class DailyVoiceNativeAuthority:
         if self._approvals[0].approved_on != jst_day():
             self.fail("s47_approval_day_changed")
             gate.refused("s47_approval_day_changed")
-        self.ledger.check()
+        self._check_ledger(cleanup=cleanup)
         if self.failure is not None:
             gate.refused("s47_native_stopped")
         if not cleanup and self._clock() >= self.deadline - CLOSE_RESERVE_SECONDS:
             gate.refused("s47_close_start_deadline")
+
+    def _check_ledger(self, *, cleanup):
+        self.ledger.check()
 
     def fail(self, code):
         # Device and GUI faults can arrive while the audio owner hashes its

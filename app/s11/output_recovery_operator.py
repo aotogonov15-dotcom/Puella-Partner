@@ -98,6 +98,8 @@ class _FixtureBackend(SyntheticBackend):
 class _Player:
     """Observe the default adapter and gate the exact playback at its entry."""
 
+    disconnect_clip = 1
+
     def __init__(self, pilot, phase, inner):
         self.pilot, self.phase, self.inner = pilot, phase, inner
         self.playback_id = self.path = self.metadata = self.last_progress = None
@@ -131,6 +133,17 @@ class _Player:
         return (self.inner._device_id.hex() == self.pilot.device_id
                 and (output is None or bytes(output.device().id()).hex() == self.pilot.device_id))
 
+    def _play_state(self):
+        return "first_turn" if self.phase.index == self.disconnect_clip else "third_turn"
+
+    def _terminal_outcome(self, outcome):
+        if self.phase.index == self.disconnect_clip:
+            return "failed" if outcome == "failed" else "cancelled"
+        return "completed"
+
+    def _samples_progress(self):
+        return self.phase.index == self.disconnect_clip
+
     def play(self, path, *, playback_id, start_authorized):
         pilot, phase = self.pilot, self.phase
 
@@ -139,7 +152,7 @@ class _Player:
                 if not start_authorized():
                     return False
                 pilot.check_action()
-                _require(pilot.state == ("first_turn" if phase.index == 1 else "third_turn")
+                _require(pilot.state == self._play_state()
                          and pilot.grant is not None and pilot.grant[0] is phase
                          and self._exact_player_route(), "s48_play_route_unconfirmed")
                 if self.requires_lease and self.playback_id is not None:
@@ -213,7 +226,7 @@ class _Player:
         return True
 
     def sample(self):
-        if self.phase.index != 1 or self.events != [("started", "")]:
+        if not self._samples_progress() or self.events != [("started", "")]:
             return
         progress = self.inner.unplayed_pcm(self.playback_id)
         if progress is not None and 0 < progress[0] < progress[1]:
@@ -237,15 +250,13 @@ class _Player:
             if playback_id != self.playback_id or self.metadata is None:
                 pilot.fail("s48_playback_identity_unconfirmed")
                 break
-            if self.phase.index == 1 and kind == "terminal" and pilot.disconnect is None:
+            if self.phase.index == self.disconnect_clip and kind == "terminal" and pilot.disconnect is None:
                 try:
                     pilot.first_terminal(self, outcome)
                 except TtsWorkerError as error:
                     pilot.fail(error.code)
                     break
-            wanted_terminal = self.metadata.get("terminal", "cancelled" if self.phase.index == 1 else "completed")
-            if self.phase.index == 1 and kind == "terminal" and outcome == "failed":
-                wanted_terminal = "failed"
+            wanted_terminal = self.metadata.get("terminal", self._terminal_outcome(outcome))
             self.events.append((kind, outcome))
             expected = [("started", ""), ("terminal", wanted_terminal), ("released", "")]
             if self.events != expected[:len(self.events)]:

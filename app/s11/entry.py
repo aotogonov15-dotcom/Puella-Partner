@@ -19,7 +19,8 @@ from app.normal.irodori_launch import canonical
 from app.s11.gate import (MAX_PLAN, DAILY_VOICE_PROOF_SCHEMA, FREE_INPUT_VOICE_PROOF_SCHEMA,
                          MANAGED_REFERENCE_GUI_PROOF_SCHEMA,
                          MANAGED_SEQUENCE_PROOF_SCHEMA, OUTPUT_RECOVERY_PROOF_SCHEMA, PAID_VOICE_PROOF_SCHEMA,
-                         QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+                         QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA,
+                         S50_DAILY_VOICE_PROOF_SCHEMA, TrialPlan,
                          TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                          read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -48,14 +49,23 @@ def child_session(stream, *, clock=monotonic, today=None):
     paid_voice = free_input or proof["schema"] == PAID_VOICE_PROOF_SCHEMA
     daily_voice = proof["schema"] == DAILY_VOICE_PROOF_SCHEMA
     output_recovery = proof["schema"] == OUTPUT_RECOVERY_PROOF_SCHEMA
-    lane_proof = daily_voice or output_recovery
+    s50_voice = proof["schema"] == S50_DAILY_VOICE_PROOF_SCHEMA
+    lane_proof = daily_voice or output_recovery or s50_voice
     approval_day = date.today
     gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
     if lane_proof:
         if raw != canonical(proof) + b"\n":
             refused("s11_record_refused")
         from app.s11.paid_voice_gate import jst_day
-        if output_recovery:
+        if s50_voice:
+            from app.s11.reference_gate import _hex
+            from app.s11.s50_daily_voice_gate import (ApprovedS50DailyVoiceLane, S50DailyVoiceLanePlan,
+                                                      S50DailyVoiceSession,
+                                                      check_s50_daily_voice_fields as check_lane_fields)
+            if not _hex(proof["nonce"], 32):
+                refused("s11_record_refused")
+            plan_type, approval_type, session_type = S50DailyVoiceLanePlan, ApprovedS50DailyVoiceLane, S50DailyVoiceSession
+        elif output_recovery:
             from app.s11.output_recovery_gate import (ApprovedOutputRecoveryLane, OutputRecoveryLanePlan,
                                                       OutputRecoverySession,
                                                       check_output_recovery_fields as check_lane_fields)
@@ -114,7 +124,7 @@ def child_session(stream, *, clock=monotonic, today=None):
         approval = approval_type(**values)
     except (ValueError, TypeError, KeyError):
         refused()
-    if free_input and canonical(proof["approval"]) != canonical(approval.record()):
+    if (free_input or s50_voice) and canonical(proof["approval"]) != canonical(approval.record()):
         refused("s11_record_refused")
     if gui and (proof["schema"] != plan.proof_schema
             or approval.real_playback_approved is not True or approval.output_device_confirmed is not True
@@ -148,7 +158,7 @@ def child_session(stream, *, clock=monotonic, today=None):
     root = safe_path(plan.root, exists=True)
     stored_proof = read_bounded(root / "evidence" / "authority.json")
     if (canonical(decode(stored_proof)) != canonical(proof)
-            or (free_input and stored_proof != raw)):
+            or ((free_input or s50_voice) and stored_proof != raw)):
         refused("s11_plan_mismatch")
     start = decode(read_bounded(root / "evidence" / "start.json"))
     if canonical(start) != canonical(dict(plan=plan.fingerprint, live=True, deadline=proof["deadline"])):
