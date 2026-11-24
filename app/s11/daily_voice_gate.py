@@ -41,13 +41,16 @@ def _digest(value):
 
 @dataclass(frozen=True, repr=False)
 class DailyVoiceDescriptor(gate.TrialPlan):
+    _lanes = LANES
+    _descriptor_schema = DESCRIPTOR_SCHEMA
+
     def _valid_layout(self, root):
-        return (root.name in LANES and root.parent.name == "workers"
+        return (root.name in self._lanes and root.parent.name == "workers"
                 and Path(self.launch.output_root) == root.parent.parent / "chat" / "audio"
                 and Path(self.launch.work_root) == root / "runtime")
 
     def record(self):
-        return dict(super().record(), schema=DESCRIPTOR_SCHEMA)
+        return dict(super().record(), schema=self._descriptor_schema)
 
 
 @dataclass(frozen=True, repr=False)
@@ -59,15 +62,17 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
     clip_hashes: tuple[str, ...] = field(kw_only=True)
 
     _tts_type = DailyVoiceDescriptor
+    _lanes = LANES
+    _schema = SCHEMA
     proof_schema = gate.DAILY_VOICE_PROOF_SCHEMA
     reference_scope = "pilot_private_copy_and_registered_WAVs"
 
     def __post_init__(self):
-        if (type(self.tts) is not DailyVoiceDescriptor
-                or type(self.lane) is not str or self.lane not in LANES
+        if (type(self.tts) is not self._tts_type
+                or type(self.lane) is not str or self.lane not in self._lanes
                 or Path(self.root).name != self.lane
                 or type(self.scope_file) is not gate.FilePin
-                or self.scope_file.sha256 != self.scope_sha256 or self.scope_sha256 != SCOPE_SHA256
+                or self.scope_file.sha256 != self.scope_sha256 or self.scope_sha256 != self._scope_digest()
                 or type(self.clip_hashes) is not tuple or len(self.clip_hashes) != len(self.clips)
                 or any(not _hex(digest, 64) for digest in self.clip_hashes)
                 or self.disable_debug_heap is not True):
@@ -75,17 +80,21 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
         opaque_id(self.character)
         super().__post_init__()
 
+    @staticmethod
+    def _scope_digest():
+        return SCOPE_SHA256
+
     @property
     def group_root(self):
         return Path(self.root).parent.parent
 
     @property
     def launch_number(self):
-        return LANES[self.lane][0]
+        return self._lanes[self.lane][0]
 
     @property
     def clips(self):
-        return LANES[self.lane][2]
+        return self._lanes[self.lane][2]
 
     @property
     def character_id(self):
@@ -102,7 +111,7 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
 
     def record(self):
         value = super().record()
-        value.update(schema=SCHEMA, lane=self.lane, character_id=self.character_id,
+        value.update(schema=self._schema, lane=self.lane, character_id=self.character_id,
                      scope=self.scope_file.record(), scope_sha256=self.scope_sha256,
                      launch_number=self.launch_number, clips=list(self.clips),
                      clip_sha256=list(self.clip_hashes), reference_scope=self.reference_scope)
@@ -113,7 +122,7 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
     @classmethod
     def from_record(cls, value):
         try:
-            plan = cls(DailyVoiceDescriptor.from_record(value["tts_only_descriptor"]),
+            plan = cls(cls._tts_type.from_record(value["tts_only_descriptor"]),
                        value["output"]["device_id_hex"], value["output"]["gain"],
                        disable_debug_heap="child_debug_heap" in value,
                        reference_file=gate.FilePin(**value["reference"]), rights_record=gate.FilePin(**value["rights"]),
@@ -126,11 +135,14 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
         except (KeyError, TypeError, ValueError):
             gate.refused("s47_lane_plan_refused")
 
-    def verify_scope(self):
+    def _read_scope(self, error):
         raw = gate.read_bounded(self.scope_file.path)
         if len(raw) != self.scope_file.bytes or sha256(raw).hexdigest() != self.scope_sha256:
-            gate.refused("s47_scope_mismatch")
-        scope = gate.decode(raw)
+            gate.refused(error)
+        return gate.decode(raw)
+
+    def verify_scope(self):
+        scope = self._read_scope("s47_scope_mismatch")
         root = gate.safe_path(scope["run_root"])
         if (root != self.group_root or root.name != INVOCATION or root.parent.name != "outputs"
                 or Path(self.scope_file.path) != root.parent.parent / SCOPE_PATH):
@@ -154,11 +166,12 @@ class DailyVoiceLanePlan(ManagedReferenceGuiPlan):
             gate.refused("s47_scope_mismatch")
         return scope
 
-    def verify_pins(self):
+    def _required_pins(self):
         root = _repository()
-        required = {str(root / "app" / name) for name in REQUIRED_PINS}
-        required.add(str(root / "scripts" / "s47_daily_voice_trial.py"))
-        if not required <= {pin.path for pin in self.pins}:
+        return {str(root / "app" / name) for name in REQUIRED_PINS} | {str(root / "scripts/s47_daily_voice_trial.py")}
+
+    def verify_pins(self):
+        if not self._required_pins() <= {pin.path for pin in self.pins}:
             gate.refused("s11_inventory_incomplete")
         self.verify_scope()
         super().verify_pins()
@@ -197,16 +210,16 @@ def _canonical_receipt(path):
     return receipt, raw
 
 
-def _gui_handoff(plan, approval, deadline, *, pid=None):
+def _read_gui_handoff(plan, approval, deadline, *, schema, conditions, pid=None):
     launch = plan.launch_number
     evidence = plan.group_root / "evidence"
     proof, _ = _canonical_receipt(evidence / f"gui-authority-{launch}.json")
     started, _ = _canonical_receipt(evidence / f"gui-started-{launch}.json")
-    lanes = tuple(lane for lane, (number, _, _) in LANES.items() if number == launch)
+    lanes = tuple(lane for lane, (number, _, _) in plan._lanes.items() if number == launch)
     fingerprints = proof.get("lane_fingerprints")
     if (set(proof) != {"schema", "execution_sha", "scope_sha256", "bundle_sha256", "launch", "deadline",
                        "slot", "approved_on", "lane_fingerprints", "conditions"}
-            or proof["schema"] != _GUI_SCHEMA or proof["execution_sha"] != approval["execution_sha"]
+            or proof["schema"] != schema or proof["execution_sha"] != approval["execution_sha"]
             or proof["approved_on"] != approval["approved_on"] or proof["scope_sha256"] != plan.scope_sha256
             or type(proof["launch"]) is not int or proof["launch"] != launch
             or type(proof["deadline"]) not in (int, float) or proof["deadline"] != deadline
@@ -214,13 +227,22 @@ def _gui_handoff(plan, approval, deadline, *, pid=None):
             or type(fingerprints) is not list or len(fingerprints) != len(lanes)
             or any(not _hex(value, 64) for value in fingerprints) or len(set(fingerprints)) != len(fingerprints)
             or fingerprints[lanes.index(plan.lane)] != plan.fingerprint
-            or canonical(proof["conditions"]) != canonical(dict.fromkeys(_GUI_CONDITIONS, True))
+            or canonical(proof["conditions"]) != canonical(dict.fromkeys(conditions, True))
             or set(started) != {"slot", "deadline", "pid"}
             or started["slot"] != proof["slot"] or started["deadline"] != deadline
             or type(started["pid"]) is not int or started["pid"] <= 0
             or (pid is not None and started["pid"] != pid)):
         gate.refused("s47_native_gui_authority_mismatch")
-    if launch == 2:
+    binding = dict(gui_slot=proof["slot"], bundle_sha256=proof["bundle_sha256"],
+                   gui_authority_sha256=_digest(proof), gui_started_sha256=_digest(started))
+    return binding, proof
+
+
+def _gui_handoff(plan, approval, deadline, *, pid=None):
+    binding, proof = _read_gui_handoff(plan, approval, deadline, schema=_GUI_SCHEMA,
+                                     conditions=_GUI_CONDITIONS, pid=pid)
+    if plan.launch_number == 2:
+        evidence = plan.group_root / "evidence"
         previous, _ = _canonical_receipt(evidence / "gui-authority-1.json")
         returned, _ = _canonical_receipt(evidence / "gui-returned-1.json")
         closure, closure_raw = _canonical_receipt(evidence / "gui-closed-1.json")
@@ -237,13 +259,14 @@ def _gui_handoff(plan, approval, deadline, *, pid=None):
                 or any(closure.get(key) is not True for key in
                        ("storage_closed", "audio_closed", "player_closed", "native_closed", "generated_wavs_absent"))):
             gate.refused("s47_first_launch_not_returned")
-    binding = dict(gui_slot=proof["slot"], bundle_sha256=proof["bundle_sha256"],
-                   gui_authority_sha256=_digest(proof), gui_started_sha256=_digest(started))
-    return binding, fingerprints
+    return binding, proof["lane_fingerprints"]
 
 
 class DailyVoiceSession(ManagedReferenceSession):
     plan_type = DailyVoiceLanePlan
+    _binding_schema = _SESSION_SCHEMA
+    _return_schema = _RETURN_SCHEMA
+    _gui_handoff = staticmethod(_gui_handoff)
 
     def __init__(self, plan, *, live=False, clock=gate.monotonic, authority=None):
         super().__init__(plan, live=live, clock=clock)
@@ -274,12 +297,12 @@ class DailyVoiceSession(ManagedReferenceSession):
         return record
 
     def _binding(self, deadline, gui_binding):
-        return dict(schema=_SESSION_SCHEMA, plan=self.plan.fingerprint, nonce=self.proof["nonce"],
+        return dict(schema=self._binding_schema, plan=self.plan.fingerprint, nonce=self.proof["nonce"],
                     scope_sha256=self.plan.scope_sha256, lane=self.plan.lane, launch=self.plan.launch_number,
                     group_deadline=deadline, deadline=self.deadline, **gui_binding)
 
     def attach_parent(self, approval, deadline):
-        gui_binding, _ = _gui_handoff(self.plan, approval.record(), deadline, pid=os.getpid())
+        gui_binding, _ = self._gui_handoff(self.plan, approval.record(), deadline, pid=os.getpid())
         self.group_deadline = deadline
         self.deadline = min(self.deadline, deadline)
         self.initialize(approval)
@@ -291,13 +314,19 @@ class DailyVoiceSession(ManagedReferenceSession):
         deadline = binding.get("group_deadline")
         if type(deadline) not in (int, float) or not isfinite(deadline) or self.deadline > deadline:
             gate.refused("s47_native_evidence_mismatch")
-        gui_binding, _ = _gui_handoff(self.plan, proof["approval"], deadline)
+        gui_binding, _ = self._gui_handoff(self.plan, proof["approval"], deadline)
         if canonical(binding) != canonical(self._binding(deadline, gui_binding)):
             gate.refused("s47_native_evidence_mismatch")
-        self._observer = DailyVoiceLedger(self.plan.group_root, self.plan.scope_sha256, clock=self.clock)
         self.group_deadline = deadline
-        self._observer.observe(self.plan.launch_number, deadline=deadline, next_clip=self.plan.clips[0])
+        self._attach_observer()
         self.check_admission()
+
+    def _attach_observer(self):
+        self._observer = DailyVoiceLedger(self.plan.group_root, self.plan.scope_sha256, clock=self.clock)
+        self._observer.observe(self.plan.launch_number, deadline=self.group_deadline, next_clip=self.plan.clips[0])
+
+    def _check_observer(self):
+        self._observer.observe(self.plan.launch_number, deadline=self.group_deadline)
 
     def check_admission(self, *, cleanup=False):
         if cleanup:
@@ -306,7 +335,7 @@ class DailyVoiceSession(ManagedReferenceSession):
         if self.authority is not None:
             self.authority.check()
         elif self._observer is not None:
-            self._observer.observe(self.plan.launch_number, deadline=self.group_deadline)
+            self._check_observer()
         if (self.live and (self.proof is None or self.group_deadline is None
                 or self.proof["approval"]["approved_on"] != jst_day().isoformat())):
             gate.refused("s47_approval_day_changed")
@@ -477,7 +506,7 @@ class DailyVoiceSession(ManagedReferenceSession):
             gate.refused("s47_native_evidence_mismatch")
         verify_finalization(self)
         _, returned = _native(self._read, self.plan, self.live, self.deadline - 600, self.deadline)
-        return dict(schema=_RETURN_SCHEMA, plan=self.plan.fingerprint, scope_sha256=self.plan.scope_sha256,
+        return dict(schema=self._return_schema, plan=self.plan.fingerprint, scope_sha256=self.plan.scope_sha256,
                     lane=self.plan.lane, clips=list(self.plan.clips), returned_at=returned,
                     generation_sha256=[_digest(self._read(f"reference-generate-{clip}")) for clip in self.plan.clips])
 
@@ -485,6 +514,7 @@ class DailyVoiceSession(ManagedReferenceSession):
 class DailyVoiceNativeAuthority:
     """One GUI process owns the approved lanes successively on its audio worker."""
     live = True
+    _session_type = DailyVoiceSession
 
     def __init__(self, plans, approvals, ledger, launch, authorize_generation, generation_returned, *, clock=gate.monotonic):
         self.plan = plans[0]
@@ -550,9 +580,8 @@ class DailyVoiceNativeAuthority:
                     gate.refused("s47_native_lane_refused")
                 plan, approval = self._plans[index], self._approvals[index]
                 self._check_previous_return()
-                DailyVoiceLedger(plan.group_root, plan.scope_sha256).observe(
-                    self.launch, deadline=self.deadline, next_clip=plan.clips[0])
-                session = DailyVoiceSession(plan, live=True, authority=self)
+                self._admit_native(plan)
+                session = self._session_type(plan, live=True, authority=self)
                 self._sessions.append(session)
                 self._current = session
                 session.attach_parent(approval, self.deadline)
@@ -568,6 +597,10 @@ class DailyVoiceNativeAuthority:
             except BaseException:
                 self.fail("s47_native_lane_failed")
                 raise
+
+    def _admit_native(self, plan):
+        DailyVoiceLedger(plan.group_root, plan.scope_sha256).observe(
+            self.launch, deadline=self.deadline, next_clip=plan.clips[0])
 
     def reserve_generation(self, clip, frame, receipt):
         self.check()
