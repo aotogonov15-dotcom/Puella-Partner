@@ -30,6 +30,7 @@ REFERENCE_GUI_PROOF_SCHEMA = "puella-s38-reference-proof-v1"
 MANAGED_REFERENCE_GUI_PROOF_SCHEMA = "puella-s44-managed-reference-proof-v1"
 MANAGED_SEQUENCE_PROOF_SCHEMA = "puella-s45-managed-sequence-proof-v1"
 PAID_VOICE_PROOF_SCHEMA = "puella-s46-paid-voice-proof-v1"
+DAILY_VOICE_PROOF_SCHEMA = "puella-s47-daily-voice-lane-proof-v1"
 CHARACTER = "s11-synthetic-akari"
 USER = "音声の動作を確認してください。"
 SPEECH = "これは音声の動作確認です。"
@@ -140,8 +141,7 @@ class TrialPlan:
             refused()
         root = Path(absolute_path(self.root))
         object.__setattr__(self, "root", str(root))
-        if (Path(self.launch.output_root) != root / "chat" / "audio"
-                or Path(self.launch.work_root) != root / "runtime"
+        if (not self._valid_layout(root)
                 or self.launch.model_device != "cuda" or self.launch.codec_device != "cuda"
                 or self.launch.model_precision != "bf16" or self.launch.codec_precision != "bf16"
                 or self.launch.caption_tokenizer is not None
@@ -157,6 +157,10 @@ class TrialPlan:
         object.__setattr__(self, "gpu", MappingProxyType(dict(self.gpu)))
         if len(self.raw) > MAX_PLAN:
             refused("s11_record_refused")
+
+    def _valid_layout(self, root):
+        return (Path(self.launch.output_root) == root / "chat" / "audio"
+                and Path(self.launch.work_root) == root / "runtime")
 
     @property
     def gpu_record(self):
@@ -355,6 +359,10 @@ class TrialSession:
     def expired(self):
         return self.clock() >= self.deadline
 
+    @property
+    def cancelled(self):
+        return self.expired or self.failure is not None or self.closed
+
     def fail(self, code):
         with self._lock:
             self.failure = self.failure or code
@@ -501,6 +509,17 @@ def approved_run(plan, approval):
 
 
 def require_live(session):
+    with _lock:
+        active = _active
+    if session is not active:
+        if active is None:
+            refused()
+        from .daily_voice_gate import DailyVoiceNativeAuthority, DailyVoiceSession
+        if (type(session) is not DailyVoiceSession or type(active) is not DailyVoiceNativeAuthority
+                or not active.authorizes(session)):
+            refused()
+        session.check()
+        return
     if type(session) is not TrialSession:
         from .session_gate import AudioSession
 

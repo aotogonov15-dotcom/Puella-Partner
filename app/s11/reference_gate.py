@@ -65,14 +65,18 @@ class ReferenceGuiPlan(GuiPlaybackPlan):
     reference_scope = "local_one_line_generate_and_play_once"
 
     def __post_init__(self):
-        private = Path(self.root).with_name(Path(self.root).name + "-inputs")
+        reference, rights = self._reference_input_paths()
         if (any(type(pin) is not gate.FilePin for pin in (self.reference_file, self.rights_record, self.inventory))
-                or Path(self.reference_file.path) != private / "reference.wav"
-                or Path(self.rights_record.path) != private / "rights.json"
+                or Path(self.reference_file.path) != reference
+                or Path(self.rights_record.path) != rights
                 or self.launch.timeouts.shutdown != 10):
             gate.refused("s38_reference_plan_refused")
         object.__setattr__(self, "parent_python", gate.absolute_path(self.parent_python))
         super().__post_init__()
+
+    def _reference_input_paths(self):
+        private = Path(self.root).with_name(Path(self.root).name + "-inputs")
+        return private / "reference.wav", private / "rights.json"
 
     @property
     def reference(self):

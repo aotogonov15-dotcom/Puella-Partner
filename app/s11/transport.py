@@ -38,8 +38,7 @@ class _Cancellation:
         self.session, self.event = session, event
 
     def is_set(self):
-        return (self.session.expired or self.session.failure is not None
-                or self.session.closed or (self.event is not None and self.event.is_set()))
+        return self.session.cancelled or (self.event is not None and self.event.is_set())
 
 
 class RestrictedPeer:
@@ -86,6 +85,7 @@ class RestrictedPeer:
 
     def close(self):
         normal = False
+        finalized = False
         try:
             if not self._closed:
                 self._closed = True
@@ -108,9 +108,13 @@ class RestrictedPeer:
                 self._finalization_checked = True
                 try:
                     verify_finalization(self.session)
+                    finalized = True
                 except BaseException:
                     self.session.close_evidence_failed = True
                     self.session.fail("s11_evidence_failed")
+            observe = getattr(self.session, "observe_peer_close", None)
+            if observe is not None:
+                observe(self, normal=normal, finalized=finalized)
 
 
 def _close_observer(session):

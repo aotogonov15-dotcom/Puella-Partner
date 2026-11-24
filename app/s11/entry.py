@@ -16,8 +16,9 @@ from types import SimpleNamespace
 
 from app.normal.irodori_entry import _LocalRuntimeBindings, assemble_entry
 from app.normal.irodori_launch import canonical
-from app.s11.gate import (MAX_PLAN, MANAGED_REFERENCE_GUI_PROOF_SCHEMA, MANAGED_SEQUENCE_PROOF_SCHEMA,
-                   PAID_VOICE_PROOF_SCHEMA, QUALITY_TAIL_PROOF_SCHEMA, REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
+from app.s11.gate import (MAX_PLAN, DAILY_VOICE_PROOF_SCHEMA, MANAGED_REFERENCE_GUI_PROOF_SCHEMA,
+                   MANAGED_SEQUENCE_PROOF_SCHEMA, PAID_VOICE_PROOF_SCHEMA, QUALITY_TAIL_PROOF_SCHEMA,
+                   REFERENCE_GUI_PROOF_SCHEMA, S28_PROOF_SCHEMA, TrialPlan,
                    TrialSession, ApprovedTrial, TailDiagnosticPlan, ApprovedTailDiagnostic, decode, is_tail_plan,
                    read_bounded, refused, safe_path, write_once)
 from app.s11.finalization import register_finalization
@@ -43,9 +44,17 @@ def child_session(stream, *, clock=monotonic, today=None):
     managed = proof["schema"] == MANAGED_REFERENCE_GUI_PROOF_SCHEMA
     sequence = proof["schema"] == MANAGED_SEQUENCE_PROOF_SCHEMA
     paid_voice = proof["schema"] == PAID_VOICE_PROOF_SCHEMA
+    daily_voice = proof["schema"] == DAILY_VOICE_PROOF_SCHEMA
     approval_day = date.today
     gui = not (tail or quality or multi) and proof["schema"] != "puella-s11-proof-v1"
-    if paid_voice:
+    if daily_voice:
+        if raw != canonical(proof) + b"\n":
+            refused("s11_record_refused")
+        from app.s11.daily_voice_gate import (ApprovedDailyVoiceLane, DailyVoiceLanePlan, DailyVoiceSession,
+                                             check_daily_voice_fields, jst_day)
+        plan_type, approval_type, session_type = DailyVoiceLanePlan, ApprovedDailyVoiceLane, DailyVoiceSession
+        approval_day = jst_day
+    elif paid_voice:
         from app.s11.paid_voice_gate import (ApprovedPaidVoice, PaidVoicePlan, PaidVoiceSession,
                                              check_paid_voice_fields, jst_day)
         plan_type, approval_type, session_type = PaidVoicePlan, ApprovedPaidVoice, PaidVoiceSession
@@ -100,6 +109,8 @@ def child_session(stream, *, clock=monotonic, today=None):
         check_managed_sequence_fields(plan, approval)
     if paid_voice:
         check_paid_voice_fields(plan, approval)
+    if daily_voice:
+        check_daily_voice_fields(plan, approval)
     if multi:
         check_approval_fields(plan, approval, today=date.today() if today is None else today)
     # No child Git invocation and no extra GPU query. Bind the exact reviewed
@@ -119,7 +130,7 @@ def child_session(stream, *, clock=monotonic, today=None):
     write_once(root / "evidence" / "child-start.json",
                dict(plan=plan.fingerprint, nonce=proof["nonce"]))
     plan.verify_pins()
-    if managed or sequence or paid_voice:
+    if managed or sequence or paid_voice or daily_voice:
         plan.verify_registered()
     session = session_type(plan, live=True, clock=clock)
     session.deadline = proof["deadline"]
@@ -127,6 +138,8 @@ def child_session(stream, *, clock=monotonic, today=None):
     if paid_voice:
         session.proof = proof
         session.check_admission()
+    if daily_voice:
+        session.attach_child(proof)
     return session
 
 

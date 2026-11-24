@@ -5,6 +5,7 @@ from datetime import date
 from hashlib import sha256
 from pathlib import Path
 import re
+from typing import ClassVar
 
 from app.normal.irodori_launch import canonical
 from . import gate
@@ -21,9 +22,10 @@ class GuiPlaybackPlan:
     device_id_hex: str
     gain: float = 0.05
     disable_debug_heap: bool = False
+    _tts_type: ClassVar = gate.TrialPlan
 
     def __post_init__(self):
-        if (type(self.tts) is not gate.TrialPlan
+        if (type(self.tts) is not self._tts_type
                 or type(self.device_id_hex) is not str
                 or re.fullmatch(r"(?:[0-9a-f]{2}){1,1024}", self.device_id_hex) is None
                 or type(self.gain) is not float or self.gain != 0.05
@@ -145,18 +147,24 @@ def approved_gui_run(plan, approval):
 
 
 @contextmanager
-def _gui_session(plan, approval, session_type):
+def _gui_trial_latch(create_owner):
     with gate._lock:
         if gate._spent or gate._active is not None:
             gate.refused("s11_trial_consumed")
         gate._spent = True
-        session = session_type(plan, live=True)
-        gate._active = session
+        owner = create_owner()
+        gate._active = owner
     try:
+        yield owner
+    finally:
+        owner.closed = True
+        with gate._lock:
+            gate._active = None
+
+
+@contextmanager
+def _gui_session(plan, approval, session_type):
+    with _gui_trial_latch(lambda: session_type(plan, live=True)) as session:
         session.initialize(approval)
         plan.verify_pins()
         yield session
-    finally:
-        session.closed = True
-        with gate._lock:
-            gate._active = None
