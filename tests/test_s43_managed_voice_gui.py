@@ -3,6 +3,7 @@
 from dataclasses import replace
 import os
 from pathlib import Path
+from threading import Event
 import pytest
 from PySide6.QtWidgets import QInputDialog
 
@@ -11,6 +12,7 @@ from app.normal.irodori_launch import synthetic_launch_spec
 from app.normal.managed_voice import ManagedVoiceConnection
 from app.normal.reference_audio import DIRECTORY
 from app.normal.tts_worker import TtsWorkerError
+from app.s1.model import TerminalWrite
 from test_normal_window import no_live_io
 from test_s1_gui import wait
 from test_s10_integration import connected, send
@@ -40,6 +42,91 @@ def register(qapp, controller, path):
     assert controller.register_reference_audio(controller.selected_character_id, path, None)
     wait(qapp, lambda: not controller.protection_busy)
     assert controller.protection_result.outcome == "complete"
+
+
+@pytest.mark.parametrize("structured,outcome", [
+    (True, "committed"), (False, "committed"), (True, "absent"),
+    (True, "pending"), (True, "stopped"),
+])
+def test_store_bound_voice_requires_first_save_confirmation(qapp, connected, tmp_path, monkeypatch, structured, outcome):
+    from app.normal import controller as normal
+
+    speech = "おかえりなさい。"
+    full = f"うなずく。『機械の表示です。』「{speech}」"
+    raw = envelope(("narration", "うなずく。"), ("quote", "機械の表示です。"), ("speech", speech)) if structured else full
+    blocked, release = Event(), Event()
+    connected.releases.append(release)
+    fault = outcome in ("absent", "pending")
+
+    def hook(stage, command, _connection):
+        if not isinstance(command, TerminalWrite):
+            return
+        if stage == "before_commit":
+            blocked.set()
+            assert release.wait(8), "synthetic save barrier did not return"
+            if fault and outcome == "absent":
+                raise OSError("synthetic terminal save failure")
+        if stage == "after_commit" and fault and outcome == "pending":
+            raise OSError("synthetic terminal result loss")
+        if stage == "before_fence" and fault and outcome == "pending":
+            raise OSError("synthetic reconciliation failure")
+
+    make_storage = normal.normal_storage
+    monkeypatch.setattr(normal, "normal_storage", lambda target, characters: make_storage(target, characters, hook=hook))
+    frames = []
+
+    def peer_factory(spec):
+        peer = connected.peer_factory(spec)
+        request = peer.request
+
+        def record(frame, cancel_event=None):
+            frames.append(frame)
+            return request(frame, cancel_event)
+
+        peer.request = record
+        return peer
+
+    def composition(target):
+        return ManagedVoiceConnection(synthetic_launch_spec(output_root=target.root / "audio"),
+                                      peer_factory, store_id=target.store_id)
+
+    controller, window, player = connected(mode="http-offline", backend_factory=lambda *_: SyntheticBackend(raw),
+                                          managed_voice_factory=composition)
+    select_reply_format(window, structured)
+    register(qapp, controller, make_wav(tmp_path / "synthetic-reference.wav", seconds=1))
+    choose_managed(window)
+    window.audio_toggle_button.click()
+    wait(qapp, lambda: controller.audio_ready)
+    window.editor.setPlainText("ただいま。")
+    window.send_button.click()
+    prepared = ["preload", "claim_character", "prepare_voice"]
+    try:
+        wait(qapp, blocked.is_set)
+        controller.poll()
+        assert controller.state == "saving" and [frame["type"] for frame in frames] == prepared
+        assert not player.started
+        if outcome == "stopped":
+            assert window.stop_button.isEnabled()
+            window.stop_button.click()
+            assert not controller.audio.can_stop
+        release.set()
+
+        if fault:
+            wait(qapp, lambda: controller.state == ("unsaved" if outcome == "absent" else "pending"))
+            assert controller.unsaved_text == full and not controller.audio.can_stop
+    finally:
+        fault = False
+        release.set()
+        if controller.state in ("unsaved", "pending"):
+            window.retry_button.click()
+    wait(qapp, controller.idle_boundary)
+    assert rows(controller, controller.snapshot.selected) == [("SUCCEEDED", "ただいま。", full)]
+    assert controller.session_requests_used == 1
+    if outcome == "committed":
+        wait(qapp, lambda: bool(player.started))
+        assert [frame["text"] for frame in frames if frame["type"] == "generate"] == [speech]
+    else:
+        assert not player.started and [frame["type"] for frame in frames] == prepared
 
 
 def test_gui_uses_selected_registrations_and_preserves_them_after_switch_and_shutdown(qapp, connected, tmp_path):

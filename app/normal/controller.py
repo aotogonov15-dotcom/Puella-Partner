@@ -104,6 +104,8 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         else:
             self._managed_voice_factory=None
             self._managed_voice_model=None
+        self._store_bound_voice = managed_voice is not None and managed_voice.store_id is not None
+        self._speech_waiting_for_save = None
         self._conversation_init()
         self._protection_init()
         self._memory_init()
@@ -286,7 +288,11 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
             self._audio_call("accepted",request.generation,request.character_id)
 
     def _delta_received(self, request, text):
-        self._audio_call("delta",request.generation,text)
+        if not self._voice_waits_for_save():
+            self._audio_call("delta",request.generation,text)
+
+    def _voice_waits_for_save(self):
+        return self._store_bound_voice and self.audio_backend == "managed-irodori"
 
     def _generation_final(self, event):
         if not self.active.request.structured_reply:
@@ -295,8 +301,12 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
         if type(event.speech) is not tuple or any(type(line) is not str for line in event.speech):
             self._generation_failed("invalid_response")
             return
+        hold = self._voice_waits_for_save()
+        if hold:
+            self._speech_waiting_for_save = (event.generation, "complete_speech", event.speech)
         super()._generation_final(event)
-        self._audio_call("complete_speech", event.generation, event.speech)
+        if not hold:
+            self._audio_call("complete_speech", event.generation, event.speech)
 
     def _generation_failed(self, code):
         if not self.active.request.structured_reply:
@@ -315,7 +325,11 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
             if status!="SUCCEEDED":
                 self._audio_call("failed",active.request.generation)
             elif not active.request.structured_reply:
-                self._audio_call("complete",active.request.generation,text)
+                generation = active.request.generation
+                if self._voice_waits_for_save():
+                    self._speech_waiting_for_save = (generation, "complete", text)
+                else:
+                    self._audio_call("complete", generation, text)
 
     def stop(self, reason="user_cancelled"):
         self._owner()
@@ -603,6 +617,15 @@ class NormalController(ConversationControls, DataProtectionControls, MemoryContr
 
     def _write_result(self,purpose,result):
         super()._write_result(purpose,result)
+        if purpose == "terminal" and self._speech_waiting_for_save is not None:
+            generation, method, speech = self._speech_waiting_for_save
+            self._speech_waiting_for_save = None
+            # A later retry can settle the text, but cannot release this audio.
+            if not self.closing and self.active is not None and self.active.request.generation == generation:
+                if result.outcome == "committed":
+                    self._audio_call(method, generation, speech)
+                else:
+                    self._audio_call("complete_speech", generation, ())
         if (purpose=="terminal" and result.outcome=="committed" and self.active is not None
                 and self.active.request.generation in self._jobs):
             self._jobs[self.active.request.generation].outcome=self.active.terminal.status
