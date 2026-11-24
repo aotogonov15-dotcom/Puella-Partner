@@ -63,16 +63,22 @@ def test_daily_registered_voice_in_normal_gui_across_process_restart(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows registered WAV custody")
-def test_normal_daily_voice_resumes_usage_and_recovers_output_across_process_restart(tmp_path):
-    first = run_probe(tmp_path, "daily-voice")
+@pytest.mark.parametrize("scenario", ["daily-voice", "daily-runtime"])
+def test_normal_daily_voice_resumes_usage_and_recovers_output_across_process_restart(tmp_path, scenario):
+    first = run_probe(tmp_path, scenario)
     assert first["normal_exit"] and (first["synthetic_posts"], first["playbacks"]) == (2, 1)
-    resumed = run_probe(tmp_path, "restart-daily-voice")
+    resumed = run_probe(tmp_path, f"restart-{scenario}")
     assert resumed["normal_exit"] and resumed["startup_resume"] and resumed["registered_voice_available"]
     assert (resumed["synthetic_posts"], resumed["playbacks"]) == (3, 2)
     assert resumed["main_id"] == first["main_id"] and resumed["reference_sha256"] == first["reference_sha256"]
+    assert first["pid"] != resumed["pid"]
+    assert (first["installed_workers"], resumed["installed_workers"]) == ((1, 2) if scenario == "daily-runtime" else (0, 0))
+    assert resumed["installed_profile_sha256"] == first["installed_profile_sha256"]
+    assert (first["installed_profile_sha256"] is not None) == (scenario == "daily-runtime")
     assert len(first["usage_hashes"]) == 2 and len(resumed["usage_hashes"]) == 5
     assert first["usage_hashes"].items() <= resumed["usage_hashes"].items()
-    for case in ("absent", "unbound", "other-id", "other-root", "case-alias"):
+    refused = ("absent", "unbound", "other-id", "other-root", "case-alias") if scenario == "daily-voice" else ("runtime-overlap",)
+    for case in refused:
         unopened = run_probe(tmp_path, f"restart-daily-voice-{case}")
         assert unopened["normal_exit"] and unopened["startup_resume"] and not unopened["registered_voice_available"]
         assert unopened["synthetic_posts"] == unopened["playbacks"] == 0

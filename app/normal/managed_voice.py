@@ -1,7 +1,7 @@
 """Bind a registered reference to the existing worker on its owning lane."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 import re
@@ -11,6 +11,39 @@ from app.services.windows_read_lease import WindowsReadLease
 from .irodori_launch import LaunchSpec, VoiceSnapshot
 from .reference_audio import _path, reference_audio
 from .tts_worker import AudioReturnUnconfirmed, TtsWorkerError, WorkerSynthesizer
+
+
+def _check_components(launch, peer_factory, voice_options):
+    if (type(launch) is not LaunchSpec or not callable(peer_factory)
+            or type(voice_options) is not VoiceSnapshot or voice_options.reference is not None
+            or voice_options.lora is not None):
+        raise ValueError("managed_voice_connection_refused")
+
+
+def _valid_store_id(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+@dataclass(frozen=True, repr=False)
+class ManagedVoiceRuntime:
+    """Trusted process composition before the ordinary GUI selects a store."""
+
+    launch: LaunchSpec
+    peer_factory: Callable
+    voice_options: VoiceSnapshot = field(default_factory=VoiceSnapshot)
+
+    def __post_init__(self):
+        _check_components(self.launch, self.peer_factory, self.voice_options)
+
+    def bind(self, target):
+        from .storage import NormalTarget
+
+        if (type(target) is not NormalTarget or not _valid_store_id(target.store_id)
+                or Path(self.launch.work_root).is_relative_to(target.root)):
+            raise ValueError("managed_voice_target_refused")
+        launch = replace(self.launch, output_root=str(target.root / "audio"))
+        peer_factory = partial(self.peer_factory, store_id=target.store_id)
+        return ManagedVoiceConnection(launch, peer_factory, self.voice_options, store_id=target.store_id)
 
 
 @dataclass(frozen=True)
@@ -23,12 +56,8 @@ class ManagedVoiceConnection:
     store_id: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
-        if (type(self.launch) is not LaunchSpec or not callable(self.peer_factory)
-                or type(self.voice_options) is not VoiceSnapshot or self.voice_options.reference is not None
-                or self.voice_options.lora is not None):
-            raise ValueError("managed_voice_connection_refused")
-        if self.store_id is not None and (type(self.store_id) is not str
-                or re.fullmatch(r"[0-9a-f]{32}", self.store_id) is None):
+        _check_components(self.launch, self.peer_factory, self.voice_options)
+        if self.store_id is not None and not _valid_store_id(self.store_id):
             raise ValueError("managed_voice_store_refused")
 
     def matches_target(self, root, store_id):

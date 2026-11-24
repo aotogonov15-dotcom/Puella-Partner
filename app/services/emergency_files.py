@@ -168,10 +168,13 @@ class WindowsPrivacy:
         return self.k.CloseHandle(handle)
 
     def check(self, path, *, directory=False):
-        # Store/Qt path validation is intentional here. Cold launch/recipe
-        # operations use fresh_directory and handle _acl, never this API.
+        # Preserve the Store admission guard for existing callers.
+        _reject_reparse_components(Path(_native_path(path)))
+        self._check_path_acl(path, directory=directory)
+
+    def _check_path_acl(self, path, *, directory=False):
+        """Observe a DACL after the caller checks the complete path for aliases."""
         native = Path(_native_path(path))
-        _reject_reparse_components(native)
         info = native.stat(follow_symlinks=False)
         if info.st_nlink != 1 or (directory != native.is_dir()):
             raise OSError("ambiguous private object")

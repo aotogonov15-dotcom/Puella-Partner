@@ -2,7 +2,7 @@
 import sys
 
 
-def main(argv=None, *, managed_voice=None, _composition=None):
+def main(argv=None, *, managed_voice=None, voice_runtime=None, _composition=None):
     from app.s4.__main__ import _Parser
     parser = _Parser(description="Puella Partner — キャラクター会話")
     parser.add_argument("--data-dir", help="新しい通常会話の保存先。旧データは指定しない")
@@ -14,6 +14,10 @@ def main(argv=None, *, managed_voice=None, _composition=None):
     if _composition is not None and (args.data_dir is not None or args.mode != "http-offline"
                                      or managed_voice is None):
         raise ValueError("normal_composition_refused")
+    if voice_runtime is not None:
+        from .managed_voice import ManagedVoiceRuntime
+        if type(voice_runtime) is not ManagedVoiceRuntime or managed_voice is not None:
+            raise ValueError("managed_voice_runtime_refused")
     if managed_voice is not None:
         from .managed_voice import ManagedVoiceConnection
         if type(managed_voice) is not ManagedVoiceConnection:
@@ -47,12 +51,25 @@ def main(argv=None, *, managed_voice=None, _composition=None):
         if target is None:
             return 0
     registered_voice_notice = ""
+    unavailable = "この保存先の登録音声接続を確認できません。テキスト会話は利用できます。"
+    if voice_runtime is None and managed_voice is None and startup_preferences is not None:
+        from .local_voice_runtime import installed_voice_runtime
+        from .tts_worker import TtsWorkerError
+        try:
+            voice_runtime = installed_voice_runtime(startup_preferences.path)
+        except (OSError, TypeError, ValueError, TtsWorkerError):
+            registered_voice_notice = unavailable
+    if voice_runtime is not None:
+        try:
+            managed_voice = voice_runtime.bind(target)
+        except ValueError:
+            registered_voice_notice = unavailable
     if managed_voice is not None and (not managed_voice.matches_target(target.root, target.store_id)
             or (args.data_dir is None and managed_voice.store_id is None)):
         # Startup navigation can choose a backup or an unrelated store. Keep the
         # caller's process-local connection bound to its original destination.
         managed_voice = None
-        registered_voice_notice = "この保存先の登録音声接続を確認できません。テキスト会話は利用できます。"
+        registered_voice_notice = unavailable
     from app.s1.window import SleepFilter
     from .controller import NormalController
     from .session_runtime import SessionRuntime

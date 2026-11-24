@@ -19,8 +19,9 @@ parser.add_argument("scenario")
 parser.add_argument("data_dir")
 args=parser.parse_args()
 VOICE_STARTUP_REFUSALS = {f"restart-daily-voice-{case}": case
-                          for case in ("absent", "unbound", "other-id", "other-root", "case-alias")}
-daily_voice=args.scenario in ("daily-voice", "restart-daily-voice") or args.scenario in VOICE_STARTUP_REFUSALS
+                          for case in ("absent", "unbound", "other-id", "other-root", "case-alias", "runtime-overlap")}
+daily_runtime = args.scenario in ("daily-runtime", "restart-daily-runtime")
+daily_voice = daily_runtime or args.scenario in ("daily-voice", "restart-daily-voice", *VOICE_STARTUP_REFUSALS)
 registered_voice=daily_voice or args.scenario in ("registered-voice", "restart-registered-voice")
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo))
@@ -47,8 +48,11 @@ class DenyUnsafeImports(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0,DenyUnsafeImports())
 
 def audit(event,arguments):
-    if event.startswith("winreg.") or (
-        event=="ctypes.dlopen" and arguments and "advapi32" in str(arguments[0]).lower()):
+    # The installed-runtime probe uses ACL APIs from the same library as WinReg.
+    acl_library = event == "ctypes.dlopen" and arguments and "advapi32" in str(arguments[0]).lower()
+    registry_symbol = (event in ("ctypes.dlsym", "ctypes.dlsym/handle") and len(arguments) > 1
+                       and str(arguments[1]).startswith("Reg"))
+    if event.startswith("winreg.") or registry_symbol or (acl_library and not daily_runtime):
         state["registry_attempts"]+=1
         raise AssertionError("real_registry_access")
 sys.addaudithook(audit)
@@ -300,7 +304,8 @@ def run():
         from s50_daily_voice_probe import run_daily_voice
 
         proof = run_daily_voice(main, target, restart=args.scenario.startswith("restart"),
-                                voice_case=VOICE_STARTUP_REFUSALS.get(args.scenario, "matched"))
+                                voice_case=VOICE_STARTUP_REFUSALS.get(args.scenario, "matched"),
+                                installed_runtime=daily_runtime)
         assert not any(state.values())
         return {**proof, **state, "pass": True}
     if registered_voice:

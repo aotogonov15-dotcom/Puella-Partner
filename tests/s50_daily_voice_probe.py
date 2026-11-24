@@ -1,10 +1,12 @@
 """Two launches of app.normal with the production owners and synthetic I/O."""
 
+from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sys
 from threading import Event
 
 import pytest
@@ -13,9 +15,9 @@ from PySide6 import QtCore, QtMultimedia, QtWidgets
 
 from app.models.llm_settings import LLMSettings
 from app.normal.catalog import Catalog
-from app.normal.irodori_launch import synthetic_launch_spec
-from app.normal.managed_voice import ManagedVoiceConnection
-from app.normal.native_peer import offline_native_peer_factory
+from app.normal.irodori_launch import canonical, synthetic_launch_spec
+from app.normal.managed_voice import ManagedVoiceConnection, ManagedVoiceRuntime
+from app.normal.native_peer import ModelledBackend, NativePeer
 from app.normal.reference_audio import DIRECTORY
 from app.normal.startup import StartupPreferences
 from app.normal.startup_settings import StartupSettingsPanel
@@ -41,8 +43,41 @@ def full_reply(index):
     return f"{PROSE}『{QUOTE}』「{SPEECH[index]}」"
 
 
-def run_daily_voice(main, target, *, restart, voice_case="matched"):
+def _installed_fixture(path, *, restart):
+    from app.normal.local_voice_runtime import PROFILE_SCHEMA
+    from app.services.emergency_files import WindowsPrivacy
+    from app.s11 import gate
+
+    privacy = WindowsPrivacy(strict_release=True)
+    if not restart:
+        inputs = path.parent.with_name("modelled-runtime-inputs")
+        inputs.mkdir()
+        template = synthetic_launch_spec(output_root=inputs / "output")
+        launch = replace(template, interpreter=str(inputs / "python.exe"),
+                         checkpoint=str(inputs / "checkpoint.safetensors"), codec=str(inputs / "codec.pth"))
+        files = []
+        for name in sorted((launch.interpreter, launch.checkpoint, launch.codec)):
+            leaf = Path(name)
+            raw = ("synthetic " + leaf.name).encode("ascii")
+            leaf.write_bytes(raw)
+            identity = leaf.stat()
+            files.append(dict(path=name, bytes=len(raw), sha256=sha256(raw).hexdigest(),
+                              device=identity.st_dev, inode=identity.st_ino, mtime_ns=identity.st_mtime_ns))
+        fields = launch.record()
+        del fields["output_root"], fields["work_root"]
+        record = dict(schema=PROFILE_SCHEMA, launch=fields, settings={},
+                      gpu=dict(name="modelled", uuid="modelled", pci_bus_id="modelled"), files=files)
+        with privacy.fresh_directory(path.parent):
+            gate.write_once(path, record)
+    privacy._check_path_acl(gate.safe_path(path.parent, exists=True), directory=True)
+    privacy._check_path_acl(gate.safe_path(path, exists=True), directory=False)
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def run_daily_voice(main, target, *, restart, voice_case="matched", installed_runtime=False):
     frames, peers, requests, windows, errors = [], [], [], [], []
+    worker_roots = []
+    profile_digest = None
     return_old_worker = Event()
     startup_path = target.parent / "normal-startup.json"
     refused = voice_case != "matched"
@@ -53,8 +88,9 @@ def run_daily_voice(main, target, *, restart, voice_case="matched"):
         return envelope(("narration", PROSE), ("quote", QUOTE), ("speech", SPEECH[index]))
 
     def peer_factory(spec):
+        assert Path(spec.output_root) == target / "audio"
         assert all(peer.returned for peer in peers)
-        peer = offline_native_peer_factory(spec)
+        peer = NativePeer(spec, backend_factory=ModelledBackend)
         peers.append(peer)
         request = peer.request
 
@@ -83,6 +119,8 @@ def run_daily_voice(main, target, *, restart, voice_case="matched"):
             assert c.api_access_state == "closed" and not runtime.enabled and not window.api_consent.isChecked()
             assert not c.audio.enabled and c.audio.physically_closed and not c.session_requests_used
             assert not any((reads, backends, frames, peers, endpoints["monitors"]))
+            if installed_runtime:
+                assert not worker_roots and (not work_base.exists() or not any(work_base.iterdir()))
             assert window.startup_preferences.path == startup_path
             if restart:
                 assert window.page == "conversation"
@@ -287,15 +325,58 @@ def run_daily_voice(main, target, *, restart, voice_case="matched"):
         store_id = original.store_id if voice_case not in ("unbound", "absent") else None
         if voice_case == "other-id":
             store_id = ("1" if store_id[0] == "0" else "0") + store_id[1:]
-        connection = None if voice_case == "absent" else ManagedVoiceConnection(
-            synthetic_launch_spec(output_root=output / "audio"), peer_factory, store_id=store_id)
-        assert main(args, managed_voice=connection) == 0
+        if installed_runtime:
+            from app.normal import local_voice_runtime
+            from app.services.emergency_files import WindowsPrivacy
+            from app.s11 import gate
+
+            profile = startup_path.parent / local_voice_runtime.PROFILE_DIR / local_voice_runtime.PROFILE_FILE
+            profile_digest = _installed_fixture(profile, restart=restart)
+            work_base = profile.parent / local_voice_runtime.WORK_DIR
+            mock.setattr(local_voice_runtime, "PROFILE_SHA256", profile_digest)
+
+            def observed_worker(spec, *, backend_factory):
+                assert type(spec) is local_voice_runtime._WorkerSpec and callable(backend_factory)
+                launch = spec.launch
+                work = Path(launch.work_root)
+                proof = dict(schema=local_voice_runtime.PROOF_SCHEMA, profile=str(profile), store_root=str(target),
+                             store_id=original.store_id, work_id=work.name)
+                assert Path(launch.output_root) == target / "audio"
+                assert work.parent == work_base and work not in worker_roots and len(work.name) == 32
+                assert not any(previous.exists() for previous in worker_roots)
+                assert spec.bootstrap_frame == (work / "launch.json").read_bytes() == canonical(proof) + b"\n"
+                assert spec.command[:-1] == (launch.interpreter, "-I", "-S", "-B", "-u")
+                assert Path(spec.command[-1]).name == "daily_voice_worker.py" and launch.interpreter != sys.executable
+                privacy = WindowsPrivacy(strict_release=True)
+                privacy._check_path_acl(gate.safe_path(work, exists=True), directory=True)
+                privacy._check_path_acl(gate.safe_path(work / "launch.json", exists=True), directory=False)
+                worker_roots.append(work)
+                return peer_factory(launch)
+
+            mock.setattr("app.normal.native_peer.NativePeer", observed_worker)
+            assert main(args) == 0
+        elif voice_case == "runtime-overlap":
+            template = replace(synthetic_launch_spec(output_root=target.parent / "runtime-template" / "audio"),
+                               work_root=str(target / "runtime-scratch"))
+
+            def peer_for_store(spec, *, store_id):
+                raise AssertionError("Overlapping runtime must remain closed")
+
+            assert main(args, voice_runtime=ManagedVoiceRuntime(template, peer_for_store)) == 0
+            assert not Path(template.output_root).parent.exists() and not Path(template.work_root).exists()
+        else:
+            connection = None if voice_case == "absent" else ManagedVoiceConnection(
+                synthetic_launch_spec(output_root=output / "audio"), peer_factory, store_id=store_id)
+            assert main(args, managed_voice=connection) == 0
     if errors:
         raise errors[0]
     c = windows[0].controller
     assert c.state == "closed" and c.storage.physically_closed and c.audio.physically_closed
     assert c.api_access_state == "closed" and not runtime.enabled
     assert all(peer.returned for peer in peers) and not list((target / "audio").rglob("*.wav"))
+    if installed_runtime:
+        assert len(worker_roots) == len(peers) == (2 if restart else 1)
+        assert not any(path.exists() for path in worker_roots) and not list(work_base.iterdir())
     assert len(reads) == len(backends) == (0 if refused else 3 if restart else 2)
     if voice_case == "other-root":
         assert not output.exists()
@@ -311,4 +392,5 @@ def run_daily_voice(main, target, *, restart, voice_case="matched"):
     return dict(pid=os.getpid(), normal_exit=True, main_id=c.selected_conversation.id,
                 synthetic_posts=len(backends), playbacks=len(endpoints["media"]), usage_hashes=usage_hashes,
                 reference_sha256=sha256(reference.read_bytes()).hexdigest(), startup_resume=restart,
-                registered_voice_available=c.managed_voice_available)
+                registered_voice_available=c.managed_voice_available, installed_workers=len(worker_roots),
+                installed_profile_sha256=profile_digest)
