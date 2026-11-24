@@ -17,9 +17,9 @@ from .output_recovery_gate import (SCOPE_PATH as S48_SCOPE_PATH, OutputRecoveryN
 from .reference_gate import _hex
 
 
-SCOPE_SHA256 = "e256a9638aad09005b6484a58cb0a32c9d613486dc6864d7b993dde936b5ef28"
-SCOPE_PATH = "outputs/s50-daily-voice-pilot-preparation/fixed-plan.json"
-INVOCATION = "s50-daily-voice-pilot-20261124-once"
+SCOPE_SHA256 = "b26824a91cc7d4300a2a12ab5159b80f7ef9ff71fe5d25fc2406c5242afaa049"
+SCOPE_PATH = "outputs/s50-daily-voice-pilot-r2-preparation/fixed-plan.json"
+INVOCATION = "s50-daily-voice-pilot-20261124-r2-once"
 LANES = MappingProxyType({"2-A": (1, "A", (2,)), "3-A": (2, "A", (3,)), "5-A": (2, "A", (5,))})
 REQUIRED_PINS = ("s11/daily_voice_gate.py", "s11/output_recovery_gate.py", "s11/output_recovery_ledger.py",
                  "s11/s50_daily_voice_gate.py", "s11/s50_daily_voice_ledger.py", "s11/s50_daily_voice_operator.py",

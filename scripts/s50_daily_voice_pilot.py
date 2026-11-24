@@ -39,7 +39,7 @@ from scripts.s47_daily_voice_trial import (ANCHOR, JST, _audio_enumeration_app, 
 
 BASE = "82f2f0c4e049366d61eca636186c9f73b149e3ed"
 BRANCH = "codex/s50-daily-voice-entry"
-EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s50-daily-voice-execution/Puella-Partner"
+EXECUTION_TREE = ANCHOR.parent / "worktrees/puella-s50-daily-voice-r2-execution/Puella-Partner"
 SCOPE = ANCHOR / SCOPE_PATH
 RUN_ROOT = ANCHOR / "outputs" / INVOCATION
 PRIVATE = RUN_ROOT.with_name(RUN_ROOT.name + "-inputs")
@@ -371,29 +371,33 @@ def _verify_native(plans, receipt, admissions, prior):
 
 def _verify_recovery(scope, launch, receipt):
     from app.s11.output_recovery_operator import DISCONNECT_CONFIRM_SECONDS, _PROGRESS_MAX_AGE
+    from app.s11.s50_daily_voice_operator import verified_audio_stop
 
-    stopped = receipt["audio_stop" if launch == 1 else "disconnect"]
     playing = receipt["playbacks"][0]
+    if launch == 1:
+        _require(verified_audio_stop(receipt["audio_stop_click"], receipt["audio_stop_request"],
+                                     receipt["audio_stop_terminal"], playing), "s50_audio_stop_unconfirmed")
+        return
+    stopped = receipt["disconnect"]
     processed, duration, age = (stopped[key] for key in ("pcm_processed_us", "pcm_duration_us", "progress_age_us"))
     _require(type(stopped["clip"]) is int and stopped["clip"] == playing["clip"] == launch + 1
              and stopped["playback_id"] == playing["playback_id"]
              and all(type(value) is int for value in (processed, duration, age))
              and 0 < processed and 0 <= age <= int(_PROGRESS_MAX_AGE * 1_000_000) and processed + age < duration,
              "s50_active_playback_unconfirmed")
-    if launch == 2:
-        delay = stopped["confirmation_delay_us"]
-        quiet = receipt["reconnect_off"]
-        expected_device = sha256(bytes.fromhex(scope["output"]["device_id_hex"])).hexdigest()
-        _require(stopped["endpoint_absent"] is True and stopped["alternate_default"] is True
-                 and stopped["observation_order"] in ("endpoint_first", "terminal_first")
-                 and type(delay) is int and 0 <= delay < DISCONNECT_CONFIRM_SECONDS * 1_000_000
-                 and receipt["disconnected_save"] == dict(step=4, endpoint_absent_from_acceptance_to_commit=True,
-                                                          synth_attempts=2, playback_attempts=2)
-                 and quiet["device_id_sha256"] == expected_device and type(quiet["elapsed_us"]) is int
-                 and quiet["elapsed_us"] >= scope["output"]["return_stability_seconds"] * 1_000_000
-                 and quiet["playbacks_at_start"] == quiet["playbacks_at_end"] == 2
-                 and all(quiet.get(key) is True for key in ("old_wav_absent", "old_source_released", "old_player_closed",
-                                                           "old_worker_returned")), "s50_recovery_evidence_mismatch")
+    delay = stopped["confirmation_delay_us"]
+    quiet = receipt["reconnect_off"]
+    expected_device = sha256(bytes.fromhex(scope["output"]["device_id_hex"])).hexdigest()
+    _require(stopped["endpoint_absent"] is True and stopped["alternate_default"] is True
+             and stopped["observation_order"] in ("endpoint_first", "terminal_first")
+             and type(delay) is int and 0 <= delay < DISCONNECT_CONFIRM_SECONDS * 1_000_000
+             and receipt["disconnected_save"] == dict(step=4, endpoint_absent_from_acceptance_to_commit=True,
+                                                      synth_attempts=2, playback_attempts=2)
+             and quiet["device_id_sha256"] == expected_device and type(quiet["elapsed_us"]) is int
+             and quiet["elapsed_us"] >= scope["output"]["return_stability_seconds"] * 1_000_000
+             and quiet["playbacks_at_start"] == quiet["playbacks_at_end"] == 2
+             and all(quiet.get(key) is True for key in ("old_wav_absent", "old_source_released", "old_player_closed",
+                                                       "old_worker_returned")), "s50_recovery_evidence_mismatch")
 
 
 def _verify_receipt(scope, proof, plans, receipt, ledger, prior):
@@ -409,7 +413,8 @@ def _verify_receipt(scope, proof, plans, receipt, ledger, prior):
              "s50_gui_return_unknown")
     _require(gate.read_bounded(EVIDENCE / f"listener-{launch}.json") == canonical(dict(confirmed=True)) + b"\n",
              "s50_listener_unconfirmed")
-    for name in (("audio_stop",) if launch == 1 else ("disconnect", "disconnected_save", "reconnect_off")):
+    stop_records = ("audio_stop_click", "audio_stop_request", "audio_stop_terminal")
+    for name in (stop_records if launch == 1 else ("disconnect", "disconnected_save", "reconnect_off")):
         row = receipt[name]
         _require(type(row) is dict and row and gate.read_bounded(EVIDENCE / (name.replace("_", "-") + ".json"))
                  == canonical(row) + b"\n", "s50_recovery_evidence_mismatch")

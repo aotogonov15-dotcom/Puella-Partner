@@ -6,6 +6,8 @@ import subprocess
 import sys
 from time import monotonic
 
+import pytest
+
 from app.s11 import gate
 from app.s11.s50_daily_voice_ledger import S50DailyVoiceLedger
 from scripts import s50_daily_voice_pilot as runner
@@ -13,7 +15,9 @@ from s50_daily_voice_operator_probe import modelled_scope
 from test_s40_reference_audio import make_wav
 
 
-def test_two_s50_processes_share_budget_and_resume_same_main(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_case", ("confirmed", "early", "no_start_ack", "missing_progress", "natural_end",
+                                       "record_error"))
+def test_s50_processes_verify_stop_before_resuming_same_main(tmp_path, monkeypatch, stop_case):
     root = tmp_path / "pilot"
     evidence = root / "evidence"
     evidence.mkdir(parents=True)
@@ -28,7 +32,7 @@ def test_two_s50_processes_share_budget_and_resume_same_main(tmp_path, monkeypat
     allowed = ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "COMPUTERNAME", "PROGRAMFILES", "PROGRAMW6432")
     environment = {name: os.environ[name] for name in allowed if name in os.environ}
     environment.update(QT_QPA_PLATFORM="offscreen", PUELLA_S50_MODELLED_ROOT=str(root),
-                       PUELLA_S50_MODELLED_DEADLINE=str(deadline))
+                       PUELLA_S50_MODELLED_DEADLINE=str(deadline), PUELLA_S50_MODELLED_STOP=stop_case)
     for launch in (1, 2):
         supervisor.begin_launch(launch, deadline=deadline)
         environment["PUELLA_S50_MODELLED_LAUNCH"] = str(launch)
@@ -36,6 +40,11 @@ def test_two_s50_processes_share_budget_and_resume_same_main(tmp_path, monkeypat
                                   "--tb=short", str(probe)], cwd=probe.parent.parent, env=environment,
                                  capture_output=True, encoding="utf-8", errors="replace", timeout=40)
         assert process.returncode == 0, process.stdout + process.stderr
+        if stop_case != "confirmed":
+            assert launch == 1 and supervisor.counts() == runner.COUNTS[0]
+            assert not (evidence / "gui-closed-1.json").exists()
+            assert (evidence / "ledger/fault.json").is_file()
+            return
         receipt = gate.decode(gate.read_bounded(evidence / f"gui-closed-{launch}.json"))
         runner._verify_store(scope, "s1-akari", receipt, receipts[0] if receipts else None)
         supervisor.verify_finished(launch)

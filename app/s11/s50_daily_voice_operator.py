@@ -40,6 +40,26 @@ _SPANS = {1: (0, 2), 2: (2, 5)}
 _RESTORE = ("wait_restore", "off_window", "restore_enable")
 _DISCONNECTED_COUNTS = {"gui_launches": 2, "mock_posts": 4, "native_launches": 2,
                         "reference_preparations": 2, "synth_attempts": 2, "playback_attempts": 2}
+_STOP_TERMINALS = ("cancelled", "completed", "failed")
+
+
+def verified_audio_stop(click, request, terminal, playback):
+    """Require active PCM at the click and the same playback's cancellation and release."""
+    if any(type(row) is not dict for row in (click, request, terminal, playback)):
+        return False
+    progress = click.get("progress")
+    identity = playback.get("playback_id")
+    if (not _guid(identity) or type(progress) is not dict
+            or any(type(row.get("clip")) is not int or row["clip"] != 2 or row.get("playback_id") != identity
+                   for row in (click, request, terminal, playback, progress))):
+        return False
+    clicked, requested, ended = (row.get("observed_at_us") for row in (click, request, terminal))
+    processed, duration, age = (progress.get(key) for key in ("pcm_processed_us", "pcm_duration_us", "progress_age_us"))
+    return (all(type(value) is int for value in (clicked, requested, ended, processed, duration, age))
+            and 0 <= clicked <= requested <= ended and 0 <= age <= int(_PROGRESS_MAX_AGE * 1_000_000)
+            and 0 < processed and processed + age + requested - clicked < duration
+            and terminal.get("outcome") == playback.get("terminal") == "cancelled"
+            and playback.get("source_released") is True)
 
 
 @dataclass(frozen=True)
@@ -83,20 +103,33 @@ class _UsageFixture(_FixtureBackend):
 
 class _DailyPlayer(_Player):
     disconnect_clip = 3
+    outcome_unconfirmed = "s50_playback_outcome_unconfirmed"
 
     def _play_state(self):
         return "turn"
 
     def _terminal_outcome(self, outcome):
-        return "cancelled" if self.phase.index == 2 else super()._terminal_outcome(outcome)
+        if self.phase.index == 2 and outcome in _STOP_TERMINALS:
+            return outcome
+        return super()._terminal_outcome(outcome)
 
     def _samples_progress(self):
         return self.phase.index in (2, 3)
+
+    def poll(self):
+        events = super().poll()
+        if self.phase.index == 2 and self.metadata is not None and self.pilot.stop_terminal is None:
+            for event, identity, outcome in events:
+                if event == "terminal" and identity == self.playback_id and outcome in _STOP_TERMINALS:
+                    self.pilot.record_stop_terminal(identity, outcome)
+                    break
+        return events
 
 
 class _Controller(NormalController):
     def __init__(self, pilot, target, connection, app):
         self.pilot = pilot
+        self._stop_dispatching = False
         runtime = SessionRuntime(registry_factory=_SyntheticRegistry, backend_factory=pilot.fixture_backend)
         super().__init__(target, mode="openai", managed_voice=connection, runtime=runtime, parent=app,
                          audio_factory=lambda root, **kwargs: AudioPipeline(
@@ -170,18 +203,28 @@ class _Controller(NormalController):
         p = self.pilot
         if not p.can_stop:
             return
+        # The product Stop must run even when the pilot cannot prove active PCM.
+        # Capture the click in memory; no ledger, output, or file check precedes Stop.
+        clicked = int(p.clock() * 1_000_000)
+        player = p.players[0]
+        playing = self.audio._playing
+        identity = playing.id if playing is not None else None
+        progress = None
         try:
-            p.check_action()
-            p.observe_route()
-            player = p.players[0]
+            player.last_progress = None
             player.sample()
-            p.audio_stop = p.playing_witness(player)
-            gate.write_once(p.evidence / "audio-stop.json", p.audio_stop)
-            super().stop(reason)
-        except TtsWorkerError as error:
-            p.fail(error.code)
+            progress = p.playing_witness(player)
         except Exception:
-            p.fail("s50_audio_stop_unconfirmed")
+            pass  # Evidence can be inconclusive while the product still owns the audio.
+        p.stop_click = dict(clip=2, playback_id=identity, observed_at_us=clicked, progress=progress)
+        self._stop_dispatching = True
+        try:
+            super().stop(reason)
+        except Exception:
+            p.fail("s50_audio_stop_dispatch_unconfirmed")
+        finally:
+            self._stop_dispatching = False
+            p.persist_stop_action()
 
     def _generation(self, request):
         self.pilot.check_request(request)
@@ -192,6 +235,10 @@ class _Controller(NormalController):
         return super()._generation_failed(code)
 
     def _audio_call(self, method, *args):
+        if method == "cancel" and self._stop_dispatching and self.pilot.stop_request is None:
+            click = self.pilot.stop_click
+            self.pilot.stop_request = dict(clip=2, playback_id=click["playback_id"],
+                                           observed_at_us=int(self.pilot.clock() * 1_000_000))
         if method == "complete_speech":
             if self.pilot.held is not None:
                 self.pilot.fail("s50_duplicate_speech")
@@ -311,7 +358,8 @@ class _Pilot(_RecoveryPilot):
         self.native = self.controller = self.window = self.monitor = None
         self.failure = self.main = self.held = self.grant = self.current = self.preparing = None
         self.disconnect = self.disconnected_save = self.reconnect_off = self.off_since = None
-        self.pending_disconnect = self.endpoint_seen_at = self.audio_stop = None
+        self.pending_disconnect = self.endpoint_seen_at = None
+        self.stop_click = self.stop_request = self.stop_terminal = None
         self.registering = self.completed = False
         self.state, self.notice = "starting", "起動時の接続CLOSED、音声OFF、保存先を確認しています。"
         self.saved, self.players, self.playbacks = [], [], []
@@ -348,9 +396,24 @@ class _Pilot(_RecoveryPilot):
     @property
     def can_stop(self):
         c = self.controller
-        return bool(c and not self.failure and self.audio_stop is None and self.state == "turn"
-                    and self.current.index == 2 and c.active is None and c.audio.can_stop
-                    and self.players and self.players[0].events == [("started", "")])
+        return bool(c and not c.closing and not self.failure and self.stop_click is None and self.state == "turn"
+                    and self.current.index == 2 and c.active is None and c.audio.can_stop and self.players)
+
+    def persist_stop_action(self):
+        for name, record in (("audio-stop-click", self.stop_click), ("audio-stop-request", self.stop_request)):
+            if record is not None:
+                try:
+                    gate.write_once(self.evidence / (name + ".json"), record)
+                except Exception:
+                    self.fail("s50_audio_stop_record_unconfirmed")
+
+    def record_stop_terminal(self, identity, outcome):
+        self.stop_terminal = dict(clip=2, playback_id=identity, outcome=outcome,
+                                  observed_at_us=int(self.clock() * 1_000_000))
+        try:
+            gate.write_once(self.evidence / "audio-stop-terminal.json", self.stop_terminal)
+        except Exception:
+            self.fail("s50_audio_stop_record_unconfirmed")
 
     def check_action(self):
         _require(self.failure is None and self.clock() < self.ledger.deadline - 120, "s50_action_cutoff")
@@ -610,15 +673,17 @@ class _Pilot(_RecoveryPilot):
 
     def _settle_last_play(self):
         c, phase, player = self.controller, self.current, self.players[-1]
-        if phase.index == 2 and self.audio_stop is None:
-            _require(c.audio.enabled and c.audio.busy, "s50_audio_stop_unconfirmed")
-            if self.can_stop:
-                self.notice = "音声が聞こえている間に「音声を停止」を押してください。"
-            return
         if not self.playbacks or self.playbacks[-1]["clip"] != phase.index:
+            if phase.index == 2:
+                _require(c.audio.enabled and c.audio.busy, "s50_audio_stop_unconfirmed")
+                if self.can_stop:
+                    self.notice = "音声が聞こえている間に「音声を停止」を押してください。"
             return
         if player.path.exists() or not player.is_quiescent() or c.audio._garbage:
             return
+        if phase.index == 2:
+            _require(verified_audio_stop(self.stop_click, self.stop_request, self.stop_terminal, self.playbacks[-1]),
+                     "s50_audio_stop_unconfirmed")
         _require(c.api_enabled and c.audio.enabled and c.selected_conversation.id == self.main,
                  "s50_audio_only_or_final_audio_unconfirmed")
         self.grant = None
@@ -721,7 +786,8 @@ class _Pilot(_RecoveryPilot):
                           playbacks=self.playbacks, usage_hashes=usage, listener_confirmed=True, connection_closed=True,
                           storage_closed=True, audio_closed=True, player_closed=True, generated_wavs_absent=True)
             if self.launch == 1:
-                return dict(result, audio_stop=self.audio_stop)
+                return dict(result, audio_stop_click=self.stop_click, audio_stop_request=self.stop_request,
+                            audio_stop_terminal=self.stop_terminal)
             return dict(result, disconnect=self.disconnect, disconnected_save=self.disconnected_save,
                         reconnect_off=self.reconnect_off)
         finally:

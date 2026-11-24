@@ -9,6 +9,7 @@ from threading import Event
 from types import SimpleNamespace
 import wave
 
+import pytest
 from PySide6 import QtMultimedia
 from PySide6.QtCore import QObject, QTimer
 import shiboken6
@@ -16,7 +17,8 @@ import shiboken6
 from app.normal.audio import _inspect
 from app.normal.irodori_launch import canonical, synthetic_launch_spec
 from app.normal.native_peer import offline_native_peer_factory
-from app.services import audio_player
+from app.normal.tts_worker import TtsWorkerError
+from app.services import audio_player, pcm_playback
 from app.services.pcm_playback import PcmPlayback
 from app.s11 import gate, quality_players, s50_daily_voice_operator as operator
 from app.s11.s50_daily_voice_ledger import S50DailyVoiceLedger
@@ -54,6 +56,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
     devices.update(pcm_mode=True, raw_mode="held_active", reported_id=exact, available_ids=[exact, alternate])
     root = Path(os.environ["PUELLA_S50_MODELLED_ROOT"])
     launch = int(os.environ["PUELLA_S50_MODELLED_LAUNCH"])
+    stop_case = os.environ.get("PUELLA_S50_MODELLED_STOP", "confirmed")
     deadline = float(os.environ["PUELLA_S50_MODELLED_DEADLINE"])
     evidence = root / "evidence"
     pin, scope, digest = modelled_scope(root, root.parent / "test-reference.wav")
@@ -71,6 +74,35 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
             QObject.deleteLater(backend)
 
     monkeypatch.setattr(PcmPlayback, "deleteLater", deferred_delete)
+
+    if stop_case == "early":
+        original_poll = operator._DailyPlayer.poll
+
+        def delay_started(player):
+            if player.phase.index == 2 and player.pilot.stop_click is None:
+                return []
+            return original_poll(player)
+
+        monkeypatch.setattr(operator._DailyPlayer, "poll", delay_started)
+    if stop_case == "no_start_ack":
+        def first_fill(sink, buffer):
+            devices["starts"].append("pcm")
+            sink.buffer = buffer
+            sink._set_state(QtMultimedia.QtAudio.State.IdleState)
+
+        monkeypatch.setattr(pcm_playback.QAudioSink, "start", first_fill)
+    if stop_case == "missing_progress":
+        monkeypatch.setattr(PcmPlayback, "unplayed_progress", lambda _: None)
+    if stop_case == "record_error":
+        original_write = gate.write_once
+
+        def write_once(path, row):
+            if path.name == "audio-stop-click.json":
+                assert devices["stops"] == ["pcm"]
+                raise OSError("injected stop evidence failure")
+            original_write(path, row)
+
+        monkeypatch.setattr(gate, "write_once", write_once)
 
     def route(default, available):
         devices.update(reported_id=default, available_ids=available)
@@ -171,6 +203,7 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
                 native.closed = all(peer.returned for peer in peers)
 
         reset_at = None
+        pilots = []
 
         def drive():
             nonlocal hold, reset_at
@@ -178,6 +211,8 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
             if window is None:
                 return
             c, p = window.controller, window.controller.pilot
+            if not pilots:
+                pilots.append(p)
             try:
                 if c.closing or p.failure:
                     release_sources()
@@ -206,12 +241,23 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
                         assert not c.audio.enabled and p.players[0].path.is_file() and not peers[0].returned
                         checks.add("save_while_old_wav_held")
                     window.send_button.click()
-                elif p.state == "turn" and p.players and p.players[-1].events == [("started", "")]:
-                    if p.current.index == 2 and p.can_stop:
+                elif (p.state == "turn" and p.current.index == 2 and devices["starts"]
+                      and (stop_case in ("early", "no_start_ack") or p.players[-1].events == [("started", "")])
+                      and "stop_clicked" not in checks):
+                    assert window.stop_button.isEnabled() and window.stop_button.text() == "音声を停止"
+                    if stop_case == "natural_end":
+                        backend = p.players[0].pcm_backend
+                        devices["raw"]._finish(devices["raw"].buffer)
+                        backend._poll()
+                        backend._idle_at = p.clock() - 10
+                        # Queue EndOfMedia first; the normal controller still owns the clip.
+                        backend._poll()
+                    elif stop_case not in ("early", "no_start_ack"):
                         devices["raw"]._progress = 50_000
-                        assert window.stop_button.isEnabled() and window.stop_button.text() == "音声を停止"
-                        window.stop_button.click()
-                    elif p.current.index == 3 and not p.disconnect:
+                    checks.add("stop_clicked")
+                    window.stop_button.click()
+                elif p.state == "turn" and p.players and p.players[-1].events == [("started", "")]:
+                    if p.current.index == 3 and not p.disconnect:
                         devices["raw"]._progress = 50_000
                         if p.players[-1].last_progress is not None:
                             hold = True
@@ -268,10 +314,31 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
             result = operator.run_s50_daily_voice_gui_modelled(scope, plans, ledger, launch=launch, scope_sha256=digest,
                 native_factory=native_factory, device_reader=operator._qt_device_snapshot,
                 player_factory=operator._QtPlayer, monitor_factory=QtMultimedia.QMediaDevices)
-        except BaseException:
+        except TtsWorkerError as error:
             if errors:
                 raise errors[0]
-            raise
+            if stop_case == "confirmed":
+                raise
+            expected = {"record_error": "s50_audio_stop_record_unconfirmed",
+                        "no_start_ack": "s50_playback_outcome_unconfirmed"}
+            assert error.code == expected.get(stop_case, "s50_audio_stop_unconfirmed")
+            p, = pilots
+            c = p.controller
+            assert c.state == "closed" and c.audio.physically_closed and c.storage.physically_closed
+            assert peers and all(peer.returned for peer in peers)
+            assert devices["starts"] == devices["stops"] == ["pcm"]
+            assert len(p.saved) == 2 and "stop_clicked" in checks
+            runner._verify_store(scope, "s1-akari", dict(store_id=c.storage.target.store_id,
+                conversation_id=p.main, saved_turns=p.saved, usage_hashes=p.check_usage()), None)
+            assert not list((root / "chat/audio").rglob("*.wav"))
+            terminal = runner._canonical_receipt(evidence / "audio-stop-terminal.json")[0]
+            request = runner._canonical_receipt(evidence / "audio-stop-request.json")[0]
+            assert terminal["outcome"] == ("completed" if stop_case == "natural_end" else "cancelled")
+            assert request["playback_id"] == terminal["playback_id"]
+            if stop_case != "record_error":
+                click = runner._canonical_receipt(evidence / "audio-stop-click.json")[0]
+                assert click["progress"] is None and click["playback_id"] == request["playback_id"]
+            return None
         finally:
             timer.stop()
             watchdog.stop()
@@ -283,8 +350,11 @@ def test_operator_process(qapp, monkeypatch, audio_leaves, no_live_io):
         return result
 
     result = run(launch)
+    if stop_case != "confirmed":
+        assert result is None and not (evidence / "gui-closed-1.json").exists()
+        return
     if launch == 1:
-        assert result["audio_stop"]["clip"] == 2
+        runner._verify_recovery(scope, launch, result)
     else:
         assert result["disconnect"]["clip"] == 3 and result["disconnected_save"]["step"] == 4
         assert result["reconnect_off"]["elapsed_us"] >= 3_000_000

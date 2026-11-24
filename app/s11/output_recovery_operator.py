@@ -99,6 +99,7 @@ class _Player:
     """Observe the default adapter and gate the exact playback at its entry."""
 
     disconnect_clip = 1
+    outcome_unconfirmed = "s48_playback_outcome_unconfirmed"
 
     def __init__(self, pilot, phase, inner):
         self.pilot, self.phase, self.inner = pilot, phase, inner
@@ -260,7 +261,7 @@ class _Player:
             self.events.append((kind, outcome))
             expected = [("started", ""), ("terminal", wanted_terminal), ("released", "")]
             if self.events != expected[:len(self.events)]:
-                pilot.fail("s48_playback_outcome_unconfirmed")
+                pilot.fail(self.outcome_unconfirmed)
                 break
             if kind == "terminal":
                 self.metadata["terminal"] = outcome
