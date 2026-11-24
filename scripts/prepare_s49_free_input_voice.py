@@ -18,6 +18,8 @@ from scripts.prepare_s29_pcm_comparison import pin
 
 
 SCHEMA = "puella-s49-preparation-v1"
+CACHE_SET_SHA256 = "1f692a5e58366cfee3c23c04196e3da137b6dbedf4e63b42ee6337d79346897b"
+CACHE_CHECKS = dict(byte_identical_recompile=336, pytest_tagged=36)
 
 
 def _preparation_paths():
@@ -47,8 +49,8 @@ def prepare_execution(execution_sha, source_a, *, device_id_hex, keep_until, ref
         required_pins=(*managed_reference_gate.REQUIRED_PINS, *REQUIRED_PINS),
         required_repository_pins=REQUIRED_REPOSITORY_PINS)
     tts = gate.TrialPlan(tts.launch, tts.root, (*tts.pins, prior_scope_pin), tts.gpu_record)
-    manifest_record = previous.rebound_inventory(prior, execution_sha,
-        cache_fingerprint=previous.PAID_VOICE_ADDED_CACHE_SET_SHA, cache_checks=previous.PAID_VOICE_ADDED_CACHES)
+    manifest_record = previous.rebound_inventory(
+        prior, execution_sha, cache_fingerprint=CACHE_SET_SHA256, cache_checks=CACHE_CHECKS)
     parent_python = str(Path(sys.executable))
     privacy = WindowsPrivacy(strict_release=True)
     with privacy.fresh_directory(preparation), privacy.fresh_directory(private):
