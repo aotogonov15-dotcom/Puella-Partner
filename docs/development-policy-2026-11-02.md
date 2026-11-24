@@ -55,6 +55,7 @@ Taskの指示は目的・合格条件・重要な制約と参照資料を中心�
 - 許可された開発Taskではfeature branch、編集、検証、local commitまで自律的に行える。merge・push・local/remote branch削除は対象と操作を明示した別承認を必要とする。remote削除・付替え、tag/release公開、履歴書換えや破壊的操作も通常Taskの許可に含めない。
 - レビュー済みSHA・branch・remote・操作を示して、一度の返答でlocal mainへのfast-forward-only merge、指定remoteへの通常push、push後の実remote SHA一致・統合確認を経た対象local branchの `git branch -d` をまとめて承認する運用は維持する。段階ごとの整合確認は省略せず、途中失敗・不一致・結果不明なら後続を止める。remote branch削除や強制操作を暗黙に含めない。
 - Irodori-TTS、Aratako/Irodori-TTS、その他upstreamはread-only。実API通信、実GPU/TTS、LoRA学習、依存関係の導入・更新、OS・driver・runtime設定等の環境変更は、明示された別承認の範囲でのみ行う。既存環境で承認された通常の編集・テスト・local commitまで環境変更扱いに広げない。
+- 本人同席の個人向けローカル試聴では、Windowsと出力機器側の聴取音量は本人に委ね、音量値の照合を既定の開始条件にしない。試聴計画で指定した出力先と実行範囲は照合する。
 - 私有モデル・参照音声、実DB・設定、認証情報、保護manifest、旧バックアップ・緊急退避・Evidence原本・重要ログ等を勝手に複製・変更・削除しない。秘密・会話本文・private資産をcommitやログに混入させない。
 - RealTTS NO-GO、本番issuer CLOSED、旧source CLOSED等は、それぞれの変更を別途承認するまで維持する。本書は実認可発行、source activation、実runtime起動の許可ではない。
 
