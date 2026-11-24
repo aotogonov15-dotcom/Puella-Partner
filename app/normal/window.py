@@ -17,8 +17,10 @@ from .reference_audio import reference_audio
 
 class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow):
     """Editing settings is allowed only between fully settled requests."""
-    def __init__(self, controller, *, data_destination_guard=None, startup_preferences=None, startup_destination="conversation"):
+    def __init__(self, controller, *, data_destination_guard=None, startup_preferences=None,
+                 startup_destination="conversation", distinguish_audio_stop=False):
         controller.presentation_ready = False
+        self._distinguish_audio_stop = distinguish_audio_stop
         self._data_destination_guard = data_destination_guard
         self._drafts = {}
         self._draft_context = None
@@ -678,6 +680,9 @@ class NormalWindow(WindowNavigation, ConversationNavigation, ConversationWindow)
         self.audio_retry_button.setVisible(self.controller.audio_cleanup_unconfirmed)
         self.audio_retry_button.setEnabled(self.controller.can_retry_audio_cleanup)
         # The text turn may already be saved while its audio is still playing.
+        if self._distinguish_audio_stop:
+            audio_only = audio.can_stop and c.active is None and not c.memory_preparing
+            self.stop_button.setText("音声を停止" if audio_only else "停止")
         self.stop_button.setEnabled(self.controller.active is not None or audio.can_stop)
 
     def _selected_character_id(self):

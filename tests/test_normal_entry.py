@@ -1,5 +1,6 @@
 """Actual normal CLI/manual GUI through guarded fresh processes."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,13 +8,13 @@ import sys
 import pytest
 
 
-def run_probe(tmp_path,scenario):
+def run_probe(tmp_path,scenario,*,qt_platform="offscreen"):
     root=Path(__file__).resolve().parents[1]
     target=tmp_path/"normal-data"
     environment={
         "SYSTEMROOT":"C:/Windows","WINDIR":"C:/Windows","PATH":"C:/Windows/System32",
         "TEMP":str(tmp_path),"TMP":str(tmp_path),"PYTHONPATH":str(root),
-        "PYTHONIOENCODING":"utf-8","QT_QPA_PLATFORM":"offscreen",
+        "PYTHONIOENCODING":"utf-8","QT_QPA_PLATFORM":qt_platform,
         "OPENAI_API_KEY":"synthetic-environment-secret",
         "OPENAI_CUSTOM_HEADERS":"Authorization: synthetic-environment-secret",
         "HTTP_PROXY":"http://synthetic.invalid:9999","HTTPS_PROXY":"http://synthetic.invalid:9999",
@@ -49,6 +50,16 @@ def test_manual_character_multi_turn_gui_persists_and_restarts(tmp_path,mode):
     resumed=run_probe(tmp_path,"restart-"+mode)
     assert resumed["normal_exit"] and resumed["turn_count"]==5
     assert resumed["request_history_counts"]==[3]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registered WAV custody")
+def test_daily_registered_voice_in_normal_gui_across_process_restart(tmp_path):
+    first = run_probe(tmp_path, "registered-voice")
+    assert first["normal_exit"] and first["audio_released"]
+    assert first["synthetic_posts"] == 4 and first["playbacks"] == 3
+    resumed = run_probe(tmp_path, "restart-registered-voice")
+    assert resumed["normal_exit"] and resumed["audio_released"]
+    assert resumed["synthetic_posts"] == 1 and resumed["playbacks"] == 1
 
 
 @pytest.mark.parametrize("scenario",["stop","switch-stop","resume"])

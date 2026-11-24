@@ -12,11 +12,13 @@ import socket
 import sqlite3
 import sys
 from time import monotonic
+from traceback import extract_tb
 
 parser=argparse.ArgumentParser()
 parser.add_argument("scenario")
 parser.add_argument("data_dir")
 args=parser.parse_args()
+registered_voice=args.scenario in ("registered-voice", "restart-registered-voice")
 repo=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(repo))
 target=Path(args.data_dir)
@@ -28,7 +30,11 @@ class DenyUnsafeImports(importlib.abc.MetaPathFinder):
         if fullname=="winreg":
             state["registry_attempts"]+=1
             raise AssertionError("real_registry_import")
-        denied=("openai","torch","app.smoke","app.main","app.main_window","app.product_composition",
+        # The registered WAV read lease uses only these existing Win32 path helpers.
+        if registered_voice and fullname in ("app.smoke", "app.smoke.paths", "app.services.emergency_files"):
+            return None
+        denied=("openai","torch","irodori_tts","silentcipher","transformers","huggingface_hub",
+            "app.smoke","app.main","app.main_window","app.product_composition",
             "app.services.conversation_store","app.services.product_persistence",
             "app.services.openai_chat_service","app.services.tts_service",
             "app.services.emergency_files","app.services.recovery")
@@ -286,6 +292,12 @@ def make_driver():
 
 def run():
     from app.normal.__main__ import main
+    if registered_voice:
+        from s47_registered_voice_probe import run_registered_voice
+
+        proof = run_registered_voice(main, target, restart=args.scenario.startswith("restart"))
+        assert not any(state.values())
+        return {**proof, **state, "pass": True}
     driven=args.scenario in DRIVEN
     mode="fake" if args.scenario in ("normal-fake","restart-fake") else "http-offline"
     cases={
@@ -362,6 +374,7 @@ def run():
 try:
     proof=run()
 except BaseException as error:
-    print(json.dumps({"scenario":args.scenario,"failure_type":type(error).__name__}))
+    locations=[f"{Path(frame.filename).name}:{frame.lineno}" for frame in extract_tb(error.__traceback__)]
+    print(json.dumps({"scenario":args.scenario,"failure_type":type(error).__name__,"locations":locations}))
     raise SystemExit(3)
 print(json.dumps(proof))
