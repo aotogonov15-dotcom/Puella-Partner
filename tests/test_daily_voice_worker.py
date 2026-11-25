@@ -214,7 +214,32 @@ def test_import_is_available_in_cold_python_without_qt_or_model_runtime():
 
 
 def test_worker_audit_denies_external_socket_and_registry_operations():
-    for event in ("socket.getaddrinfo", "socket.connect", "socket.sendto", "winreg.OpenKey", "winreg.QueryValueEx"):
+    for event in ("socket.getaddrinfo", "socket.connect", "socket.sendto"):
         with pytest.raises(TtsWorkerError, match="daily_voice_external_io_refused"):
             worker._denied(event, ())
+    for event in ("winreg.OpenKey", "winreg.QueryValue", "winreg.QueryValueEx"):
+        with pytest.raises(PermissionError, match="daily_voice_external_io_refused"):
+            worker._denied(event, ())
     worker._denied("open", ())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows platform detection and registry audit")
+def test_platform_detection_works_with_registry_blocked():
+    repo = Path(__file__).resolve().parents[1]
+    command = r"""
+import platform, sys, winreg
+sys.path.insert(0, sys.argv[1])
+from app.normal.daily_voice_worker import _denied
+sys.addaudithook(_denied)
+assert platform.system() == "Windows"
+assert platform.machine()
+try:
+    winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+except PermissionError as error:
+    assert str(error) == "daily_voice_external_io_refused"
+else:
+    raise AssertionError("audit hook did not block the optional registry key")
+"""
+    process = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", command, str(repo)],
+                             capture_output=True, text=True, timeout=20)
+    assert process.returncode == 0, process.stderr

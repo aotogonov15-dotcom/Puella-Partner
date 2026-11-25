@@ -23,13 +23,18 @@ from app.services.windows_read_lease import WindowsReadLease
 PROOF_SCHEMA = "puella-daily-voice-worker-v1"
 _PROOF_KEYS = {"schema", "profile", "store_root", "store_id", "work_id"}
 _PREPROCESSING = ("ref_normalize_db", "ref_ensure_max", "max_ref_seconds")
-_EXTERNAL_IO = frozenset(("socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
-                          "socket.sendto", "socket.sendmsg", "winreg.OpenKey", "winreg.QueryValue", "winreg.QueryValueEx"))
+_SOCKET_IO = frozenset(("socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
+                        "socket.sendto", "socket.sendmsg"))
+_REGISTRY_IO = frozenset(("winreg.OpenKey", "winreg.QueryValue", "winreg.QueryValueEx"))
 
 
 def _denied(event, _arguments):
-    if event in _EXTERNAL_IO:
+    if event in _SOCKET_IO:
         raise TtsWorkerError("daily_voice_external_io_refused")
+    if event in _REGISTRY_IO:
+        # platform.win32_ver() treats an OS-level denial of its optional
+        # registry lookup as unavailable. Report the denial before any read.
+        raise PermissionError("daily_voice_external_io_refused")
 
 
 def _exact_path(value):
