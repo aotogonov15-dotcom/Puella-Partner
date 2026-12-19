@@ -1,26 +1,46 @@
 # Puella Partner
 
-Windows で、好きな名前や話し方を設定したキャラクターと会話できるアプリです。キャラクターごとに会話を保存し、次に開いたときに続きを話せます。
+**キャラクターごとに会話を保存し、次に開いたときも同じ話の続きを楽しめる Windows アプリです。**
 
-[使い方と保存先](docs/text-first-guide.md) · [セットアップ](#セットアップ) · [開発](#開発)
+[**Windows x64 版をダウンロード**](https://github.com/aotogonov15-dotcom/PuellaPartner/releases/download/v0.1.0/PuellaPartner-v0.1.0-windows-x64.zip)　·　[使い方](https://github.com/aotogonov15-dotcom/PuellaPartner/blob/v0.1.0/docs/partner/README.txt)　·　[リリースとチェックサム](https://github.com/aotogonov15-dotcom/PuellaPartner/releases/tag/v0.1.0)　·　[開発の歩み](docs/journey.md)
 
-## PuellaLab　開発中の画面
+2026年8月1日に [最初のコミット](https://github.com/aotogonov15-dotcom/Puella-Partner/commit/287b91710621fe633afe426cacdecf582a656ba0) を作り、12月18日に Windows 版 v0.1.0 を公開しました。このリポジトリには、初期の画面設計から会話の保存・再開に至る開発記録があります。[配布版のソース](https://github.com/aotogonov15-dotcom/PuellaPartner/tree/v0.1.0) は別のリポジトリにまとめています。
 
-PuellaLab は、キャラクターを眺めながら話せる Windows 向けの試作です。アイコンから起動し、イラストと会話履歴を並べて表示します。キーボードでの入力に加え、環境を準備するとマイクで話した日本語をこの PC で文字に起こし、送る前に読み直せます。
+![Windows 版 v0.1.0 の初回画面。星を抱くうさぎと、あかりのメイン会話を左右に表示](docs/partner-v0.1.0.png)
 
-![PuellaLab の会話画面。星を抱くうさぎの隣に、あかりとの最初の会話を開いたところ](docs/puellalab-preview.png)
+## 会話の続きを試す
 
-画面例には PuellaLab 用に描いたイラストと標準キャラクターを使っています。個人の会話履歴、録音、外部モデルは含みません。
+1. ZIP をすべて展開し、`PuellaPartner` フォルダーの `PuellaPartner.exe` を開きます。Python や API キーは不要です。
+2. キャラクターを選び「メイン会話を作成」を押します。星の話を送ると、体験モードが通信せずに定型文で応じます。
+3. 「会話の管理」から別の話題用にサブ会話を作り、メインに戻ってみてください。履歴はそれぞれに残ります。
+4. アプリを終了し、もう一度開いて「会話を選ぶ」から再開します。
 
-**Lab 本体と起動用 EXE は `main` では未配布です。** 今すぐ試せるのは、次の Puella Partner 通常版です。
+配布版は Windows 11 x64 を想定した署名なしの試用版です。履歴とバックアップは暗号化されません。「返答を読む」を押すと、PC にインストール済みの Windows 音声で保存済みの返答を読みます。マイク入力、録音素材、音声モデル、Live2D は含みません。
 
-## 通常版で会話を始める
+AI と会話する場合は、利用者が接続先を設定し、有効にします。入力、キャラクター設定、会話履歴、選んだ記憶が接続先に送られます。OpenAI API の利用には料金がかかる場合があります。再起動時は体験モードに戻ります。
+
+## 開発の見どころ
+
+| 課題 | 実装で工夫したこと | 当時の記録 |
+| --- | --- | --- |
+| 長い返答を待つ間に読み始めたい | 最初の文字を表示するまでの時間と、返答が完了するまでの時間を分けて測定 | [逐次表示の PR #12](https://github.com/aotogonov15-dotcom/Puella-Partner/pull/12) |
+| 長文を読み上げると待ち時間が延びる | 文章の長さを変えて測り、文ごとの処理と中断を段階的に実装 | [計測結果 #19](https://github.com/aotogonov15-dotcom/Puella-Partner/issues/19#issuecomment-5599292025) · [設計 #20](https://github.com/aotogonov15-dotcom/Puella-Partner/issues/20) |
+| 返答の途中で閉じても会話を失いたくない | 入力の受理と返答の保存を分け、再開時に確定した履歴を確認 | [保存の設計](docs/decisions/0003-persistence-orchestration.md) · [配布版の再開テスト](https://github.com/aotogonov15-dotcom/PuellaPartner/blob/v0.1.0/tests/test_partner_desktop.py#L97-L110) |
+
+[開発の歩みと検証手順](docs/journey.md) には、当時の Issue・PR、10月以降の設計判断、配布版の実装とテストをまとめました。個人開発で、コード作成と検証には OpenAI Codex を利用しています。
+
+## 開発版で会話を始める
+
+以下はこのリポジトリの開発版向けです。配布版を試す場合は上の ZIP を使えます。
 
 1. [セットアップ](#セットアップ)を済ませて、`PuellaPartner.cmd` をダブルクリックします。
 2. 「新しく会話を始める」で保存先を決め、キャラクターを選びます。
 3. 「メイン会話を作成」を押して、メッセージを送ります。最初は通信も課金もない模擬応答です。
 
 有料接続と音声は起動時に無効です。接続の切り替え、参考料金、バックアップは[使い方ガイド](docs/text-first-guide.md)にまとめています。
+
+<details>
+<summary>開発版の実験記録と接続条件</summary>
 
 ## 実装と検証の記録
 
@@ -85,6 +105,8 @@ HTTP接続のLLM設定で「構造化返答を使う」を有効にすると、�
 既定はFake、`--mode http-offline` は実HTTP処理の模擬応答です。S6実装時は実通信入口CLOSEDで、後日の同SHAによる限定4 POST試験は成功3・取消1、正常終了しました。現在の通常GUIでの有効化は上記S7を参照してください。
 [起動手順・保存/費用の保証・検証・実API前の承認事項](docs/s6-normal-character-conversation.md)を参照してください。以下の旧 `app.main` の説明とは入口と保存先が異なります。
 
+</details>
+
 ## セットアップ
 
 Python 3.10以上とuvを用意して、依存関係を同期します。
@@ -92,6 +114,9 @@ Python 3.10以上とuvを用意して、依存関係を同期します。
 ```powershell
 uv sync
 ```
+
+<details>
+<summary>従来の画面とキャラクター設定</summary>
 
 ## 従来入口 app.main のChat Providerと実LLM認可
 
@@ -173,11 +198,16 @@ uv run python -m app.main
 
 OpenAIとの通信は`app/services/openai_chat_service.py`、バックグラウンド実行は`app/workers/chat_worker.py`が担当します。
 
+</details>
+
 ## テスト
 
 ```powershell
 uv run pytest
 ```
+
+<details>
+<summary>保存・接続を段階的に検証した記録</summary>
 
 ## S1 Fakeテキスト会話
 
@@ -195,10 +225,17 @@ uv run pytest
 
 `python -m app.s4 --preview` で固定2件の送信内容・hash・費用仮定・未承認条件を確認できます。`--offline --gui --sandbox <新規の合成保存先>` は同じHTTP経路を合成backendでリハーサルし、保存/終了判断の画面を表示します。実通信・実キー取得はCLOSEDのままです。[S4の起動・上限・承認事項](docs/s4-api-trial-prep.md)を参照してください。
 
+</details>
+
 ## 開発
+
+[アーキテクチャ](docs/architecture.md)　·　[設計判断](docs/decisions/)　·　[開発版の使い方と保存先](docs/text-first-guide.md)
 
 開発作業は [AGENTS.md](AGENTS.md) と [2026-11-02 開発運用方針](docs/development-policy-2026-11-02.md) を参照してください。
 S1で使う仕様補遺・S0の所在と優先関係も同方針に記載しています。以下は現行経路の操作・実装状況であり、新経路の実装完了や実API/TTSの実行許可を意味しません。
+
+<details>
+<summary>GUI・音声・バックアップの実装メモ</summary>
 
 チャットの[停止UI](docs/chat-stop-ui.md)はlegacyと明示persistentの両経路で利用できます。
 現在の応答・音声へ停止を要求し、その後の送信は既存admissionと保存・終了barrierに従います。
@@ -316,3 +353,5 @@ Turn persistence の volatile owner core は `app/services/turn_persistence.py` 
 S5の限定実API試験の承認前準備は [S5記録](docs/s5-api-trial.md) を参照。
 
 通常GUIの[バックアップ・復元とDB互換性](docs/s14-data-protection.md)は、保存済みデータを検証して保管し、未作成の別保存先へ一式復元します。キャラクターに登録した参照WAVは任意で同梱できます。APIキーや外部モデル・外部参照音声は別管理です。
+
+</details>
