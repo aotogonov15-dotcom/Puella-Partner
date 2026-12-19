@@ -16,7 +16,7 @@ from app.models.character_profile import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHARACTER_PROFILE_PATH = PROJECT_ROOT / "config" / "characters" / "madoka.json"
+DEFAULT_CHARACTER_PROFILE_PATH = PROJECT_ROOT / "config" / "characters" / "akari.json"
 
 
 class CharacterProfileError(Exception):

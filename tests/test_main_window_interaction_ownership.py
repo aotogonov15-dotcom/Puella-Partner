@@ -64,8 +64,8 @@ def make_window(runner: ManualExecutionRunner) -> MainWindow:
     activation = coordinator.accept(
         CharacterActivationPlan(
             character_id="default",
-            display_name="まどか",
-            instructions="You are Madoka.",
+            display_name="あかり",
+            instructions="You are akari.",
             voice_profile=None,
             character_lora=None,
         )
@@ -344,7 +344,7 @@ def test_user_cancellation_is_not_presented_as_an_error(
     history = window.history_edit.toPlainText()
     assert "late partial" not in history
     assert "cancel me" in history
-    assert "まどか:" not in history
+    assert "あかり:" not in history
     assert window.send_button.text() == "送信"
     assert window.send_button.isEnabled()
 

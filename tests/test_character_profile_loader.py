@@ -20,8 +20,8 @@ from app.services.character_profile_loader import (
 
 def valid_profile_data() -> dict[str, object]:
     return {
-        "character_id": "madoka",
-        "display_name": "まどか",
+        "character_id": "akari",
+        "display_name": "あかり",
         "first_person": "わたし",
         "personality": ["優しい", "親しみやすい"],
         "speaking_style": ["自然な日本語で話す"],
@@ -35,14 +35,14 @@ def write_profile(path: Path, data: dict[str, object]) -> None:
 
 
 def test_character_profile_loader_loads_valid_json(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     write_profile(path, valid_profile_data())
 
     profile = CharacterProfileLoader.load(path)
 
     assert profile == CharacterProfile(
-        character_id="madoka",
-        display_name="まどか",
+        character_id="akari",
+        display_name="あかり",
         first_person="わたし",
         personality=["優しい", "親しみやすい"],
         speaking_style=["自然な日本語で話す"],
@@ -127,8 +127,8 @@ def test_character_profile_loader_rejects_non_string_list_items(
 
 def test_character_profile_build_instructions_includes_profile_content() -> None:
     profile = CharacterProfile(
-        character_id="madoka",
-        display_name="まどか",
+        character_id="akari",
+        display_name="あかり",
         first_person="わたし",
         personality=["優しい"],
         speaking_style=["短く自然に話す"],
@@ -138,7 +138,7 @@ def test_character_profile_build_instructions_includes_profile_content() -> None
 
     instructions = profile.build_instructions()
 
-    assert "まどか" in instructions
+    assert "あかり" in instructions
     assert "わたし" in instructions
     assert "優しい" in instructions
     assert "短く自然に話す" in instructions
@@ -147,11 +147,11 @@ def test_character_profile_build_instructions_includes_profile_content() -> None
 
 
 def test_character_profile_loader_loads_optional_voice_config(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = {
         "enabled": True,
-        "reference_audio": "assets/private/madoka/reference.wav",
+        "reference_audio": "assets/private/akari/reference.wav",
         "settings": {"seed": 4321},
     }
     write_profile(path, data)
@@ -160,16 +160,16 @@ def test_character_profile_loader_loads_optional_voice_config(tmp_path: Path) ->
 
     assert profile.voice == VoiceConfig(
         enabled=True,
-        reference_audio="assets/private/madoka/reference.wav",
+        reference_audio="assets/private/akari/reference.wav",
         settings={"seed": 4321},
     )
     assert profile.voice.resolve_reference_audio(tmp_path) == (
-        tmp_path / "assets" / "private" / "madoka" / "reference.wav"
+        tmp_path / "assets" / "private" / "akari" / "reference.wav"
     ).resolve()
 
 
 def test_character_profile_without_voice_uses_text_only(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     write_profile(path, valid_profile_data())
 
     profile = CharacterProfileLoader.load(path)
@@ -178,7 +178,7 @@ def test_character_profile_without_voice_uses_text_only(tmp_path: Path) -> None:
 
 
 def test_disabled_voice_may_omit_reference_audio(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = {"enabled": False}
     write_profile(path, data)
@@ -189,7 +189,7 @@ def test_disabled_voice_may_omit_reference_audio(tmp_path: Path) -> None:
 
 
 def test_voice_reference_audio_must_be_relative(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = {
         "enabled": True,
@@ -202,7 +202,7 @@ def test_voice_reference_audio_must_be_relative(tmp_path: Path) -> None:
 
 
 def test_voice_reference_audio_cannot_escape_project_root(tmp_path: Path) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = {
         "enabled": True,
@@ -223,7 +223,7 @@ def test_voice_reference_rejects_windows_rooted_and_drive_relative_paths(
     tmp_path: Path,
     reference_audio: str,
 ) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = {
         "enabled": True,
@@ -280,7 +280,7 @@ def test_invalid_voice_config_is_rejected(
     voice: object,
     message: str,
 ) -> None:
-    path = tmp_path / "madoka.json"
+    path = tmp_path / "akari.json"
     data = valid_profile_data()
     data["voice"] = voice
     write_profile(path, data)

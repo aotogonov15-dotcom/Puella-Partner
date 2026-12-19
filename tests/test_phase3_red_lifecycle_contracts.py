@@ -734,7 +734,7 @@ def test_worker_finished_signal_is_not_runner_return_and_defers_b_start(
     runner = FinishedBeforeReturnRunner()
     coordinator = CharacterActivationCoordinator()
     activation = coordinator.accept(
-        CharacterActivationPlan("default", "まどか", "You are Madoka.", None, None)
+        CharacterActivationPlan("default", "あかり", "You are akari.", None, None)
     ).attempt
     assert activation is not None
     assert coordinator.commit(activation).outcome.value == "committed"

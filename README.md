@@ -113,7 +113,7 @@ APIキーや秘密情報をGitへコミットしないでください。
 
 ## キャラクター設定
 
-AIの表示名や返答の性格づけは`config/characters/madoka.json`で設定します。
+従来の画面（`app.main`）では、[あかりのプロフィール](config/characters/akari.json) で表示名や話し方を設定します。サンプルはテキスト専用です。[画像と音声の扱い・表示テスト](docs/public-sample.md) も参照できます。
 
 主な項目は以下です。
 
@@ -140,7 +140,7 @@ Phase C以降の音声product設定は、キャラクター側の`voice_profile_
 隣接する`../Irodori-TTS`、`IRODORI_TTS_ROOT`／`IRODORI_TTS_PYTHON`、任意のworker引数だけで
 この拒否を解除することはできません。既存の明示Fake検証経路は維持します。
 
-`scripts.manual_tts_smoke`も同じTtsServiceの拒否を受けます。実modelでの手動確認と実worker有効化には、
+`scripts.manual_tts_smoke` は利用許諾のある参照音声の明示指定（`--reference`）が必要です。同じTtsServiceの拒否を受けます。実modelでの手動確認と実worker有効化には、
 未解決の許諾・安全条件の解決、独立レビュー、別のユーザー承認が必要です。
 
 TTS有効時は、`[ChatTiming]`ログの`user_submit`、`assistant_reply_complete`、`speech_chunk_request`、`speech_chunk_ready`、`speech_playback_start`で処理を相関できます。`user_submit_to_first_playback` / `user_submit_to_first_playback_ms`はユーザー送信から最初の実playback startedまでをinteractionごとに一度だけ記録します。`final_playback_complete` / `final_playback_completed_at`は、正常完了した最後のchunkのlogical EndOfMedia時刻であり、TTS生成完了やqueue投入時刻でも、物理source解放時刻でもありません。`app_tts_elapsed`はPartnerがTTS requestを受け付けてから成功responseを確定するまでのwall time、`worker_generation_seconds`はIrodori-TTS workerが報告する生成処理時間です。
@@ -162,7 +162,7 @@ uv run python -m app.main
 初期設定ではタイトル画面を表示します。クリック・タップ・Enter・Spaceでホームへ進みます。
 ホームの「アプリ設定」からタイトル表示と4種類の起動先を保存でき、次回起動から反映します。
 通常起動は会話の保存・復元がOFFです。前回チャットへの起動設定は説明付きホームへ進みます。
-キャラクター選択または「キャラクター」メニューからテキストのみ・音声を選択してください。
+「キャラクター」メニューから「あかり — テキストのみ」を選びます。音声を設定したキャラクターには音声の選択肢も表示されます。
 入力は必要な準備が完了してから利用できます。詳細は[起動先設定とタイトル画面](docs/startup-destination-title.md)を参照してください。
 
 ## 構成

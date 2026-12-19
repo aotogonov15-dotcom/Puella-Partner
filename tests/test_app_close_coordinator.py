@@ -81,8 +81,8 @@ def make_activated_window(**kwargs: object) -> MainWindow:
     attempt = coordinator.accept(
         CharacterActivationPlan(
             character_id="default",
-            display_name="まどか",
-            instructions="You are Madoka.",
+            display_name="あかり",
+            instructions="You are akari.",
             voice_profile=voice,
             character_lora=None,
         )
