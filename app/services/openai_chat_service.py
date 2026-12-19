@@ -16,7 +16,7 @@ from app.models.model_capacity import CAPACITY, CAPACITY_CLOCK, CapacityRejected
 
 DEFAULT_MODEL = "gpt-5-mini"
 DEFAULT_INSTRUCTIONS = (
-    "あなたはPuella Partnerのキャラクター「まどか」です。"
+    "あなたはPuella Partnerのキャラクター「あかり」です。"
     "利用者に寄り添い、自然で簡潔な日本語で返答してください。"
 )
 OPENAI_REASONING_EFFORT_ENV = "OPENAI_REASONING_EFFORT"

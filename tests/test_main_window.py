@@ -381,7 +381,7 @@ def make_activated_window(**kwargs: object) -> MainWindow:
         )
     plan = CharacterActivationPlan(
         character_id=profile.character_id if profile else "default",
-        display_name=profile.display_name if profile else "まどか",
+        display_name=profile.display_name if profile else "あかり",
         instructions=profile.build_instructions() if profile else DEFAULT_INSTRUCTIONS,
         voice_profile=resolved_voice,
         character_lora=None,
@@ -429,7 +429,7 @@ def test_return_key_submits_message(qapp: QApplication) -> None:
 
 def test_reply_is_added_to_history(qapp: QApplication) -> None:
     window = make_activated_window(
-        chat_service=FakeChatService(replies=["こんにちは、まどかです"]),
+        chat_service=FakeChatService(replies=["こんにちは、あかりです"]),
         thread_pool=SyncThreadPool(),
     )
     window.message_input.setText("こんにちは")
@@ -438,7 +438,7 @@ def test_reply_is_added_to_history(qapp: QApplication) -> None:
 
     history = window.history_edit.toPlainText()
     assert "あなた: こんにちは" in history
-    assert "まどか: こんにちは、まどかです" in history
+    assert "あかり: こんにちは、あかりです" in history
 
 
 def test_ui_display_timing_is_recorded_without_logging_user_text(
@@ -582,8 +582,8 @@ def test_streaming_reply_updates_one_assistant_message(qapp: QApplication) -> No
 
     history = window.history_edit.toPlainText()
     assert history.count("あなた:") == 1
-    assert history.count("まどか:") == 1
-    assert "まどか: こんにちは。" in history
+    assert history.count("あかり:") == 1
+    assert "あかり: こんにちは。" in history
     assert service.requests == ["こんにちは"]
     assert window.send_button.isEnabled()
 
@@ -619,8 +619,8 @@ def test_streaming_error_before_first_delta_replaces_assistant_message(
     window.send_button.click()
 
     history = window.history_edit.toPlainText()
-    assert "まどか: APIエラーです" in history
-    assert history.count("まどか:") == 1
+    assert "あかり: APIエラーです" in history
+    assert history.count("あかり:") == 1
     assert window.send_button.isEnabled()
 
 
@@ -637,10 +637,10 @@ def test_streaming_midstream_error_keeps_partial_text_and_restores_busy(
     window.send_button.click()
 
     history = window.history_edit.toPlainText()
-    assert "まどか: 今日は大変だったんだ" in history
+    assert "あかり: 今日は大変だったんだ" in history
     assert "（通信エラーにより返信が途中で終了しました）" in history
     assert "APIエラーです" not in history
-    assert history.count("まどか:") == 1
+    assert history.count("あかり:") == 1
     assert window.send_button.isEnabled()
 
 
@@ -657,8 +657,8 @@ def test_error_allows_resubmission(qapp: QApplication) -> None:
     window.send_button.click()
 
     history = window.history_edit.toPlainText()
-    assert "まどか: APIキーが設定されていません" in history
-    assert "まどか: 次は成功です" in history
+    assert "あかり: APIキーが設定されていません" in history
+    assert "あかり: 次は成功です" in history
     assert service.requests == ["失敗する送信", "再送信"]
     assert window.send_button.isEnabled()
 

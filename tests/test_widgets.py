@@ -40,22 +40,22 @@ def test_chat_panel_notifies_submitted_message(qapp: QApplication) -> None:
 def test_chat_panel_adds_message_to_history(qapp: QApplication) -> None:
     panel = ChatPanel()
 
-    panel.add_message("まどか", "こんにちは")
+    panel.add_message("あかり", "こんにちは")
 
-    assert "まどか: こんにちは" in panel.history_edit.toPlainText()
+    assert "あかり: こんにちは" in panel.history_edit.toPlainText()
 
 
 def test_chat_panel_updates_one_assistant_message(qapp: QApplication) -> None:
     panel = ChatPanel()
 
-    message_id = panel.begin_assistant_message("まどか")
+    message_id = panel.begin_assistant_message("あかり")
     panel.update_assistant_message(message_id, "こん")
     panel.update_assistant_message(message_id, "こんにちは")
     panel.finish_assistant_message(message_id, "こんにちは。")
 
     history = panel.history_edit.toPlainText()
-    assert history.count("まどか:") == 1
-    assert "まどか: こんにちは。" in history
+    assert history.count("あかり:") == 1
+    assert "あかり: こんにちは。" in history
 
 
 def test_chat_panel_replaces_empty_assistant_message_on_failure(
@@ -63,21 +63,21 @@ def test_chat_panel_replaces_empty_assistant_message_on_failure(
 ) -> None:
     panel = ChatPanel()
 
-    message_id = panel.begin_assistant_message("まどか")
+    message_id = panel.begin_assistant_message("あかり")
     panel.fail_assistant_message(message_id, "APIエラーです")
 
-    assert panel.history_edit.toPlainText() == "まどか: APIエラーです"
+    assert panel.history_edit.toPlainText() == "あかり: APIエラーです"
 
 
 def test_chat_panel_keeps_partial_text_on_failure(qapp: QApplication) -> None:
     panel = ChatPanel()
 
-    message_id = panel.begin_assistant_message("まどか")
+    message_id = panel.begin_assistant_message("あかり")
     panel.update_assistant_message(message_id, "今日は大変だったんだ")
     panel.fail_assistant_message(message_id, "APIエラーです")
 
     history = panel.history_edit.toPlainText()
-    assert "まどか: 今日は大変だったんだ" in history
+    assert "あかり: 今日は大変だったんだ" in history
     assert "（通信エラーにより返信が途中で終了しました）" in history
     assert "APIエラーです" not in history
 

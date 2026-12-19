@@ -10,9 +10,7 @@ from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PORTRAIT_PATH = (
-    PROJECT_ROOT / "assets" / "private" / "madoka" / "portrait_neutral.png"
-)
+DEFAULT_PORTRAIT_PATH = PROJECT_ROOT / "app" / "art" / "starlight.svg"
 DEFAULT_IMAGE_SCALE = 1.0
 DEFAULT_MISSING_MESSAGE = "立ち絵が見つかりません"
 

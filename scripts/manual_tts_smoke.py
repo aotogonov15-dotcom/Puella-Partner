@@ -19,15 +19,13 @@ from app.services.tts_service import (
 )
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--reference",
         type=Path,
-        default=PROJECT_ROOT / "assets" / "private" / "madoka" / "reference.wav",
+        required=True,
+        help="Path to a reference recording you have permission to use.",
     )
     parser.add_argument("--text", default="こんにちは。音声生成の確認です。")
     parser.add_argument("--timeout-seconds", type=float, default=600.0)
